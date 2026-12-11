@@ -1,0 +1,372 @@
+"""Canonical Grove v3.1 specification constants, enumerations, and duration helpers.
+
+This module is pure, zero-dependency, and completely domain-agnostic.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from enum import StrEnum
+from pathlib import Path
+from typing import Final, Mapping
+
+PACKAGE_VERSION: Final[str] = "0.3.1"
+SPEC_VERSION: Final[str] = "3.1"
+SPEC_MAJOR_VERSION: Final[int] = 3
+COMPATIBLE_SPEC_VERSIONS: Final[frozenset[str]] = frozenset({"3.0", "3.1"})
+GROVE_HOME_ENV: Final[str] = "GROVE_HOME"
+
+_SPEC_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^(?P<major>[0-9]+)\.(?P<minor>[0-9]+)$")
+
+
+def is_compatible_spec_version(version: str) -> bool:
+    """Return True iff ``version`` is formatted as ``<major>.<minor>`` with major == 3."""
+    if not isinstance(version, str):
+        return False
+    match = _SPEC_VERSION_RE.match(version.strip())
+    if match is None:
+        return False
+    return int(match.group("major")) == SPEC_MAJOR_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Core Lifecycle & Event Enumerations (grove-v3.md §3.2, §3.3, §4.1, §5.2)
+# ---------------------------------------------------------------------------
+
+
+class TaskKind(StrEnum):
+    """Atomic execution modes supported by the Grove runtime."""
+
+    AGENT = "agent"
+    SCRIPT = "script"
+
+
+class TaskStatus(StrEnum):
+    """Lifecycle states of a task row in ``tasks``."""
+
+    READY = "ready"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+ACTIVE_TASK_STATUSES: Final[frozenset[TaskStatus]] = frozenset({TaskStatus.READY, TaskStatus.RUNNING})
+TERMINAL_TASK_STATUSES: Final[frozenset[TaskStatus]] = frozenset(
+    {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
+)
+
+
+class RunStatus(StrEnum):
+    """Lifecycle states of a run row in ``runs`` (grove-v3.md & docs/web/pages.md §2.1)."""
+
+    RUNNING = "running"
+    STALLED = "stalled"
+    ATTENTION = "attention"
+    FINISHED = "finished"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+
+RESUMABLE_RUN_STATUSES: Final[frozenset[RunStatus]] = frozenset(
+    {RunStatus.RUNNING, RunStatus.STALLED, RunStatus.ATTENTION}
+)
+TERMINAL_RUN_STATUSES: Final[frozenset[RunStatus]] = frozenset(
+    {RunStatus.FINISHED, RunStatus.STOPPED, RunStatus.FAILED}
+)
+
+
+class EventKind(StrEnum):
+    """Five atomic events delivered synchronously to ``Method.on_event``."""
+
+    STARTED = "started"
+    TASK_DONE = "task_done"
+    TASK_FAILED = "task_failed"
+    NOTE = "note"
+    RESUMED = "resumed"
+
+
+class FailReason(StrEnum):
+    """Canonical task failure reasons (grove-v3.md §3.2)."""
+
+    AGENT_FAILED = "agent_failed"
+    AGENT_ABORTED = "agent_aborted"
+    DELIVERABLE_MISSING = "deliverable_missing"
+    EXIT = "exit"
+    TIMEOUT = "timeout"
+    IDLE_TIMEOUT = "idle_timeout"
+    MATCHED_ABORT = "matched_abort"
+    KILLED = "killed"
+    LOST = "lost"
+    GUARD_VIOLATION = "guard_violation"
+
+
+class JobStatus(StrEnum):
+    """Lifecycle states of a detached background process in ``jobs``."""
+
+    STARTING = "starting"
+    RUNNING = "running"
+    EXITED = "exited"
+    FAILED = "failed"
+    KILLED = "killed"
+    LOST = "lost"
+
+
+ACTIVE_JOB_STATUSES: Final[frozenset[JobStatus]] = frozenset({JobStatus.STARTING, JobStatus.RUNNING})
+
+
+class DispatchStatus(StrEnum):
+    """Lifecycle states of a subagent work-order claim in ``dispatches``."""
+
+    RUNNING = "running"
+    OK = "ok"
+    FAILED = "failed"
+    ABORTED = "aborted"
+    CANCELLED = "cancelled"
+
+
+class WatchEventKind(StrEnum):
+    """Return events emitted by the ``grove_watch`` streaming monitor (grove-v3.md §4.1–4.2)."""
+
+    UNTIL_MATCHED = "until_matched"
+    FAIL_MATCHED = "fail_matched"
+    IDLE_TIMEOUT = "idle_timeout"
+    TIMEOUT = "timeout"
+    WINDOW_TIMEOUT = "window_timeout"
+    EXITED = "exited"
+    KILLED = "killed"
+
+
+class NotesPolicy(StrEnum):
+    """Whether a method accepts runtime user ``grove_note`` insertions."""
+
+    ACCEPT = "accept"
+    REJECT = "reject"
+
+
+class HostName(StrEnum):
+    """Supported coding-agent host environments (grove-v3.md §6)."""
+
+    CLAUDE = "claude"
+    CAC = "cac"
+    CODEX = "codex"
+    OPENCODE = "opencode"
+
+
+# ---------------------------------------------------------------------------
+# Deliverable & MCP Tool Constants (grove-v3.md §3.3, §4.1)
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_DELIVERABLE_PREFIXES: Final[tuple[str, ...]] = (
+    "report",
+    "summary",
+    "findings",
+    "analysis",
+)
+
+MCP_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "grove_start",
+    "grove_next",
+    "grove_done",
+    "grove_wait",
+    "grove_watch",
+    "grove_note",
+    "grove_status",
+    "grove_control",
+)
+
+DEFAULT_WAIT_SECONDS: Final[int] = 900
+MAX_WAIT_SECONDS: Final[int] = 1200
+DEFAULT_WATCH_TIMEOUT_SECONDS: Final[int] = 600
+SPARSE_STATE_CHECKPOINT_INTERVAL: Final[int] = 200
+
+
+# ---------------------------------------------------------------------------
+# Web Panel & ChartKit Closed Vocabulary (docs/web/panel-contract.md & chart-style.md)
+# ---------------------------------------------------------------------------
+
+
+class PanelType(StrEnum):
+    """All 13 closed panel types in Spec v3.1 (docs/web/panel-contract.md §4)."""
+
+    # General (6)
+    PROGRESS = "progress"
+    SCATTER = "scatter"
+    BARS = "bars"
+    STATS = "stats"
+    TABLE = "table"
+    MARKDOWN = "markdown"
+    # Parent-child (2)
+    STEMS = "stems"
+    LINEAGE = "lineage"
+    # Comparative experiments (4)
+    GROUPED = "grouped"
+    TRADEOFF = "tradeoff"
+    DEVIATION = "deviation"
+    SLOPE = "slope"
+    # Sequential process canvas (1)
+    STEPS = "steps"
+
+
+PANEL_TYPES: Final[tuple[str, ...]] = tuple(member.value for member in PanelType)
+
+PANEL_ENVELOPE_KEYS: Final[frozenset[str]] = frozenset(
+    {"id", "type", "data", "title", "overline", "span", "height", "caption", "tools"}
+)
+MAX_PANEL_POINTS: Final[int] = 2000
+VALID_AXIS_DIRECTIONS: Final[tuple[str, ...]] = ("min", "max")
+VALID_STEP_EDGE_KINDS: Final[tuple[str, ...]] = ("exit", "loop", "on_error")
+
+
+class ColorRole(StrEnum):
+    """Closed semantic color role vocabulary (docs/web/chart-style.md §1)."""
+
+    PRIMARY = "primary"
+    NEUTRAL = "neutral"
+    VIOLET = "violet"
+    BLUE = "blue"
+    AMBER = "amber"
+    CORAL = "coral"
+    GOOD = "good"
+    BAD = "bad"
+    INDIGO = "indigo"
+    LILAC = "lilac"
+    TEAL = "teal"
+    DIM = "dim"
+    FAINT = "faint"
+    INK = "ink"
+    INK2 = "ink2"
+    INK3 = "ink3"
+
+
+COLOR_ROLES: Final[tuple[str, ...]] = tuple(member.value for member in ColorRole)
+COMPARISON_SERIES_PALETTE: Final[tuple[str, ...]] = (
+    "neutral",
+    "violet",
+    "blue",
+    "amber",
+    "coral",
+)
+
+
+class NodeState(StrEnum):
+    """Four closed node states shared by ``steps`` and ``lineage`` panels."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+VALID_NODE_STATES: Final[tuple[str, ...]] = tuple(member.value for member in NodeState)
+
+
+# ---------------------------------------------------------------------------
+# Duration Parsing Helper
+# ---------------------------------------------------------------------------
+
+_DURATION_PART_RE: Final[re.Pattern[str]] = re.compile(r"(?P<val>[0-9]+(?:\.[0-9]+)?)(?P<unit>ms|s|m|h|d)")
+_UNIT_SECONDS: Final[dict[str, float]] = {
+    "ms": 0.001,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+    "d": 86400.0,
+}
+
+
+def parse_duration_seconds(value: str | int | float) -> float:
+    """Parse a positive duration (e.g. ``'12h'``, ``'20m'``, ``'1h30m'``, ``'500ms'``, or seconds) into seconds."""
+    if isinstance(value, bool):
+        raise TypeError("Duration cannot be a boolean")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if not math.isfinite(seconds) or seconds <= 0.0:
+            raise ValueError(f"Numeric duration must be finite and > 0, got {value!r}")
+        return seconds
+    if not isinstance(value, str):
+        raise TypeError(f"Duration must be str, int, or float, got {type(value).__name__}")
+
+    text = value.strip()
+    if not text:
+        raise ValueError("Duration string cannot be empty")
+
+    # Plain numeric string without suffix -> seconds
+    try:
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+
+    if numeric is not None:
+        if not math.isfinite(numeric) or numeric <= 0.0:
+            raise ValueError(f"Duration must be finite and > 0, got {value!r}")
+        return numeric
+
+    pos = 0
+    total = 0.0
+    for match in _DURATION_PART_RE.finditer(text):
+        if match.start() != pos:
+            raise ValueError(f"Invalid duration format: {value!r}")
+        amount = float(match.group("val"))
+        unit = match.group("unit")
+        total += amount * _UNIT_SECONDS[unit]
+        pos = match.end()
+
+    if pos != len(text) or not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Invalid or non-positive duration: {value!r}")
+    return total
+
+
+def resolve_grove_home(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the global Grove home directory (``$GROVE_HOME`` or ``~/.grove``)."""
+    source = os.environ if env is None else env
+    override = source.get(GROVE_HOME_ENV, "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / ".grove").resolve()
+
+
+__all__ = [
+    "ACTIVE_JOB_STATUSES",
+    "ACTIVE_TASK_STATUSES",
+    "COLOR_ROLES",
+    "COMPARISON_SERIES_PALETTE",
+    "COMPATIBLE_SPEC_VERSIONS",
+    "ColorRole",
+    "DEFAULT_WAIT_SECONDS",
+    "DEFAULT_WATCH_TIMEOUT_SECONDS",
+    "DispatchStatus",
+    "EventKind",
+    "FORBIDDEN_DELIVERABLE_PREFIXES",
+    "FailReason",
+    "GROVE_HOME_ENV",
+    "HostName",
+    "JobStatus",
+    "MAX_PANEL_POINTS",
+    "MAX_WAIT_SECONDS",
+    "MCP_TOOL_NAMES",
+    "NodeState",
+    "NotesPolicy",
+    "PACKAGE_VERSION",
+    "PANEL_ENVELOPE_KEYS",
+    "PANEL_TYPES",
+    "PanelType",
+    "RESUMABLE_RUN_STATUSES",
+    "RunStatus",
+    "SPARSE_STATE_CHECKPOINT_INTERVAL",
+    "SPEC_MAJOR_VERSION",
+    "SPEC_VERSION",
+    "TERMINAL_RUN_STATUSES",
+    "TERMINAL_TASK_STATUSES",
+    "TaskKind",
+    "TaskStatus",
+    "VALID_AXIS_DIRECTIONS",
+    "VALID_NODE_STATES",
+    "VALID_STEP_EDGE_KINDS",
+    "WatchEventKind",
+    "is_compatible_spec_version",
+    "parse_duration_seconds",
+    "resolve_grove_home",
+]

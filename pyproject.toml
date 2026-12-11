@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grove"
+version = "0.3.1"
+description = "First-principles research and deep-learning auto-optimization platform (Spec v3.1)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+grove = "grove.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+grove = [
+    "py.typed",
+    "host/templates/*",
+    "host/templates/**/*",
+    "web/static/*",
+    "web/static/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

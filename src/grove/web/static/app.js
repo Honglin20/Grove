@@ -1,0 +1,1148 @@
+/* Grove v3.1 Read-Only Dashboard & Offline Archive Frontend
+   Zero external libraries. Works both against /api/* and offline file:// run-page.html. */
+(() => {
+  "use strict";
+
+  const ARCHIVE_EL = document.getElementById("grove-archive-data");
+  const ARCHIVE = ARCHIVE_EL ? JSON.parse(ARCHIVE_EL.textContent) : null;
+
+  const TABS = [
+    ["overview", "总览"],
+    ["process", "流程"],
+    ["charts", "图表"],
+    ["tables", "表格"],
+    ["records", "记录"],
+  ];
+
+  const STATUS_LABEL = {
+    running: "运行中",
+    attention: "等人确认",
+    stalled: "停滞",
+    finished: "已结束",
+    stopped: "已叫停",
+    failed: "已失败",
+    done: "已完成",
+    ready: "等认领",
+    cancelled: "已取消",
+    pending: "未开始",
+  };
+
+  const state = {
+    projects: [],
+    runs: [],
+    homeFilter: "all",
+    currentRunId: null,
+    currentProject: null,
+    currentTab: "overview",
+    runData: null,
+    taskFilter: "all",
+    eventFilter: "all",
+    inspectorTasks: [],
+    selectedTaskId: null,
+    selectedDispatch: null,
+    taskDetailCache: {},
+    diffState: null, // { taskId, data, selectedFile, mode: "unified" | "split", fullFileContent: null }
+    autoRefresh: !ARCHIVE,
+    sidebarCollapsed: false,
+    refreshTimer: null,
+  };
+
+  function esc(val) {
+    return String(val === null || val === undefined ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtDuration(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "—";
+    const s = Math.max(0, Math.round(Number(sec)));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h${String(m).padStart(2, "0")}m`;
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return "—";
+    const d = new Date(Number(ts) * 1000);
+    if (Number.isNaN(d.getTime())) return "—";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function initTheme() {
+    let saved = null;
+    try {
+      saved = localStorage.getItem("grove-theme");
+    } catch (_) {}
+    if (!saved) {
+      saved = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    if (!document.documentElement.getAttribute("data-theme")) {
+      document.documentElement.setAttribute("data-theme", saved);
+    }
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+    const next = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try {
+      localStorage.setItem("grove-theme", next);
+    } catch (_) {}
+    renderChrome();
+  }
+
+  async function apiGet(path) {
+    const resp = await fetch(path, { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.json();
+  }
+
+  function parseRoute() {
+    const raw = (location.hash || "").replace(/^#/, "").trim();
+    if (ARCHIVE) {
+      state.currentRunId = ARCHIVE.run.run_id;
+      const parts = raw.split("/").filter(Boolean);
+      const maybeTab = parts[parts.length - 1];
+      state.currentTab = TABS.some(([k]) => k === maybeTab) ? maybeTab : "overview";
+      return { view: "run" };
+    }
+    if (!raw || raw === "/" || raw.startsWith("/home")) {
+      return { view: "home" };
+    }
+    const clean = raw.startsWith("/") ? raw.slice(1) : raw;
+    const parts = clean.split("/").filter(Boolean);
+    // Support both #/overview (direct tab link) and #/run/<run_id>/<tab>
+    if (parts.length === 1 && TABS.some(([k]) => k === parts[0])) {
+      state.currentTab = parts[0];
+      if (!state.currentRunId && state.runs.length > 0) {
+        state.currentRunId = state.runs[0].run_id;
+        state.currentProject = state.runs[0].project_id;
+      }
+      return state.currentRunId ? { view: "run" } : { view: "home" };
+    }
+    if (parts[0] === "run" && parts.length >= 2) {
+      const qIdx = parts[parts.length - 1].indexOf("?");
+      let lastSeg = parts[parts.length - 1];
+      let queryStr = "";
+      if (qIdx >= 0) {
+        queryStr = lastSeg.slice(qIdx + 1);
+        lastSeg = lastSeg.slice(0, qIdx);
+      }
+      const params = new URLSearchParams(queryStr);
+      state.currentRunId = decodeURIComponent(parts[1]);
+      state.currentProject = params.get("project") || state.currentProject;
+      state.currentTab = TABS.some(([k]) => k === lastSeg) ? lastSeg : "overview";
+      return { view: "run" };
+    }
+    return { view: "home" };
+  }
+
+  async function loadProjects() {
+    if (ARCHIVE) {
+      state.runs = [ARCHIVE.home_row];
+      state.projects = [{ project_id: "archive", project_name: ARCHIVE.run.project_name }];
+      state.runData = ARCHIVE.run;
+      return;
+    }
+    const payload = await apiGet("/api/projects");
+    state.projects = payload.projects || [];
+    state.runs = payload.runs || [];
+  }
+
+  async function loadCurrentRun() {
+    if (ARCHIVE) {
+      state.runData = ARCHIVE.run;
+      return;
+    }
+    if (!state.currentRunId) return;
+    const q = new URLSearchParams({ run_id: state.currentRunId });
+    if (state.currentProject) q.set("project", state.currentProject);
+    state.runData = await apiGet(`/api/run?${q.toString()}`);
+  }
+
+  async function fetchTaskDetail(taskId) {
+    if (ARCHIVE) {
+      return (ARCHIVE.tasks_detail && ARCHIVE.tasks_detail[taskId]) || null;
+    }
+    const q = new URLSearchParams({ run_id: state.currentRunId, task_id: taskId });
+    if (state.currentProject) q.set("project", state.currentProject);
+    const detail = await apiGet(`/api/task?${q.toString()}`);
+    state.taskDetailCache[taskId] = detail;
+    return detail;
+  }
+
+  async function fetchTaskDiff(taskId) {
+    if (ARCHIVE) {
+      return (ARCHIVE.diffs && ARCHIVE.diffs[taskId]) || { files: [], raw_diff: "" };
+    }
+    const q = new URLSearchParams({ run_id: state.currentRunId, task_id: taskId });
+    if (state.currentProject) q.set("project", state.currentProject);
+    return await apiGet(`/api/diff?${q.toString()}`);
+  }
+
+  function renderSidebar(routeView) {
+    const runningCnt = state.runs.filter((r) => ["running", "attention", "stalled"].includes(r.status)).length;
+    const doneCnt = state.runs.length - runningCnt;
+
+    const filterBtns = ARCHIVE
+      ? ""
+      : `
+      <div class="nav-grp hide-col">查看</div>
+      <button type="button" class="nav-item ${routeView === "home" && state.homeFilter === "all" ? "on" : ""}" data-home-filter="all" title="所有项目">
+        <span class="dot running"></span><span class="grow hide-col">所有项目</span><span class="meta hide-col">${state.runs.length}</span>
+      </button>
+      <button type="button" class="nav-item ${routeView === "home" && state.homeFilter === "active" ? "on" : ""}" data-home-filter="active" title="进行中">
+        <span class="dot attention"></span><span class="grow hide-col">进行中</span><span class="meta hide-col">${runningCnt}</span>
+      </button>
+      <button type="button" class="nav-item ${routeView === "home" && state.homeFilter === "done" ? "on" : ""}" data-home-filter="done" title="已结束">
+        <span class="dot finished"></span><span class="grow hide-col">已结束</span><span class="meta hide-col">${doneCnt}</span>
+      </button>`;
+
+    const runItems = state.runs
+      .map((r) => {
+        const isOn = routeView === "run" && r.run_id === state.currentRunId && (!state.currentProject || r.project_id === state.currentProject);
+        const label = `${r.project_name} / ${r.run_id}`;
+        return `
+        <button type="button" class="nav-item ${isOn ? "on" : ""}" data-goto-run="${esc(r.run_id)}" data-goto-proj="${esc(r.project_id || "")}" title="${esc(label)}">
+          <span class="dot ${esc(r.status)}"></span>
+          <span class="grow hide-col">${esc(r.project_name)}</span>
+          <span class="meta hide-col">${esc(r.run_id)}</span>
+        </button>`;
+      })
+      .join("");
+
+    const footLabel = ARCHIVE ? "离线自包含归档" : location.host || "本地只读服务";
+    return `
+      <aside class="side ${state.sidebarCollapsed ? "collapsed" : ""}">
+        <div class="brand">
+          <span class="mark">G</span>
+          <span class="hide-col">grove</span>
+          <span class="r">
+            <button type="button" class="btn-ic" data-toggle-side="1" title="收起或展开侧栏">≡</button>
+          </span>
+        </div>
+        <div class="side-scroll">
+          ${filterBtns}
+          <div class="nav-grp hide-col">项目与运行</div>
+          ${runItems || '<div class="empty hide-col">暂无运行</div>'}
+        </div>
+        <div class="side-foot">
+          <span class="dot finished"></span>
+          <span class="hide-col">${esc(footLabel)}</span>
+        </div>
+      </aside>`;
+  }
+
+  function renderHomeView() {
+    const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "深色" : "浅色";
+    const activeCnt = state.runs.filter((r) => ["running", "attention", "stalled"].includes(r.status)).length;
+    const filtered = state.runs.filter((r) => {
+      const isAct = ["running", "attention", "stalled"].includes(r.status);
+      if (state.homeFilter === "active") return isAct;
+      if (state.homeFilter === "done") return !isAct;
+      return true;
+    });
+
+    const rowsHtml = filtered
+      .map(
+        (r) => `
+        <tr class="clickable" data-goto-run="${esc(r.run_id)}" data-goto-proj="${esc(r.project_id || "")}">
+          <td class="wrap-cell">
+            <span class="pname">${esc(r.project_name)}</span>
+            <span class="method-badge">${esc(r.run_id)}</span>
+            <span class="ppath">${esc(r.project_dir)}</span>
+          </td>
+          <td class="wrap-cell">
+            <div><span class="method-badge">${esc(r.method_name)}</span></div>
+            <div style="margin-top:4px;color:var(--dim)">${esc(r.goal || "—")}</div>
+          </td>
+          <td class="nowrap"><span class="chip ${esc(r.status)}"><span class="dot ${esc(r.status)}"></span>${esc(STATUS_LABEL[r.status] || r.status)}</span></td>
+          <td class="wrap-cell mono">${esc(r.progress_text || "—")}</td>
+          <td class="nowrap mono" style="font-weight:600;color:var(--ink)">${esc(r.best_text || "")}</td>
+          <td class="r nowrap mono" style="color:var(--dim-2)">${esc(fmtTime(r.updated_at))}</td>
+        </tr>`
+      )
+      .join("");
+
+    return `
+      <div class="col">
+        <header class="top">
+          <div class="top-left">
+            <span class="crumb"><b>所有项目</b></span>
+            <span class="goal-text">${state.projects.length} 个项目 · ${activeCnt} 个运行中 · 运行中的排在前面</span>
+          </div>
+          <div class="top-right">
+            <button type="button" class="btn-ctl ${state.autoRefresh ? "on" : ""}" data-toggle-refresh="1">自动刷新：${state.autoRefresh ? "开" : "关"}</button>
+            <button type="button" class="btn-ctl" data-toggle-theme="1">主题：${theme}</button>
+          </div>
+        </header>
+        <div class="body-split">
+          <main class="main">
+            <div class="container wide">
+              <section class="scard">
+                <div class="tbl-scroll">
+                  <table class="bt">
+                    <thead>
+                      <tr>
+                        <th>项目</th>
+                        <th>方法与目标</th>
+                        <th>状态</th>
+                        <th>进展</th>
+                        <th>当前最佳</th>
+                        <th class="r">更新时间</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${rowsHtml || '<tr><td colspan="6" class="empty">当前尚无已登记的运行记录</td></tr>'}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          </main>
+        </div>
+      </div>`;
+  }
+
+  function renderOverviewTab(run) {
+    const b = run.budget || { unset: true, items: [] };
+    let budgetInner = '<div class="bkpi-v">不限</div><div class="bkpi-s">未设预算护栏</div>';
+    if (!b.unset && b.items && b.items.length > 0) {
+      const bars = b.items
+        .map((it) => {
+          const pct = Math.min(100, Math.max(0, Number(it.percent || 0)));
+          return `<div class="bbar-row"><span>${esc(it.label)}</span><span class="bbar-track"><i class="bbar-fill ${it.exceeded ? "over" : ""}" style="width:${pct.toFixed(0)}%"></i></span><span>${esc(it.display)}</span></div>`;
+        })
+        .join("");
+      budgetInner = `<div class="bbar-list">${bars}</div>`;
+    }
+
+    const tc = run.task_counts || {};
+    const m = run.metrics || {};
+    const resParts = Object.entries(m.resource_seconds || {}).map(([k, v]) => `${k} ${fmtDuration(v)}`);
+    const resCaption = resParts.length > 0 ? ` · ${resParts.join(" / ")}` : "";
+
+    const pinnedHtml = run.pinned_stats_html || "";
+
+    const errHtml = run.latest_error
+      ? `<div class="err-banner" data-switch-tab="records">
+           <span><b>最新错误</b> · ${esc(run.latest_error.task_id || "")} ${esc(run.latest_error.reason || "")}：${esc(run.latest_error.message || "")}</span>
+           <span style="color:var(--accent);font-weight:600">查看记录 ›</span>
+         </div>`
+      : "";
+
+    const stripItems = (run.process_strip || [])
+      .slice(0, 10)
+      .map(
+        (st) =>
+          `<span class="pstep-pill ${esc(st.status)}" data-switch-tab="process"><span class="dot ${esc(st.status)}"></span>${esc(st.label)}</span>`
+      )
+      .join("");
+
+    const mdHtml = (run.overview_markdown || []).join("");
+
+    const doneRows = (run.recent_done_tasks || [])
+      .slice(0, 8)
+      .map(
+        (t) => `
+        <tr class="clickable" data-open-task="${esc(t.task_id)}">
+          <td class="nowrap mono">${esc(t.task_id)} · ${esc(t.name)}</td>
+          <td class="nowrap">${esc(t.role || t.kind)}</td>
+          <td class="r nowrap mono">${esc(fmtDuration(t.duration))}</td>
+          <td class="wrap-cell">${esc(t.summary || "—")}</td>
+        </tr>`
+      )
+      .join("");
+
+    const activeRows = (run.active_tasks || [])
+      .map(
+        (t) => `
+        <tr class="clickable" data-open-task="${esc(t.task_id)}">
+          <td class="nowrap mono">${esc(t.task_id)} · ${esc(t.name)}</td>
+          <td class="nowrap"><span class="chip ${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span></td>
+          <td class="nowrap">${esc(t.role || t.kind)}</td>
+          <td class="r nowrap mono">#${esc(t.dispatch_count || 0)}</td>
+        </tr>`
+      )
+      .join("");
+
+    return `
+      <div class="container">
+        <section class="status-banner">
+          <div class="status-main">
+            <span class="chip ${esc(run.status)}"><span class="dot ${esc(run.status)}"></span>${esc(STATUS_LABEL[run.status] || run.status)}</span>
+            <span class="status-sentence">${esc(run.status_sentence)}</span>
+          </div>
+          ${run.headline ? `<span class="status-headline">${esc(run.headline)}</span>` : ""}
+        </section>
+        ${errHtml}
+        <section class="base-kpis">
+          <div class="bkpi"><div class="bkpi-k">预算</div>${budgetInner}</div>
+          <div class="bkpi">
+            <div class="bkpi-k">任务数</div>
+            <div class="bkpi-v">${esc(tc.done || 0)} <small style="font-size:13px;color:var(--dim)">/ ${esc(tc.total || 0)}</small></div>
+            <div class="bkpi-s">失败 ${esc(tc.failed || 0)} · 已取消 ${esc(tc.cancelled || 0)}</div>
+          </div>
+          <div class="bkpi">
+            <div class="bkpi-k">活跃用时</div>
+            <div class="bkpi-v">${esc(fmtDuration(m.active_seconds))}</div>
+            <div class="bkpi-s">墙钟 ${esc(fmtDuration(m.wall_seconds))} · 子代理 ${esc(fmtDuration(m.agent_seconds))}${esc(resCaption)}</div>
+          </div>
+          <div class="bkpi">
+            <div class="bkpi-k">在飞数</div>
+            <div class="bkpi-v">${esc(tc.in_flight || 0)}</div>
+            <div class="bkpi-s">${esc(tc.running || 0)} 运行中 · ${esc(tc.ready || 0)} 等认领</div>
+          </div>
+        </section>
+        ${pinnedHtml}
+        <section class="scard">
+          <div class="scard-h">
+            <span class="scard-t">当前流程 · ${esc(run.process_canvas.now_label || "现状")}</span>
+            <a href="#/run/${encodeURIComponent(run.run_id)}/process" data-switch-tab="process">打开流程页 ›</a>
+          </div>
+          <div class="pstrip">${stripItems || '<span style="color:var(--dim-2)">暂无流程项</span>'}</div>
+        </section>
+        ${mdHtml}
+        <div class="ov-two-col">
+          <section class="scard">
+            <div class="scard-h"><span class="scard-t">最近完成的任务（前 8 项）</span></div>
+            <div class="tbl-scroll">
+              <table class="bt">
+                <thead><tr><th>任务</th><th>角色</th><th class="r">用时</th><th>结果摘要</th></tr></thead>
+                <tbody>${doneRows || '<tr><td colspan="4" class="empty">暂无已完成任务</td></tr>'}</tbody>
+              </table>
+            </div>
+          </section>
+          <section class="scard">
+            <div class="scard-h"><span class="scard-t">在飞与待领的任务</span></div>
+            <div class="tbl-scroll">
+              <table class="bt">
+                <thead><tr><th>任务</th><th>状态</th><th>角色</th><th class="r">派发</th></tr></thead>
+                <tbody>${activeRows || '<tr><td colspan="4" class="empty">当前无在途任务</td></tr>'}</tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>`;
+  }
+
+  function renderProcessTab(run) {
+    const cv = run.process_canvas || {};
+    return `
+      <div class="container wide">
+        <section class="canvas-card">
+          <div class="cv-head">
+            <div class="cv-head-left">
+              <span class="scard-t">${esc(cv.title || "流程现状")}</span>
+              <span class="chip running"><span class="dot ${esc(run.status)}"></span>现在在哪：${esc(cv.now_label || "—")}</span>
+            </div>
+            <span style="font-size:12px;color:var(--dim-2)">点击任意节点打开右侧任务检查器</span>
+          </div>
+          <div class="cv-body">${cv.svg_html || '<div class="empty">暂无流程画布</div>'}</div>
+          ${cv.legend_html ? `<div class="cv-foot">${cv.legend_html}</div>` : ""}
+        </section>
+      </div>`;
+  }
+
+  function renderChartsTab(run) {
+    const issues = run.dropped_panel_issues || [];
+    const warnHtml =
+      issues.length > 0
+        ? `<div class="warn-banner"><b>已忽略 ${issues.length} 张格式不合规面板</b>：${issues
+            .map((it) => `${esc(it.panel_id || `#${it.panel_index}`)}（${esc(it.field)}: ${esc(it.reason)}）`)
+            .join("；")}</div>`
+        : "";
+    const cards = (run.chart_panels || []).join("");
+    return `
+      <div class="container wide">
+        ${warnHtml}
+        ${cards ? `<div class="ggrid">${cards}</div>` : '<section class="scard"><div class="empty">方法尚未推送图表类型面板</div></section>'}
+      </div>`;
+  }
+
+  function renderTablesTab(run) {
+    const filters = [
+      ["all", "全部"],
+      ["running", "运行中"],
+      ["ready", "等认领"],
+      ["done", "已完成"],
+      ["failed", "失败"],
+      ["cancelled", "已取消"],
+    ];
+    const segHtml = filters
+      .map(
+        ([k, lbl]) =>
+          `<button type="button" class="${state.taskFilter === k ? "on" : ""}" data-task-filter="${k}">${lbl}</button>`
+      )
+      .join("");
+
+    const tasks = (run.all_tasks || []).filter((t) => state.taskFilter === "all" || t.status === state.taskFilter);
+    const taskRows = tasks
+      .map(
+        (t) => `
+        <tr class="clickable" data-open-task="${esc(t.task_id)}">
+          <td class="nowrap mono">${esc(t.task_id)}</td>
+          <td class="nowrap">${esc(t.name)}</td>
+          <td class="nowrap">${esc(t.role || t.kind)}</td>
+          <td class="nowrap"><span class="chip ${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span></td>
+          <td class="r nowrap mono">#${esc(t.dispatch_count || 0)}</td>
+          <td class="r nowrap mono">${esc(fmtDuration(t.duration))}</td>
+          <td class="wrap-cell">${esc(t.error_message || t.summary || "—")}</td>
+        </tr>`
+      )
+      .join("");
+
+    const methodTables = (run.table_panels || []).join("");
+
+    return `
+      <div class="container">
+        <section class="scard">
+          <div class="scard-h">
+            <span class="scard-t">任务表（共 ${(run.all_tasks || []).length} 项）</span>
+            <span class="seg">${segHtml}</span>
+          </div>
+          <div class="tbl-scroll">
+            <table class="bt">
+              <thead><tr><th>编号</th><th>任务名</th><th>角色 / 类型</th><th>状态</th><th class="r">派发</th><th class="r">用时</th><th>摘要 / 失败原因</th></tr></thead>
+              <tbody>${taskRows || '<tr><td colspan="7" class="empty">该筛选条件下无任务</td></tr>'}</tbody>
+            </table>
+          </div>
+        </section>
+        ${methodTables ? `<div class="ggrid">${methodTables}</div>` : ""}
+      </div>`;
+  }
+
+  function renderRecordsTab(run) {
+    const evFilters = [
+      ["all", "全部"],
+      ["task_done", "任务完成"],
+      ["task_failed", "任务失败"],
+      ["note", "人工插话"],
+      ["system", "启动与恢复"],
+    ];
+    const segHtml = evFilters
+      .map(
+        ([k, lbl]) =>
+          `<button type="button" class="${state.eventFilter === k ? "on" : ""}" data-event-filter="${k}">${lbl}</button>`
+      )
+      .join("");
+
+    const events = (run.events || []).filter((e) => {
+      if (state.eventFilter === "all") return true;
+      if (state.eventFilter === "system") return ["started", "resumed"].includes(e.kind);
+      return e.kind === state.eventFilter;
+    });
+
+    const evRows = events
+      .map(
+        (ev) => `
+        <tr>
+          <td class="nowrap mono" style="color:var(--dim-2)">${esc(fmtTime(ev.created_at))}</td>
+          <td class="nowrap mono">${esc(ev.kind)}</td>
+          <td class="nowrap mono">${esc(ev.task_id || "—")}</td>
+          <td class="wrap-cell">${esc(ev.summary || "")}</td>
+          <td class="r nowrap mono" style="color:var(--faint)">#${esc(ev.seq)}</td>
+        </tr>`
+      )
+      .join("");
+
+    const unusedNotes = run.unused_notes || [];
+    const notesCard =
+      unusedNotes.length > 0
+        ? `<section class="scard">
+             <div class="scard-h"><span class="scard-t">待消费的人工插话（${unusedNotes.length} 条）</span></div>
+             <ul>${unusedNotes.map((n) => `<li>#${esc(n.seq)}：${esc(n.text)}</li>`).join("")}</ul>
+           </section>`
+        : "";
+
+    const m = run.metrics || {};
+    const resJson = Object.entries(m.resource_seconds || {})
+      .map(([k, v]) => `${k}: ${fmtDuration(v)}`)
+      .join(" · ") || "无";
+
+    return `
+      <div class="container">
+        <section class="scard">
+          <div class="scard-h"><span class="scard-t">运行摘要与四维计量</span></div>
+          <div class="kv-grid">
+            <span class="k">运行结论</span><span class="v">${esc(run.status_sentence)}</span>
+            <span class="k">四维耗时</span>
+            <span class="v mono">墙钟 ${esc(fmtDuration(m.wall_seconds))} · 活跃 ${esc(fmtDuration(m.active_seconds))} · 子代理 ${esc(fmtDuration(m.agent_seconds))} · 资源 ${esc(resJson)}</span>
+          </div>
+        </section>
+        ${notesCard}
+        <section class="scard">
+          <div class="scard-h">
+            <span class="scard-t">事件流（共 ${(run.events || []).length} 条）</span>
+            <span class="seg">${segHtml}</span>
+          </div>
+          <div class="tbl-scroll">
+            <table class="bt">
+              <thead><tr><th>时间</th><th>类型</th><th>关联任务</th><th>详情</th><th class="r">序号</th></tr></thead>
+              <tbody>${evRows || '<tr><td colspan="5" class="empty">无匹配事件记录</td></tr>'}</tbody>
+            </table>
+          </div>
+        </section>
+        <details class="scard cfg-card">
+          <summary>配置快照（点击展开）</summary>
+          <pre class="json" style="margin-top:12px">${esc(JSON.stringify(run.config_snapshot || {}, null, 2))}</pre>
+        </details>
+      </div>`;
+  }
+
+  function renderDiffOverlay() {
+    if (!state.diffState) return '<div id="diff-Overlay" class="diff-view" hidden></div>';
+    const ds = state.diffState;
+    const files = (ds.data && ds.data.files) || [];
+    const curFile = files.find((f) => f.path === ds.selectedFile) || files[0] || null;
+
+    const fileBtns = files
+      .map(
+        (f) => `
+        <button type="button" class="diff-file-btn ${curFile && f.path === curFile.path ? "on" : ""}" data-select-diff-file="${esc(f.path)}" title="${esc(f.path)}">
+          <span class="fname">${esc(f.path)}</span>
+          <span><span class="add-num">+${f.additions}</span> <span class="del-num">−${f.deletions}</span></span>
+        </button>`
+      )
+      .join("");
+
+    let paneInner = '<div class="empty">该任务无代码改动差异</div>';
+    if (ds.fullFileContent !== null && curFile) {
+      paneInner = `
+        <div class="diff-pane-h">
+          <span>${esc(curFile.path)}（完整快照文件）</span>
+          <button type="button" class="btn-ctl" data-close-full-file="1">返回差异视图</button>
+        </div>
+        <pre class="code-box expanded" style="margin:12px 16px">${esc(ds.fullFileContent)}</pre>`;
+    } else if (curFile) {
+      const hunksHtml = (curFile.hunks || [])
+        .map((h) => {
+          if (ds.mode === "split") {
+            const sbsRows = [];
+            for (const ln of h.lines || []) {
+              if (ln.kind === "add") {
+                sbsRows.push(
+                  `<div class="sbs-row"><span class="sbs-ln"></span><div class="sbs-cell"></div><span class="sbs-ln">${esc(ln.new_no || "")}</span><div class="sbs-cell add">+ ${esc(ln.text)}</div></div>`
+                );
+              } else if (ln.kind === "del") {
+                sbsRows.push(
+                  `<div class="sbs-row"><span class="sbs-ln">${esc(ln.old_no || "")}</span><div class="sbs-cell del">− ${esc(ln.text)}</div><span class="sbs-ln"></span><div class="sbs-cell"></div></div>`
+                );
+              } else {
+                sbsRows.push(
+                  `<div class="sbs-row"><span class="sbs-ln">${esc(ln.old_no || "")}</span><div class="sbs-cell">  ${esc(ln.text)}</div><span class="sbs-ln">${esc(ln.new_no || "")}</span><div class="sbs-cell">  ${esc(ln.text)}</div></div>`
+                );
+              }
+            }
+            return `<div class="dl-u hunk"><span class="ln"></span><span class="ln"></span><span class="sg"></span><code>${esc(h.header)}</code></div>${sbsRows.join("")}`;
+          }
+          const uLines = (h.lines || [])
+            .map((ln) => {
+              const cls = ln.kind === "add" ? "add" : ln.kind === "del" ? "del" : "";
+              const sg = ln.kind === "add" ? "+" : ln.kind === "del" ? "−" : " ";
+              return `<div class="dl-u ${cls}"><span class="ln">${esc(ln.old_no || "")}</span><span class="ln">${esc(ln.new_no || "")}</span><span class="sg">${sg}</span><code>${esc(ln.text)}</code></div>`;
+            })
+            .join("");
+          return `<div class="dl-u hunk"><span class="ln"></span><span class="ln"></span><span class="sg"></span><code>${esc(h.header)}</code></div>${uLines}`;
+        })
+        .join("");
+
+      paneInner = `
+        <div class="diff-pane-h">
+          <span>${esc(curFile.path)}</span>
+          <button type="button" class="btn-ctl" data-open-full-file="${esc(curFile.path)}">打开完整文件</button>
+        </div>
+        <div>${hunksHtml}</div>`;
+    }
+
+    return `
+      <div id="diff-Overlay" class="diff-view">
+        <div class="diff-top">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <b class="mono">${esc(ds.taskId)}</b>
+            <span style="color:var(--dim-2);font-size:12px">代码改动差异 · 共 ${files.length} 个文件</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="seg">
+              <button type="button" class="${ds.mode === "unified" ? "on" : ""}" data-diff-mode="unified">统一</button>
+              <button type="button" class="${ds.mode === "split" ? "on" : ""}" data-diff-mode="split">并排</button>
+            </span>
+            <button type="button" class="btn-ctl" data-close-diff="1">收起</button>
+          </div>
+        </div>
+        <div class="diff-body">
+          <aside class="diff-files">${fileBtns || '<div class="empty">无变更文件</div>'}</aside>
+          <div class="diff-pane">${paneInner}</div>
+        </div>
+      </div>`;
+  }
+
+  function renderInspector() {
+    if (!state.selectedTaskId) {
+      return '<aside id="inspector" class="inspector" hidden></aside>';
+    }
+    const detail = state.taskDetailCache[state.selectedTaskId];
+    if (!detail) {
+      return '<aside id="inspector" class="inspector"><div class="insp-head"><span class="insp-title">加载中…</span></div></aside>';
+    }
+
+    const multiTaskStrip =
+      state.inspectorTasks.length > 1
+        ? `<div class="insp-sec">
+             <div class="insp-sec-t">关联任务列表（按时间排序）</div>
+             <div style="display:flex;gap:6px;flex-wrap:wrap">
+               ${state.inspectorTasks
+                 .map(
+                   (t) =>
+                     `<button type="button" class="btn-ctl ${t.task_id === detail.task_id ? "on" : ""}" data-open-task="${esc(t.task_id)}">${esc(t.task_id)} · ${esc(t.name)}</button>`
+                 )
+                 .join("")}
+             </div>
+           </div>`
+        : "";
+
+    const dispatches = detail.dispatches || [];
+    const activeDisp = dispatches.find((d) => d.dispatch === state.selectedDispatch) || dispatches[dispatches.length - 1] || null;
+    const dispStrip =
+      dispatches.length > 0
+        ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+             ${dispatches
+               .map(
+                 (d) =>
+                   `<button type="button" class="btn-ctl ${activeDisp && d.dispatch === activeDisp.dispatch ? "on" : ""}" data-select-dispatch="${d.dispatch}">派发 #${d.dispatch} (${esc(d.status)})</button>`
+               )
+               .join("")}
+           </div>`
+        : "";
+
+    const orderText = (activeDisp && activeDisp.order_md) || detail.order_md || "（无工单文本）";
+    const delivs = detail.deliverables || [];
+    const delivHtml =
+      delivs.length > 0
+        ? `<div class="file-pill-list">${delivs
+            .map((d) => `<div class="file-row" style="cursor:default"><span>${esc(d.path)}</span><span style="color:var(--dim-2)">${d.exists ? `${d.size_bytes} B` : "缺失"}</span></div>`)
+            .join("")}</div>`
+        : '<div style="color:var(--dim-2);font-size:12.5px">无独立文件交付项</div>';
+
+    const changed = detail.changed_files || [];
+    const changedHtml =
+      changed.length > 0
+        ? `<div class="file-pill-list">${changed
+            .map(
+              (f) => `
+              <div class="file-row" data-open-diff="${esc(detail.task_id)}" data-diff-file="${esc(f.path)}">
+                <span>${esc(f.path)}</span>
+                <span><span class="add-num">+${f.additions}</span> <span class="del-num">−${f.deletions}</span> · 查看差异</span>
+              </div>`
+            )
+            .join("")}</div>`
+        : '<div style="color:var(--dim-2);font-size:12.5px">无工作树代码变更</div>';
+
+    const logText = detail.full_log_loaded ? detail.full_log : detail.log_tail || "";
+    const moreLogBtn =
+      detail.has_more_log && !detail.full_log_loaded
+        ? `<button type="button" class="btn-ctl" style="margin-top:8px" data-load-full-log="${esc(detail.task_id)}">看全部（共 ${detail.log_total_lines} 行）</button>`
+        : "";
+
+    return `
+      <aside id="inspector" class="inspector">
+        <div class="insp-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="insp-title">${esc(detail.task_id)} · ${esc(detail.name)}</span>
+            <span class="chip ${esc(detail.status)}">${esc(STATUS_LABEL[detail.status] || detail.status)}</span>
+          </div>
+          <button type="button" class="btn-ic" data-close-inspector="1" title="关闭检查器">✕</button>
+        </div>
+        <div class="insp-body">
+          ${multiTaskStrip}
+          <section class="insp-sec">
+            <div class="kv-grid">
+              <span class="k">角色 / 类型</span><span class="v">${esc(detail.role || detail.kind)}</span>
+              <span class="k">派发次数</span><span class="v mono">#${esc(detail.dispatch_count || 0)}</span>
+              <span class="k">开始时间</span><span class="v mono">${esc(fmtTime(detail.started_at))}</span>
+              <span class="k">执行耗时</span><span class="v mono">${esc(fmtDuration(detail.duration))}</span>
+            </div>
+          </section>
+          <section class="insp-sec">
+            <div class="insp-sec-t">结果摘要</div>
+            <div style="font-size:13px;color:var(--ink-2);overflow-wrap:anywhere">${esc(detail.error_message || detail.summary || "—")}</div>
+            ${detail.matched_line ? `<pre class="code-box" style="margin-top:6px">${esc(detail.matched_line)}</pre>` : ""}
+          </section>
+          <section class="insp-sec">
+            <div class="insp-sec-t">工单全文（order.md）</div>
+            ${dispStrip}
+            <pre class="code-box">${esc(orderText)}</pre>
+          </section>
+          <section class="insp-sec">
+            <div class="insp-sec-t">交付文件清单</div>
+            ${delivHtml}
+          </section>
+          <section class="insp-sec">
+            <div class="insp-sec-t">改动文件与代码差异</div>
+            ${changedHtml}
+          </section>
+          <section class="insp-sec">
+            <div class="insp-sec-t">日志输出（${detail.full_log_loaded ? "全部" : "最后 40 行"}）</div>
+            <pre class="code-box ${detail.full_log_loaded ? "expanded" : ""}">${esc(logText || "（暂无日志输出）")}</pre>
+            ${moreLogBtn}
+          </section>
+        </div>
+      </aside>`;
+  }
+
+  function renderRunView() {
+    const run = state.runData;
+    if (!run) {
+      return '<div class="col"><div class="empty">正在读取运行数据…</div></div>';
+    }
+    const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "深色" : "浅色";
+    const tabsHtml = TABS.map(([key, label]) => {
+      const q = state.currentProject && !ARCHIVE ? `?project=${encodeURIComponent(state.currentProject)}` : "";
+      const href = `#/run/${encodeURIComponent(run.run_id)}/${key}${q}`;
+      return `<a class="tab-link ${state.currentTab === key ? "on" : ""}" href="${href}" data-tab-key="${key}">${label}</a>`;
+    }).join("");
+
+    let tabBody = "";
+    if (state.currentTab === "overview") tabBody = renderOverviewTab(run);
+    else if (state.currentTab === "process") tabBody = renderProcessTab(run);
+    else if (state.currentTab === "charts") tabBody = renderChartsTab(run);
+    else if (state.currentTab === "tables") tabBody = renderTablesTab(run);
+    else tabBody = renderRecordsTab(run);
+
+    const centerContent = state.diffState
+      ? renderDiffOverlay()
+      : `<main class="main">${tabBody}</main>${renderInspector()}`;
+
+    return `
+      <div class="col">
+        <header class="top">
+          <div class="top-left">
+            <span class="crumb"><b>${esc(run.project_name)}</b><span class="sep">›</span><b class="mono">${esc(run.run_id)}</b></span>
+            <span class="method-badge">${esc(run.method_name)}</span>
+            <span class="goal-text">${esc(run.goal || "")}</span>
+          </div>
+          <div class="top-right">
+            <span class="chip ${esc(run.status)}"><span class="dot ${esc(run.status)}"></span>${esc(run.status_sentence)}</span>
+            <span class="mono">更新于 ${esc(fmtTime(run.updated_at))}</span>
+            ${ARCHIVE ? "" : `<button type="button" class="btn-ctl ${state.autoRefresh ? "on" : ""}" data-toggle-refresh="1">自动刷新：${state.autoRefresh ? "开" : "关"}</button>`}
+            <button type="button" class="btn-ctl" data-toggle-theme="1">主题：${theme}</button>
+          </div>
+        </header>
+        <nav class="tabs">${tabsHtml}</nav>
+        <div class="body-split">${centerContent}</div>
+      </div>`;
+  }
+
+  function renderChrome() {
+    const route = parseRoute();
+    const root = document.getElementById("app");
+    if (!root) return;
+    root.innerHTML = renderSidebar(route.view) + (route.view === "run" ? renderRunView() : renderHomeView());
+  }
+
+  function matchTasksByRef(refObj) {
+    const all = (state.runData && state.runData.all_tasks) || [];
+    if (!refObj || typeof refObj !== "object") return all;
+    return all.filter((t) => {
+      if (refObj.name && t.name !== refObj.name) return false;
+      if (refObj.meta && typeof refObj.meta === "object") {
+        const tm = t.meta || {};
+        for (const [k, v] of Object.entries(refObj.meta)) {
+          if (String(tm[k]) !== String(v)) return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  async function openInspectorForTasks(tasks, preferredStatus) {
+    if (!tasks || tasks.length === 0) return;
+    state.inspectorTasks = tasks;
+    const statusMatched = preferredStatus ? tasks.filter((x) => x.status === preferredStatus) : [];
+    const chosen =
+      statusMatched.length > 0 ? statusMatched[statusMatched.length - 1] : tasks[tasks.length - 1];
+    state.selectedTaskId = chosen.task_id;
+    state.selectedDispatch = null;
+    state.diffState = null;
+    if (!state.taskDetailCache[chosen.task_id]) {
+      const d = await fetchTaskDetail(chosen.task_id);
+      if (d) state.taskDetailCache[chosen.task_id] = d;
+    }
+    renderChrome();
+  }
+
+  document.addEventListener("click", async (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+
+    // 1. Clickable chart legend toggle
+    const lgSpan = t.closest(".glegend span[data-target]");
+    if (lgSpan) {
+      const targetLayer = lgSpan.getAttribute("data-target");
+      const card = lgSpan.closest(".gcard, .canvas-card");
+      if (card && targetLayer) {
+        lgSpan.classList.toggle("is-off");
+        card.querySelectorAll(`[data-layer="${targetLayer}"]`).forEach((g) => g.classList.toggle("layer-off"));
+      }
+      return;
+    }
+
+    // 2. Method table "看全部" row toggle
+    const moreRowsBtn = t.closest("[data-toggle-rows]");
+    if (moreRowsBtn) {
+      const wrap = moreRowsBtn.closest(".twrap");
+      if (wrap) {
+        const extras = wrap.querySelectorAll('[data-extra-row="1"]');
+        const expanding = extras.length > 0 && extras[0].hasAttribute("hidden");
+        extras.forEach((tr) => {
+          if (expanding) tr.removeAttribute("hidden");
+          else tr.setAttribute("hidden", "");
+        });
+        const total = moreRowsBtn.getAttribute("data-total") || extras.length + 10;
+        moreRowsBtn.textContent = expanding ? "收起多余行" : `看全部（共 ${total} 行）`;
+      }
+      return;
+    }
+
+    // 3. Process SVG node click (data-ref)
+    const refNode = t.closest("[data-ref]");
+    if (refNode) {
+      try {
+        const refObj = JSON.parse(refNode.getAttribute("data-ref") || "{}");
+        const statusHint =
+          refNode.getAttribute("data-step-status") || refNode.getAttribute("data-node-state") || null;
+        const matched = matchTasksByRef(refObj);
+        if (matched.length > 0) {
+          await openInspectorForTasks(matched, statusHint);
+        }
+      } catch (_) {}
+      return;
+    }
+
+    // 4. Open single task in Inspector
+    const openTaskEl = t.closest("[data-open-task]");
+    if (openTaskEl) {
+      const tid = openTaskEl.getAttribute("data-open-task");
+      if (tid) {
+        if (!state.inspectorTasks.some((x) => x.task_id === tid)) {
+          const found = ((state.runData && state.runData.all_tasks) || []).filter((x) => x.task_id === tid);
+          state.inspectorTasks = found;
+        }
+        state.selectedTaskId = tid;
+        state.selectedDispatch = null;
+        if (!state.taskDetailCache[tid]) {
+          const d = await fetchTaskDetail(tid);
+          if (d) state.taskDetailCache[tid] = d;
+        }
+        renderChrome();
+      }
+      return;
+    }
+
+    if (t.closest("[data-close-inspector]")) {
+      state.selectedTaskId = null;
+      state.inspectorTasks = [];
+      renderChrome();
+      return;
+    }
+
+    const dispBtn = t.closest("[data-select-dispatch]");
+    if (dispBtn) {
+      state.selectedDispatch = Number(dispBtn.getAttribute("data-select-dispatch"));
+      renderChrome();
+      return;
+    }
+
+    // 5. Load full job log ("看全部")
+    const fullLogBtn = t.closest("[data-load-full-log]");
+    if (fullLogBtn) {
+      const tid = fullLogBtn.getAttribute("data-load-full-log");
+      const detail = tid ? state.taskDetailCache[tid] : null;
+      if (tid && detail) {
+        if (ARCHIVE) {
+          detail.full_log = detail.full_log || detail.log_tail;
+          detail.full_log_loaded = true;
+        } else {
+          const q = new URLSearchParams({ run_id: state.currentRunId, task_id: tid });
+          if (state.currentProject) q.set("project", state.currentProject);
+          const payload = await apiGet(`/api/job-log?${q.toString()}`);
+          detail.full_log = payload.log || "";
+          detail.full_log_loaded = true;
+        }
+        renderChrome();
+      }
+      return;
+    }
+
+    // 6. Open Code Diff View
+    const diffTrigger = t.closest("[data-open-diff]");
+    if (diffTrigger) {
+      const tid = diffTrigger.getAttribute("data-open-diff");
+      const fileHint = diffTrigger.getAttribute("data-diff-file");
+      if (tid) {
+        const diffData = await fetchTaskDiff(tid);
+        const firstPath = fileHint || (diffData.files && diffData.files[0] && diffData.files[0].path) || null;
+        state.diffState = {
+          taskId: tid,
+          data: diffData,
+          selectedFile: firstPath,
+          mode: "unified",
+          fullFileContent: null,
+        };
+        renderChrome();
+      }
+      return;
+    }
+
+    const selDiffFile = t.closest("[data-select-diff-file]");
+    if (selDiffFile && state.diffState) {
+      state.diffState.selectedFile = selDiffFile.getAttribute("data-select-diff-file");
+      state.diffState.fullFileContent = null;
+      renderChrome();
+      return;
+    }
+
+    const diffModeBtn = t.closest("[data-diff-mode]");
+    if (diffModeBtn && state.diffState) {
+      state.diffState.mode = diffModeBtn.getAttribute("data-diff-mode") || "unified";
+      state.diffState.fullFileContent = null;
+      renderChrome();
+      return;
+    }
+
+    const openFullFileBtn = t.closest("[data-open-full-file]");
+    if (openFullFileBtn && state.diffState) {
+      const relPath = openFullFileBtn.getAttribute("data-open-full-file");
+      if (relPath) {
+        if (ARCHIVE) {
+          const byTask = (ARCHIVE.files && ARCHIVE.files[state.diffState.taskId]) || {};
+          state.diffState.fullFileContent = byTask[relPath] || "（离线归档中未包含该完整文件文本）";
+        } else {
+          const q = new URLSearchParams({
+            run_id: state.currentRunId,
+            task_id: state.diffState.taskId,
+            path: relPath,
+          });
+          if (state.currentProject) q.set("project", state.currentProject);
+          const res = await apiGet(`/api/file?${q.toString()}`);
+          state.diffState.fullFileContent = res.content || "";
+        }
+        renderChrome();
+      }
+      return;
+    }
+
+    if (t.closest("[data-close-full-file]") && state.diffState) {
+      state.diffState.fullFileContent = null;
+      renderChrome();
+      return;
+    }
+
+    if (t.closest("[data-close-diff]")) {
+      state.diffState = null;
+      renderChrome();
+      return;
+    }
+
+    // 7. Navigation & Controls
+    if (t.closest("[data-toggle-theme]")) {
+      toggleTheme();
+      return;
+    }
+    if (t.closest("[data-toggle-side]")) {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      renderChrome();
+      return;
+    }
+    if (t.closest("[data-toggle-refresh]")) {
+      state.autoRefresh = !state.autoRefresh;
+      renderChrome();
+      return;
+    }
+
+    const homeFilterBtn = t.closest("[data-home-filter]");
+    if (homeFilterBtn) {
+      state.homeFilter = homeFilterBtn.getAttribute("data-home-filter") || "all";
+      state.diffState = null;
+      location.hash = "#/home";
+      renderChrome();
+      return;
+    }
+
+    const gotoRunEl = t.closest("[data-goto-run]");
+    if (gotoRunEl) {
+      const rid = gotoRunEl.getAttribute("data-goto-run");
+      const pid = gotoRunEl.getAttribute("data-goto-proj");
+      if (rid) {
+        state.currentRunId = rid;
+        state.currentProject = pid || null;
+        state.selectedTaskId = null;
+        state.diffState = null;
+        const q = pid && !ARCHIVE ? `?project=${encodeURIComponent(pid)}` : "";
+        location.hash = `#/run/${encodeURIComponent(rid)}/overview${q}`;
+      }
+      return;
+    }
+
+    const switchTabEl = t.closest("[data-switch-tab]");
+    if (switchTabEl && state.currentRunId) {
+      ev.preventDefault();
+      const tab = switchTabEl.getAttribute("data-switch-tab") || "overview";
+      state.diffState = null;
+      const q = state.currentProject && !ARCHIVE ? `?project=${encodeURIComponent(state.currentProject)}` : "";
+      location.hash = `#/run/${encodeURIComponent(state.currentRunId)}/${tab}${q}`;
+      return;
+    }
+
+    const tfBtn = t.closest("[data-task-filter]");
+    if (tfBtn) {
+      state.taskFilter = tfBtn.getAttribute("data-task-filter") || "all";
+      renderChrome();
+      return;
+    }
+
+    const efBtn = t.closest("[data-event-filter]");
+    if (efBtn) {
+      state.eventFilter = efBtn.getAttribute("data-event-filter") || "all";
+      renderChrome();
+    }
+  });
+
+  async function syncRouteAndRender() {
+    const route = parseRoute();
+    if (route.view === "run") {
+      await loadCurrentRun();
+    }
+    renderChrome();
+  }
+
+  window.addEventListener("hashchange", () => {
+    state.diffState = null;
+    syncRouteAndRender();
+  });
+
+  async function boot() {
+    initTheme();
+    await loadProjects();
+    await syncRouteAndRender();
+    if (!ARCHIVE) {
+      state.refreshTimer = setInterval(async () => {
+        if (!state.autoRefresh || state.diffState) return;
+        try {
+          await loadProjects();
+          if (parseRoute().view === "run") {
+            await loadCurrentRun();
+          }
+          renderChrome();
+        } catch (_) {}
+      }, 4000);
+    }
+  }
+
+  boot();
+})();

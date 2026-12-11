@@ -1,0 +1,267 @@
+"""MCP 2.x stdio server exposing the 8 canonical domain-agnostic Grove scheduling primitives.
+
+Built strictly on ``mcp.server.mcpserver.MCPServer`` and ``ToolError`` (MCP 2.x standard),
+sharing the exact ``RuntimeEngine`` kernel with ``grove.cli``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from pathlib import Path
+from typing import Any, Callable, Sequence, TypeVar
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from grove.runtime.loader import MissingInputError
+from grove.runtime.notes import NoteRejectedError
+from grove.runtime.run import RuntimeEngine
+from grove.runtime.schedule import GroveDoneValidationError
+from grove.spec import (
+    DEFAULT_WAIT_SECONDS,
+    DEFAULT_WATCH_TIMEOUT_SECONDS,
+    MCP_TOOL_NAMES,
+    PACKAGE_VERSION,
+    SPEC_VERSION,
+)
+
+_T = TypeVar("_T")
+
+_SERVER_INSTRUCTIONS = (
+    "Grove Spec 3.1 atomic scheduling server. "
+    "Foreground coordinators drive runs via grove_start and grove_next. "
+    "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
+    "and MUST call grove_done before ending their turn. "
+    "Whenever grove_watch or grove_wait returns terminal == false (must_continue == true), "
+    "the caller MUST NOT end its turn and MUST immediately re-invoke the tool."
+)
+
+
+async def _run_engine_call(fn: Callable[[], _T]) -> _T:
+    """Execute a synchronous ``RuntimeEngine`` operation on a worker thread and map errors to ``ToolError``."""
+
+    def _guarded() -> _T:
+        try:
+            return fn()
+        except ToolError:
+            raise
+        except (
+            GroveDoneValidationError,
+            MissingInputError,
+            NoteRejectedError,
+            FileNotFoundError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+        ) as exc:
+            raise ToolError(str(exc)) from exc
+
+    return await asyncio.to_thread(_guarded)
+
+
+def create_mcp_server(
+    project_dir: Path | None = None,
+    *,
+    engine: RuntimeEngine | None = None,
+) -> MCPServer:
+    """Construct the ``MCPServer("grove")`` instance with all 8 canonical Spec 3.1 tools."""
+    resolved_dir = Path(project_dir).resolve() if project_dir is not None else Path.cwd().resolve()
+    active_engine = engine if engine is not None else RuntimeEngine(resolved_dir)
+
+    server = MCPServer(
+        "grove",
+        version=PACKAGE_VERSION,
+        description=f"Grove v{PACKAGE_VERSION} (Spec {SPEC_VERSION}) domain-agnostic scheduling server",
+        instructions=_SERVER_INSTRUCTIONS,
+    )
+
+    @server.tool(
+        name="grove_start",
+        description=(
+            "Validate grove.yml and method inputs, refresh host role files if installed, "
+            "initialize a new run (or resume an existing non-terminal run_id), ensure the detached "
+            "read-only Web dashboard is online, and return {run_id, status, method, dashboard_url, headline}."
+        ),
+    )
+    async def grove_start(run_id: str | None = None) -> dict[str, Any]:
+        return await _run_engine_call(lambda: active_engine.start_or_resume(run_id))
+
+    @server.tool(
+        name="grove_next",
+        description=(
+            "Reconcile finished background jobs, reclaim any subagents in exited that terminated without "
+            "calling grove_done, deliver pending events synchronously to the method state machine, "
+            "launch ready script tasks, claim up to max_parallel agent work orders, and return "
+            "{run_id, status, dispatch, spawn_waiter, headline?, attention?, finished?}."
+        ),
+    )
+    async def grove_next(
+        run_id: str | None = None,
+        exited: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return await _run_engine_call(
+            lambda: active_engine.next_step(run_id, exited=tuple(exited or ()))
+        )
+
+    @server.tool(
+        name="grove_done",
+        description=(
+            "Verify non-empty task deliverables and confirm zero active grove_watch child processes remain, "
+            "commit an isolated Git worktree snapshot and unified patch if workdir is enabled, and advance "
+            "the run state machine immediately. If grove_done raises an error for missing/empty deliverables "
+            "or still-running watched child processes, fix the issue in the same turn and call grove_done again."
+        ),
+    )
+    async def grove_done(
+        run_id: str,
+        task_id: str,
+        dispatch: int,
+        status: str = "ok",
+        summary: str = "",
+    ) -> dict[str, Any]:
+        return await _run_engine_call(
+            lambda: active_engine.complete_task(
+                run_id,
+                task_id,
+                dispatch,
+                status=status,
+                summary=summary,
+            )
+        )
+
+    @server.tool(
+        name="grove_wait",
+        description=(
+            "Block zero-token on background script completion, failure, or stall backoff wakeup for run_id "
+            "(up to 1200 seconds per window). MANDATORY ANTI-DROP CONTINUATION CONTRACT: Inspect the returned "
+            "JSON payload. Whenever terminal == false (must_continue == true), the run is still active and "
+            "only the current polling window expired — you MUST NOT end your response turn; you MUST immediately "
+            "call grove_wait(run_id=..., seconds=...) again until terminal == true."
+        ),
+    )
+    async def grove_wait(
+        run_id: str,
+        seconds: int = DEFAULT_WAIT_SECONDS,
+    ) -> dict[str, Any]:
+        return await _run_engine_call(
+            lambda: active_engine.wait_for_change(run_id, seconds=seconds)
+        )
+
+    @server.tool(
+        name="grove_watch",
+        description=(
+            "Spawn a detached managed child process (pass argv on first call) or continue streaming real-time "
+            "output from byte cursor from_offset (pass job_id and from_offset=next_offset), returning early on "
+            "until_regex, fail_regex, idle_timeout, process exit, or window timeout. Pass kill=True with job_id "
+            "to terminate the process group cleanly. MANDATORY ANTI-DROP CONTINUATION CONTRACT: Whenever the "
+            "returned payload has terminal == false (must_continue == true, e.g. event == 'window_timeout' or "
+            "event == 'until_matched' when continuing execution), you MUST NOT end your response turn; you MUST "
+            "immediately invoke grove_watch again with job_id and from_offset=next_offset, or pass kill=True "
+            "to terminate the child process before calling grove_done."
+        ),
+    )
+    async def grove_watch(
+        run_id: str,
+        task_id: str,
+        job_id: str | None = None,
+        argv: list[str] | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        resources: dict[str, int] | None = None,
+        from_offset: int = 0,
+        until_regex: list[str] | str | None = None,
+        fail_regex: list[str] | str | None = None,
+        idle_timeout: str | float | None = None,
+        timeout: int = DEFAULT_WATCH_TIMEOUT_SECONDS,
+        kill: bool = False,
+    ) -> dict[str, Any]:
+        return await _run_engine_call(
+            lambda: active_engine.watch_subprocess(
+                run_id,
+                task_id,
+                job_id=job_id,
+                argv=argv,
+                cwd=cwd,
+                env=env,
+                resources=resources,
+                from_offset=from_offset,
+                until_regex=until_regex,
+                fail_regex=fail_regex,
+                idle_timeout=idle_timeout,
+                timeout=timeout,
+                kill=kill,
+            )
+        )
+
+    @server.tool(
+        name="grove_note",
+        description=(
+            "Inject a runtime user Note event into an active run (when the method manifest specifies "
+            "notes: accept) and immediately advance the state machine."
+        ),
+    )
+    async def grove_note(run_id: str, text: str) -> dict[str, Any]:
+        return await _run_engine_call(lambda: active_engine.add_note(run_id, text))
+
+    @server.tool(
+        name="grove_status",
+        description=(
+            "Inspect run lifecycle status, four-dimensional runtime accounting metrics "
+            "(wall_seconds, active_seconds, agent_seconds, resource_seconds), task counts, "
+            "in-flight tasks, and Web dashboard URL."
+        ),
+    )
+    async def grove_status(run_id: str | None = None) -> dict[str, Any]:
+        return await _run_engine_call(lambda: active_engine.get_status(run_id))
+
+    @server.tool(
+        name="grove_control",
+        description=(
+            "Explicitly stop an active run (terminal transition; stopped runs cannot be resumed). "
+            "Pass jobs='kill' to terminate active background processes immediately or jobs='wait' to leave them running."
+        ),
+    )
+    async def grove_control(
+        run_id: str,
+        action: str = "stop",
+        jobs: str = "wait",
+    ) -> dict[str, Any]:
+        return await _run_engine_call(
+            lambda: active_engine.control_run(run_id, action=action, jobs=jobs)
+        )
+
+    return server
+
+
+def run_stdio_server(project_dir: Path | None = None) -> int:
+    """Launch the blocking MCP 2.x stdio server for ``project_dir``."""
+    server = create_mcp_server(project_dir)
+    server.run(transport="stdio")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m grove.mcp")
+    parser.add_argument(
+        "--project-dir",
+        type=Path,
+        default=Path.cwd(),
+        help="Target project directory containing grove.yml",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    return run_stdio_server(args.project_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "MCP_TOOL_NAMES",
+    "MCPServer",
+    "ToolError",
+    "create_mcp_server",
+    "main",
+    "run_stdio_server",
+]
