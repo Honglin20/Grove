@@ -1,0 +1,199 @@
+# 面板接口
+
+2026-12-11 ｜ 状态：定稿的拟议设计，没有实现 ｜ 配套 [chart-style.md](chart-style.md)（长什么样）、[pages.md](pages.md)（进哪个页面）
+
+标〔已定〕的是发起人定过的，标〔拟议〕的是设计，标〔事实〕的有出处。
+
+## 一、三层
+
+| 层 | 归谁 | 内容 | 方法能做什么 |
+|---|---|---|---|
+| 样式令牌 | 基座 | 颜色、字体、圆角、阴影、动效，浅深两套 | 不能改；只能引用角色名 |
+| 渲染器 | 基座 | 封闭的图型集合，加图例、提示框、控件 | 不能新增图型；选类型、给数据 |
+| 数据 | 方法 | `ctx.publish(panels)` 推上来的 JSON | 推数据。不写 HTML、CSS、SVG |
+
+〔已定〕发起人 2026-12-09：「把本次的绘图风格固化成固定接口，后面所有工作流都可以复用」；两层不混，方法只推数据。
+
+〔拟议〕渲染器用 Python 出 SVG，网页和导出的文件共用一套。图型集合是封闭的，所以不引图表库。〔事实：12-09 讨论稿提议的是把原型移植成 JS，这里是随 v3「基座用 Python」改的〕
+
+渲染器只照数据画。它替方法算的只有三样：`bars` 排谁在前、`scatter` 的前沿阶梯、`stems` 的历史最优虚线，都按轴的方向算。历史最优线这类派生量由推数据的一方算好再给。
+
+## 二、信封与推送
+
+```json
+{"id": "evo-progress", "type": "progress", "title": "历史最优", "overline": "evotrias · 进程",
+ "span": 2, "height": 360, "caption": "空心圆是每次评分自己的值；阶梯线是到此为止的最优值。",
+ "tools": [{"kind": "segment", "param": "exposure", "options": ["Protected", "Exposed"], "on": 0}],
+ "data": { }}
+```
+
+| 键 | 必填 | 含义 |
+|---|---|---|
+| `id` | 是 | 这次运行里不重复。页面按它记住折叠状态 |
+| `type` | 是 | 图型名，见第四节。不认识的类型原样显示 JSON |
+| `data` | 是 | 数据 |
+| `title` | 否 | 标题 |
+| `overline` | 否 | 标题上方的小字，写来源 |
+| `span` | 否 | 1 或 2：占一列还是两列 |
+| `height` | 否 | 高度提示 |
+| `caption` | 否 | 怎么读这张图 |
+| `tools` | 否 | 控件的声明。形状现在定，控件切换排在后面；没实现之前渲染器忽略它 |
+
+〔拟议〕推送的规矩，四条：
+
+1. **每次推送是全量**。`ctx.publish(panels)` 里的 `panels` 就是这次运行此刻的全部面板，换掉上一次的。所以方法每个事件后把面板从头算一遍再推，不用记「上次推过什么」。
+2. **逐张校验，不过的不收**。第七节。一批里合格的面板照收，其余丢掉，上一次的面板被这一次换掉。
+3. **界面的错不拦研究**。被丢掉的面板记进运行日志，图表页顶上写一句是哪一张、为什么。`ctx.publish` 返回没通过的面板和原因，全通过就是空列表；规划者可以看，也可以不管。运行不停。
+4. **运行结束时**，最后一次收下的面板存进 `<运行目录>/run-page.html`。
+
+〔事实：12-09 讨论稿沿用的是旧基座的校验，信封多一个键就报错；报错发生在规划者里，按 3.2 会回滚并等人。一张图画错就让整个运行停下，所以这里改掉〕
+
+## 三、共同约定
+
+- `x`、`y` 是轴的配置 `{label, direction, range, kind}`；只写一个字符串时当作轴标题。
+- 方向一律写 `"min"` 或 `"max"`。
+- 时间是自运行开始的秒数。
+- 角色名是封闭集合，取值见 [chart-style.md](chart-style.md) 第一节。不认识的按灰色画。
+- 状态只有四个词：`pending`（还没轮到）、`running`（在跑，含等认领）、`done`、`failed`。`steps` 和 `lineage` 用同一套。
+- 格子里的 `null` 画成短横线。
+- 一张面板最多 2000 个点（各系列的点、尝试、行都算）。超了由方法先抽样，图注里写明「已抽样」。
+- 不认识的 `type` 显示 JSON，不报错。
+- 面板里不出现回放相关的东西：没有游标、回放条、上下文卡、事件卡。
+
+## 四、图型（13 种）
+
+〔事实：数据形状取自 12-09 讨论稿 5.3 节和原型实际读的键；标〔拟议〕的是这次新加的〕
+
+### 通用（6 种）
+
+| 类型 | 一句话 | `data` 的形状 |
+|---|---|---|
+| `progress` | 目标值怎么走到现在 | `x`：`{label, kind, range?}`，`kind` 取 `index`（按次序，默认）或 `time`。`y`：`{label, direction, range?, tail?, tail_ticks?}`，`tail` 是断轴：`[断开处的值, 下界]`，`tail_ticks` 是压缩区里要标名字的刻度。`series[]`：`{id, name, role, draw, points}`，`draw` 取 `step` 或 `line`，`points` 是 `[[x, y], …]`。可选 `attempts[]`：`[[x, y 或 null], …]`；`refs[]`：`{value, label, role?}`；`bands[]`：`{from, to, label, role?}`；`marks[]`：`{x, y, label, role?}`；`stalls[]` |
+| `scatter` | 两个指标之间的取舍 | `x`、`y` 都要写方向。`points[]`：`{id, x, y, front}`，`front` 为真是记录在案的前沿成员。可选 `baseline`：`{x, y, label}`；`constraint`：`{at_most, value, label}` |
+| `bars` | 排名和参照 | `x`、`y`。`rows[]`：`{label, value, ref, role, delta}`。`direction` 决定谁排第一。可选 `sort`、`domain`、`dec`、`compact`（细条，一行一根） |
+| `stats` | 几个关键数字 | `items[]`：`{id, value, unit, caption, compare, pin}`。`value` 是数，也可以是排好版的字符串（如 `1h23m`）；`compare` 是下面一行小字；`pin` 见第六节 |
+| `table` | 谁好、好多少 | `columns` 是表头的字符串数组；`rows` 每行是一个数组，格子里只有标量。可选 `highlight`（排序依据那一列）、`delta`（增量列）、`direction_col` 加 `direction`、`sections`（分组标题插在第几行之前）。前两名的徽标由渲染器加 |
+| `markdown` | 说明文字 | `{text}` |
+
+〔拟议〕新加的：`stats` 每项的 `id` 和 `pin`。旧写法的 `line` 并进 `progress`（`draw: "line"`），新基座里不再有 `line` 这个类型。
+
+`progress` 的例子（〔事实：v2 时期一次真实的 evotrias 运行，断轴加 Note 标记；点和尝试是节选，真实运行有 17 次评分〕）：
+
+```json
+{"x": {"label": "评分次数", "kind": "index"},
+ "y": {"label": "tour_gap", "direction": "min", "tail": [1.2, 50], "tail_ticks": [43.6456]},
+ "series": [{"id": "best", "name": "历史最优", "role": "primary",
+             "points": [[0, 43.6456], [1, 0.5251], [3, 0.2501], [13, 0.0271]]}],
+ "attempts": [[0, 43.6456], [1, 0.5251], [2, 1.1048], [3, 0.2501]],
+ "refs": [{"value": 43.6456, "label": "基线"}],
+ "bands": [{"from": 0.5, "to": 4.5, "label": "根阶段", "role": "lilac"}],
+ "marks": [{"x": 11, "y": 0.0880, "label": "P1", "role": "good"}]}
+```
+
+### 有父子关系的运行（2 种）
+
+| 类型 | 一句话 | `data` 的形状 |
+|---|---|---|
+| `stems` | 每次尝试比父代好多少 | `x`、`y`。`rows[]`：`{x, from, to, band, kind, label, role}`，`kind` 取 `root`、`plain`、`good`、`bad`。可选 `zones[]`：`{to, label}`。`root` 表示没有父代；`from` 为空但不是 `root`，表示父代没评分 |
+| `lineage` | 候选从哪来、参考了谁 | `nodes[]`：`{id, label, gen, lane, parent, order, quality, state, badges, insp, ref}`。`gen` 是第几代，`lane` 是所属谱系，`order` 是同一父代下的次序，`quality` 取 0 到 1（1 是当前最优，没评分是空），`state` 用第三节的四个词，`badges` 是短标签的数组，`insp` 是参考过的候选。`lanes[]`：`{id, label, role?}`。`focus`：画谁的参考虚线。`best`：当前最优的节点，圆画最大 |
+
+〔拟议〕新加的：节点的 `ref`（第六节）、`badges`、`state` 改用四个词。〔事实：12-09 讨论稿里还有 `cursor`、`capsule`、`events[]`，是回放用的，随「不做回放」去掉〕
+
+`lineage` 只画现状。下面的数字是示意，不是真实运行：
+
+```json
+{"lanes": [{"id": "c0001", "label": "谱系 1"}, {"id": "c0002", "label": "谱系 2"}],
+ "best": "c0005", "focus": "c0007",
+ "nodes": [
+   {"id": "c0001", "label": "c0001", "gen": 0, "lane": "c0001", "parent": null, "order": 1, "quality": 0.2, "state": "done", "badges": [], "insp": []},
+   {"id": "c0005", "label": "c0005", "gen": 0, "lane": "c0002", "parent": null, "order": 1, "quality": 1.0, "state": "done", "badges": [], "insp": []},
+   {"id": "c0007", "label": "c0007", "gen": 1, "lane": "c0001", "parent": "c0001", "order": 1, "quality": null, "state": "running", "badges": [],
+    "insp": ["c0005"], "ref": {"meta": {"cand": "c0007"}}}]}
+```
+
+### 对照实验（4 种）
+
+数据形状现在定下来，用到再实现；没实现时按不认识的类型显示 JSON。
+
+| 类型 | 一句话 | `data` 的形状 |
+|---|---|---|
+| `grouped` | 几组对象在几个条件下的表现 | `x`、`y`。`groups[]`：`{label, values, roles, caption}`；`series[]`：`{label, role}` |
+| `tradeoff` | 一个参数的两面 | `x[]`；`bars`：`{label, values}`；`line`：`{label, values}`，画在右轴。可选 `select`、`knee`、`knee_label` |
+| `deviation` | 相对参照的偏差和置信区间 | `rows[]`：`{label, value, ci, ref, role}`；`direction`；可选 `separators[]` |
+| `slope` | 一个对象在两个条件下怎么移 | `rows[]`：`{label, from, to, role}`，`from`、`to` 各是一个 `[x, y]`；两个轴各自写范围。范围重叠时才画「没有变化」的对角线 |
+
+### 流程页的（1 种）
+
+| 类型 | 一句话 | `data` 的形状 |
+|---|---|---|
+| `steps` | 顺序型的步骤流，只画现状 | `{steps: [{id, title, status, next, ref}]}`。`next` 是出口：写一个 `id` 表示只有一条、往下走；或者一张出口的表 `[{to, kind, label?}]`，`kind` 取 `exit`（往下走）、`loop`（回边）、`on_error`（出错才走）；空数组是终点 |
+
+〔事实：`next` 写成带 `kind` 的表，是 12-09 讨论稿 5.5 节为 Orca 决策门的条件出口提的，这里采纳〕〔拟议〕出错才走的出口统一写成 `kind: "on_error"`，不再单独设 `on_error` 键。
+
+prof_opt 推出来的样子（节选。提案节点自报失败，所以是 `failed`；修复节点正在跑，它的回边指回提案）：
+
+```json
+{"steps": [
+  {"id": "po_propose", "title": "提案", "status": "failed",
+   "next": [{"to": "po_probe", "kind": "exit"}, {"to": "po_repair", "kind": "on_error"}]},
+  {"id": "po_gate", "title": "决策", "status": "pending",
+   "next": [{"to": "po_propose", "kind": "loop"}, {"to": "po_report", "kind": "exit"}]},
+  {"id": "po_repair", "title": "修复", "status": "running",
+   "next": [{"to": "po_propose", "kind": "loop"}, {"to": "po_report", "kind": "exit"}]}]}
+```
+
+## 五、组件
+
+| 组件 | 归属 | 数据 |
+|---|---|---|
+| 图例 | 渲染器自动生成，只列这张图实际画出的东西；图例项可以点着开关 | 不需要 |
+| 提示框与十字线 | 渲染器自动 | 不需要 |
+| 分段切换、选择芯片 | 面板的 `tools` | `{kind, param, options, on, knee?, readout?}`，`kind` 取 `segment` 或 `select` |
+
+〔拟议〕控件切换时要用的备用数据怎么带，做到控件时再定。
+
+## 六、钉上来的数，和指向任务的引用
+
+〔拟议〕两样都是这次新加的，为的是基座不必懂方法，页面又能点得下去。
+
+**钉**。`stats` 的项可以标 `"pin": true`。钉上的项同时出现在三个地方：图表页的这张卡、总览的关键数字条、主页的「进展」「当前最佳」两列。基座不知道什么是最优、什么是进度，这两列只能来自方法。
+
+**引用**。`steps` 的步和 `lineage` 的节点可以带 `ref`，值是一个筛任务的条件 `{name?, meta?}`：任务表里任务名和 `meta` 里对应的键值都对得上的任务。在流程页里点了这一项，右侧检查器按时间列出这些任务（[pages.md](pages.md) 第五节）。`steps` 的步不写 `ref` 时，按「任务名等于这一步的 `id`」找。
+
+## 七、校验
+
+〔拟议〕推送的时候校验，逐张进行（第二节的规矩 2、3）。
+
+| 查什么 | 规则 |
+|---|---|
+| 信封 | 键只能在第二节的表里；`id`、`type`、`data` 必须有；`id` 是字符串 |
+| 点数 | 加起来不超过 2000 |
+| `progress` | `x`、`y` 是轴的配置；`y` 写了方向；至少一个系列，每个系列有点数组 |
+| `scatter` | 两个轴都写了方向；至少一个点，每个点有 `x`、`y` |
+| `bars` | 至少一行，每行有 `label`、`value`；`direction` 是 `min` 或 `max` |
+| `stats` | 至少一项，每项有 `id`、`value`；`id` 不重复 |
+| `table` | 有 `columns` 和 `rows`；每行的格数和列数一致；格子只能是标量 |
+| `markdown` | `text` 是字符串 |
+| `stems` | `rows` 是数组 |
+| `lineage` | `nodes` 是数组；`id` 不重复；`state` 是四个词之一；`quality` 是空或 0 到 1 |
+| `steps` | `steps` 是非空数组；`id` 不重复；`status` 是四个词之一；每个出口的 `to` 是表里已有的 `id`，`kind` 是三个词之一 |
+| `grouped`、`tradeoff`、`deviation`、`slope` | 还没有渲染器，现在只查信封。实现渲染器时再按第四节的形状查行数组 |
+| 其余 | 不认识的类型只查信封 |
+
+`table` 的格子不能塞对象：分组标题用 `sections`，前两名的徽标由渲染器加。
+
+## 八、两个示例方法推什么
+
+〔拟议〕和 [methods.md](../spec/methods.md) 第四节的能力表一致。
+
+| 方法 | 面板 `id` | 类型 | 内容 | 进哪个页面 |
+|---|---|---|---|---|
+| prof_opt | `po-flow` | `steps` | 八个节点和出口，现在的位置，每个节点最近的结果 | 流程页的画布 |
+| evotrias | `evo-stats` | `stats` | 当前最优、候选进度（钉上来）；在飞、成功、全败的计数 | 图表页；钉上的项进总览和主页 |
+| evotrias | `evo-progress` | `progress` | 历史最优的阶梯线，加每次评分的点 | 图表页 |
+| evotrias | `evo-lineage` | `lineage` | 候选的现状：谱系、父子、参考、状态；人工插入的带 `user` 徽标 | 流程页的画布 |
+| evotrias | `evo-guidance` | `table` | 元指导的结局 | 表格页 |
+| evotrias | `evo-notes` | `markdown` | Notes 概况 | 总览的说明位 |
+| evotrias | `evo-attempts` | `table` | 尝试表 | 表格页 |
+
+所以第一批要实现的渲染器是六种：`steps`、`stats`、`progress`、`lineage`、`table`、`markdown`。其余七种形状已定，用到再实现。

@@ -1,0 +1,60 @@
+name: evotrias
+spec: "3.1"
+description: >-
+  谱系感知的程序进化。从多个初始方向并行探索，围绕当前最优持续进化；
+  把有效的尝试蒸馏成 Notes 供后续任务复用，停滞时生成元指导跳出平台期；预算耗尽后写运行总结。
+
+# 接收人工插入：说"基于 <候选> 试试 Y"，这一项排进下一次补位的最前面
+notes: accept
+
+# 流程在 flow.py 里：补位、选父、选参考、Notes、元指导。agent 文件在 agents/ 目录下
+entry: flow.py:Evotrias
+
+# inputs：写了 ask 的，启动前必须问用户；其余取默认值。
+inputs:
+  goal:
+    type: string
+    ask: 要优化什么
+  evaluator:
+    type: array
+    ask: 评测命令，按参数逐个写；用 $ARTIFACT 指候选程序文件，用 $OUTPUT_JSON 指结果 JSON
+  artifact:
+    type: string
+    default: solution.py
+    description: 候选程序的主文件名（多文件仓库开启 use_worktree 时可留作主入口说明）
+  initial_program:
+    type: string
+    default: ""
+    description: 起始程序的路径；根候选以它为参考。可以没有
+  use_worktree:
+    type: boolean
+    default: false
+    description: 修改多文件真实 Git 仓库时设为 true，每个候选在独立 Git Worktree 上演化并记录完整 diff DAG
+  eval_resources:
+    type: object
+    default: {}
+    description: 评测/训练脚本每次租借的资源令牌，如 {"gpu": 1, "port": 1}
+  max_total_tasks:
+    type: integer
+    default: 50
+    description: 硬预算：全程最多铸多少个候选（成功和失败都算）
+  lineage_root_number:
+    type: integer
+    default: 4
+    description: 初始方向数，等于谱系根数
+  max_concurrent_tasks:
+    type: integer
+    default: 4
+    description: 同时在跑的候选数上限；run.max_parallel 建议设成它加 1
+  eval_timeout:
+    type: string
+    default: "10m"
+    description: 一次评测最多跑多久；超时算这次尝试失败
+  notes_enabled:
+    type: boolean
+    default: true
+    description: 关掉之后不蒸馏 Notes
+  meta_evolve_enabled:
+    type: boolean
+    default: true
+    description: 关掉之后停滞时不请元指导

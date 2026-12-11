@@ -1,0 +1,20 @@
+method: prof_opt
+
+# 顺序方法一次只跑一个节点，主会话同时只派一个 agent
+run:
+  max_parallel: 1
+  # 训练卡的令牌池：一个后台训练占一个令牌，令牌渲染成环境变量；没有空闲令牌时训练排队等
+  resources:
+    gpu:
+      tokens: ["0", "1"]
+      env: {CUDA_VISIBLE_DEVICES: "{token}"}
+
+# 方法段：prof_opt 的输入，含义见 methods/prof_opt/method.yml
+# 写了 ask 的六项，/grove 会在启动前逐个问你；也可以像这样直接写在这里
+inputs:
+  project_root: D:\Projects\my-model          # 你的 PyTorch 项目
+  model_path: model/resnet.py                 # 要优化的模型定义文件
+  latency_reduction_min: 0.5                  # 时延至少降 50%
+  accuracy_budget: 0.02                       # 精度最多掉 2%
+  profile_chip: "6613"                        # 评测工具的芯片参数
+  max_rounds: 20                              # 最多 20 轮

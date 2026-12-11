@@ -1,0 +1,59 @@
+name: prof_opt
+spec: "3.1"
+description: >-
+  硬件 profiling 证据驱动的模型结构优化闭环。在用户项目旁的影子工作区里，每轮提出一个结构变体并实测时延；
+  达标的变体占卡启动完整训练（异步，不阻塞下一轮）；任一变体成功、轮数到帽、或连续多轮零提案时收尾，
+  等所有在飞训练结束后判定 winner 并写回。准入：模型可静态 shape 导出；训练按给定轮数精确执行。
+
+# 顺序方法，不接收人工插入
+notes: reject
+
+# 流程在 flow.py 里：8 个节点谁先谁后、看什么结果走哪条边
+entry: flow.py:ProfOpt
+
+# 工作区放在用户项目下，跨运行复用：origin 锚、复用检查、轮次历史、规则镜像都在这里，
+# 不放在 Grove 的运行目录里（沿用 Orca 的约定）。节点 agent 和脚本通过这个环境变量找到它。
+env:
+  PROF_OPT_WORKSPACE: "{{ inputs.project_root }}/artifacts/prof-opt"
+
+# inputs：写了 ask 的，启动前必须问用户；其余取默认值。
+inputs:
+  project_root:
+    type: string
+    ask: 用户 PyTorch 项目的根目录（绝对路径）
+  model_path:
+    type: string
+    ask: 要优化的模型定义文件（相对 project_root 或绝对路径）
+  latency_reduction_min:
+    type: number
+    ask: 时延至少降低多少（相对原始基线 makespan 的比例，0 到 1）
+  accuracy_budget:
+    type: number
+    ask: 精度最多允许掉多少（相对基线评估指标的比例）
+  profile_chip:
+    type: string
+    ask: 评测工具的芯片参数
+    enum: ["6613", "1951"]
+  max_rounds:
+    type: integer
+    ask: 最多跑多少轮（一轮等于一个变体）
+  seed:
+    type: integer
+    default: 0
+  profile_precision:
+    type: string
+    default: INT8
+    enum: [INT8, INT16, AMP]
+  profile_core_num:
+    type: integer
+    default: 1
+    enum: [1, 2, 4]
+  idle_round_cap:
+    type: integer
+    default: 5
+  fresh_start:
+    type: boolean
+    default: false
+  full_train_epoch_cap:
+    type: string
+    default: ""

@@ -1,0 +1,204 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>Grove · orca</title><style>
+:root{--ink:#1f2328;--ink-2:#424a53;--ink-3:#656d76;--ink-4:#8c959f;--ink-5:#c3cad1;
+--line:#d0d7de;--line-soft:#e8ecef;--bg:#f6f8fa;--surface:#fff;
+--accent:#0969da;--accent-soft:#e8f1fc;--ok:#1a7f37;--ok-soft:#dafbe1;--warn:#9a6700;--warn-soft:#fff3cd;--bad:#cf222e;--bad-soft:#ffebe9;--skip:#8c959f;
+--mono:"Cascadia Mono","Cascadia Code",Consolas,"SF Mono",Menlo,monospace;
+--sans:"Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+.mono{font-family:var(--mono)}
+.muted{color:var(--ink-3)}
+.up{color:var(--ok);font-weight:600}.down{color:var(--bad);font-weight:600}
+.ic{width:16px;height:16px;flex:none;display:block}
+.app{display:flex;height:100vh;min-width:0}
+.side{flex:none;width:240px;display:flex;flex-direction:column;padding:12px 8px;border-right:1px solid var(--line-soft);background:#fbfcfd}
+.brand{height:36px;display:flex;align-items:center;gap:8px;padding:0 4px 0 10px;font-size:15px;font-weight:700;letter-spacing:-.01em}
+.brand .mark{width:18px;height:18px;border-radius:5px;background:var(--ink);color:#fff;font:700 10.5px/18px var(--mono);text-align:center}
+.brand .r{margin-left:auto;display:flex}
+.btn-ic{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink-3)}
+.btn-ic.plain{border-color:transparent;background:transparent}
+.grp{padding:14px 10px 6px;font-size:11px;font-weight:600;letter-spacing:.07em;color:var(--ink-4)}
+.nav{position:relative;display:flex;align-items:center;gap:8px;height:32px;padding:0 8px 0 10px;border-radius:6px;color:var(--ink-2);font-size:13px}
+.nav .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav .meta{color:var(--ink-4);font-size:12px}
+.nav.on{background:#e9edf1;color:var(--ink);font-weight:600}
+.nav.on::before{content:"";position:absolute;left:-8px;top:8px;bottom:8px;width:3px;border-radius:0 2px 2px 0;background:var(--ink)}
+.nav .ic{color:var(--ink-3)}
+.side-foot{margin-top:auto;padding:10px 10px 2px;border-top:1px solid var(--line-soft);font:12px var(--mono);color:var(--ink-3);display:flex;align-items:center;gap:8px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--skip);flex:none;vertical-align:1px}
+.dot.ok{background:var(--ok)}.dot.run{background:var(--accent)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
+.col{flex:1;min-width:0;display:flex;flex-direction:column}
+.top{flex:none;height:52px;display:flex;align-items:center;gap:16px;padding:0 24px;border-bottom:1px solid var(--line-soft);background:#fff}
+.crumb{display:flex;align-items:baseline;gap:8px;font-size:14px;white-space:nowrap}
+.crumb b{font-weight:600}
+.crumb .sep{color:var(--ink-4)}
+.crumb .sub{color:var(--ink-3);font-size:13px;margin-left:4px}
+.goal{flex:1;min-width:0;padding-left:16px;border-left:1px solid var(--line);color:var(--ink-3);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top-r{display:flex;align-items:center;gap:12px;font-size:12.5px;color:var(--ink-3);white-space:nowrap}
+.chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border-radius:999px;font-size:12.5px;font-weight:600;background:#eff2f4;color:var(--ink-2);white-space:nowrap}
+.chip.ok{background:var(--ok-soft);color:var(--ok)}
+.chip.run{background:var(--accent-soft);color:var(--accent)}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}
+.chip.bad{background:var(--bad-soft);color:var(--bad)}
+.tabs{flex:none;display:flex;gap:24px;height:40px;padding:0 24px;border-bottom:1px solid var(--line);background:#fff}
+.tab{display:flex;align-items:center;height:40px;font-size:13px;color:var(--ink-3);border-bottom:2px solid transparent;margin-bottom:-1px}
+.tab.on{color:var(--ink);font-weight:600;border-bottom-color:var(--ink)}
+.body{flex:1;min-height:0;display:flex}
+.main{flex:1;min-width:0;min-height:0;overflow:auto;padding:20px 24px 32px}
+.main.fit{display:flex;flex-direction:column;overflow:hidden;padding:20px 24px}
+.in{width:100%;max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.in.xl{max-width:1280px}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;min-width:0}
+.card-h{display:flex;align-items:center;gap:10px;height:44px;padding:0 18px;border-bottom:1px solid var(--line-soft)}
+.card-t{font-size:14px;font-weight:600}
+.card-h .r{margin-left:auto;display:flex;align-items:center;gap:8px}
+.card-b{padding:4px 0 0;min-width:0}
+.card-f{display:flex;align-items:center;gap:16px;min-height:36px;padding:8px 18px;border-top:1px solid var(--line-soft);font-size:12px;color:var(--ink-3)}
+.card-f .r{margin-left:auto}
+.src{font-size:12px;color:var(--ink-3);border:1px solid var(--line);border-radius:999px;padding:0 8px;line-height:20px;white-space:nowrap}
+.lnk{color:var(--accent);font-size:12.5px;text-decoration:none;white-space:nowrap}
+.seg{display:inline-flex;padding:2px;border-radius:6px;background:#eff2f4}
+.seg span{display:inline-flex;align-items:center;height:22px;padding:0 10px;border-radius:4px;font-size:12.5px;color:var(--ink-3);white-space:nowrap}
+.seg span.on{background:#fff;color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(31,35,40,.12)}
+.pick{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px 0 10px;border:1px solid var(--line);border-radius:6px;font-size:12.5px;color:var(--ink-3);background:#fff}
+.pick b{font-weight:600;color:var(--ink);font-family:var(--mono)}
+/* key numbers */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(196px,1fr));background:#fff;border:1px solid var(--line);border-radius:10px}
+.kpi{min-width:0;padding:14px 18px 13px;border-left:1px solid var(--line-soft)}
+.kpi:first-child{border-left:0}
+.kpi .k{font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .v{margin-top:4px;font:600 22px/1.2 var(--mono);white-space:nowrap}
+.kpi .v small{font:500 13px var(--mono);color:var(--ink-3)}
+.kpi .v .chip{height:26px;font:600 13px var(--sans)}
+.kpi .v.text{font-family:var(--sans);font-size:18px}
+.kpi .s{margin-top:3px;font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .b{height:4px;margin-top:8px;border-radius:2px;background:#eaeef2;overflow:hidden}
+.kpi .b i{display:block;height:100%;border-radius:2px;background:var(--accent)}
+.kpi .b i.done{background:var(--ok)}
+.brows{display:grid;grid-template-columns:32px minmax(36px,1fr) auto;gap:3px 10px;align-items:center;margin-top:8px}
+.brow{display:contents}
+.brows .k,.brows .n{font-size:12.5px;line-height:19px;white-space:nowrap}
+.brows .k{color:var(--ink-3)}
+.brows .n{font-family:var(--mono)}
+.brows .b{height:4px;border-radius:2px;background:#eaeef2;overflow:hidden}
+.brows .b i{display:block;height:100%;border-radius:2px;background:var(--accent)}
+.brows .b i.over{background:var(--bad)}
+.spark{margin-top:8px}
+.now.done{background:#eff2f4;color:var(--ink-2)}
+.stepper{display:flex;flex-wrap:wrap;margin:0;padding:14px 20px 16px;list-style:none}
+.st{flex:1 1 0;min-width:118px;max-width:240px;position:relative;padding:0 14px}
+.st:first-child{padding-left:0}
+.st+.st::before{content:"";position:absolute;left:0;top:3px;bottom:3px;border-left:1px solid var(--line-soft)}
+.st i{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 6px;border-radius:11px;font:600 12px/1 var(--mono);font-style:normal;border:1.5px solid var(--skip);color:var(--ink-3);background:#fff}
+.st.done i{background:var(--ok);border-color:var(--ok);color:#fff}
+.st.running i{background:var(--accent);border-color:var(--accent);color:#fff}
+.st.failed i{background:var(--bad);border-color:var(--bad);color:#fff}
+.st.past{opacity:.5}
+.st.fold i{border-style:dashed;background:transparent;color:var(--ink-4)}
+.st.fold b{color:var(--ink-3);font-weight:500}
+.st b{display:block;margin-top:8px;font-weight:600;font-size:13px;line-height:18px;height:36px;overflow:hidden;color:var(--ink)}
+.st.running b{color:var(--accent)}
+.st span{display:block;margin-top:3px;font-size:12px;line-height:18px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st.running span{color:var(--accent)}
+.nc{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:#fff;font:600 12.5px var(--mono);color:var(--ink);text-decoration:none;white-space:nowrap}
+.nc.hot{border-color:var(--ink-2)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px 0;padding:6px 18px 14px}
+.stat{padding:6px 12px;border-left:1px solid var(--line-soft);min-width:0}
+.stat:first-child{border-left:0;padding-left:0}
+.stat .k{font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat .v{font-size:16px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.stat .s{font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* tables */
+table.t{width:100%;border-collapse:collapse;font-size:13px}
+.t th{text-align:left;font-weight:600;color:var(--ink-3);padding:9px 12px;border-bottom:1px solid var(--line);font-size:12px;white-space:nowrap}
+.t th:first-child,.t td:first-child{padding-left:18px}
+.t th:last-child,.t td:last-child{padding-right:18px}
+.t td{padding:9px 12px;border-bottom:1px solid var(--line-soft);white-space:nowrap;vertical-align:middle}
+.t tbody tr:last-child td{border-bottom:0}
+.t td.r,.t th.r{text-align:right}
+.t td.n{font-family:var(--mono)}
+.t.ell{table-layout:fixed}
+.t.ell .ell{display:block;overflow:hidden;text-overflow:ellipsis}
+.t.tight th,.t.tight td{width:1%}
+.t.tight th:last-child,.t.tight td:last-child{width:auto}
+table.t.rank{table-layout:fixed}
+.pname{font-weight:600;color:var(--ink)}
+.path{display:block;color:var(--ink-4);font:12px var(--mono)}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;font-size:12px;font-weight:600;background:var(--ok-soft);color:var(--ok)}
+/* canvas */
+.canvas{flex:1;min-height:0;display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.cv-h{flex:none;display:flex;align-items:center;gap:14px;height:44px;padding:0 8px 0 16px;border-bottom:1px solid var(--line-soft);font-size:12.5px;color:var(--ink-3)}
+.cv-h b{font-size:14px;color:var(--ink)}
+.cv-h .tools{margin-left:auto;display:flex;align-items:center;gap:2px}
+.cv-h .pct{min-width:44px;text-align:center;font:12.5px var(--mono);color:var(--ink-2)}
+.now{display:inline-flex;align-items:center;gap:6px;padding:0 10px;height:24px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-weight:600}
+.cv-s{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;
+ background-image:radial-gradient(#dde3e8 1px,transparent 1px);background-size:18px 18px}
+.cv-lg{position:absolute;left:12px;bottom:12px;display:flex;align-items:center;gap:14px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;
+ background:rgba(255,255,255,.94);font-size:12px;color:var(--ink-2)}
+.lg{display:inline-flex;align-items:center;gap:6px}
+.lg i.dash{display:inline-block;width:16px;height:0;border-top:2px dashed #bf8700;margin-right:1px}
+.lg i.barkey{display:inline-block;width:16px;height:4px;border-radius:2px;background:#5aa877;margin-right:1px}
+.n-id{font:600 12.5px var(--mono);fill:var(--ink)}
+.n-tag{font:11px var(--sans);fill:var(--ink-4)}
+.n-fit{font:600 15px var(--mono);fill:var(--ink)}
+.n-best{font:600 11.5px var(--sans);fill:var(--ink)}
+.n-state{font:12px var(--sans);fill:var(--ink-2)}
+.s-chip{font:600 11.5px var(--mono);fill:var(--ink)}
+.s-title{font:600 13.5px var(--sans);fill:var(--ink)}
+.s-meta{font:12px var(--sans);fill:var(--ink-3)}
+.s-num{font:600 12px var(--mono)}
+.s-note{font:12px var(--sans);fill:var(--ink-4)}
+.s-lab{font:11.5px var(--sans);fill:var(--ink-3)}
+/* chart */
+.legend{display:flex;flex-wrap:wrap;gap:16px 20px;padding:12px 18px 0;font-size:12px;color:var(--ink-2)}
+.legend .li{display:inline-flex;align-items:center;gap:7px}
+.legend svg{width:20px;height:12px;display:block}
+.plot{padding:0 12px 4px}
+.tk{font:11.5px var(--sans);fill:#4b5563}
+.al{font:600 12.5px var(--sans);fill:#24292f}
+.an{font:11.5px var(--sans);fill:#424a53;paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}
+.anb{font:600 11.5px var(--sans);fill:#1f2328;paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}
+/* inspector */
+.panel{flex:none;width:520px;min-width:0;min-height:0;display:flex;flex-direction:column;border-left:1px solid var(--line);background:#fff}
+.panel.max{flex:1;width:auto}
+.panel-h{flex:none;display:flex;align-items:center;gap:10px;height:52px;padding:0 12px 0 20px;border-bottom:1px solid var(--line-soft)}
+.panel-t{font:600 14px var(--mono)}
+.panel-h .r{margin-left:auto;display:flex;gap:4px}
+.panel-b{flex:1;min-height:0;overflow:auto;padding:0 20px 28px}
+.sec{padding:16px 0 6px;border-top:1px solid var(--line-soft)}
+.sec.first{border-top:0;padding-top:14px}
+.sec-t{margin-bottom:8px;font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--ink-3)}
+.p{font-size:13px;line-height:1.7;color:var(--ink-2)}
+.readout{display:flex;align-items:flex-end;gap:24px;margin-bottom:12px}
+.ro-v{font:600 26px/1.1 var(--mono)}
+.ro-k{font-size:12px;color:var(--ink-3)}
+.ro-d{padding-bottom:2px;font-size:14px}
+.ro-d small{display:block;font-size:12px;font-weight:400;color:var(--ink-3)}
+.kv{display:grid;grid-template-columns:88px minmax(0,1fr);gap:12px;align-items:baseline;padding:7px 0;border-bottom:1px solid var(--line-soft);font-size:13px}
+.kv:last-child{border-bottom:0}
+.kv .k{color:var(--ink-3)}
+.kv .v{min-width:0}
+.bar{display:inline-block;width:96px;height:4px;border-radius:2px;background:#eaeef2;vertical-align:3px;margin-right:8px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
+.bar i.done{background:var(--ok)}
+.empty{padding:48px 12px;text-align:center;color:var(--ink-3)}
+.files{flex:none;width:250px;min-height:0;overflow:auto;border-right:1px solid var(--line);padding:12px 10px}
+.files .cap{padding:4px 10px 8px;font-size:12px;font-weight:600;color:var(--ink-3)}
+.file{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;font-size:13px}
+.file .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file.on{background:#e9edf1;font-weight:600}
+.file .add{color:var(--ok);font-weight:600}.file .del{color:var(--bad);font-weight:600}
+.diff{flex:1;min-width:0;min-height:0;overflow:auto;font:12.5px/1.75 var(--mono)}
+.dl{display:grid;grid-template-columns:46px 46px 18px minmax(0,1fr);white-space:pre}
+.dl span{padding:0 8px;text-align:right;color:var(--ink-4);user-select:none}
+.dl i{font-style:normal;color:var(--ink-3);text-align:center}
+.dl code{font-family:var(--mono);padding-right:16px}
+.dl.add{background:#eafaf0}.dl.add code{color:#0f5323}.dl.add i{color:#1a7f37}
+.dl.del{background:#ffebe9}.dl.del code{color:#a40e26}.dl.del i{color:#cf222e}
+.dl.hunk{color:var(--ink-3);background:#f6f8fa}
+.diff-h{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:10px;padding:10px 16px;background:#fff;border-bottom:1px solid var(--line);font:600 13px var(--mono)}
+.diff-h .stat{font:600 12.5px var(--mono)}
+.diff-h .links{margin-left:auto;display:flex;gap:14px;font-family:var(--sans);font-weight:400}
+</style></head><body><div class="app"><aside class="side"><div class="brand"><span class="mark">G</span>grove<span class="r"><span class="btn-ic plain"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3v10M9.5 6.5L12 8l-2.5 1.5"/></svg></span></span></div><div class="grp">查看</div><a class="nav"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="4.6" height="4.6" rx="1"/><rect x="8.9" y="2.5" width="4.6" height="4.6" rx="1"/><rect x="2.5" y="8.9" width="4.6" height="4.6" rx="1"/><rect x="8.9" y="8.9" width="4.6" height="4.6" rx="1"/></svg><span class="grow">所有项目</span><span class="meta">4</span></a><a class="nav"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8.5h2.6l1.7-4.2 2.3 7.6 1.8-4.6 1 1.2h2.6"/></svg><span class="grow">进行中</span><span class="meta">3</span></a><a class="nav"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><path d="M5.6 8l1.7 1.7 3.1-3.4"/></svg><span class="grow">已结束</span><span class="meta">1</span></a><div class="grp">项目</div><a class="nav"><i class="dot run"></i><span class="grow">mcts-nas</span><span class="meta">r1</span></a><a class="nav"><i class="dot run"></i><span class="grow">nas-mnist</span><span class="meta">r1</span></a><a class="nav on"><i class="dot run"></i><span class="grow">orca</span><span class="meta">r1</span></a><a class="nav"><i class="dot ok"></i><span class="grow">evotrias</span><span class="meta">r1</span></a><div class="side-foot"><i class="dot ok"></i>127.0.0.1:4820</div></aside><div class="col"><div class="top"><div class="crumb"><b>orca</b><span class="sep">›</span><b class="mono">r1</b><span class="sub">workflow · 7 步</span></div><div class="goal">在精度预算内降低模型推理时延（来源 prof-opt 的目标；替身：伪度量下的结构参数优化，不跑真实训练）</div><div class="top-r"><span class="chip run"><i class="dot"></i>运行中</span><span>更新于 03:22:52</span><span class="btn-ic plain"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="3.5" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r=".9" fill="currentColor" stroke="none"/></svg></span></div></div><div class="tabs"><span class="tab">总览</span><span class="tab on">流程</span><span class="tab">图表</span><span class="tab">表格</span><span class="tab">记录</span></div><div class="body"><div class="main fit"><div class="canvas"><div class="cv-h"><b>流程</b><span>共 7 步</span><span class="now"><i class="dot run"></i>正在执行第 4 步 · propose</span><span class="tools"><span class="btn-ic plain"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h8"/></svg></span><span class="pct">100%</span><span class="btn-ic plain"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4v8M4 8h8"/></svg></span><span class="btn-ic plain"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.8H3.2c-.3 0-.4.1-.4.4V6M10 2.8h2.8c.3 0 .4.1.4.4V6M6 13.2H3.2c-.3 0-.4-.1-.4-.4V10M10 13.2h2.8c.3 0 .4-.1.4-.4V10"/></svg></span></span></div><div class="cv-s"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 696 798" width="696" height="798"><defs><marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#8f98a6"/></marker><marker id="aw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#bf8700"/></marker></defs><path d="M58,65 L58,125" fill="none" stroke="#aeb8c2" stroke-width="1.6" marker-end="url(#ar)"/><path d="M58,177 L58,237" fill="none" stroke="#aeb8c2" stroke-width="1.6" marker-end="url(#ar)"/><path d="M58,289 L58,349" fill="none" stroke="#aeb8c2" stroke-width="1.6" marker-end="url(#ar)"/><path d="M58,401 L58,461" fill="none" stroke="#aeb8c2" stroke-width="1.6" marker-end="url(#ar)"/><path d="M58,513 L58,573" fill="none" stroke="#aeb8c2" stroke-width="1.6" marker-end="url(#ar)"/><path d="M58,625 L58,685" fill="none" stroke="#bf8700" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#aw)"/><path d="M90,642 L26,642 Q20,642 20,636 L20,394 Q20,388 26,388 L42,388" fill="none" stroke="#8f98a6" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#ar)"/><g><rect x="90" y="26" width="436" height="74" rx="9" fill="#fff" stroke="#dde1e6" stroke-width="1"/><rect x="90" y="40" width="3" height="46" rx="1.5" fill="#1a7f37"/><circle cx="58" cy="52" r="13" fill="#fff" stroke="#1a7f37" stroke-width="1.6"/><text x="58.0" y="56.5" text-anchor="middle" class="s-num" fill="#1a7f37">1</text><text x="106.0" y="54.0" class="s-title" fill-opacity="1">勘察项目并建立工作区就绪检查</text><text x="106.0" y="80.0" class="s-meta" fill="#656d76">完成</text></g><g><rect x="90" y="138" width="436" height="74" rx="9" fill="#fff" stroke="#dde1e6" stroke-width="1"/><rect x="90" y="152" width="3" height="46" rx="1.5" fill="#1a7f37"/><circle cx="58" cy="164" r="13" fill="#fff" stroke="#1a7f37" stroke-width="1.6"/><text x="58.0" y="168.5" text-anchor="middle" class="s-num" fill="#1a7f37">2</text><text x="106.0" y="166.0" class="s-title" fill-opacity="1">发现训练/评估/导出三契约并实测验证</text><text x="106.0" y="192.0" class="s-meta" fill="#656d76">完成</text></g><g><rect x="90" y="250" width="436" height="74" rx="9" fill="#fff" stroke="#dde1e6" stroke-width="1"/><rect x="90" y="264" width="3" height="46" rx="1.5" fill="#1a7f37"/><circle cx="58" cy="276" r="13" fill="#fff" stroke="#1a7f37" stroke-width="1.6"/><text x="58.0" y="280.5" text-anchor="middle" class="s-num" fill="#1a7f37">3</text><text x="106.0" y="278.0" class="s-title" fill-opacity="1">建立基线</text><text x="106.0" y="304.0" class="s-meta" fill="#656d76">完成</text><rect x="442" y="292" width="72" height="22" rx="6" fill="#fff" stroke="#d5d9df" stroke-width="1"/><text x="478.0" y="307.0" text-anchor="middle" class="s-chip">c1 4.096</text></g><g><rect x="85" y="357" width="446" height="84" rx="12" fill="none" stroke="#0969da" stroke-opacity=".2" stroke-width="4"/><rect x="90" y="362" width="436" height="74" rx="9" fill="#fff" stroke="#0969da" stroke-width="2"/><rect x="90" y="376" width="3" height="46" rx="1.5" fill="#0969da"/><circle cx="58" cy="388" r="13" fill="#0969da" stroke="#0969da" stroke-width="1.6"/><text x="58.0" y="392.5" text-anchor="middle" class="s-num" fill="#fff">4</text><text x="106.0" y="390.0" class="s-title" fill-opacity="1">提出本轮唯一的结构变体并实现</text><text x="106.0" y="416.0" class="s-meta" fill="#0969da">进行中 · 第 3 次执行</text><rect x="484" y="404" width="30" height="22" rx="6" fill="#fff" stroke="#d5d9df" stroke-width="1"/><text x="499.0" y="419.0" text-anchor="middle" class="s-chip">c4</text><rect x="406" y="404" width="72" height="22" rx="6" fill="#fff" stroke="#d5d9df" stroke-width="1"/><text x="442.0" y="419.0" text-anchor="middle" class="s-chip">c3 0.089</text><rect x="314" y="404" width="86" height="22" rx="6" fill="#fff" stroke="#1f2328" stroke-width="1.3"/><text x="357.0" y="419.0" text-anchor="middle" class="s-chip">c2 0.089 ★</text></g><g><rect x="90" y="474" width="436" height="74" rx="9" fill="#fff" stroke="#dde1e6" stroke-width="1"/><rect x="90" y="488" width="3" height="46" rx="1.5" fill="#1a7f37" fill-opacity=".4"/><circle cx="58" cy="500" r="13" fill="#fff" stroke="#1a7f37" stroke-width="1.6" stroke-opacity=".45" stroke-dasharray="3 3"/><text x="58.0" y="504.5" text-anchor="middle" class="s-num" fill="#1a7f37">5</text><text x="106.0" y="502.0" class="s-title" fill-opacity="1">对提案变体启动完整训练并确认存活</text><text x="106.0" y="528.0" class="s-meta" fill="#656d76">上一轮 · 完成 · 共 2 次</text></g><g><rect x="90" y="586" width="436" height="74" rx="9" fill="#fff" stroke="#dde1e6" stroke-width="1"/><rect x="90" y="600" width="3" height="46" rx="1.5" fill="#cf222e" fill-opacity=".4"/><circle cx="58" cy="612" r="13" fill="#fff" stroke="#cf222e" stroke-width="1.6" stroke-opacity=".45" stroke-dasharray="3 3"/><text x="58.0" y="616.5" text-anchor="middle" class="s-num" fill="#cf222e">6</text><text x="106.0" y="614.0" class="s-title" fill-opacity="1">纯读决策门</text><text x="106.0" y="640.0" class="s-meta" fill="#cf222e">上一轮 · 失败 · 共 2 次</text></g><g><rect x="90" y="698" width="436" height="74" rx="9" fill="#fff" stroke="#dde1e6" stroke-width="1"/><rect x="90" y="712" width="3" height="46" rx="1.5" fill="#8c959f"/><circle cx="58" cy="724" r="13" fill="#fff" stroke="#c5cbd3" stroke-width="1.6"/><text x="58.0" y="728.5" text-anchor="middle" class="s-num" fill="#656d76">7</text><text x="106.0" y="726.0" class="s-title" fill-opacity=".5">终态收割与汇总</text><text x="106.0" y="752.0" class="s-meta" fill="#656d76">未开始</text></g><text x="68.0" y="683.0" class="s-lab">on_error</text><text x="11" y="474" transform="rotate(-90 11 474)" text-anchor="middle" class="s-lab">next · 循环</text></svg><div class="cv-lg"><span class="lg"><i class="dot ok"></i>完成</span><span class="lg"><i class="dot run"></i>进行中</span><span class="lg"><i class="dot bad"></i>失败</span><span class="lg"><i class="dot "></i>未开始</span><span class="lg"><i class="dash"></i>on_error，出错才走</span><span class="muted">5 个修复步骤都未触发</span></div></div></div></div><div class="panel"><div class="panel-h"><span class="panel-t">第 4 步 · propose</span><span class="chip run"><i class="dot run"></i>进行中</span><span class="r"><span class="btn-ic"><svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></span></span></div><div class="panel-b"><section class="sec first"><div class="sec-t">这一步在做什么</div><div class="readout"><div><div class="ro-v" style="font-family:var(--sans);font-size:19px;line-height:1.35">提出本轮唯一的结构变体并实现</div><div class="ro-k">共 7 步 · 第 3 次执行</div></div></div><div class="p" style="margin:0 0 10px;color:var(--ink)">正在做：implementer 的提案 c4 · 已派工，等交付</div><div class="p" style="margin:0">源：单轮单测 one-shot round；替身：改 model.py 的 WIDTH/DEPTH 等替身参数</div></section><section class="sec"><div class="sec-t">产出节点</div><div class="kv" style="grid-template-columns:52px minmax(0,1fr) auto"><span class="v"><a class="nc hot">c2</a></span><span class="v muted">0.089</span><span class="v muted" style="text-align:right">当前最优</span></div><div class="kv" style="grid-template-columns:52px minmax(0,1fr) auto"><span class="v"><a class="nc">c3</a></span><span class="v muted">0.089</span><span class="v muted" style="text-align:right">已评分</span></div><div class="kv" style="grid-template-columns:52px minmax(0,1fr) auto"><span class="v"><a class="nc">c4</a></span><span class="v muted">实现中</span><span class="v muted" style="text-align:right">在飞</span></div></section><section class="sec"><div class="sec-t">前后步骤</div><div class="kv"><span class="k">出错时转向</span><span class="v"><span class="mono">repair_propose</span> <span class="muted">· 修复步骤，还没触发</span></span></div><div class="kv"><span class="k">下一步</span><span class="v"><span class="mono">probe</span></span></div></section></div></div></div></div></div></body></html>

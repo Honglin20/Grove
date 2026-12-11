@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Grove 前端样图 · 第三轮（v3）</title>
+<style>
+  :root{--ink:#1f2328;--ink-2:#424a53;--ink-3:#656d76;--line:#d0d7de;--line-soft:#e8ecef;--bg:#f6f8fa;--accent:#0969da}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  .in{max-width:1320px;margin:0 auto;padding:28px 24px 64px}
+  h1{font-size:22px;margin:0 0 4px}
+  .lead{color:var(--ink-3);margin:0 0 24px}
+  h2{font-size:14px;margin:32px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:16px}
+  figure{margin:0;background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  figcaption{padding:10px 14px}
+  b{display:block;font-size:13.5px}
+  span{display:block;color:var(--ink-3);font-size:12.5px;margin-top:2px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  img{display:block;width:100%;height:auto;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)}
+  code{font:12px/1.5 Consolas,monospace;background:#eef1f4;padding:1px 5px;border-radius:4px}
+</style>
+</head>
+<body><div class="in">
+<h1>Grove 前端样图 · 第三轮（v3）</h1>
+<p class="lead">静态样图，不是产品页面。数据来自三次真实运行（mcts-nas、orca、evotrias）；“运行中”的状态和第四个项目 nas-mnist 是为样图编的。
+点图看原尺寸，每张下面的“页面”是对应的 HTML。</p>
+
+<h2>所有项目</h2>
+<div class="grid">
+<figure><a href="shots/home.png"><img src="shots/home.png" alt=""></a><figcaption><b>主页：所有项目</b>
+<span>一张表看完每个项目的状态、进展、最优走势。同名工作流靠项目名和路径区分。</span><a href="home.html">页面</a></figcaption></figure>
+</div>
+
+<h2>mcts-nas · 搜索树（运行中）</h2>
+<div class="grid">
+<figure><a href="shots/nas-overview.png"><img src="shots/nas-overview.png" alt=""></a><figcaption><b>总览</b>
+<span>关键数字 → 流程条（一轮一格）→ 最近的评分。完整图表在“图表”里。</span><a href="nas-overview.html">页面</a></figcaption></figure>
+<figure><a href="shots/nas-process.png"><img src="shots/nas-process.png" alt=""></a><figcaption><b>流程：搜索树 + 右侧节点详情</b>
+<span>顶部标出“现在在哪”；点节点，右边显示读数、摘要、指标、改动、出处。</span><a href="nas-process.html">页面</a></figcaption></figure>
+<figure><a href="shots/nas-charts.png"><img src="shots/nas-charts.png" alt=""></a><figcaption><b>图表：历史最优、帕累托前沿</b>
+<span>出版物的画法。帕累托图按候选取刻度，基线在刻度外，图注说明。</span><a href="nas-charts.html">页面</a></figcaption></figure>
+<figure><a href="shots/nas-tables.png"><img src="shots/nas-tables.png" alt=""></a><figcaption><b>表格：排行榜</b>
+<span>不加条形；数字右对齐，表头跟着数字对齐。</span><a href="nas-tables.html">页面</a></figcaption></figure>
+</div>
+
+<h2>orca · 顺序工作流（运行中）</h2>
+<div class="grid">
+<figure><a href="shots/orca-overview.png"><img src="shots/orca-overview.png" alt=""></a><figcaption><b>总览</b>
+<span>流程条一步一格：绿是完成，蓝是正在执行，变淡的是本轮还没轮到。</span><a href="orca-overview.html">页面</a></figcaption></figure>
+<figure><a href="shots/orca-process.png"><img src="shots/orca-process.png" alt=""></a><figcaption><b>流程：7 步 + 右侧步骤详情</b>
+<span>循环回边、出错才走的分支、产出节点都在图上；右侧先回答“这一步在做什么”。</span><a href="orca-process.html">页面</a></figcaption></figure>
+<figure><a href="shots/orca-diff.png"><img src="shots/orca-diff.png" alt=""></a><figcaption><b>改动：代码差异</b>
+<span>点开后占满中间列，左边文件列表，右边统一或并排。</span><a href="orca-diff.html">页面</a></figcaption></figure>
+<figure><a href="shots/orca-records.png"><img src="shots/orca-records.png" alt=""></a><figcaption><b>记录：事件表</b>
+<span>筛选在表头；导出事件折叠起来，不跟业务事件混在一起。</span><a href="orca-records.html">页面</a></figcaption></figure>
+</div>
+
+<h2>evotrias · 按轮迭代（已完成）</h2>
+<div class="grid">
+<figure><a href="shots/evotrias-overview.png"><img src="shots/evotrias-overview.png" alt=""></a><figcaption><b>总览</b>
+<span>16 轮折成一行；用时超出预算的条变红；工作流自己推的关键数单独一块。</span><a href="evotrias-overview.html">页面</a></figcaption></figure>
+<figure><a href="shots/evotrias-charts.png"><img src="shots/evotrias-charts.png" alt=""></a><figcaption><b>图表：历史最优（对数轴）、谱系条形图</b>
+<span>基线 43.65 到 0.027 差 1600 倍，自动用对数轴，只标 10 的整数次幂。</span><a href="evotrias-charts.html">页面</a></figcaption></figure>
+<figure><a href="shots/evotrias-tables.png"><img src="shots/evotrias-tables.png" alt=""></a><figcaption><b>表格：排行榜 + 工作流推的表</b>
+<span>全数字的列自动右对齐；超过 6 行的表折叠成“看全部”。</span><a href="evotrias-tables.html">页面</a></figcaption></figure>
+</div>
+
+<h2>说明</h2>
+<p style="color:var(--ink-3);font-size:12.5px">静态样图的留档副本，不是产品页面。生成它的脚本留在旧项目里（D:\Projects\recap\.artifacts\ui-mock\mock3.py）。这里的配色和图表画法是第三轮的样子；现行风格见 <a href="../v4-panels/index.html">图表套件面板页</a> 和上一级的 chart-style.md。</p>
+</body>
+</html>
