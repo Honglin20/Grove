@@ -1076,4 +1076,39 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         assert lost_outcome.log_tail == "unterminated_crash_tail"
         assert lost_outcome.next_offset == len(raw_lost_bytes)
 
+    def test_inspect_job_serializes_nested_output_json_dicts_and_lists(self, tmp_path: Path) -> None:
+        from grove.runtime.jobs import ProcessSupervisor
+
+        sup = ProcessSupervisor()
+        nested_script = tmp_path / "nested_out.py"
+        nested_script.write_text(
+            "import json, os\n"
+            "payload = {'score': 0.95, 'metrics': {'distance': 12, 'breakdown': {'a': 1, 'tags': ['ok', 'fast']}}}\n"
+            "with open(os.environ['GROVE_OUTPUT_JSON'], 'w', encoding='utf-8') as f:\n"
+            "    json.dump(payload, f)\n",
+            encoding="utf-8",
+        )
+        log_n, hb_n, exit_n, out_n = _job_paths(tmp_path, "j-nested-json")
+        job_n = sup.spawn_job(
+            job_id="j-nested-json",
+            run_id="r-01",
+            task_id="t-nested",
+            argv=[sys.executable, str(nested_script)],
+            cwd=tmp_path,
+            env={},
+            log_path=log_n,
+            hb_path=hb_n,
+            exit_path=exit_n,
+            output_json_path=out_n,
+        )
+        w = sup.watch_job(job_n, window_seconds=5.0)
+        assert w.event == WatchEventKind.EXITED
+        inspected = sup.inspect_job(job_n)
+        assert inspected.status == JobStatus.EXITED
+        assert json.loads(inspected.output_json) == {
+            "score": 0.95,
+            "metrics": {"distance": 12, "breakdown": {"a": 1, "tags": ["ok", "fast"]}},
+        }
+
+
 

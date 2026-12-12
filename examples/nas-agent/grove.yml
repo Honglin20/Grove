@@ -1,0 +1,34 @@
+method: nas_agent
+
+run:
+  max_parallel: 2
+  resources:
+    gpu:
+      tokens: ["0", "1"]
+      env:
+        CUDA_VISIBLE_DEVICES: "{tokens}"
+  workspace:
+    mounts: ["data"]
+    protected_paths: ["scripts/probe.py", "scripts/train.py"]
+    env:
+      PYTHONPATH: "{{ task.workdir }}/src:{{ task.workdir }}"
+
+inputs:
+  goal: >-
+    Discover compact, high-accuracy TinyNet neural architectures in src/tinynet/{blocks.py,model.py}
+    for the 8-feature 4-class nonlinear spiral+ring manifold dataset, advancing the 2D Pareto frontier
+    of validation accuracy (max) versus trainable parameter count (min) under strict hardware limits.
+  probe_cmd: ["python3", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
+  train_cmd: ["python3", "scripts/train.py", "--epochs", "35", "--out", "$OUTPUT_JSON"]
+  max_architectures: 8
+  max_concurrent: 2
+  max_coder_retries: 2
+  max_params: 2500
+  max_latency_ms: 150.0
+  proxy_threshold: 0.15
+  train_resources:
+    gpu: 1
+  primary_metric: accuracy
+  primary_direction: max
+  secondary_metric: params
+  secondary_direction: min

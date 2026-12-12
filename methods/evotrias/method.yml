@@ -33,7 +33,7 @@ inputs:
   eval_resources:
     type: object
     default: {}
-    description: 评测/训练脚本每次租借的资源令牌，如 {"gpu": 1, "port": 1}
+    description: '评测/训练脚本每次租借的资源令牌，如 {"gpu": 1, "port": 1}'
   max_total_tasks:
     type: integer
     default: 50

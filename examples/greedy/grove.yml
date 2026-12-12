@@ -1,0 +1,19 @@
+method: greedy
+
+# 基座运行配置：并发派出最多 2 个 mutator 子代理
+run:
+  max_parallel: 2
+
+# greedy 方法输入：直接复用 ../number-guessing/ 的客观评测器与起始程序
+inputs:
+  goal: 猜一个 1 到 100000 之间的秘密整数（由 evaluator.py 客观评分）。越接近秘密值 fitness 越高，严格单调爬山逼近最优解
+  evaluator: ["python3", "../number-guessing/evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
+  artifact: guess.py
+  initial_program: ../number-guessing/initial_program.py
+  use_worktree: false
+  max_total_tasks: 12
+  max_concurrent_tasks: 2
+  max_debug_attempts: 2
+  direction: max
+  eval_timeout: "2m"
+  score_key: fitness

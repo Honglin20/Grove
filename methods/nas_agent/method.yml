@@ -1,0 +1,88 @@
+name: nas_agent
+spec: "3.1"
+description: >-
+  反思驱动的多智能体 Git Worktree 神经架构搜索（NAS）：结合架构假设生成（architect）、
+  隔离工作树代码综合与异常调试（coder）、带 OOM/NaN 流式守卫的快速代理与硬件约束门控（probe）、
+  异步资源令牌完整训练（train）及基于提交差异的结构归因蒸馏（reflector），追踪二维 Pareto 前沿。
+
+notes: accept
+entry: flow.py:NasAgent
+
+inputs:
+  goal:
+    type: string
+    ask: 架构搜索目标、目标数据集/任务与结构搜索空间描述
+  probe_cmd:
+    type: array
+    ask: 快速代理验证命令（按参数逐项填写；写入 $OUTPUT_JSON 或输出 JSON，测量 params、latency_ms 与 proxy_score）
+  train_cmd:
+    type: array
+    default: []
+    description: 通过 probe 与硬件约束后的异步完整训练命令；留空 [] 时以 probe 作为最终评估
+  max_architectures:
+    type: integer
+    default: 16
+    description: 全程计划探索的架构立项上限（满额后仍可响应人工 Note 追加立项）
+  max_concurrent:
+    type: integer
+    default: 2
+    description: 同时并行推进的架构综合/验证流水线数（异步 train 作业不阻塞下一轮 architect）
+  max_coder_retries:
+    type: integer
+    default: 2
+    description: probe 失败（如 OOM、NaN、形状错误）时进入 coder 调试修复的最大重试次数
+  max_params:
+    type: number
+    default: 0
+    description: 硬件参数量硬上限（0 表示不限制）
+  max_latency_ms:
+    type: number
+    default: 0
+    description: 前向推理延迟硬上限（毫秒，0 表示不限制）
+  proxy_threshold:
+    type: number
+    default: 0.0
+    description: 进入完整训练所需的最低 proxy_score 门槛
+  probe_resources:
+    type: object
+    default: {}
+    description: 'probe 阶段脚本每次申请的资源令牌（如 {} 或 {"gpu": 1}）'
+  train_resources:
+    type: object
+    default:
+      gpu: 1
+    description: '异步 train 阶段脚本每次申请的资源令牌（如 {"gpu": 1}）'
+  probe_timeout:
+    type: string
+    default: "10m"
+    description: 单次 probe 脚本最大运行时长
+  train_timeout:
+    type: string
+    default: "2h"
+    description: 单次异步 train 脚本最大运行时长
+  idle_timeout:
+    type: string
+    default: "20m"
+    description: probe 与 train 流式监控的最大静默超时（防死锁挂起）
+  primary_metric:
+    type: string
+    default: accuracy
+    description: 主优化指标键名（Y 轴，如 accuracy 或 val_loss）
+  primary_direction:
+    type: string
+    enum: ["max", "min"]
+    default: max
+    description: 主优化指标方向（max 越大越优，min 越小越优）
+  secondary_metric:
+    type: string
+    default: params
+    description: 次优化/成本指标键名（X 轴，如 params 或 latency_ms）
+  secondary_direction:
+    type: string
+    enum: ["min", "max"]
+    default: min
+    description: 次优化指标方向（min 越小越优，max 越大越优）
+  train_output_regex:
+    type: string
+    default: ""
+    description: 可选的命名捕获组正则，用于从原生训练日志流中提取主/次指标而无需改动训练脚本

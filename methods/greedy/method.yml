@@ -1,0 +1,58 @@
+name: greedy
+spec: "3.1"
+description: >-
+  单锚点贪心爬山（Hill-Climbing）演化基线。始终锚定当前唯一全局最优候选派生变异，
+  支持并发正交聚焦多样化、同锚点失败经验防重、定点调试重试与单文件/Git Worktree 双模式。
+
+notes: accept
+
+entry: flow.py:Greedy
+
+inputs:
+  goal:
+    type: string
+    ask: 要优化的目标与约束说明
+  evaluator:
+    type: array
+    ask: 评测命令参数数组；用 $ARTIFACT 指代候选程序文件，用 $OUTPUT_JSON 指代输出 JSON 路径
+  artifact:
+    type: string
+    default: solution.py
+    description: 候选程序主文件名（开启 use_worktree 时为工作树内相对入口路径）
+  initial_program:
+    type: string
+    default: ""
+    description: 可选起始基线程序路径（首个有效评分产出前作为变异起点参考）
+  use_worktree:
+    type: boolean
+    default: false
+    description: 多文件 Git 仓库设为 true，每个候选在独立 Git Worktree 上变异并记录完整提交谱系
+  eval_resources:
+    type: object
+    default: {}
+    description: '每次客观评测脚本租借的资源令牌，如 {"gpu": 1, "port": 1}'
+  max_total_tasks:
+    type: integer
+    default: 30
+    description: 计划铸造的候选总预算上限（成功与失败均计入）
+  max_concurrent_tasks:
+    type: integer
+    default: 2
+    description: 同时在途演化的并发候选上限（大于 1 时自动分配正交变异聚焦方向）
+  max_debug_attempts:
+    type: integer
+    default: 2
+    description: 单个候选初次实现失败或评测报错后的最大定点 debug 重试次数
+  direction:
+    type: string
+    enum: ["max", "min"]
+    default: max
+    description: 目标指标优化方向（max 越大越优，min 越小越优；严格单调接受）
+  eval_timeout:
+    type: string
+    default: "10m"
+    description: 单次评测脚本超时上限
+  score_key:
+    type: string
+    default: fitness
+    description: 评测输出 JSON 中读取的主标量指标键名

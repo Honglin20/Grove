@@ -220,7 +220,7 @@ class ProcessSupervisor:
 
         updated.exit_code = receipt.exit_code
         updated.matched_line = receipt.matched_line
-        updated.output_json = json.dumps(dict(receipt.output_json), ensure_ascii=False)
+        updated.output_json = json.dumps(receipt.to_dict()["output_json"], ensure_ascii=False)
         updated.last_offset = max(updated.last_offset, receipt.final_offset)
         updated.finished_at = receipt.finished_at
         return updated

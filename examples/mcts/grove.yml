@@ -1,0 +1,21 @@
+method: mcts
+
+# 基座运行段：支持 4 路并行树节点扩展，配合 Virtual Loss 自动将并发子代理分散至不同子树
+run:
+  max_parallel: 4
+
+# 方法输入段：含义见 methods/mcts/method.yml
+# $ARTIFACT 由 mcts 替换为当前候选程序路径；$OUTPUT_JSON 由基座替换为评测任务下的 output.json
+inputs:
+  goal: 猜一个 1 到 100000 之间的秘密整数（由 ../number-guessing/evaluator.py 评分）。越接近秘密整数得分越高，猜中得 1.0
+  evaluator: ["python", "../number-guessing/evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
+  artifact: guess.py
+  initial_program: ../number-guessing/initial_program.py
+  max_total_tasks: 12
+  max_concurrent_tasks: 4
+  exploration_c: 1.41421356
+  virtual_loss: 1.0
+  max_children_per_node: 4
+  max_debug_attempts: 2
+  direction: max
+  score_key: fitness

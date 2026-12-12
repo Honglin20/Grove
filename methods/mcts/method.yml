@@ -1,0 +1,71 @@
+name: mcts
+spec: "3.1"
+description: >-
+  带虚拟损失（Virtual Loss）的并行蒙特卡洛树搜索（MCTS + UCT）。
+  对观测到的有效得分做动态 Min-Max 尺度无关归一化，通过 UCT 平衡高回报分支深度利用与欠探索分支广度扩展，
+  并在派发并发扩展瞬间沿祖先链施加虚拟损失，驱使多路并行子代理自动分散探索不同子树。
+
+notes: accept
+
+entry: flow.py:MCTS
+
+inputs:
+  goal:
+    type: string
+    ask: 要优化什么目标
+  evaluator:
+    type: array
+    ask: 评测命令参数数组；用 $ARTIFACT 指候选程序文件，用 $OUTPUT_JSON 指结果 JSON
+  artifact:
+    type: string
+    default: solution.py
+    description: 候选程序主文件路径（开启 use_worktree 时相对代码工作树根目录）
+  initial_program:
+    type: string
+    default: ""
+    description: 可选的初始基准程序路径（相对项目根目录）
+  use_worktree:
+    type: boolean
+    default: false
+    description: 修改多文件 Git 仓库时设为 true，每次树扩展与调试在独立 Git Worktree 中执行并记录永久 Commit DAG
+  eval_resources:
+    type: object
+    default: {}
+    description: '每次评测脚本申请的资源令牌字典，如 {"gpu": 1, "port": 1}'
+  max_total_tasks:
+    type: integer
+    default: 40
+    description: 硬预算：全程最多铸造的计划搜索节点数（成功与失败均计入）
+  max_concurrent_tasks:
+    type: integer
+    default: 4
+    description: 同时在飞的并行 MCTS 节点扩展/评测上限
+  exploration_c:
+    type: number
+    default: 1.41421356
+    description: UCT 探索常数 c（在动态归一化 [0, 1] 奖励尺度上生效）
+  virtual_loss:
+    type: number
+    default: 1.0
+    description: 并行扩展在途期间对祖先链施加的虚拟损失权重，防止多工人在同一轮重复扎堆同一分支
+  max_children_per_node:
+    type: integer
+    default: 4
+    description: 单个树节点允许派生计划子节点的最大分支因子上限
+  max_debug_attempts:
+    type: integer
+    default: 2
+    description: 单个树节点首次实现评测失败后允许的最大定点 debug 修复次数
+  direction:
+    type: string
+    enum: ["max", "min"]
+    default: "max"
+    description: 目标优化方向：max 为越大越优，min 为越小越优
+  eval_timeout:
+    type: string
+    default: "10m"
+    description: 单次客观评测脚本超时时间上限
+  score_key:
+    type: string
+    default: fitness
+    description: 评测输出 JSON 中读取的主指标字段名

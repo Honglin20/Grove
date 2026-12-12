@@ -1,0 +1,1132 @@
+"""Pure synchronous Hill-Climbing / Greedy mutation state machine (``master-plan.md`` §5.2).
+
+Imports ONLY Python standard library modules and ``grove.api``. Performs zero external I/O.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+from typing import Any, Final, Mapping, Sequence
+
+from grove.api import (
+    Action,
+    Attention,
+    ContextProtocol,
+    Event,
+    Finish,
+    Method,
+    Note,
+    Resumed,
+    Started,
+    Task,
+    TaskDone,
+    TaskFailed,
+)
+
+_CAND_MENTION_RE: Final[re.Pattern[str]] = re.compile(r"\b(c\d{4,})\b")
+_MAX_RECENT_ANCHOR_FAILURES: Final[int] = 32
+_MAX_BRIEF_FAILURES: Final[int] = 6
+_PANEL_SAMPLE_CAP: Final[int] = 900
+_NODE_SAMPLE_CAP: Final[int] = 1800
+
+MUTATION_FOCI: Final[tuple[tuple[str, str], ...]] = (
+    (
+        "algorithmic_structure",
+        "Core algorithmic or structural redesign: alter the primary strategy, representation, or control flow.",
+    ),
+    (
+        "parameter_calibration",
+        "Numerical constants, thresholds, weights, or step-size calibration around the current best logic.",
+    ),
+    (
+        "local_refinement",
+        "Targeted fine-grained perturbation around the highest-sensitivity bottleneck or decision boundary.",
+    ),
+    (
+        "boundary_and_stability",
+        "Edge-case guards, numerical precision, clamping, and invariant stabilization.",
+    ),
+    (
+        "heuristic_scoring",
+        "Alternative heuristic approximation, candidate ranking, pruning, or tie-breaking rule.",
+    ),
+    (
+        "simplification_fusion",
+        "Streamline redundant branches, fuse intermediate computations, and unlock cleaner local optima.",
+    ),
+)
+
+_FOCUS_DESCRIPTIONS: Final[dict[str, str]] = dict(MUTATION_FOCI)
+
+
+def _extract_score(output_json: Mapping[str, Any], score_key: str) -> float | None:
+    """Extract a finite numeric scalar for ``score_key`` (rejecting booleans, None, NaN, Inf)."""
+    raw = output_json.get(score_key)
+    if not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(float(raw)):
+        return float(raw)
+    return None
+
+
+def _is_strict_improvement(score: float, best_score: float | None, direction: str) -> bool:
+    """Strict monotonic Hill-Climbing acceptance: ``>`` for ``max``, ``<`` for ``min``."""
+    if best_score is None:
+        return True
+    if direction == "min":
+        return score < best_score
+    return score > best_score
+
+
+def _format_score(value: float | None) -> str:
+    if value is None or not math.isfinite(value):
+        return "—"
+    if value == 0.0:
+        return "0"
+    return f"{value:.6g}"
+
+
+def _format_delta(delta: float) -> str:
+    """Format signed numerical delta vs anchor with true minus U+2212 and without scientific notation."""
+    if abs(delta) < 1e-12:
+        return "0"
+    sign = "+" if delta > 0 else "\u2212"
+    mag = abs(delta)
+    if mag >= 100.0:
+        body = f"{mag:.2f}".rstrip("0").rstrip(".")
+    elif mag >= 1.0:
+        body = f"{mag:.4f}".rstrip("0").rstrip(".")
+    elif mag >= 1e-4:
+        body = f"{mag:.6f}".rstrip("0").rstrip(".")
+    elif mag >= 1e-8:
+        body = f"{mag:.8f}".rstrip("0").rstrip(".")
+    else:
+        body = f"{mag:.10f}".rstrip("0").rstrip(".")
+    if not body or body == "0":
+        return "0"
+    return f"{sign}{body}"
+
+
+def _build_eval_argv(evaluator_template: Sequence[Any], artifact_path: str) -> list[str]:
+    """Substitute ``$ARTIFACT`` with the candidate's artifact path (``$OUTPUT_JSON`` is resolved by runtime)."""
+    return [str(token).replace("$ARTIFACT", artifact_path) for token in evaluator_template]
+
+
+class Greedy(Method):
+    """Hill-Climbing / Greedy mutation baseline anchored on the single current global best candidate."""
+
+    def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
+        s = ctx.state
+        if isinstance(event, Started):
+            s.clear()
+            s.update(
+                best_cand_id=None,
+                best_score=None,
+                first_score=None,
+                candidates={},
+                cand_order=[],
+                next_cand_seq=0,
+                minted=0,
+                completed=0,
+                improvements=0,
+                inserts=[],
+                recent_failures_on_anchor=[],
+                anchor_focus_order={},
+                anchor_spawn_count={},
+                eval_history=[],
+                eval_seq=0,
+                bare=0,
+                reevaluate=None,
+            )
+            ctx.headline(f"Greedy 0/{ctx.inputs['max_total_tasks']} · starting hill-climbing", notify=False)
+            return self._refill(ctx)
+
+        if isinstance(event, Note):
+            note_text = event.text.strip()
+            if note_text:
+                s["inserts"].append(note_text)
+            return self._refill(ctx)
+
+        if isinstance(event, Resumed):
+            return self._refill(ctx)
+
+        if not isinstance(event, (TaskDone, TaskFailed)):
+            return self._refill(ctx)
+
+        task_name = event.task.name
+        cand_id = str(event.task.meta.get("cand") or "")
+        cand = s["candidates"].get(cand_id)
+        if cand is None:
+            raise RuntimeError(f"Task {event.task.id!r} ({task_name}) references unknown candidate {cand_id!r}")
+
+        if task_name in ("implement", "debug"):
+            if isinstance(event, TaskFailed):
+                return self._handle_attempt_failure(
+                    ctx,
+                    cand,
+                    error_msg=f"Code delivery failed ({event.error.reason}): {event.error}",
+                )
+            cand["last_code_task"] = event.task.id
+            if event.summary.strip():
+                cand["last_summary"] = event.summary.strip()
+            cand["file"] = (
+                str(ctx.inputs["artifact"])
+                if ctx.inputs.get("use_worktree")
+                else f"{event.task.dir}/{ctx.inputs['artifact']}"
+            )
+            reeval_tasks = self._pop_reevaluate_tasks(ctx)
+            eval_task = self._make_evaluate_task(ctx, cand)
+            ctx.publish(self._build_panels(ctx))
+            return [*reeval_tasks, eval_task]
+
+        if task_name == "evaluate":
+            out_json = event.output_json if isinstance(event.output_json, Mapping) else {}
+            score_key = str(ctx.inputs["score_key"])
+            score_val = _extract_score(out_json, score_key)
+
+            if isinstance(event, TaskDone) and score_val is not None:
+                s["bare"] = 0
+                return self._handle_valid_score(ctx, cand, score_val, out_json)
+
+            if score_key not in out_json:
+                s["bare"] = int(s.get("bare", 0)) + 1
+                if s["bare"] >= 5:
+                    s["reevaluate"] = cand["id"]
+                    s["bare"] = 0
+                    ctx.publish(self._build_panels(ctx))
+                    return [
+                        Attention(
+                            f"Evaluator output missed {score_key!r} for 5 consecutive evaluations; "
+                            f"verify evaluator command and resume to re-evaluate {cand['id']}."
+                        )
+                    ]
+            else:
+                s["bare"] = 0
+
+            raw_err = out_json.get("error")
+            if isinstance(raw_err, str) and raw_err.strip():
+                err_text = raw_err.strip()
+            elif isinstance(event, TaskFailed):
+                err_text = str(event.error)
+            else:
+                err_text = f"Evaluator exited 0 without finite numeric {score_key!r} in output JSON"
+            return self._handle_attempt_failure(ctx, cand, error_msg=err_text)
+
+        raise RuntimeError(f"Unexpected task name in Greedy method: {task_name!r}")
+
+    def on_finish(self, ctx: ContextProtocol, reason: str) -> None:
+        if "candidates" in ctx.state:
+            ctx.publish(self._build_panels(ctx))
+
+    # ------------------------------------------------------------------
+    # Core Hill-Climbing Transitions & Rolling Refill
+    # ------------------------------------------------------------------
+
+    def _pop_reevaluate_tasks(self, ctx: ContextProtocol) -> list[Task]:
+        s = ctx.state
+        cid = s.get("reevaluate")
+        if not cid:
+            return []
+        s["reevaluate"] = None
+        cand = s["candidates"].get(cid)
+        if cand is not None and cand.get("status") == "running" and cand.get("last_code_task"):
+            return [self._make_evaluate_task(ctx, cand)]
+        return []
+
+    def _in_flight_candidates(self, state: Mapping[str, Any]) -> list[dict[str, Any]]:
+        cands = state["candidates"]
+        return [cands[cid] for cid in state["cand_order"] if cands[cid]["status"] == "running"]
+
+    def _record_eval_point(
+        self,
+        state: dict[str, Any],
+        *,
+        cand: Mapping[str, Any],
+        score: float | None,
+        improved: bool,
+    ) -> None:
+        state["eval_seq"] = int(state["eval_seq"]) + 1
+        state["eval_history"].append(
+            {
+                "idx": state["eval_seq"],
+                "cand": cand["id"],
+                "score": score,
+                "best": state["best_score"],
+                "improved": improved,
+                "tag": cand["tag"],
+            }
+        )
+
+    def _record_anchor_non_improvement(
+        self,
+        state: dict[str, Any],
+        cand: Mapping[str, Any],
+        *,
+        outcome: str,
+    ) -> None:
+        entry = {
+            "cand": cand["id"],
+            "anchor": cand["parent"],
+            "outcome": outcome,
+            "score": cand["score"],
+            "focus": cand["focus"],
+            "summary": cand.get("last_summary") or "",
+            "error": cand.get("last_error") or "",
+        }
+        history: list[dict[str, Any]] = state["recent_failures_on_anchor"]
+        history.append(entry)
+        if len(history) > _MAX_RECENT_ANCHOR_FAILURES:
+            del history[: len(history) - _MAX_RECENT_ANCHOR_FAILURES]
+
+    def _handle_valid_score(
+        self,
+        ctx: ContextProtocol,
+        cand: dict[str, Any],
+        score_val: float,
+        out_json: Mapping[str, Any],
+    ) -> list[Action]:
+        s = ctx.state
+        direction = str(ctx.inputs["direction"])
+        improved = _is_strict_improvement(score_val, s["best_score"], direction)
+
+        cand["score"] = score_val
+        raw_metrics = out_json.get("metrics")
+        if isinstance(raw_metrics, Mapping):
+            cand["metrics"] = {
+                str(k): v
+                for k, v in raw_metrics.items()
+                if v is None or isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v))
+            }
+
+        if s["first_score"] is None:
+            s["first_score"] = score_val
+
+        if improved:
+            s["best_cand_id"] = cand["id"]
+            s["best_score"] = score_val
+            s["improvements"] = int(s["improvements"]) + 1
+            cand["outcome"] = "accepted"
+        else:
+            cand["outcome"] = "rejected"
+
+        cand["status"] = "done"
+        cand["stage"] = "done"
+        s["completed"] = int(s["completed"]) + 1
+
+        self._record_eval_point(s, cand=cand, score=score_val, improved=improved)
+        if not improved:
+            self._record_anchor_non_improvement(s, cand, outcome="rejected")
+
+        self._emit_throttled_headline(ctx, improved=improved)
+        return self._refill(ctx)
+
+    def _handle_attempt_failure(
+        self,
+        ctx: ContextProtocol,
+        cand: dict[str, Any],
+        *,
+        error_msg: str,
+    ) -> list[Action]:
+        s = ctx.state
+        cand["last_error"] = error_msg
+        self._record_eval_point(s, cand=cand, score=None, improved=False)
+
+        max_debug = max(0, int(ctx.inputs["max_debug_attempts"]))
+        if int(cand["debug_attempts"]) < max_debug:
+            cand["debug_attempts"] = int(cand["debug_attempts"]) + 1
+            cand["attempt"] = int(cand["attempt"]) + 1
+            reeval_tasks = self._pop_reevaluate_tasks(ctx)
+            dbg_task = self._make_debug_task(ctx, cand, error_msg=error_msg)
+            ctx.publish(self._build_panels(ctx))
+            return [*reeval_tasks, dbg_task]
+
+        cand["status"] = "failed"
+        cand["stage"] = "failed"
+        cand["outcome"] = "failed"
+        s["completed"] = int(s["completed"]) + 1
+        self._record_anchor_non_improvement(s, cand, outcome="failed")
+
+        self._emit_throttled_headline(ctx, improved=False)
+        return self._refill(ctx)
+
+    def _emit_throttled_headline(self, ctx: ContextProtocol, *, improved: bool) -> None:
+        s = ctx.state
+        completed = int(s["completed"])
+        max_total = int(ctx.inputs["max_total_tasks"])
+        best_disp = (
+            f"{_format_score(s['best_score'])} ({s['best_cand_id']})"
+            if s["best_score"] is not None
+            else "—"
+        )
+        if improved:
+            text = (
+                f"Greedy {completed}/{max_total} · new best {best_disp} "
+                f"· improvements {s['improvements']}"
+            )
+            ctx.headline(text, notify=True)
+        elif completed > 0 and completed % 5 == 0:
+            text = (
+                f"Greedy {completed}/{max_total} · best {best_disp} "
+                f"· improvements {s['improvements']}"
+            )
+            ctx.headline(text, notify=True)
+        else:
+            text = f"Greedy {completed}/{max_total} · best {best_disp}"
+            ctx.headline(text, notify=False)
+
+    def _refill(self, ctx: ContextProtocol) -> list[Action]:
+        s = ctx.state
+        inp = ctx.inputs
+        max_conc = max(1, int(inp["max_concurrent_tasks"]))
+        max_total = max(1, int(inp["max_total_tasks"]))
+
+        spawned: list[Action] = [*self._pop_reevaluate_tasks(ctx)]
+        while len(self._in_flight_candidates(s)) < max_conc:
+            if s["inserts"]:
+                user_note = str(s["inserts"].pop(0))
+                spawned.append(self._mint_candidate(ctx, tag="user", user_note=user_note))
+            elif int(s["minted"]) < max_total:
+                s["minted"] = int(s["minted"]) + 1
+                spawned.append(self._mint_candidate(ctx, tag="planned", user_note=None))
+            else:
+                break
+
+        ctx.publish(self._build_panels(ctx))
+
+        if not spawned and not self._in_flight_candidates(s) and not s["inserts"] and int(s["minted"]) >= max_total:
+            return [Finish("budget_spent", summary=self._build_finish_summary(ctx))]
+        return spawned
+
+    # ------------------------------------------------------------------
+    # Candidate Minting, Focus Diversification & Task Construction
+    # ------------------------------------------------------------------
+
+    def _resolve_anchor_parent(self, state: Mapping[str, Any], user_note: str | None) -> str | None:
+        if user_note:
+            for mentioned in _CAND_MENTION_RE.findall(user_note):
+                target = state["candidates"].get(mentioned)
+                if target is not None and (target.get("last_code_task") or target.get("score") is not None):
+                    return mentioned
+        best_cid = state.get("best_cand_id")
+        return str(best_cid) if best_cid is not None else None
+
+    def _assign_diversified_focus(
+        self,
+        ctx: ContextProtocol,
+        *,
+        parent_id: str | None,
+        tag: str,
+    ) -> str:
+        if tag == "user":
+            return "user_note"
+
+        s = ctx.state
+        anchor_key = parent_id or "__root__"
+        order_map: dict[str, list[int]] = s["anchor_focus_order"]
+        count_map: dict[str, int] = s["anchor_spawn_count"]
+
+        if anchor_key not in order_map:
+            indices = list(range(len(MUTATION_FOCI)))
+            ctx.rng.shuffle(indices)
+            order_map[anchor_key] = indices
+            count_map[anchor_key] = 0
+
+        perm = order_map[anchor_key]
+        offset = int(count_map.get(anchor_key, 0))
+        active_sibling_foci = {
+            c["focus"]
+            for c in self._in_flight_candidates(s)
+            if c["parent"] == parent_id
+        }
+
+        chosen_name = MUTATION_FOCI[perm[offset % len(perm)]][0]
+        for shift in range(len(perm)):
+            idx = perm[(offset + shift) % len(perm)]
+            cand_focus = MUTATION_FOCI[idx][0]
+            if cand_focus not in active_sibling_foci:
+                chosen_name = cand_focus
+                break
+
+        count_map[anchor_key] = offset + 1
+        return chosen_name
+
+    def _mint_candidate(
+        self,
+        ctx: ContextProtocol,
+        *,
+        tag: str,
+        user_note: str | None,
+    ) -> Task:
+        s = ctx.state
+        s["next_cand_seq"] = int(s["next_cand_seq"]) + 1
+        cid = f"c{int(s['next_cand_seq']):04d}"
+
+        parent_id = self._resolve_anchor_parent(s, user_note)
+        parent_cand = s["candidates"].get(parent_id) if parent_id else None
+        anchor_score = parent_cand["score"] if parent_cand is not None else None
+        gen = (int(parent_cand["gen"]) + 1) if parent_cand is not None else 0
+        focus_name = self._assign_diversified_focus(ctx, parent_id=parent_id, tag=tag)
+
+        sibling_count = sum(
+            1
+            for existing_id in s["cand_order"]
+            if s["candidates"][existing_id]["parent"] == parent_id
+        )
+
+        cand: dict[str, Any] = {
+            "id": cid,
+            "parent": parent_id,
+            "anchor_score": anchor_score,
+            "gen": gen,
+            "order": sibling_count + 1,
+            "tag": tag,
+            "focus": focus_name,
+            "user_note": user_note,
+            "attempt": 1,
+            "debug_attempts": 0,
+            "status": "running",
+            "stage": "implement",
+            "outcome": "running",
+            "score": None,
+            "metrics": {},
+            "last_code_task": None,
+            "file": None,
+            "last_summary": "",
+            "last_error": "",
+        }
+        s["candidates"][cid] = cand
+        s["cand_order"].append(cid)
+        return self._make_implement_task(ctx, cand)
+
+    def _workdir_spec(
+        self,
+        ctx: ContextProtocol,
+        cand: Mapping[str, Any],
+        *,
+        from_last_attempt: bool,
+    ) -> dict[str, Any] | None:
+        if not ctx.inputs.get("use_worktree"):
+            return None
+        if from_last_attempt and cand.get("last_code_task"):
+            prev_tid = str(cand["last_code_task"])
+            return {"from": f"task:{prev_tid}", "parents": [prev_tid]}
+
+        parent_id = cand.get("parent")
+        parent_cand = ctx.state["candidates"].get(parent_id) if parent_id else None
+        parent_tid = parent_cand.get("last_code_task") if parent_cand else None
+        if parent_tid:
+            return {"from": f"task:{parent_tid}", "parents": [str(parent_tid)]}
+        return {"from": "HEAD", "parents": []}
+
+    def _build_implement_brief(self, ctx: ContextProtocol, cand: Mapping[str, Any]) -> str:
+        s = ctx.state
+        inp = ctx.inputs
+        score_key = str(inp["score_key"])
+        direction = str(inp["direction"])
+        dir_phrase = "maximize (strictly higher is better)" if direction == "max" else "minimize (strictly lower is better)"
+        use_wt = bool(inp.get("use_worktree"))
+        artifact = str(inp["artifact"])
+
+        parent_id = cand["parent"]
+        parent_cand = s["candidates"].get(parent_id) if parent_id else None
+        initial_prog = str(inp.get("initial_program") or "").strip()
+
+        lines: list[str] = [
+            f"## Greedy Hill-Climbing Mutation — Candidate `{cand['id']}`",
+            f"- **Optimization Goal**: {inp['goal']}",
+            f"- **Objective Metric**: `{score_key}` — {dir_phrase}",
+            f"- **Target Artifact**: `{artifact}` ({'Git worktree in-place edit' if use_wt else 'write to current task directory'})",
+        ]
+
+        if parent_cand is not None:
+            anchor_line = (
+                f"- **Anchor Global Best Parent**: `{parent_id}` "
+                f"(`{score_key} = {_format_score(parent_cand['score'])}`)"
+            )
+            lines.append(anchor_line)
+            if use_wt:
+                lines.append(
+                    f"  - Your assigned Git worktree is already checked out from `{parent_id}`'s committed snapshot."
+                )
+            elif parent_cand.get("file"):
+                lines.append(f"  - Read anchor code from: `{parent_cand['file']}`")
+            if parent_cand.get("last_summary"):
+                lines.append(f"  - Anchor change summary: {parent_cand['last_summary']}")
+        else:
+            lines.append("- **Anchor Baseline**: No scored candidate yet; establishing initial hill-climbing baseline.")
+            if use_wt:
+                lines.append("  - Modify the repository inside your assigned Git worktree checked out from `HEAD`.")
+            elif initial_prog:
+                resolved_init = Path(ctx.paths.project_dir) / initial_prog
+                lines.append(f"  - Reference starting program `{initial_prog}` at: `{resolved_init}`")
+
+        if cand.get("user_note"):
+            lines.extend(
+                [
+                    "",
+                    "### Priority User Note Instruction",
+                    f"Execute this user-directed mutation hypothesis on top of the anchor: {cand['user_note']}",
+                ]
+            )
+        else:
+            focus_name = str(cand["focus"])
+            focus_desc = _FOCUS_DESCRIPTIONS.get(focus_name, focus_name)
+            lines.extend(
+                [
+                    "",
+                    f"### Assigned Mutation Focus Angle: `{focus_name}`",
+                    f"- {focus_desc}",
+                ]
+            )
+
+        active_siblings = [
+            sib
+            for sib in self._in_flight_candidates(s)
+            if sib["parent"] == parent_id and sib["id"] != cand["id"]
+        ]
+        if active_siblings:
+            sib_desc = ", ".join(f"`{sib['id']}` (`{sib['focus']}`)" for sib in active_siblings)
+            lines.append(
+                f"- **Active Parallel Siblings on Same Anchor**: {sib_desc} — keep your mutation orthogonal."
+            )
+
+        same_anchor_failures = [
+            entry
+            for entry in s["recent_failures_on_anchor"]
+            if entry["anchor"] == parent_id
+        ][-_MAX_BRIEF_FAILURES:]
+        if same_anchor_failures:
+            lines.extend(
+                [
+                    "",
+                    "### Recent Rejected / Failed Mutations on This Anchor (Do NOT Repeat)",
+                ]
+            )
+            for entry in same_anchor_failures:
+                detail_parts = [f"outcome={entry['outcome']}", f"focus={entry['focus']}"]
+                if entry["score"] is not None:
+                    detail_parts.append(f"{score_key}={_format_score(entry['score'])}")
+                if entry["summary"]:
+                    detail_parts.append(f"change={entry['summary']}")
+                if entry["error"]:
+                    detail_parts.append(f"error={entry['error'][:160]}")
+                lines.append(f"- `{entry['cand']}` ({'; '.join(detail_parts)})")
+
+        lines.extend(
+            [
+                "",
+                "### Delivery Checklist",
+                (
+                    f"1. Edit the codebase inside your assigned worktree (`{artifact}` entry point) without touching protected evaluator files."
+                    if use_wt
+                    else f"1. Write the complete runnable candidate program to `{artifact}` inside your current task directory."
+                ),
+                "2. Do NOT run or modify protected black-box evaluator files to self-report scores; Grove launches objective evaluation automatically after sign-off.",
+                "3. Call `grove_done` with `status=\"ok\"` and a concise one-line `summary` describing your exact mutation.",
+            ]
+        )
+        return "\n".join(lines)
+
+    def _build_debug_brief(
+        self,
+        ctx: ContextProtocol,
+        cand: Mapping[str, Any],
+        *,
+        error_msg: str,
+    ) -> str:
+        inp = ctx.inputs
+        use_wt = bool(inp.get("use_worktree"))
+        artifact = str(inp["artifact"])
+        max_debug = int(inp["max_debug_attempts"])
+
+        lines: list[str] = [
+            f"## Targeted Debug Repair — Candidate `{cand['id']}` (Debug Retry {cand['debug_attempts']}/{max_debug})",
+            f"- **Optimization Goal**: {inp['goal']}",
+            f"- **Target Artifact**: `{artifact}`",
+            f"- **Intended Mutation Focus**: `{cand['focus']}`",
+        ]
+        if cand.get("user_note"):
+            lines.append(f"- **User Note Context**: {cand['user_note']}")
+
+        if use_wt:
+            if cand.get("last_code_task"):
+                lines.append(
+                    f"- **Previous Snapshot**: Your worktree is checked out directly from broken attempt `{cand['last_code_task']}`."
+                )
+            else:
+                lines.append(
+                    "- **Previous Snapshot**: Prior attempt exited before committing code; worktree is checked out from the anchor baseline."
+                )
+        else:
+            if cand.get("file"):
+                lines.append(f"- **Previous Failing Artifact Path**: `{cand['file']}`")
+            else:
+                parent_id = cand.get("parent")
+                parent_cand = ctx.state["candidates"].get(parent_id) if parent_id else None
+                if parent_cand and parent_cand.get("file"):
+                    lines.append(f"- **Anchor Parent Artifact Path**: `{parent_cand['file']}`")
+                elif inp.get("initial_program"):
+                    lines.append(
+                        f"- **Starting Reference Program**: `{Path(ctx.paths.project_dir) / str(inp['initial_program'])}`"
+                    )
+
+        lines.extend(
+            [
+                "",
+                "### Failure Diagnostic to Fix",
+                f"```text\n{error_msg}\n```",
+                "",
+                "### Repair Instructions",
+                "1. Inspect the failing candidate code and fix the exact defect above while preserving the intended mutation direction.",
+                (
+                    "2. Save your repaired edits inside the assigned Git worktree."
+                    if use_wt
+                    else f"2. Write the complete repaired file to `{artifact}` inside your current task directory."
+                ),
+                "3. Call `grove_done` with `status=\"ok\"` and a concise one-line `summary` of the root cause and fix.",
+            ]
+        )
+        return "\n".join(lines)
+
+    def _make_implement_task(self, ctx: ContextProtocol, cand: dict[str, Any]) -> Task:
+        cand["stage"] = "implement"
+        deliverables = () if ctx.inputs.get("use_worktree") else (str(ctx.inputs["artifact"]),)
+        return Task(
+            kind="agent",
+            name="implement",
+            role="mutator",
+            tag=str(cand["tag"]),
+            brief=self._build_implement_brief(ctx, cand),
+            deliverables=deliverables,
+            workdir=self._workdir_spec(ctx, cand, from_last_attempt=False),
+            meta={"cand": cand["id"], "attempt": cand["attempt"]},
+        )
+
+    def _make_debug_task(
+        self,
+        ctx: ContextProtocol,
+        cand: dict[str, Any],
+        *,
+        error_msg: str,
+    ) -> Task:
+        cand["stage"] = "debug"
+        deliverables = () if ctx.inputs.get("use_worktree") else (str(ctx.inputs["artifact"]),)
+        return Task(
+            kind="agent",
+            name="debug",
+            role="mutator",
+            tag=str(cand["tag"]),
+            brief=self._build_debug_brief(ctx, cand, error_msg=error_msg),
+            deliverables=deliverables,
+            workdir=self._workdir_spec(ctx, cand, from_last_attempt=True),
+            meta={"cand": cand["id"], "attempt": cand["attempt"]},
+        )
+
+    def _make_evaluate_task(self, ctx: ContextProtocol, cand: dict[str, Any]) -> Task:
+        cand["stage"] = "evaluate"
+        cwd = f"task:{cand['last_code_task']}" if ctx.inputs.get("use_worktree") else None
+        raw_res = ctx.inputs.get("eval_resources")
+        resources = dict(raw_res) if isinstance(raw_res, Mapping) and len(raw_res) > 0 else None
+        return Task(
+            kind="script",
+            name="evaluate",
+            cwd=cwd,
+            timeout=ctx.inputs["eval_timeout"],
+            resources=resources,
+            argv=_build_eval_argv(ctx.inputs["evaluator"], str(cand["file"])),
+            meta={"cand": cand["id"], "attempt": cand["attempt"]},
+        )
+
+    def _build_finish_summary(self, ctx: ContextProtocol) -> str:
+        s = ctx.state
+        score_key = str(ctx.inputs["score_key"])
+        completed = int(s["completed"])
+        improvements = int(s["improvements"])
+        if s["best_cand_id"] is not None and s["best_score"] is not None:
+            return (
+                f"Greedy hill-climbing finished {completed} candidates ({improvements} accepted improvements): "
+                f"best {s['best_cand_id']} with {score_key}={_format_score(s['best_score'])}."
+            )
+        return f"Greedy hill-climbing finished {completed} candidates without a valid scored candidate."
+
+    # ------------------------------------------------------------------
+    # Four Canonical Web Panels (docs/web/panel-contract.md §2–§7)
+    # ------------------------------------------------------------------
+
+    def _build_panels(self, ctx: ContextProtocol) -> list[dict[str, Any]]:
+        return [
+            self._panel_stats(ctx),
+            self._panel_progress(ctx),
+            self._panel_lineage(ctx),
+            self._panel_table(ctx),
+        ]
+
+    def _panel_stats(self, ctx: ContextProtocol) -> dict[str, Any]:
+        s = ctx.state
+        score_key = str(ctx.inputs["score_key"])
+        direction = str(ctx.inputs["direction"])
+        max_total = int(ctx.inputs["max_total_tasks"])
+        completed = int(s["completed"])
+        improvements = int(s["improvements"])
+        in_flight = len(self._in_flight_candidates(s))
+        failed_cnt = sum(
+            1 for cid in s["cand_order"] if s["candidates"][cid]["outcome"] == "failed"
+        )
+
+        if s["best_score"] is None:
+            best_val: float | str = "—"
+        else:
+            rounded_best = round(float(s["best_score"]), 6)
+            best_val = str(rounded_best).replace("-", "\u2212") if rounded_best < 0 else rounded_best
+        best_cmp = (
+            f"锚点 {s['best_cand_id']} · 方向 {direction}"
+            if s["best_cand_id"] is not None
+            else f"等待首个有效评分 · 方向 {direction}"
+        )
+        acc_rate = f"{(100.0 * improvements / completed):.1f}%" if completed > 0 else "—"
+
+        return {
+            "id": "greedy-stats",
+            "type": "stats",
+            "title": "贪心爬山核心指标",
+            "overline": "greedy · 概览",
+            "span": 2,
+            "data": {
+                "items": [
+                    {
+                        "id": "best_score",
+                        "value": best_val,
+                        "caption": f"当前最优 ({score_key})",
+                        "compare": best_cmp,
+                        "pin": True,
+                    },
+                    {
+                        "id": "candidate_progress",
+                        "value": f"{completed}/{max_total}",
+                        "caption": "候选进度",
+                        "compare": f"已铸 {s['minted']} · 在途 {in_flight}",
+                        "pin": True,
+                    },
+                    {
+                        "id": "improvements",
+                        "value": improvements,
+                        "caption": "单调提升次数",
+                        "compare": f"失败候选 {failed_cnt}",
+                        "pin": False,
+                    },
+                    {
+                        "id": "acceptance_rate",
+                        "value": acc_rate,
+                        "caption": "严格接受率",
+                        "compare": f"接受 {improvements} / 完成 {completed}",
+                        "pin": False,
+                    },
+                ]
+            },
+        }
+
+    def _panel_progress(self, ctx: ContextProtocol) -> dict[str, Any]:
+        s = ctx.state
+        score_key = str(ctx.inputs["score_key"])
+        direction = str(ctx.inputs["direction"])
+        history: list[dict[str, Any]] = list(s["eval_history"])
+
+        sampled = False
+        if len(history) > _PANEL_SAMPLE_CAP:
+            sampled = True
+            stride = max(1, math.ceil(len(history) / _PANEL_SAMPLE_CAP))
+            keep_indices = {
+                0,
+                len(history) - 1,
+                *(idx for idx in range(0, len(history), stride)),
+                *(idx for idx, item in enumerate(history) if item.get("improved")),
+            }
+            ordered_keep = sorted(keep_indices)
+            if len(ordered_keep) > _PANEL_SAMPLE_CAP:
+                step2 = max(1, math.ceil(len(ordered_keep) / _PANEL_SAMPLE_CAP))
+                ordered_keep = ordered_keep[::step2]
+                if (len(history) - 1) not in ordered_keep:
+                    ordered_keep[-1] = len(history) - 1
+            history = [history[i] for i in ordered_keep]
+
+        attempts: list[list[float | int | None]] = [
+            [int(item["idx"]), item["score"]] for item in history
+        ]
+
+        best_points: list[list[float | int]] = []
+        running_best: float | None = None
+        for item in s["eval_history"]:
+            sc = item["score"]
+            if sc is not None and _is_strict_improvement(float(sc), running_best, direction):
+                running_best = float(sc)
+                best_points.append([int(item["idx"]), running_best])
+        if best_points and s["eval_history"]:
+            last_idx = int(s["eval_history"][-1]["idx"])
+            if best_points[-1][0] < last_idx and running_best is not None:
+                best_points.append([last_idx, running_best])
+
+        if len(best_points) > _PANEL_SAMPLE_CAP:
+            sampled = True
+            b_stride = max(1, math.ceil(len(best_points) / _PANEL_SAMPLE_CAP))
+            trimmed = best_points[::b_stride]
+            if trimmed[-1] != best_points[-1]:
+                trimmed.append(best_points[-1])
+            best_points = trimmed
+
+        x_axis: dict[str, Any] = {"label": "评测次数", "kind": "index"}
+        if not best_points and attempts:
+            x_axis["range"] = [0, max(2, int(attempts[-1][0]) + 1)]
+
+        data: dict[str, Any] = {
+            "x": x_axis,
+            "y": {"label": score_key, "direction": direction},
+            "series": [
+                {
+                    "id": "best",
+                    "name": "当前最优阶梯",
+                    "role": "primary",
+                    "draw": "step",
+                    "points": best_points,
+                }
+            ],
+            "attempts": attempts,
+        }
+        if s["first_score"] is not None:
+            data["refs"] = [{"value": float(s["first_score"]), "label": "首轮基线", "role": "dim"}]
+
+        user_marks = [
+            {
+                "x": int(item["idx"]),
+                "y": float(item["score"]),
+                "label": f"{item['cand']}",
+                "role": "good" if item.get("improved") else "amber",
+            }
+            for item in history
+            if item.get("tag") == "user" and item.get("score") is not None
+        ]
+        if user_marks:
+            data["marks"] = user_marks[-6:]
+
+        caption = "阶梯主线为严格单调接受的全局最优；空心圆为单次尝试得分，底部 × 为失败尝试。"
+        if sampled:
+            caption += "（已抽样）"
+
+        return {
+            "id": "greedy-progress",
+            "type": "progress",
+            "title": "单调最优推进曲线",
+            "overline": "greedy · 进程",
+            "span": 2,
+            "height": 320,
+            "caption": caption,
+            "data": data,
+        }
+
+    def _panel_lineage(self, ctx: ContextProtocol) -> dict[str, Any]:
+        s = ctx.state
+        direction = str(ctx.inputs["direction"])
+        cands_map: dict[str, dict[str, Any]] = s["candidates"]
+        cand_ids: list[str] = list(s["cand_order"])
+        best_id: str | None = s["best_cand_id"]
+
+        sampled = False
+        if len(cand_ids) > _NODE_SAMPLE_CAP:
+            sampled = True
+            spine_chain: list[str] = []
+            seen_spine: set[str] = set()
+            cursor = best_id
+            while cursor and cursor in cands_map and cursor not in seen_spine:
+                spine_chain.append(cursor)
+                seen_spine.add(cursor)
+                cursor = cands_map[cursor].get("parent")
+            spine_chain.reverse()
+
+            running_list = [cid for cid in cand_ids if cands_map[cid]["status"] == "running"]
+            if len(running_list) >= _NODE_SAMPLE_CAP:
+                kept_set = set(running_list[-_NODE_SAMPLE_CAP:])
+            else:
+                spine_cap = max(1, _NODE_SAMPLE_CAP - len(running_list))
+                if len(spine_chain) > spine_cap:
+                    if spine_cap == 1:
+                        sampled_spine = [spine_chain[-1]]
+                    else:
+                        step_f = (len(spine_chain) - 1) / float(spine_cap - 1)
+                        sampled_spine = [spine_chain[int(round(i * step_f))] for i in range(spine_cap - 1)]
+                        sampled_spine.append(spine_chain[-1])
+                else:
+                    sampled_spine = spine_chain
+
+                must_keep = set(sampled_spine) | set(running_list)
+                budget_rem = max(0, _NODE_SAMPLE_CAP - len(must_keep))
+                recent_tail = [cid for cid in reversed(cand_ids) if cid not in must_keep][:budget_rem]
+                kept_set = must_keep | set(recent_tail)
+            cand_ids = [cid for cid in cand_ids if cid in kept_set]
+
+        kept_lookup = set(cand_ids)
+        valid_scores = [
+            float(cands_map[cid]["score"])
+            for cid in cand_ids
+            if cands_map[cid]["score"] is not None
+        ]
+        lo_s = min(valid_scores) if valid_scores else 0.0
+        hi_s = max(valid_scores) if valid_scores else 1.0
+        span_s = hi_s - lo_s
+
+        kept_gen: dict[str, int] = {}
+        nodes: list[dict[str, Any]] = []
+        for cid in cand_ids:
+            c = cands_map[cid]
+            anc = c["parent"]
+            visited_anc: set[str] = {cid}
+            while anc is not None and anc not in kept_lookup and anc in cands_map and anc not in visited_anc:
+                visited_anc.add(anc)
+                anc = cands_map[anc]["parent"]
+            parent_ref = anc if (anc is not None and anc in kept_lookup) else None
+            node_gen = (
+                (kept_gen[parent_ref] + 1)
+                if (parent_ref is not None and parent_ref in kept_gen)
+                else (int(c["gen"]) if parent_ref is not None else 0)
+            )
+            kept_gen[cid] = node_gen
+
+            st = str(c["status"])
+            node_state = st if st in ("pending", "running", "done", "failed") else "done"
+
+            sc = c["score"]
+            quality: float | None
+            if sc is None:
+                quality = None
+            elif cid == best_id:
+                quality = 1.0
+            elif span_s > 0.0:
+                norm = ((float(sc) - lo_s) / span_s) if direction == "max" else ((hi_s - float(sc)) / span_s)
+                quality = round(min(0.98, max(0.0, norm)), 4)
+            else:
+                quality = 0.5
+
+            badges: list[str] = []
+            if c["tag"] == "user":
+                badges.append("user")
+
+            nodes.append(
+                {
+                    "id": cid,
+                    "label": cid,
+                    "gen": node_gen,
+                    "lane": "greedy",
+                    "parent": parent_ref,
+                    "order": int(c["order"]),
+                    "quality": quality,
+                    "state": node_state,
+                    "badges": badges,
+                    "insp": [],
+                    "ref": {"meta": {"cand": cid}},
+                }
+            )
+
+        caption = "贪心主干沿历次全局最优逐代递进（★ 为当前最优），未超越最优或失败的变异作为侧叶终止。"
+        if sampled:
+            caption += "（已抽样）"
+
+        return {
+            "id": "greedy-lineage",
+            "type": "lineage",
+            "title": "贪心爬山谱系树",
+            "overline": "greedy · 谱系",
+            "span": 2,
+            "height": 420,
+            "caption": caption,
+            "data": {
+                "lanes": [{"id": "greedy", "label": "贪心爬山主干", "role": "primary"}],
+                "best": best_id if (best_id and best_id in kept_lookup) else None,
+                "nodes": nodes,
+            },
+        }
+
+    def _panel_table(self, ctx: ContextProtocol) -> dict[str, Any]:
+        s = ctx.state
+        score_key = str(ctx.inputs["score_key"])
+        direction = str(ctx.inputs["direction"])
+        cands_map: dict[str, dict[str, Any]] = s["candidates"]
+        all_cands = [cands_map[cid] for cid in s["cand_order"]]
+
+        scored = [c for c in all_cands if c["score"] is not None]
+        running = [c for c in all_cands if c["score"] is None and c["status"] == "running"]
+        unscored_failed = [c for c in all_cands if c["score"] is None and c["status"] != "running"]
+
+        scored.sort(
+            key=lambda c: (
+                float(c["score"]) if direction == "min" else -float(c["score"]),
+                0 if c["id"] == s["best_cand_id"] else 1,
+                c["id"],
+            )
+        )
+        ordered = [*scored, *running, *unscored_failed]
+
+        sampled = False
+        if len(ordered) > _NODE_SAMPLE_CAP:
+            sampled = True
+            ordered = ordered[:_NODE_SAMPLE_CAP]
+
+        default_anchor_label = (
+            Path(str(ctx.inputs["initial_program"])).name
+            if str(ctx.inputs.get("initial_program") or "").strip()
+            else "HEAD"
+        )
+
+        rows: list[list[str | int | float | None]] = []
+        for c in ordered:
+            parent_label = str(c["parent"]) if c["parent"] is not None else default_anchor_label
+            sc = c["score"]
+            anc_sc = c["anchor_score"]
+            delta_cell: str | None = (
+                _format_delta(float(sc) - float(anc_sc))
+                if (sc is not None and anc_sc is not None)
+                else None
+            )
+            rows.append(
+                [
+                    str(c["id"]),
+                    parent_label,
+                    float(sc) if sc is not None else None,
+                    delta_cell,
+                    str(c["focus"]),
+                    int(c["attempt"]),
+                    str(c["outcome"]),
+                ]
+            )
+
+        caption = "按目标指标优劣排序；相对锚点 Δ 为当前候选得分减去其变异所锚定父代的得分。"
+        if sampled:
+            caption += "（已抽样）"
+
+        table_data: dict[str, Any] = {
+            "columns": [
+                "候选",
+                "锚点父代",
+                score_key,
+                "相对锚点 Δ",
+                "聚焦角度",
+                "尝试",
+                "结果",
+            ],
+            "rows": rows,
+            "highlight": 2,
+            "direction_col": 2,
+            "direction": direction,
+        }
+        if direction == "max":
+            table_data["delta"] = 3
+
+        return {
+            "id": "greedy-table",
+            "type": "table",
+            "title": "贪心变异候选明细",
+            "overline": "greedy · 候选表",
+            "span": 2,
+            "caption": caption,
+            "data": table_data,
+        }
+
+
+__all__ = ["Greedy", "MUTATION_FOCI"]
