@@ -212,6 +212,7 @@ table.gt{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
 .gt td.even{color:var(--dim);font-weight:700}
 .gt td.dim{color:var(--faint)}
 .tbl-more{margin-top:10px;padding:5px 12px;border-radius:var(--r-ctl);border:1px solid var(--line-2);background:var(--track);color:var(--ink-2);font:600 12px var(--font-sans);cursor:pointer}
+.gtools .tbl-more{margin-top:0}
 .empty{padding:36px 12px;text-align:center;font-size:13px;color:var(--dim-2)}
 .json{margin:0;padding:12px 14px;border-radius:var(--r-inner);background:var(--track);font:12px/1.55 var(--font-mono);color:var(--dim);white-space:pre-wrap;max-height:340px;overflow:auto}
 .md{font-size:13px;line-height:1.6;color:var(--ink-2);overflow-wrap:anywhere}

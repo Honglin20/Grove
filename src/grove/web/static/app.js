@@ -134,12 +134,30 @@
         lastSeg = lastSeg.slice(0, qIdx);
       }
       const params = new URLSearchParams(queryStr);
-      state.currentRunId = decodeURIComponent(parts[1]);
-      state.currentProject = params.get("project") || state.currentProject;
+      const newRunId = decodeURIComponent(parts[1]);
+      const explicitProject = params.get("project");
+      if (explicitProject) {
+        state.currentProject = explicitProject;
+      } else if (newRunId !== state.currentRunId) {
+        // Navigated to another run without ?project=: never carry over a stale project filter
+        const hit = state.runs.find((r) => r.run_id === newRunId);
+        state.currentProject = hit ? hit.project_id || null : null;
+      }
+      state.currentRunId = newRunId;
       state.currentTab = TABS.some(([k]) => k === lastSeg) ? lastSeg : "overview";
       return { view: "run" };
     }
     return { view: "home" };
+  }
+
+  function resolveActiveRunKey() {
+    if (!state.currentRunId) return -1;
+    if (ARCHIVE) return state.runs.findIndex((r) => r.run_id === state.currentRunId);
+    const exact = state.runs.findIndex(
+      (r) => r.run_id === state.currentRunId && state.currentProject && r.project_id === state.currentProject
+    );
+    if (exact >= 0) return exact;
+    return state.currentProject ? -1 : state.runs.findIndex((r) => r.run_id === state.currentRunId);
   }
 
   async function loadProjects() {
@@ -163,6 +181,9 @@
     const q = new URLSearchParams({ run_id: state.currentRunId });
     if (state.currentProject) q.set("project", state.currentProject);
     state.runData = await apiGet(`/api/run?${q.toString()}`);
+    if (state.runData && state.runData.project_id) {
+      state.currentProject = state.runData.project_id;
+    }
   }
 
   async function fetchTaskDetail(taskId) {
@@ -194,24 +215,29 @@
       : `
       <div class="nav-grp hide-col">查看</div>
       <button type="button" class="nav-item ${routeView === "home" && state.homeFilter === "all" ? "on" : ""}" data-home-filter="all" title="所有项目">
-        <span class="dot running"></span><span class="grow hide-col">所有项目</span><span class="meta hide-col">${state.runs.length}</span>
+        <span class="dot running"></span><span class="grow hide-col" title="所有项目">所有项目</span><span class="meta hide-col" title="${state.runs.length}">${state.runs.length}</span>
       </button>
       <button type="button" class="nav-item ${routeView === "home" && state.homeFilter === "active" ? "on" : ""}" data-home-filter="active" title="进行中">
-        <span class="dot attention"></span><span class="grow hide-col">进行中</span><span class="meta hide-col">${runningCnt}</span>
+        <span class="dot attention"></span><span class="grow hide-col" title="进行中">进行中</span><span class="meta hide-col" title="${runningCnt}">${runningCnt}</span>
       </button>
       <button type="button" class="nav-item ${routeView === "home" && state.homeFilter === "done" ? "on" : ""}" data-home-filter="done" title="已结束">
-        <span class="dot finished"></span><span class="grow hide-col">已结束</span><span class="meta hide-col">${doneCnt}</span>
+        <span class="dot finished"></span><span class="grow hide-col" title="已结束">已结束</span><span class="meta hide-col" title="${doneCnt}">${doneCnt}</span>
       </button>`;
 
+    // Exactly one active entry: match on (project_id, run_id); the current project is always resolved
+    // (from ?project=, from the run list, or from the loaded run payload) before rendering.
+    const activeKey = resolveActiveRunKey();
     const runItems = state.runs
-      .map((r) => {
-        const isOn = routeView === "run" && r.run_id === state.currentRunId && (!state.currentProject || r.project_id === state.currentProject);
+      .map((r, idx) => {
+        const isOn = routeView === "run" && activeKey === idx;
         const label = `${r.project_name} / ${r.run_id}`;
         return `
-        <button type="button" class="nav-item ${isOn ? "on" : ""}" data-goto-run="${esc(r.run_id)}" data-goto-proj="${esc(r.project_id || "")}" title="${esc(label)}">
+        <button type="button" class="nav-item run-item ${isOn ? "on" : ""}" data-goto-run="${esc(r.run_id)}" data-goto-proj="${esc(r.project_id || "")}" title="${esc(label)}">
           <span class="dot ${esc(r.status)}"></span>
-          <span class="grow hide-col">${esc(r.project_name)}</span>
-          <span class="meta hide-col">${esc(r.run_id)}</span>
+          <span class="nav-stack hide-col">
+            <span class="grow" title="${esc(r.project_name)}">${esc(r.project_name)}</span>
+            <span class="meta" title="${esc(r.run_id)}">${esc(r.run_id)}</span>
+          </span>
         </button>`;
       })
       .join("");
@@ -309,6 +335,31 @@
       </div>`;
   }
 
+  // Topbar chip: compact label for terminal runs or long sentences; the full sentence stays in
+  // the Overview status banner and in the chip's title tooltip.
+  function compactStatusText(run) {
+    const label = STATUS_LABEL[run.status] || run.status || "";
+    const sentence = String(run.status_sentence || "").trim();
+    const terminal = ["finished", "stopped", "failed"].includes(run.status);
+    if (!sentence || terminal) return label;
+    if (sentence.length > 32) return `${sentence.slice(0, 31)}…`;
+    return sentence;
+  }
+
+  function normText(s) {
+    return String(s || "").replace(/\s+/g, "").replace(/[。．.，,；;：:！!]+$/g, "");
+  }
+
+  function showHeadline(run) {
+    const head = normText(run.headline);
+    if (!head) return false;
+    const sentence = normText(run.status_sentence);
+    const fin = normText(run.finish_summary);
+    if (sentence && (sentence.includes(head) || head.includes(sentence))) return false;
+    if (fin && sentence.includes(fin) && head.includes(fin)) return false;
+    return true;
+  }
+
   function renderOverviewTab(run) {
     const b = run.budget || { unset: true, items: [] };
     let budgetInner = '<div class="bkpi-v">不限</div><div class="bkpi-s">未设预算护栏</div>';
@@ -378,7 +429,7 @@
             <span class="chip ${esc(run.status)}"><span class="dot ${esc(run.status)}"></span>${esc(STATUS_LABEL[run.status] || run.status)}</span>
             <span class="status-sentence">${esc(run.status_sentence)}</span>
           </div>
-          ${run.headline ? `<span class="status-headline">${esc(run.headline)}</span>` : ""}
+          ${showHeadline(run) ? `<span class="status-headline">${esc(run.headline)}</span>` : ""}
         </section>
         ${errHtml}
         <section class="base-kpis">
@@ -403,7 +454,7 @@
         <section class="scard">
           <div class="scard-h">
             <span class="scard-t">当前流程 · ${esc(run.process_canvas.now_label || "现状")}</span>
-            <a href="#/run/${encodeURIComponent(run.run_id)}/process" data-switch-tab="process">打开流程页 ›</a>
+            <a href="#/run/${encodeURIComponent(run.run_id)}/process${state.currentProject && !ARCHIVE ? `?project=${encodeURIComponent(state.currentProject)}` : ""}" data-switch-tab="process">打开流程页 ›</a>
           </div>
           <div class="pstrip">${stripItems || '<span style="color:var(--dim-2)">暂无流程项</span>'}</div>
         </section>
@@ -605,7 +656,7 @@
       .map(
         (f) => `
         <button type="button" class="diff-file-btn ${curFile && f.path === curFile.path ? "on" : ""}" data-select-diff-file="${esc(f.path)}" title="${esc(f.path)}">
-          <span class="fname">${esc(f.path)}</span>
+          <span class="fname" title="${esc(f.path)}">${esc(f.path)}</span>
           <span><span class="add-num">+${f.additions}</span> <span class="del-num">−${f.deletions}</span></span>
         </button>`
       )
@@ -827,7 +878,7 @@
             <span class="goal-text">${esc(run.goal || "")}</span>
           </div>
           <div class="top-right">
-            <span class="chip ${esc(run.status)}"><span class="dot ${esc(run.status)}"></span>${esc(run.status_sentence)}</span>
+            <span class="chip top-status ${esc(run.status)}" title="${esc(run.status_sentence || STATUS_LABEL[run.status] || run.status)}"><span class="dot ${esc(run.status)}"></span><span class="chip-txt" title="${esc(run.status_sentence || STATUS_LABEL[run.status] || run.status)}">${esc(compactStatusText(run))}</span></span>
             <span class="mono">更新于 ${esc(fmtTime(run.updated_at))}</span>
             ${ARCHIVE ? "" : `<button type="button" class="btn-ctl ${state.autoRefresh ? "on" : ""}" data-toggle-refresh="1">自动刷新：${state.autoRefresh ? "开" : "关"}</button>`}
             <button type="button" class="btn-ctl" data-toggle-theme="1">主题：${theme}</button>
@@ -860,12 +911,37 @@
     });
   }
 
-  async function openInspectorForTasks(tasks, preferredStatus) {
-    if (!tasks || tasks.length === 0) return;
-    state.inspectorTasks = tasks;
+  function taskChronoKey(t) {
+    const ts = Number(t.created_at || t.started_at || 0);
+    const m = /(\d+)/.exec(String(t.task_id || ""));
+    return [Number.isFinite(ts) ? ts : 0, m ? Number(m[1]) : 0, String(t.task_id || "")];
+  }
+
+  function chooseInspectorTask(tasks, preferredStatus) {
+    // running / failed hints point at the active or broken task itself (script or agent)
+    if (preferredStatus === "running" || preferredStatus === "failed") {
+      const hit = tasks.filter((x) => x.status === preferredStatus);
+      if (hit.length > 0) return hit[hit.length - 1];
+    }
+    // Otherwise prefer the latest agent task so its order, deliverables and worktree diff show immediately
+    const agents = tasks.filter((x) => x.kind === "agent");
+    if (agents.length > 0) {
+      const doneAgents = agents.filter((x) => x.status === "done");
+      return (doneAgents.length > 0 ? doneAgents : agents)[(doneAgents.length > 0 ? doneAgents : agents).length - 1];
+    }
     const statusMatched = preferredStatus ? tasks.filter((x) => x.status === preferredStatus) : [];
-    const chosen =
-      statusMatched.length > 0 ? statusMatched[statusMatched.length - 1] : tasks[tasks.length - 1];
+    return statusMatched.length > 0 ? statusMatched[statusMatched.length - 1] : tasks[tasks.length - 1];
+  }
+
+  async function openInspectorForTasks(rawTasks, preferredStatus) {
+    if (!rawTasks || rawTasks.length === 0) return;
+    const tasks = rawTasks.slice().sort((a, b) => {
+      const ka = taskChronoKey(a);
+      const kb = taskChronoKey(b);
+      return ka[0] - kb[0] || ka[1] - kb[1] || (ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0);
+    });
+    state.inspectorTasks = tasks;
+    const chosen = chooseInspectorTask(tasks, preferredStatus);
     state.selectedTaskId = chosen.task_id;
     state.selectedDispatch = null;
     state.diffState = null;
@@ -895,16 +971,19 @@
     // 2. Method table "看全部" row toggle
     const moreRowsBtn = t.closest("[data-toggle-rows]");
     if (moreRowsBtn) {
-      const wrap = moreRowsBtn.closest(".twrap");
-      if (wrap) {
-        const extras = wrap.querySelectorAll('[data-extra-row="1"]');
+      const scope = moreRowsBtn.closest(".gcard") || moreRowsBtn.closest(".twrap");
+      if (scope) {
+        const extras = scope.querySelectorAll('[data-extra-row="1"]');
         const expanding = extras.length > 0 && extras[0].hasAttribute("hidden");
         extras.forEach((tr) => {
           if (expanding) tr.removeAttribute("hidden");
           else tr.setAttribute("hidden", "");
         });
         const total = moreRowsBtn.getAttribute("data-total") || extras.length + 10;
-        moreRowsBtn.textContent = expanding ? "收起多余行" : `看全部（共 ${total} 行）`;
+        const nextText = expanding ? "收起多余行" : `看全部（共 ${total} 行）`;
+        scope.querySelectorAll("[data-toggle-rows]").forEach((btn) => {
+          btn.textContent = nextText;
+        });
       }
       return;
     }

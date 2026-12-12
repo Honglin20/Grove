@@ -177,47 +177,100 @@ def _load_views_and_validate(run_dir: Path) -> tuple[list[dict[str, Any]], list[
     return valid, combined_issues
 
 
+_PIN_BEST_ID_TOKENS: frozenset[str] = frozenset({"best", "top", "opt", "optimum", "optimal", "leader", "champion"})
+_PIN_BEST_CAPTION_CUES: tuple[str, ...] = ("最优", "最佳", "最好")
+_PIN_COUNT_ID_TOKENS: frozenset[str] = frozenset(
+    {
+        "prog", "progress", "round", "rounds", "step", "steps", "count", "counts", "task", "tasks",
+        "job", "jobs", "worker", "workers", "num", "total", "done", "queue", "queued", "flight",
+        "inflight", "retry", "retries", "repair", "repairs", "attempt", "attempts", "phase", "stage",
+        "budget", "iter", "iters", "iteration", "iterations", "minted",
+    }
+)
+_PIN_COUNT_CAPTION_CUES: tuple[str, ...] = ("进度", "进展", "轮", "步", "任务", "次数", "在飞", "在途", "后台", "阶段", "累计")
+
+
+def _pin_id_tokens(raw_id: str) -> set[str]:
+    return {tok for tok in re.split(r"[^a-z0-9]+", raw_id.lower()) if tok}
+
+
 def _summarize_pinned_for_home(
     pinned: Sequence[Mapping[str, Any]],
     *,
     done_tasks: int,
     total_tasks: int,
 ) -> tuple[str, str]:
-    """Derive ``(progress_text, best_text)`` for Home table (`docs/web/pages.md` §2.1)."""
+    """Derive ``(progress_text, best_text)`` for Home table (`docs/web/pages.md` §2.1).
+
+    Purely structural and domain-agnostic: ``best_text`` is only filled from an item that declares
+    itself the best (id/caption cue such as ``best`` / ``最优``) or, failing that, from a plain scalar
+    that is neither a ratio (``"3/3"``, ``unit="/20"``) nor a counter/progress item. When no best is
+    pinned it stays empty ("没钉时留空"); ratio and counter items may only feed ``progress_text``.
+    """
     prog_text = ""
     best_text = ""
-    unassigned: list[str] = []
+    scalar_candidates: list[str] = []
+    extra_progress: list[str] = []
 
     for item in pinned:
-        iid = str(item.get("id") or "").lower()
+        toks = _pin_id_tokens(str(item.get("id") or ""))
         cap = str(item.get("caption") or "")
-        val = str(item.get("value") if item.get("value") is not None else "")
+        raw_val = item.get("value")
+        val = str(raw_val if raw_val is not None else "")
         unit = str(item.get("unit") or "")
         disp = f"{val}{unit}".strip()
+        if not disp:
+            continue
 
-        is_prog = (
-            any(k in iid for k in ("prog", "round", "step", "count", "task"))
-            or any(k in cap for k in ("进度", "进展", "轮", "步", "任务"))
-            or unit.startswith("/")
+        is_ratio = "/" in val or unit.strip().startswith("/")
+        is_count = bool(toks & _PIN_COUNT_ID_TOKENS) or any(k in cap for k in _PIN_COUNT_CAPTION_CUES)
+        is_best = (
+            item.get("best") is True
+            or str(item.get("role") or "") == "best"
+            or bool(toks & _PIN_BEST_ID_TOKENS)
+            or any(k in cap for k in _PIN_BEST_CAPTION_CUES)
         )
-        is_best = any(k in iid for k in ("best", "top", "opt")) or any(k in cap for k in ("最优", "最佳"))
+        labelled = f"{cap} {disp}".strip() if cap else disp
 
-        if is_best and not best_text:
-            best_text = disp
-        elif is_prog and not prog_text:
-            prog_text = f"{cap} {disp}".strip() if cap else disp
+        if is_best and not is_ratio:
+            if not best_text:
+                best_text = disp
+        elif is_count or is_ratio:
+            if not prog_text:
+                prog_text = labelled
+            else:
+                extra_progress.append(labelled)
         else:
-            unassigned.append(disp)
+            scalar_candidates.append(disp)
 
-    for rem in unassigned:
-        if not best_text:
-            best_text = rem
-        elif not prog_text:
-            prog_text = rem
+    if not best_text:
+        for cand in scalar_candidates:
+            best_text = cand
+            break
 
     if not prog_text:
         prog_text = f"已完成 {done_tasks} / {total_tasks} 个任务" if total_tasks > 0 else "已完成 0 个任务"
     return prog_text, best_text
+
+
+def _fallback_goal_from_inputs(inputs: Mapping[str, Any], *, limit: int = 3) -> str:
+    """Concise ``key=value`` summary of scalar, non-path inputs when a run declares no goal."""
+    parts: list[str] = []
+    for key, val in inputs.items():
+        if isinstance(val, bool) or val is None:
+            continue
+        if isinstance(val, (int, float)):
+            txt = f"{val:g}" if isinstance(val, float) else str(val)
+        elif isinstance(val, str):
+            txt = val.strip()
+            if not txt or len(txt) > 32 or "/" in txt or "\\" in txt or "$" in txt:
+                continue
+        else:
+            continue
+        parts.append(f"{key}={txt}")
+        if len(parts) >= limit:
+            break
+    return " · ".join(parts)
 
 
 def parse_unified_diff(raw_diff: str) -> list[dict[str, Any]]:
@@ -610,6 +663,8 @@ def build_run_payload(
     config = _safe_json_loads(rd.get("config_json"), {})
     inputs = config.get("inputs") if isinstance(config.get("inputs"), Mapping) else {}
     goal = str(inputs.get("goal") or config.get("goal") or "")
+    if not goal.strip():
+        goal = _fallback_goal_from_inputs(inputs)
 
     # Task counts & normalized task records
     counts = {"total": len(task_rows), "done": 0, "running": 0, "ready": 0, "failed": 0, "cancelled": 0, "in_flight": 0}

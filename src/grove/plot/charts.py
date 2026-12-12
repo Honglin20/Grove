@@ -105,10 +105,20 @@ def nice_ticks(low: float, high: float, count: int = 5, *, integer: bool = False
 
 
 def text_px_width(text: str, *, font_px: float = 11.0, mono: bool = True) -> float:
-    """Estimate rendered pixel width across ASCII and CJK glyphs."""
+    """Estimate rendered pixel width across ASCII, symbol, and CJK glyphs."""
     cjk_w = font_px * 1.06
+    sym_w = font_px * 0.94
     ascii_w = font_px * (0.64 if mono else 0.56)
-    return sum(cjk_w if ord(ch) > 0x2E7F else ascii_w for ch in str(text))
+    total = 0.0
+    for ch in str(text):
+        cp = ord(ch)
+        if cp > 0x2E7F:
+            total += cjk_w
+        elif cp >= 0x2190:
+            total += sym_w
+        else:
+            total += ascii_w
+    return total
 
 
 class CollisionMap:
@@ -974,11 +984,13 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
         cmap.add_marker_circle(frame.x(float(q["x"])), frame.y(float(q["y"])), 5.0)
 
     cons_drawn = False
+    cons_x: float | None = None
     if cons and isinstance(cons.get("value"), (int, float)):
         cv = float(cons["value"])
         if frame.xr[0] <= cv <= frame.xr[1]:
             cons_drawn = True
             bx = frame.x(cv)
+            cons_x = bx
             a, b = (bx, frame.x1) if at_most else (frame.x0, bx)
             out.append('<g data-layer="constraint">')
             out.append(_svg_rect(a, frame.y1, b - a, frame.y0 - frame.y1, role="bad", op=0.055))
@@ -990,7 +1002,36 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
             cmap.add_reserved_box(*cmap.text_box(lx, ly, clabel, anchor=anc), as_label=True)
             out.append(_svg_text(lx, ly, clabel, "ann", anc, role="bad") + "</g>")
 
-    # Baseline (inside or out-of-range corner callout)
+    # Non-dominated frontier staircase calculation (computed before baseline callout so callout avoids staircase)
+    sx = -1.0 if xconf.get("direction", "min") == "min" else 1.0
+    sy = -1.0 if yconf.get("direction", "max") == "min" else 1.0
+    has_recorded_front = any(bool(q.get("front")) for q in pts)
+
+    def dominates(b: Mapping[str, Any], a: Mapping[str, Any]) -> bool:
+        bx_, by_ = float(b["x"]), float(b["y"])
+        ax_, ay_ = float(a["x"]), float(a["y"])
+        return (sx * bx_ >= sx * ax_ and sy * by_ >= sy * ay_) and (sx * bx_ > sx * ax_ or sy * by_ > sy * ay_)
+
+    nd_indices = {
+        idx for idx, q in enumerate(pts) if not any(j != idx and dominates(other, q) for j, other in enumerate(pts))
+    }
+    ordered_nd = sorted(nd_indices, key=lambda idx: (-sx * float(pts[idx]["x"]), -sy * float(pts[idx]["y"])))
+    edge_pts: list[tuple[float, float]] = []
+    last_best_y: float | None = None
+    for idx in ordered_nd:
+        qx, qy = float(pts[idx]["x"]), float(pts[idx]["y"])
+        if last_best_y is None or sy * qy > sy * last_best_y:
+            edge_pts.append((qx, qy))
+            last_best_y = qy
+
+    stair_segs: list[tuple[float, float, float, float]] = []
+    for (ax_v, ay_v), (bx_v, by_v) in zip(edge_pts, edge_pts[1:]):
+        sx0, sy0 = frame.x(ax_v), frame.y(ay_v)
+        sx1, sy1 = frame.x(bx_v), frame.y(by_v)
+        stair_segs.append((min(sx0, sx1), sy0 - 2.0, max(sx0, sx1), sy0 + 2.0))
+        stair_segs.append((sx1 - 2.0, min(sy0, sy1), sx1 + 2.0, max(sy0, sy1)))
+
+    # Baseline (inside or out-of-range collision-free corner callout)
     base_inside = True
     if base and isinstance(base.get("x"), (int, float)) and isinstance(base.get("y"), (int, float)):
         bx_v, by_v = float(base["x"]), float(base["y"])
@@ -1021,43 +1062,67 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
                 (1, -1): "↗",
             }.get((dx_dir, dy_dir), "↙")
             btxt = f"{b_name} ({fmt_sig(bx_v)}, {fmt_sig(by_v)}) {arrow} 在图外"
-            tw = max(140.0, text_px_width(btxt, font_px=11.0) + 46.0)
-            tx = frame.x0 + 10.0
-            ty = frame.y0 - 36.0
-            # Reserve callout box + internal ring so point labels never land on top of it
-            cmap.add_reserved_box(tx, ty, tx + tw, ty + 26.0, as_label=False, pad=4.0)
+            box_h = 26.0
+            tw = max(
+                156.0,
+                min(
+                    max(156.0, frame.x1 - frame.x0 - 16.0),
+                    text_px_width(btxt, font_px=12.6, mono=True) + 48.0,
+                ),
+            )
+            lx0 = frame.x0 + 8.0
+            rx0 = max(lx0, frame.x1 - tw - 8.0)
+            mx0 = (lx0 + rx0) / 2.0
+            by0 = frame.y0 - box_h - 8.0
+            ty0 = frame.y1 + 8.0
+            by1 = max(ty0, by0 - 34.0)
+            ty1 = min(by0, ty0 + 30.0)
+            my0 = (ty0 + by0) / 2.0
+
+            candidates = [
+                (rx0, by0, 1, 1),
+                (lx0, by0, -1, 1),
+                (lx0, ty0, -1, -1),
+                (rx0, ty0, 1, -1),
+                (mx0, by0, 0, 1),
+                (mx0, ty0, 0, -1),
+                (rx0, by1, 1, 1),
+                (lx0, by1, -1, 1),
+                (lx0, ty1, -1, -1),
+                (rx0, ty1, 1, -1),
+                (rx0, my0, 1, 0),
+                (lx0, my0, -1, 0),
+            ]
+            best_xy = (rx0, by0)
+            best_cost = float("inf")
+            for cx0, cy0, cdx, cdy in candidates:
+                pad_box = (cx0 - 4.0, cy0 - 4.0, cx0 + tw + 4.0, cy0 + box_h + 4.0)
+                cost = cmap.collision_cost(pad_box)
+                for seg in stair_segs:
+                    if cmap._overlap_area(pad_box, seg) > 0.0:
+                        cost += 120.0
+                if cons_x is not None and cx0 - 2.0 <= cons_x <= cx0 + tw + 2.0:
+                    cost += 6.0
+                if cdx != dx_dir or cdy != dy_dir:
+                    cost += 0.6
+                if cost < best_cost:
+                    best_cost = cost
+                    best_xy = (cx0, cy0)
+
+            tx, ty = best_xy
+            cmap.add_reserved_box(tx, ty, tx + tw, ty + box_h, as_label=False, pad=5.0)
+            icx, icy = tx + 16.0, ty + box_h / 2.0
+            ring_d = (
+                f"M{icx - 5.8:.1f},{icy:.1f} a5.8,5.8 0 1,0 11.6,0 a5.8,5.8 0 1,0 -11.6,0 "
+                f"M{icx - 2.6:.1f},{icy:.1f} a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0"
+            )
             out.append(
-                f'<rect x="{tx:.1f}" y="{ty:.1f}" width="{tw:.1f}" height="26.0" rx="13.0"'
+                f'<rect x="{tx:.1f}" y="{ty:.1f}" width="{tw:.1f}" height="{box_h:.1f}" rx="13.0"'
                 f' style="fill:var(--surface);stroke:var(--line-2)"/>'
+                + _svg_path(ring_d, "ref", role="dim", sw=1.25)
+                + _svg_text(tx + 30.0, ty + 17.0, btxt, "lab", "start", role="dim")
             )
-            out.append(
-                _svg_circle(tx + 16.0, ty + 13.0, 6.2, "ring2", stroke="dim", sw=1.1)
-                + _svg_circle(tx + 16.0, ty + 13.0, 3.0, "ringdot", stroke="dim", sw=1.4)
-            )
-            out.append(_svg_text(tx + 30.0, ty + 17.0, btxt, "lab", "start", role="dim"))
         out.append("</g>")
-
-    # Non-dominated frontier staircase calculation
-    sx = -1.0 if xconf.get("direction", "min") == "min" else 1.0
-    sy = -1.0 if yconf.get("direction", "max") == "min" else 1.0
-    has_recorded_front = any(bool(q.get("front")) for q in pts)
-
-    def dominates(b: Mapping[str, Any], a: Mapping[str, Any]) -> bool:
-        bx_, by_ = float(b["x"]), float(b["y"])
-        ax_, ay_ = float(a["x"]), float(a["y"])
-        return (sx * bx_ >= sx * ax_ and sy * by_ >= sy * ay_) and (sx * bx_ > sx * ax_ or sy * by_ > sy * ay_)
-
-    nd_indices = {
-        idx for idx, q in enumerate(pts) if not any(j != idx and dominates(other, q) for j, other in enumerate(pts))
-    }
-    ordered_nd = sorted(nd_indices, key=lambda idx: (-sx * float(pts[idx]["x"]), -sy * float(pts[idx]["y"])))
-    edge_pts: list[tuple[float, float]] = []
-    last_best_y: float | None = None
-    for idx in ordered_nd:
-        qx, qy = float(pts[idx]["x"]), float(pts[idx]["y"])
-        if last_best_y is None or sy * qy > sy * last_best_y:
-            edge_pts.append((qx, qy))
-            last_best_y = qy
 
     if len(edge_pts) >= 2:
         out.append(
@@ -1167,9 +1232,41 @@ def render_steps(data: Mapping[str, Any], width: int = 760, height: int | None =
     computed_h = int(height or max(220, round(top_pad + n * card_h + max(0, n - 1) * row_gap + bot_pad)))
     w = max(640, int(width))
 
-    spine_x = 112.0
-    card_x = 144.0
-    card_w = min(430.0, w - card_x - 108.0)
+    def step_center_y(idx: int) -> float:
+        return top_pad + idx * row_pitch + card_h / 2.0
+
+    # Pre-classify all edges into spine, left-gutter loop, and right-gutter merged bus groups
+    spine_edges: list[tuple[int, int, str]] = []
+    loop_edges: list[tuple[int, int, str]] = []
+    right_groups: dict[tuple[str, int], list[int]] = {}
+    has_loop = False
+    has_on_error = False
+
+    for src_idx, st in enumerate(steps):
+        for edge in _normalize_step_edges(st.get("next")):
+            tgt_idx = index_by_id.get(edge["to"])
+            if tgt_idx is None:
+                continue
+            kind = edge["kind"]
+            if kind == "on_error":
+                has_on_error = True
+            if kind == "loop":
+                has_loop = True
+
+            if tgt_idx == src_idx + 1 and kind != "loop":
+                spine_edges.append((src_idx, tgt_idx, kind))
+            elif kind == "loop" or (tgt_idx <= src_idx and kind != "on_error"):
+                loop_edges.append((src_idx, tgt_idx, kind))
+            else:
+                key = (kind, tgt_idx)
+                srcs = right_groups.setdefault(key, [])
+                if src_idx not in srcs:
+                    srcs.append(src_idx)
+
+    spine_x = max(112.0, 44.0 + len(loop_edges) * 16.0) if loop_edges else 112.0
+    card_x = spine_x + 32.0
+    right_gutter_w = max(108.0, 56.0 + len(right_groups) * 18.0)
+    card_w = min(430.0, max(250.0, w - card_x - right_gutter_w))
     card_right = card_x + card_w
 
     uid = _next_uid()
@@ -1185,82 +1282,124 @@ def render_steps(data: Mapping[str, Any], width: int = 760, height: int | None =
         "</defs>",
     ]
 
-    def step_center_y(idx: int) -> float:
-        return top_pad + idx * row_pitch + card_h / 2.0
+    # 1. Adjacent vertical spine connectors
+    for src_idx, tgt_idx, kind in spine_edges:
+        y1 = step_center_y(src_idx) + 16.0
+        y2 = step_center_y(tgt_idx) - 18.0
+        if kind == "on_error":
+            out.append(
+                f'<path d="M{spine_x:.1f},{y1:.1f} L{spine_x:.1f},{y2:.1f}" class="ref"'
+                f' style="stroke:var(--amber);stroke-width:1.6;stroke-dasharray:5 4" marker-end="url(#ar-err-{uid})"/>'
+            )
+        else:
+            out.append(
+                f'<path d="M{spine_x:.1f},{y1:.1f} L{spine_x:.1f},{y2:.1f}" class="ln"'
+                f' style="stroke:var(--dim-2);stroke-width:1.6;stroke-opacity:.65" marker-end="url(#ar-exit-{uid})"/>'
+            )
 
-    # Collect edges and separate into adjacent downward, loop back-edges, and right-gutter error/skip branches
-    loop_count = 0
-    right_count = 0
-    has_loop = False
-    has_on_error = False
-
-    for src_idx, st in enumerate(steps):
+    # 2. Left-gutter staggered rounded loop back-edges
+    loop_step = min(16.0, max(10.0, (spine_x - 44.0) / max(1, len(loop_edges))))
+    for l_idx, (src_idx, tgt_idx, _kind) in enumerate(loop_edges):
         sy = step_center_y(src_idx)
-        for edge in _normalize_step_edges(st.get("next")):
-            tgt_idx = index_by_id.get(edge["to"])
-            if tgt_idx is None:
-                continue
-            ty = step_center_y(tgt_idx)
-            kind = edge["kind"]
-            if kind == "on_error":
-                has_on_error = True
-            if kind == "loop":
-                has_loop = True
+        ty = step_center_y(tgt_idx)
+        lane_x = max(18.0, spine_x - 44.0 - l_idx * loop_step)
+        y_start = sy + (7.0 if l_idx % 2 == 1 else -4.0)
+        y_end = ty + (7.0 if l_idx > 0 else 0.0)
+        r = 8.0
+        sgn = -1.0 if y_end < y_start else 1.0
+        d = (
+            f"M{spine_x - 16.0:.1f},{y_start:.1f} "
+            f"H{lane_x + r:.1f} Q{lane_x:.1f},{y_start:.1f} {lane_x:.1f},{y_start + sgn * r:.1f} "
+            f"V{y_end - sgn * r:.1f} Q{lane_x:.1f},{y_end:.1f} {lane_x + r:.1f},{y_end:.1f} "
+            f"H{spine_x - 18.0:.1f}"
+        )
+        out.append(
+            f'<path d="{d}" class="ref"'
+            f' style="stroke:var(--accent);stroke-width:1.5;stroke-opacity:.75;stroke-dasharray:6 4"'
+            f' marker-end="url(#ar-loop-{uid})"/>'
+        )
 
-            if tgt_idx == src_idx + 1 and kind != "loop":
-                # Clean vertical connector along the step badge spine
-                y1 = sy + 16.0
-                y2 = ty - 18.0
-                if kind == "on_error":
-                    out.append(
-                        f'<path d="M{spine_x:.1f},{y1:.1f} L{spine_x:.1f},{y2:.1f}" class="ref"'
-                        f' style="stroke:var(--amber);stroke-width:1.6;stroke-dasharray:5 4" marker-end="url(#ar-err-{uid})"/>'
-                    )
-                else:
-                    out.append(
-                        f'<path d="M{spine_x:.1f},{y1:.1f} L{spine_x:.1f},{y2:.1f}" class="ln"'
-                        f' style="stroke:var(--dim-2);stroke-width:1.6;stroke-opacity:.65" marker-end="url(#ar-exit-{uid})"/>'
-                    )
-            elif kind == "loop" or (tgt_idx <= src_idx and kind != "on_error"):
-                # Left-gutter staggered rounded loop back-edge
-                lane_x = max(20.0, 68.0 - loop_count * 16.0)
-                loop_count += 1
-                y_start = sy + (8.0 if loop_count % 2 == 0 else -4.0)
-                y_end = ty + (6.0 if loop_count > 1 else 0.0)
-                r = 8.0
-                sgn = -1.0 if y_end < y_start else 1.0
-                d = (
-                    f"M{spine_x - 16.0:.1f},{y_start:.1f} "
-                    f"H{lane_x + r:.1f} Q{lane_x:.1f},{y_start:.1f} {lane_x:.1f},{y_start + sgn * r:.1f} "
-                    f"V{y_end - sgn * r:.1f} Q{lane_x:.1f},{y_end:.1f} {lane_x + r:.1f},{y_end:.1f} "
-                    f"H{spine_x - 18.0:.1f}"
+    # 3. Right-gutter merged vertical bus rails (one clean bus + single arrowhead per (kind, target))
+    target_bus_counts: dict[int, int] = {}
+    for g_idx, ((kind, tgt_idx), src_list) in enumerate(right_groups.items()):
+        rail_x = min(w - 18.0, card_right + 28.0 + g_idx * 18.0)
+        slot_on_tgt = target_bus_counts.get(tgt_idx, 0)
+        target_bus_counts[tgt_idx] = slot_on_tgt + 1
+        ty = step_center_y(tgt_idx) + (slot_on_tgt * 8.0 if slot_on_tgt else 0.0)
+        r = 8.0
+        stroke_var = "var(--amber)" if kind == "on_error" else "var(--dim-2)"
+        dash_css = ";stroke-dasharray:5 4" if kind == "on_error" else ""
+        marker_id = f"ar-err-{uid}" if kind == "on_error" else f"ar-exit-{uid}"
+
+        above = sorted(s for s in src_list if step_center_y(s) <= ty)
+        below = sorted(s for s in src_list if step_center_y(s) > ty)
+
+        if above:
+            top_sy = step_center_y(above[0])
+            trunk_d = (
+                f"M{card_right:.1f},{top_sy:.1f} "
+                f"H{rail_x - r:.1f} Q{rail_x:.1f},{top_sy:.1f} {rail_x:.1f},{top_sy + r:.1f} "
+                f"V{ty - r:.1f} Q{rail_x:.1f},{ty:.1f} {rail_x - r:.1f},{ty:.1f} "
+                f"H{card_right + 4.0:.1f}"
+            )
+            out.append(
+                f'<path d="{trunk_d}" class="ref"'
+                f' style="stroke:{stroke_var};stroke-width:1.5;stroke-opacity:.82{dash_css}"'
+                f' marker-end="url(#{marker_id})"/>'
+            )
+            for s_idx in above[1:]:
+                sy_i = step_center_y(s_idx)
+                tap_d = (
+                    f"M{card_right:.1f},{sy_i:.1f} "
+                    f"H{rail_x - r:.1f} Q{rail_x:.1f},{sy_i:.1f} {rail_x:.1f},{min(ty - r, sy_i + r):.1f}"
                 )
                 out.append(
-                    f'<path d="{d}" class="ref"'
-                    f' style="stroke:var(--accent);stroke-width:1.5;stroke-opacity:.75;stroke-dasharray:6 4"'
-                    f' marker-end="url(#ar-loop-{uid})"/>'
+                    f'<path d="{tap_d}" class="ref"'
+                    f' style="stroke:{stroke_var};stroke-width:1.5;stroke-opacity:.82{dash_css}"/>'
                 )
-            else:
-                # Right-gutter routed branch (typically on_error to repair node or non-adjacent jump)
-                rail_x = min(w - 20.0, card_right + 28.0 + (right_count % 4) * 14.0)
-                right_count += 1
-                y_start = sy - 4.0 + (right_count % 3) * 4.0
-                y_end = ty - 6.0 + (right_count % 3) * 5.0
-                r = 8.0
-                sgn = 1.0 if y_end >= y_start else -1.0
-                stroke_var = "var(--amber)" if kind == "on_error" else "var(--dim-2)"
-                dash_css = ";stroke-dasharray:5 4" if kind == "on_error" else ""
-                marker_id = f"ar-err-{uid}" if kind == "on_error" else f"ar-exit-{uid}"
-                d = (
-                    f"M{card_right:.1f},{y_start:.1f} "
-                    f"H{rail_x - r:.1f} Q{rail_x:.1f},{y_start:.1f} {rail_x:.1f},{y_start + sgn * r:.1f} "
-                    f"V{y_end - sgn * r:.1f} Q{rail_x:.1f},{y_end:.1f} {rail_x - r:.1f},{y_end:.1f} "
-                    f"H{card_right + 4.0:.1f}"
+            if below:
+                bot_sy = step_center_y(below[-1])
+                sub_trunk = (
+                    f"M{card_right:.1f},{bot_sy:.1f} "
+                    f"H{rail_x - r:.1f} Q{rail_x:.1f},{bot_sy:.1f} {rail_x:.1f},{bot_sy - r:.1f} "
+                    f"V{ty + r:.1f} Q{rail_x:.1f},{ty:.1f} {rail_x - r:.1f},{ty:.1f}"
                 )
                 out.append(
-                    f'<path d="{d}" class="ref"'
-                    f' style="stroke:{stroke_var};stroke-width:1.4;stroke-opacity:.78{dash_css}"'
-                    f' marker-end="url(#{marker_id})"/>'
+                    f'<path d="{sub_trunk}" class="ref"'
+                    f' style="stroke:{stroke_var};stroke-width:1.5;stroke-opacity:.82{dash_css}"/>'
+                )
+                for s_idx in below[:-1]:
+                    sy_i = step_center_y(s_idx)
+                    tap_d = (
+                        f"M{card_right:.1f},{sy_i:.1f} "
+                        f"H{rail_x - r:.1f} Q{rail_x:.1f},{sy_i:.1f} {rail_x:.1f},{max(ty + r, sy_i - r):.1f}"
+                    )
+                    out.append(
+                        f'<path d="{tap_d}" class="ref"'
+                        f' style="stroke:{stroke_var};stroke-width:1.5;stroke-opacity:.82{dash_css}"/>'
+                    )
+        elif below:
+            bot_sy = step_center_y(below[-1])
+            trunk_d = (
+                f"M{card_right:.1f},{bot_sy:.1f} "
+                f"H{rail_x - r:.1f} Q{rail_x:.1f},{bot_sy:.1f} {rail_x:.1f},{bot_sy - r:.1f} "
+                f"V{ty + r:.1f} Q{rail_x:.1f},{ty:.1f} {rail_x - r:.1f},{ty:.1f} "
+                f"H{card_right + 4.0:.1f}"
+            )
+            out.append(
+                f'<path d="{trunk_d}" class="ref"'
+                f' style="stroke:{stroke_var};stroke-width:1.5;stroke-opacity:.82{dash_css}"'
+                f' marker-end="url(#{marker_id})"/>'
+            )
+            for s_idx in below[:-1]:
+                sy_i = step_center_y(s_idx)
+                tap_d = (
+                    f"M{card_right:.1f},{sy_i:.1f} "
+                    f"H{rail_x - r:.1f} Q{rail_x:.1f},{sy_i:.1f} {rail_x:.1f},{max(ty + r, sy_i - r):.1f}"
+                )
+                out.append(
+                    f'<path d="{tap_d}" class="ref"'
+                    f' style="stroke:{stroke_var};stroke-width:1.5;stroke-opacity:.82{dash_css}"/>'
                 )
 
     # Render step cards & index pills (all rects have width >= 28 > 14 so check_v4 never flags them as point markers)
@@ -1427,8 +1566,10 @@ def render_lineage(data: Mapping[str, Any], width: int = 860, height: int = 430)
     top, bottom = 44.0, float(h - 42)
     denom_slots = max(1.0, slots - lane_gap - 1.0)
     max_gen = max(int(n.get("gen") or 0) for n in nodes)
-    x0 = 68.0
-    xs = (w - 136.0) / max(1, max_gen) if max_gen > 0 else 0.0
+    span_w = w - 136.0
+    # Cap per-generation spacing so shallow trees (e.g. G0 -> G1) keep balanced proportions, then center them
+    xs = min(240.0, span_w / max(1, max_gen)) if max_gen > 0 else 0.0
+    x0 = 68.0 + max(0.0, (span_w - max_gen * xs) / 2.0)
 
     best_id = str(data.get("best")) if data.get("best") is not None else None
 
@@ -1737,7 +1878,22 @@ def render_table(data: Mapping[str, Any], *, max_default_rows: int = 10) -> str:
         if isinstance(s, Mapping) and isinstance(s.get("at"), int)
     }
 
+    # Unified per-column decimal places for float cells (`chart-style.md` §5: 26.0 next to 24.3, 1.0000 next to 0.9988)
+    col_float_dec: dict[int, int] = {}
+    for c_idx in numeric_cols:
+        decs: list[int] = []
+        for r in rows:
+            if c_idx < len(r) and isinstance(r[c_idx], float) and math.isfinite(r[c_idx]):
+                txt = fmt_sig(r[c_idx], 5)
+                decs.append(len(txt.split(".", 1)[1]) if "." in txt else 0)
+        if decs:
+            col_float_dec[c_idx] = min(6, max(max(decs), 1))
+
     body_rows: list[str] = []
+    if not rows:
+        body_rows.append(
+            f'<tr><td colspan="{max(1, len(cols))}" class="empty" style="padding:18px 10px">暂无记录</td></tr>'
+        )
     for r_idx, row in enumerate(rows):
         hidden_attr = ' data-extra-row="1" hidden' if r_idx >= max_default_rows else ""
         if r_idx in sections:
@@ -1758,7 +1914,9 @@ def render_table(data: Mapping[str, Any], *, max_default_rows: int = 10) -> str:
                 td_cells.append(f"<td{cls_s}>—</td>")
                 continue
 
-            if isinstance(cell_val, float):
+            if isinstance(cell_val, float) and c_idx in col_float_dec and math.isfinite(cell_val):
+                disp = fmt_axis_number(cell_val, col_float_dec[c_idx])
+            elif isinstance(cell_val, float):
                 disp = fmt_sig(cell_val, 5)
             elif isinstance(cell_val, int) and not isinstance(cell_val, bool):
                 disp = str(cell_val).replace("-", "\u2212")
@@ -2135,6 +2293,527 @@ def render_markdown(data: Mapping[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 9–12. Comparative Experiment Renderers: grouped / tradeoff / deviation / slope
+# (docs/web/panel-contract.md §4, modeled on docs/web/examples/chartkit/chartkit.py)
+# Each returns ``None`` when ``data`` carries no plottable arrays so ``render_panel`` can fall
+# back to the envelope-only ``<pre class="json">`` card.
+# ---------------------------------------------------------------------------
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _axis_conf(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str):
+        return {"label": raw}
+    return {}
+
+
+def _conf_range(conf: Mapping[str, Any]) -> tuple[float, float] | None:
+    rng = conf.get("range")
+    if isinstance(rng, Sequence) and not isinstance(rng, (str, bytes)) and len(rng) == 2:
+        lo, hi = _finite(rng[0]), _finite(rng[1])
+        if lo is not None and hi is not None and hi > lo:
+            return (lo, hi)
+    return None
+
+
+def _place_text(
+    cmap: CollisionMap,
+    x: float,
+    y: float,
+    text: str,
+    candidates: Sequence[tuple[float, float, str]],
+    *,
+    font_px: float = 11.0,
+) -> tuple[float, float, str]:
+    """Pick the lowest-cost candidate offset for a label and reserve its box."""
+    best = (x + candidates[0][0], y + candidates[0][1], candidates[0][2])
+    best_cost = float("inf")
+    for idx, (dx, dy, anc) in enumerate(candidates):
+        box = cmap.text_box(x + dx, y + dy, text, anchor=anc, font_px=font_px)
+        cost = cmap.collision_cost(box) + idx * 0.05
+        if cost < best_cost:
+            best_cost = cost
+            best = (x + dx, y + dy, anc)
+        if cost < 0.8:
+            break
+    cmap.add_reserved_box(*cmap.text_box(best[0], best[1], text, anchor=best[2], font_px=font_px), as_label=True)
+    return best
+
+
+def _reserve_polyline(cmap: CollisionMap, pts: Sequence[tuple[float, float]], *, step: float = 6.0, r: float = 1.6) -> None:
+    """Register a polyline as a chain of tiny obstacles so labels never sit on a drawn line."""
+    for (ax_, ay_), (bx_, by_) in zip(pts, pts[1:]):
+        seg = math.hypot(bx_ - ax_, by_ - ay_)
+        n = max(1, int(seg / step))
+        for k in range(n + 1):
+            t = k / n
+            cmap.add_marker_circle(ax_ + (bx_ - ax_) * t, ay_ + (by_ - ay_) * t, r, pad=1.0)
+
+
+def _fit_text(text: str, max_px: float, *, font_px: float) -> str:
+    if text_px_width(text, font_px=font_px) <= max_px:
+        return text
+    out = text
+    while out and text_px_width(out + "…", font_px=font_px) > max_px:
+        out = out[:-1]
+    return (out + "…") if out else text[:1]
+
+
+def render_grouped(data: Mapping[str, Any], width: int = 560, height: int = 300) -> tuple[str, str] | None:
+    groups: list[tuple[dict[str, Any], list[float | None]]] = []
+    for g in data.get("groups") or ():
+        if not isinstance(g, Mapping):
+            continue
+        raw_vals = g.get("values")
+        if not isinstance(raw_vals, Sequence) or isinstance(raw_vals, (str, bytes)):
+            continue
+        vals = [_finite(v) for v in raw_vals]
+        if any(v is not None for v in vals):
+            groups.append((dict(g), vals))
+    if not groups:
+        return None
+
+    raw_series = [s if isinstance(s, Mapping) else {"label": str(s)} for s in (data.get("series") or ())]
+    n_s = max(max(len(v) for _, v in groups), len(raw_series))
+    series = [dict(raw_series[j]) if j < len(raw_series) else {"label": f"S{j + 1}"} for j in range(n_s)]
+    for j, s in enumerate(series):
+        s.setdefault("label", f"S{j + 1}")
+        if not s.get("role"):
+            s["role"] = COMPARISON_SERIES_PALETTE[j % len(COMPARISON_SERIES_PALETTE)]
+
+    all_vals = [v for _, vals in groups for v in vals if v is not None]
+    yconf = _axis_conf(data.get("y"))
+    rng = _conf_range(yconf)
+    if rng is not None:
+        lo, hi = rng
+    else:
+        lo = min(0.0, min(all_vals))
+        top = max(all_vals)
+        hi = top * 1.08 if top > 0 else 0.0
+        if hi <= lo:
+            hi = lo + 1.0
+    ticks = nice_ticks(lo, hi, 5)
+    dec = decimals(lo, hi)
+    cut = lo > 0 and min(all_vals) >= 0
+
+    has_caption = any(g.get("caption") for g, _ in groups)
+    w, h = max(420, int(width)), max(240, int(height))
+    frame = PlotFrame(w, h, (34, 18, 66 if has_caption else 46, 58), (0.0, 1.0), (lo, hi))
+    cmap = CollisionMap(w, h)
+    out: list[str] = [frame.open_svg(), frame.render_ygrid(ticks, dec, cmap), frame.render_base()]
+    out.append(frame.render_titles(cmap, y_title=_axis_title_with_direction(yconf)))
+    if cut:
+        out.append(
+            _svg_path(
+                f"M{frame.x0 - 9.0:.1f},{frame.y0 - 12.0:.1f} l17 -6 M{frame.x0 - 9.0:.1f},{frame.y0 - 6.0:.1f} l17 -6",
+                "brk",
+                role="dim",
+                sw=1.4,
+            )
+        )
+
+    gw = (frame.x1 - frame.x0) / len(groups)
+    gap = 6.0 if n_s > 1 else 0.0
+    bw = max(16.0, min(56.0, (gw * 0.62 - (n_s - 1) * gap) / max(1, n_s)))
+    total = n_s * bw + (n_s - 1) * gap
+    zero_v = min(hi, max(lo, 0.0))
+    base_y = frame.y(zero_v)
+
+    bars: list[tuple[float, float, float, str, bool]] = []
+    for i, (g, vals) in enumerate(groups):
+        gx = frame.x0 + i * gw + (gw - total) / 2.0
+        roles = g.get("roles") if isinstance(g.get("roles"), Sequence) and not isinstance(g.get("roles"), str) else []
+        for j in range(n_s):
+            v = vals[j] if j < len(vals) else None
+            if v is None:
+                continue
+            x = gx + j * (bw + gap)
+            vy = frame.y(min(hi, max(lo, v)))
+            top_y, bar_h = min(vy, base_y), max(1.5, abs(base_y - vy))
+            role = str((roles[j] if j < len(roles) else None) or series[j]["role"])
+            strong = role == "primary"
+            out.append(_svg_rect(x, top_y, bw, bar_h, role=role, op=1.0 if strong else 0.72, rx=4.0, cls="bar"))
+            cmap.add_reserved_box(x, top_y, x + bw, top_y + bar_h, as_label=False, pad=1.0)
+            bars.append((x, vy, v, role, v < zero_v))
+
+    for x, vy, v, role, neg in bars:
+        txt = fmt_sig(v, 3)
+        cx = x + bw / 2.0
+        cands = [(0.0, 14.0, "middle"), (0.0, 28.0, "middle")] if neg else [(0.0, -6.0, "middle"), (0.0, -20.0, "middle"), (0.0, -34.0, "middle")]
+        tx, ty, anc = _place_text(cmap, cx, vy, txt, cands)
+        out.append(_svg_text(tx, ty, txt, "mini", anc, role="ink2"))
+
+    for i, (g, _vals) in enumerate(groups):
+        gx = frame.x0 + i * gw + (gw - total) / 2.0
+        cx = gx + total / 2.0
+        is_primary = g.get("role") == "primary"
+        lbl = _fit_text(str(g.get("label") or f"#{i + 1}"), gw - 10.0, font_px=12.5)
+        cmap.add_reserved_box(*cmap.text_box(cx, frame.y0 + 20.0, lbl, font_px=12.5), as_label=True)
+        out.append(
+            _svg_text(cx, frame.y0 + 20.0, lbl, "val", "middle", role="ink" if is_primary else "dim", weight=700 if is_primary else 400, size=12.5)
+        )
+        cap = g.get("caption")
+        cap_text = str(cap.get("text") or "") if isinstance(cap, Mapping) else (str(cap) if cap else "")
+        if cap_text:
+            cap_role = str(cap.get("role") or "good") if isinstance(cap, Mapping) else "dim"
+            cap_text = _fit_text(cap_text, gw - 10.0, font_px=13.0)
+            cmap.add_reserved_box(*cmap.text_box(cx, frame.y0 + 40.0, cap_text, font_px=13.0), as_label=True)
+            out.append(_svg_text(cx, frame.y0 + 40.0, cap_text, "val", "middle", role=cap_role, weight=700, size=13.0))
+
+    out.append("</svg>")
+    span_parts: list[str] = []
+    for s in series:
+        is_p = s["role"] == "primary"
+        cls_attr = ' class="primary"' if is_p else ""
+        span_parts.append(
+            f'<span{cls_attr}><i class="square" style="--c:{token_color(str(s["role"]))};opacity:{1 if is_p else 0.72}"></i>'
+            f'{esc(s["label"])}</span>'
+        )
+    spans = "".join(span_parts)
+    if cut:
+        spans += '<span class="cut">纵轴不从 0 起，柱长不能按比例读</span>'
+    return "".join(out), f'<div class="glegend">{spans}</div>'
+
+
+def render_tradeoff(data: Mapping[str, Any], width: int = 560, height: int = 300) -> tuple[str, str] | None:
+    bars_conf = data.get("bars") if isinstance(data.get("bars"), Mapping) else {}
+    line_conf = data.get("line") if isinstance(data.get("line"), Mapping) else {}
+    raw_b = bars_conf.get("values") if isinstance(bars_conf.get("values"), Sequence) else ()
+    raw_l = line_conf.get("values") if isinstance(line_conf.get("values"), Sequence) else ()
+    bvals = [_finite(v) for v in raw_b] if not isinstance(raw_b, (str, bytes)) else []
+    lvals = [_finite(v) for v in raw_l] if not isinstance(raw_l, (str, bytes)) else []
+    if not any(v is not None for v in bvals) and not any(v is not None for v in lvals):
+        return None
+
+    raw_x = data.get("x")
+    if isinstance(raw_x, Mapping):
+        raw_x = raw_x.get("values") or raw_x.get("labels") or ()
+    x_labels = [str(v) for v in raw_x] if isinstance(raw_x, Sequence) and not isinstance(raw_x, (str, bytes)) else []
+    n = max(len(bvals), len(lvals))
+    x_labels = (x_labels + [str(i + 1) for i in range(len(x_labels), n)])[:n]
+    bvals = (bvals + [None] * n)[:n]
+    lvals = (lvals + [None] * n)[:n]
+    bar_texts_raw = bars_conf.get("labels") if isinstance(bars_conf.get("labels"), Sequence) else ()
+    bar_texts = [str(t) if t else "" for t in bar_texts_raw] if not isinstance(bar_texts_raw, (str, bytes)) else []
+    bar_texts = (bar_texts + [""] * n)[:n]
+    sel = data.get("select") if isinstance(data.get("select"), int) and not isinstance(data.get("select"), bool) else 0
+    knee = data.get("knee") if isinstance(data.get("knee"), int) and not isinstance(data.get("knee"), bool) else None
+
+    has_line = any(v is not None for v in lvals)
+    finite_b = [max(0.0, v) for v in bvals if v is not None]
+    b_top = max(finite_b) if finite_b else 0.0
+    bticks = nice_ticks(0.0, b_top * 1.3 if b_top > 0 else 1.0, 5)
+    b_hi = bticks[-1] if bticks[-1] > 0 else 1.0
+
+    w, h = max(420, int(width)), max(240, int(height))
+    frame = PlotFrame(w, h, (36, 66 if has_line else 20, 40, 56), (0.0, 1.0), (0.0, b_hi))
+    cmap = CollisionMap(w, h)
+    out: list[str] = [frame.open_svg(), frame.render_ygrid(bticks, decimals(0.0, b_hi), cmap), frame.render_base()]
+    out.append(frame.render_titles(cmap, y_title=str(bars_conf.get("label") or "")))
+
+    finite_l = [v for v in lvals if v is not None]
+    lo_f, hi_f = (min(finite_l), max(finite_l)) if finite_l else (0.0, 1.0)
+    pad_f = (hi_f - lo_f) * 0.12 or abs(hi_f) * 0.05 or 0.001
+    yf_lo, yf_hi = lo_f - pad_f, hi_f + pad_f
+
+    def yf(v: float) -> float:
+        return (frame.y0 - 10.0) - (v - yf_lo) / (yf_hi - yf_lo) * (frame.y0 - 10.0 - frame.y1)
+
+    def xs(i: int) -> float:
+        return frame.x0 + ((i + 0.5) / n) * (frame.x1 - frame.x0)
+
+    bw = max(16.0, (frame.x1 - frame.x0) / n * 0.46)
+
+    bar_tops: list[tuple[int, float]] = []
+    for i, v in enumerate(bvals):
+        if v is None:
+            continue
+        on = i == sel
+        y = frame.y(max(0.0, v))
+        out.append(_svg_rect(xs(i) - bw / 2.0, y, bw, max(1.5, frame.y0 - y), role="primary", op=1.0 if on else 0.25, rx=6.0, cls="bar"))
+        bar_tops.append((i, y))
+
+    pts = [(xs(i), yf(v)) for i, v in enumerate(lvals) if v is not None]
+    if has_line:
+        out.append(_svg_path(_line_d([(i, v) for i, v in enumerate(lvals) if v is not None], xs, yf), "ln", role="amber", sw=2.2))
+        _reserve_polyline(cmap, pts)
+        for i, v in enumerate(lvals):
+            if v is None:
+                continue
+            px, py = xs(i), yf(v)
+            r = 6.0 if i == sel else 4.0
+            cmap.add_marker_circle(px, py, r, pad=3.0)
+            if i == sel:
+                out.append(_svg_circle(px, py, 6.0, "dot", role="amber"))
+            else:
+                out.append(_svg_circle(px, py, 4.0, "ringdot", stroke="amber", sw=2.0))
+
+    for i in range(n):
+        on = i == sel
+        lbl = x_labels[i]
+        cmap.add_reserved_box(*cmap.text_box(xs(i), frame.y0 + 20.0, lbl, font_px=13.0), as_label=True)
+        out.append(_svg_text(xs(i), frame.y0 + 20.0, lbl, "val", "middle", role="ink" if on else "dim", weight=700 if on else 400, size=13.0))
+
+    if has_line:
+        r_dec = 3 if abs(yf_hi - yf_lo) < 0.1 else (2 if abs(yf_hi - yf_lo) < 2 else 1)
+        last_y = -1e9
+        for v in nice_ticks(yf_lo, yf_hi, 4):
+            ty = yf(v) + 4.0
+            if ty < frame.y1 + 4.0 or ty > frame.y0 or abs(ty - last_y) < 14.0:
+                continue
+            last_y = ty
+            txt = fmt_axis_number(v, r_dec)
+            cmap.add_reserved_box(*cmap.text_box(frame.x1 + 8.0, ty, txt, anchor="start"), as_label=True)
+            out.append(_svg_text(frame.x1 + 8.0, ty, txt, "mini", "start", role="amber"))
+        if line_conf.get("label"):
+            l_lbl = str(line_conf["label"])
+            tx, ty, anc = _place_text(
+                cmap, w - 8.0, max(14.0, frame.y1 - 14.0), l_lbl, [(0.0, 0.0, "end"), (0.0, 14.0, "end")]
+            )
+            out.append(_svg_text(tx, ty, l_lbl, "lab", anc, role="amber"))
+
+    for i, y in bar_tops:
+        text = bar_texts[i]
+        if not text:
+            continue
+        on = i == sel
+        x = xs(i)
+        cands = [
+            (0.0, -8.0, "middle"),
+            (-bw / 2.0 - 7.0, 12.0, "end"),
+            (bw / 2.0 + 7.0, 12.0, "start"),
+            (0.0, -22.0, "middle"),
+            (0.0, 18.0, "middle"),
+        ]
+        tx, ty, anc = _place_text(cmap, x, y, text, cands, font_px=12.0)
+        out.append(_svg_text(tx, ty, text, "val", anc, role="ink" if on else "dim", size=12.0))
+
+    if knee is not None and 0 <= knee < n:
+        kx = xs(knee)
+        out.append(_svg_line(kx, frame.y1 - 8.0, kx, frame.y0, "ref", role="primary", dash="3 4", op=0.4))
+        k_lbl = str(data.get("knee_label") or "拐点")
+        ky = max(13.0, frame.y1 - 14.0)
+        tx, ty, anc = _place_text(
+            cmap, kx, ky, k_lbl, [(0.0, 0.0, "middle"), (6.0, 0.0, "start"), (-6.0, 0.0, "end"), (0.0, 26.0, "middle")]
+        )
+        out.append(_svg_text(tx, ty, k_lbl, "ann", anc, role="dim"))
+
+    out.append("</svg>")
+    legend_items: list[tuple[str, str, str, str | None]] = []
+    if bars_conf.get("label"):
+        legend_items.append(("square", "primary", str(bars_conf["label"]), None))
+    if has_line and line_conf.get("label"):
+        legend_items.append(("dot", "amber", f"{line_conf['label']}（右轴）", None))
+    return "".join(out), render_legend(legend_items)
+
+
+def render_deviation(data: Mapping[str, Any], width: int = 560, height: int = 220) -> tuple[str, str] | None:
+    rows = [dict(r) for r in (data.get("rows") or ()) if isinstance(r, Mapping) and _finite(r.get("value")) is not None]
+    if not rows:
+        return None
+    for r in rows:
+        r["value"] = float(r["value"])
+        r["ci"] = abs(_finite(r.get("ci")) or 0.0)
+    ref_i = next((i for i, r in enumerate(rows) if r.get("ref")), 0)
+    ref = rows[ref_i]["value"]
+    spread = [r["value"] + s * r["ci"] for r in rows for s in (-1.0, 1.0)]
+    lo, hi = min(spread), max(spread)
+    pad = (hi - lo) * 0.12 or abs(ref) * 0.05 or 1.0
+    ticks = nice_ticks(lo - pad, hi + pad, 5)
+    xr = (min(ticks[0], lo - pad), max(ticks[-1], hi + pad))
+    dec = decimals(ticks[0], ticks[-1])
+
+    max_lbl = max(text_px_width(str(r.get("label") or ""), font_px=11.5) for r in rows)
+    left_m = int(min(230.0, max(110.0, max_lbl + 26.0)))
+    w = max(420, int(width))
+    h = max(int(height), int(44 * len(rows) + 52))
+    frame = PlotFrame(w, h, (10, 86, 32, left_m), xr, (0.0, 1.0))
+    cmap = CollisionMap(w, h)
+    out: list[str] = [frame.open_svg(), frame.render_xticks(ticks, dec, cmap, grid=True)]
+    rx = frame.x(ref)
+    out.append(_svg_line(rx, frame.y1, rx, frame.y0, "ref", role="primary", dash="4 4", sw=1.4, op=0.7))
+
+    better = -1.0 if data.get("direction") == "min" else 1.0
+    eps = 0.002 if ref else 1e-6 * max(1.0, max(abs(x["value"]) for x in rows))
+    seps = {int(s) for s in (data.get("separators") or ()) if isinstance(s, int) and not isinstance(s, bool)}
+    bh = (frame.y0 - frame.y1) / len(rows)
+    for i, r in enumerate(rows):
+        cy = frame.y1 + (i + 0.5) * bh
+        is_ref = i == ref_i
+        rel = (r["value"] - ref) / abs(ref) if ref else r["value"] - ref
+        role = (
+            "primary"
+            if is_ref
+            else str(r.get("role") or ("good" if better * rel > eps else "bad" if better * rel < -eps else "dim"))
+        )
+        px = frame.x(r["value"])
+        if r["ci"]:
+            out.append(_svg_line(frame.x(r["value"] - r["ci"]), cy, frame.x(r["value"] + r["ci"]), cy, "ref", role="dim", sw=1.2, op=0.45))
+        if not is_ref:
+            out.append(_svg_line(rx, cy, px, cy, "ln", role=role, sw=3.0, op=0.85))
+            out.append(_svg_circle(px, cy, 5.5, "ringdot", stroke=role, sw=2.5))
+        else:
+            out.append(_svg_circle(px, cy, 7.0, "dot", role="primary"))
+        lbl = _fit_text(str(r.get("label") or f"#{i + 1}"), left_m - 20.0, font_px=11.5)
+        out.append(
+            _svg_text(frame.x0 - 12.0, cy + 4.0, lbl, "val", "end", role="ink" if is_ref else "dim", weight=700 if is_ref else 400, size=11.5)
+        )
+        if is_ref:
+            shown = str(r.get("display") or fmt_sig(r["value"], 4))
+        elif ref:
+            shown = ("+" if rel >= 0 else "\u2212") + f"{abs(rel) * 100:.1f}%"
+        else:
+            shown = ("+" if rel >= 0 else "\u2212") + fmt_sig(abs(rel), 4)
+        out.append(_svg_text(frame.x1 + 10.0, cy + 4.0, shown, "val", "start", role=role, size=12.0))
+        if i in seps and i:
+            out.append(_svg_line(8.0, frame.y1 + i * bh, w - 8.0, frame.y1 + i * bh, "gl"))
+
+    out.append("</svg>")
+    return "".join(out), render_legend(
+        [("dot", "primary", f"参照：{rows[ref_i].get('label') or '基准'}", None), ("ring", "dim", "相对参照的偏差（细线为置信区间）", None)]
+    )
+
+
+def render_slope(data: Mapping[str, Any], width: int = 560, height: int = 340) -> tuple[str, str] | None:
+    def pair(v: Any) -> tuple[float, float] | None:
+        if isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) >= 2:
+            a, b = _finite(v[0]), _finite(v[1])
+            if a is not None and b is not None:
+                return (a, b)
+        return None
+
+    rows: list[tuple[dict[str, Any], tuple[float, float], tuple[float, float]]] = []
+    for r in data.get("rows") or ():
+        if not isinstance(r, Mapping):
+            continue
+        a, b = pair(r.get("from")), pair(r.get("to"))
+        if a is not None and b is not None:
+            rows.append((dict(r), a, b))
+    if not rows:
+        return None
+
+    xconf, yconf = _axis_conf(data.get("x")), _axis_conf(data.get("y"))
+    shared = _conf_range({"range": data.get("range")})
+
+    def air(lo_v: float, hi_v: float) -> tuple[float, float]:
+        if hi_v <= lo_v:
+            hi_v = lo_v + (abs(lo_v) * 0.1 or 1.0)
+        pad = (hi_v - lo_v) * 0.04
+        return (lo_v - pad, hi_v + pad)
+
+    xs_v = [v for _, a, b in rows for v in (a[0], b[0])]
+    ys_v = [v for _, a, b in rows for v in (a[1], b[1])]
+    xlo, xhi = air(*(_conf_range(xconf) or shared or (min(xs_v), max(xs_v))))
+    ylo, yhi = air(*(_conf_range(yconf) or shared or (min(ys_v), max(ys_v))))
+
+    w, h = max(420, int(width)), max(260, int(height))
+    frame = PlotFrame(w, h, (30, 22, 48, 56), (xlo, xhi), (ylo, yhi))
+    cmap = CollisionMap(w, h)
+    out: list[str] = [
+        frame.open_svg(),
+        frame.render_ygrid(nice_ticks(ylo, yhi, 5), decimals(ylo, yhi), cmap),
+        frame.render_xticks(nice_ticks(xlo, xhi, 5), decimals(xlo, xhi), cmap),
+        frame.render_base(),
+        frame.render_titles(cmap, y_title=str(yconf.get("label") or ""), x_title=str(xconf.get("label") or "")),
+    ]
+
+    # Register every endpoint and shaft before any free-floating label is placed
+    geo: list[tuple[dict[str, Any], float, float, float, float, str]] = []
+    for i, (r, (ax_, ay_), (bx_, by_)) in enumerate(rows):
+        role = str(r.get("role") or ("primary" if r.get("primary") else _LANE_PALETTE[i % len(_LANE_PALETTE)]))
+        px, py, ex, ey = frame.x(ax_), frame.y(ay_), frame.x(bx_), frame.y(by_)
+        cmap.add_marker_circle(px, py, 8.0, pad=3.0)
+        cmap.add_marker_circle(ex, ey, 7.0, pad=3.0)
+        _reserve_polyline(cmap, [(px, py), (ex, ey)])
+        geo.append((r, px, py, ex, ey, role))
+
+    d_lo, d_hi = max(xlo, ylo), min(xhi, yhi)
+    if data.get("diagonal", True) and d_hi > d_lo:
+        x_a, y_a, x_b, y_b = frame.x(d_lo), frame.y(d_lo), frame.x(d_hi), frame.y(d_hi)
+        out.append(
+            f'<polygon points="{x_a:.1f},{y_a:.1f} {x_b:.1f},{y_b:.1f} {x_a:.1f},{y_b:.1f}"'
+            f' style="fill:{token_color("good")};fill-opacity:.05"/>'
+        )
+        out.append(_svg_path(f"M{x_a:.1f},{y_a:.1f} L{x_b:.1f},{y_b:.1f}", "ref", role="dim", dash="5 5", op=0.6))
+        ang = -math.degrees(math.atan2(y_a - y_b, x_b - x_a))
+        d_lbl = str(data.get("diagonal_label") or "y = x")
+        tw_d = text_px_width(d_lbl, font_px=11.0)
+        cos_a, sin_a = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+        best_d: tuple[float, float, tuple[float, float, float, float]] | None = None
+        best_cost = float("inf")
+        for frac in (0.74, 0.62, 0.86, 0.5, 0.38, 0.26):
+            dv = d_lo + (d_hi - d_lo) * frac
+            tx, ty = frame.x(dv) + 6.0, frame.y(dv) + 16.0
+            corners = [(0.0, -10.5), (tw_d, -10.5), (0.0, 3.5), (tw_d, 3.5)]
+            rx_ = [tx + cx_ * cos_a - cy_ * sin_a for cx_, cy_ in corners]
+            ry_ = [ty + cx_ * sin_a + cy_ * cos_a for cx_, cy_ in corners]
+            box = (min(rx_), min(ry_), max(rx_), max(ry_))
+            cost = cmap.collision_cost(box)
+            if cost < best_cost:
+                best_cost, best_d = cost, (tx, ty, box)
+            if cost < 0.8:
+                break
+        if best_d is not None:
+            cmap.add_reserved_box(*best_d[2], as_label=True)
+            out.append(_svg_text(best_d[0], best_d[1], d_lbl, "lab", "start", rot=ang))
+        reg_lbl = str(data.get("region_label") or "变好 ↗")
+        tx, ty, anc = _place_text(
+            cmap,
+            x_a + 8.0,
+            y_b + 16.0,
+            reg_lbl,
+            [(0.0, 0.0, "start"), (0.0, 16.0, "start"), (0.0, 32.0, "start"), (40.0, 0.0, "start"), (80.0, 0.0, "start")],
+        )
+        out.append(_svg_text(tx, ty, reg_lbl, "lab", anc, role="good"))
+
+    coral = token_color("coral")
+    for r, px, py, ex, ey, role in geo:
+        seg_len = math.hypot(ex - px, ey - py) or 1.0
+        ux, uy = (ex - px) / seg_len, (ey - py) / seg_len
+        if seg_len > 24.0:
+            sx_, sy_, tx_, ty_ = px + ux * 11.0, py + uy * 11.0, ex - ux * 11.0, ey - uy * 11.0
+            out.append(_svg_path(f"M{sx_:.1f},{sy_:.1f} L{tx_:.1f},{ty_:.1f}", "ln", role="coral", sw=1.8, op=0.85))
+            a = math.degrees(math.atan2(uy, ux))
+            out.append(
+                f'<path d="M-9 -5.2 L1.5 0 L-9 5.2 Z" class="head" style="fill:{coral}"'
+                f' transform="translate({tx_:.1f} {ty_:.1f}) rotate({a:.1f})"/>'
+            )
+        out.append(_svg_circle(px, py, 8.0, "ring2", stroke=role, sw=3.0))
+        out.append(_svg_circle(ex, ey, 7.0, "dot", role=role, op=0.85))
+
+    for r, px, py, _ex, _ey, role in geo:
+        lbl = str(r.get("label") or "")
+        if not lbl:
+            continue
+        below = bool(r.get("label_below"))
+        cands = [
+            (-14.0, 22.0 if below else -14.0, "end"),
+            (-14.0, -14.0 if below else 22.0, "end"),
+            (14.0, -14.0, "start"),
+            (14.0, 22.0, "start"),
+            (0.0, -18.0, "middle"),
+            (0.0, 28.0, "middle"),
+            (-18.0, 4.0, "end"),
+            (-14.0, -30.0, "end"),
+        ]
+        tx, ty, anc = _place_text(cmap, px, py, lbl, cands, font_px=12.0)
+        out.append(_svg_text(tx, ty, lbl, "val", anc, role=role, size=12.0))
+
+    out.append("</svg>")
+    return "".join(out), render_legend(
+        [("ring", "ink", str(data.get("from_label") or "前"), None), ("dot", "ink3", str(data.get("to_label") or "后"), None)]
+    )
+
+
+# ---------------------------------------------------------------------------
 # Unified Panel Entry Points
 # ---------------------------------------------------------------------------
 
@@ -2144,6 +2823,10 @@ DEFAULT_HEIGHTS: dict[str, int] = {
     "bars": 310,
     "stems": 320,
     "lineage": 420,
+    "grouped": 300,
+    "tradeoff": 300,
+    "deviation": 220,
+    "slope": 340,
 }
 
 _SVG_RENDERERS: dict[str, Callable[[Mapping[str, Any], int, int], tuple[str, str]]] = {
@@ -2152,6 +2835,14 @@ _SVG_RENDERERS: dict[str, Callable[[Mapping[str, Any], int, int], tuple[str, str
     PanelType.BARS: render_bars,
     PanelType.STEMS: render_stems,
     PanelType.LINEAGE: render_lineage,
+}
+
+# Comparative renderers return ``None`` when the payload has no plottable arrays (JSON fallback)
+_COMPARATIVE_RENDERERS: dict[str, Callable[[Mapping[str, Any], int, int], tuple[str, str] | None]] = {
+    PanelType.GROUPED: render_grouped,
+    PanelType.TRADEOFF: render_tradeoff,
+    PanelType.DEVIATION: render_deviation,
+    PanelType.SLOPE: render_slope,
 }
 
 
@@ -2173,6 +2864,12 @@ def render_panel_svg(
     if renderer is not None:
         h_val = resolved_h or DEFAULT_HEIGHTS.get(ptype, 320)
         return renderer(data, width, h_val)
+    comp = _COMPARATIVE_RENDERERS.get(ptype)
+    if comp is not None:
+        result = comp(data, width, resolved_h or DEFAULT_HEIGHTS.get(ptype, 300))
+        if result is not None:
+            return result
+        raise ValueError(f"Panel type {ptype!r} carries no plottable data")
     raise ValueError(f"Panel type {ptype!r} does not produce a standalone SVG plot")
 
 
@@ -2189,7 +2886,15 @@ def render_panel(panel: Mapping[str, Any], width: int | None = None) -> str:
     if ptype == PanelType.MARKDOWN:
         return wrap_card(panel, render_markdown(data), tools_html=tools_html)
     if ptype == PanelType.TABLE:
-        return wrap_card(panel, render_table(data), tools_html=tools_html)
+        raw_rows = data.get("rows")
+        row_cnt = len(raw_rows) if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)) else 0
+        tbl_tools = tools_html
+        if row_cnt > 10:
+            tbl_tools += (
+                f'<button type="button" class="tbl-more" data-toggle-rows="1"'
+                f' data-total="{row_cnt}">看全部（共 {row_cnt} 行）</button>'
+            )
+        return wrap_card(panel, render_table(data), tools_html=tbl_tools)
     if ptype == PanelType.STEPS or ptype in _SVG_RENDERERS:
         svg_markup, legend_html = render_panel_svg(panel, width=plot_w)
         return wrap_card(
@@ -2199,7 +2904,16 @@ def render_panel(panel: Mapping[str, Any], width: int | None = None) -> str:
             tools_html=tools_html,
         )
 
-    # Comparative experiment types without data renderer yet or unknown types -> clean JSON fallback (§4 & §7)
+    comp = _COMPARATIVE_RENDERERS.get(ptype)
+    if comp is not None:
+        raw_h = panel.get("height")
+        comp_h = int(raw_h) if isinstance(raw_h, (int, float)) and not isinstance(raw_h, bool) else DEFAULT_HEIGHTS.get(ptype, 300)
+        result = comp(data, plot_w, comp_h)
+        if result is not None:
+            svg_markup, legend_html = result
+            return wrap_card(panel, f'<div class="gplot">{svg_markup}</div>', legend_html=legend_html, tools_html=tools_html)
+
+    # Comparative payloads without plottable arrays or unknown types -> clean JSON fallback (§4 & §7)
     pretty_json = json.dumps(data, ensure_ascii=False, indent=2)
     return wrap_card(panel, f'<pre class="json">{esc(pretty_json)}</pre>', tools_html=tools_html)
 
@@ -2216,6 +2930,8 @@ __all__ = [
     "nice_ticks",
     "render_bars",
     "render_controls",
+    "render_deviation",
+    "render_grouped",
     "render_legend",
     "render_lineage",
     "render_markdown",
@@ -2223,11 +2939,13 @@ __all__ = [
     "render_panel_svg",
     "render_progress",
     "render_scatter",
+    "render_slope",
     "render_stats",
     "render_stems",
     "render_steps",
     "render_table",
     "render_task_strip",
+    "render_tradeoff",
     "text_px_width",
     "wrap_card",
 ]

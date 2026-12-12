@@ -1,0 +1,1558 @@
+"""Comprehensive CP3 Web UI DOM Geometry, Multi-Method E2E, and Ground-Truth Audit Suite.
+
+Executes Playwright + ``/usr/bin/google-chrome`` across Light & Dark themes and ``1280x800`` &
+``1600x1000`` viewports against **both** the live read-only ``GroveWebServer`` and standalone
+offline ``WebExporter`` ``run-page.html`` archives for:
+- All 5 built-in preset methods (``evotrias``, ``greedy``, ``mcts``, ``nas_agent``, ``prof_opt``)
+  driven through real ``RuntimeEngine`` transactions;
+- An active (``running``) exhaustive 13-panel showcase run covering every member of
+  ``grove.spec.PANEL_TYPES`` plus unknown-type JSON fallback and non-fatal dropped-panel warning;
+- A bare public-layer run without custom panels or budget verifying ``"不限"`` budget display and
+  the fallback ``task_strip`` Process canvas.
+
+Enforces ``docs/architecture/master-plan.md`` §6.1–§6.3, ``docs/web/pages.md``,
+``docs/web/chart-style.md``, and ``docs/web/panel-contract.md``:
+1. Mandatory negative self-test proving the 3-class DOM geometry verifier catches HTML text
+   overlap (``overlap > 0``), SVG label/marker collision (``svg > 0``), and untitled horizontal
+   text clipping (``trunc > 0``).
+2. Zero-defect product threshold (``overlap == 0``, ``svg == 0``, ``trunc == 0``) across every
+   page, tab, theme, viewport, interactive Task Inspector state, Unified & Side-by-Side Code Diff
+   mode, and offline ``run-page.html`` archive.
+3. First-2-screens Overview budget (``<= 1600px`` at ``1280x800``), topbar non-overflow, multi-project
+   routing isolation even when two projects share a ``run_id``, typography/token verification, and
+   ground-truth numerical recomputation directly against ``grove.db`` and ``views.json``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+
+import pytest
+from playwright.sync_api import Browser, Page, sync_playwright
+
+from grove.plot.export import WebExporter
+from grove.runtime.run import RuntimeEngine
+from grove.spec import PANEL_TYPES
+from grove.web.server import build_run_payload, create_server, open_db_readonly
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHROME_EXECUTABLE = Path("/usr/bin/google-chrome")
+
+# 3-class deterministic DOM bounding-box verifier ported from docs/web/examples/chartkit/check_v4.py
+# Extended to inspect #app, all visible SVG <text> nodes (including steps/task_strip stitle & smeta),
+# small point markers (<= 14px) with 1px halo plus lineage primary node rings, and untitled overflow-x clipping.
+CHECK_DOM_GEOMETRY_JS = r"""
+(() => {
+  const root = document.querySelector("#app") || document.body;
+  const out = {overlap: [], svg: [], trunc: []};
+  const box = (el) => el.getBoundingClientRect();
+  const clippedBox = (el) => {
+    const r0 = box(el);
+    let left = r0.left, top = r0.top, right = r0.right, bottom = r0.bottom;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      if (["auto", "scroll", "hidden", "clip"].includes(cs.overflowX) ||
+          ["auto", "scroll", "hidden", "clip"].includes(cs.overflowY)) {
+        const cr = box(cur);
+        left = Math.max(left, cr.left);
+        top = Math.max(top, cr.top);
+        right = Math.min(right, cr.right);
+        bottom = Math.min(bottom, cr.bottom);
+      }
+      cur = cur.parentElement;
+    }
+    return {left, top, right, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top)};
+  };
+  const visible = (el) => {
+    if (el.closest("[hidden]")) return false;
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+  const cross = (a, b) => {
+    const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    return w > 1.5 && h > 1.5 ? Math.round(w * h) : 0;
+  };
+  const hasText = (el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+
+  // 1. HTML leaf text bounding-box overlap check (clipped to visible scroll viewports)
+  const leaves = [...root.querySelectorAll("*")].filter((el) => {
+    if (el.closest("svg") || !visible(el) || !hasText(el)) return false;
+    const cb = clippedBox(el);
+    return cb.width > 0 && cb.height > 0 && ![...el.querySelectorAll("*")].some(hasText);
+  });
+  const items = leaves.map((el) => ({el, r: clippedBox(el), t: el.textContent.trim().slice(0, 32)}));
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      const a = items[i], b = items[j];
+      if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      const area = cross(a.r, b.r);
+      if (area) out.overlap.push([a.t, b.t, area]);
+    }
+  }
+
+  // 2. SVG label-on-label & label-on-marker (1px halo) collision check
+  // Covers all small rect markers (<= 14px), all data circles with SVG r <= 12.5 (including slope r=8,
+  // deviation r=7, tradeoff r=6, stems r=5.2, scatter r=4.6..8.5), and lineage data-main-ring="1" circles.
+  for (const svg of root.querySelectorAll("svg")) {
+    if (!visible(svg)) continue;
+    const marks = [...svg.querySelectorAll("circle, rect")].filter((el) => {
+      if (!visible(el)) return false;
+      const r = box(el);
+      if (r.width <= 0 || r.height <= 0) return false;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "circle") {
+        const svgR = Number(el.getAttribute("r") || 0);
+        return svgR > 0 && (svgR <= 12.5 || el.getAttribute("data-main-ring") === "1");
+      }
+      return r.width <= 14 && r.height <= 14 && Number(el.getAttribute("width") || 999) <= 14;
+    }).map((el) => ({el, r: box(el)}));
+
+    const labels = [...svg.querySelectorAll("text")].filter((el) => {
+      if (!visible(el)) return false;
+      const r = box(el);
+      return r.width > 0 && r.height > 0 && (el.textContent || "").trim().length > 0;
+    }).map((el) => ({el, r: box(el), t: el.textContent.trim()}));
+
+    for (let i = 0; i < labels.length; i++) {
+      for (let j = i + 1; j < labels.length; j++) {
+        const area = cross(labels[i].r, labels[j].r);
+        if (area) out.svg.push([labels[i].t, labels[j].t, "label", area]);
+      }
+      for (const m of marks) {
+        if (m.el.closest("text")) continue;
+        const grown = {
+          left: m.r.left - 1,
+          right: m.r.right + 1,
+          top: m.r.top - 1,
+          bottom: m.r.bottom + 1,
+        };
+        const area = cross(labels[i].r, grown);
+        if (area) out.svg.push([labels[i].t, m.el.tagName.toLowerCase(), "marker", area]);
+      }
+    }
+  }
+
+  // 3. Untitled horizontal overflow clipping check (scrollWidth > clientWidth + 1 without title tooltip)
+  for (const el of root.querySelectorAll("*")) {
+    if (el.closest("svg") || !visible(el)) continue;
+    const cs = getComputedStyle(el);
+    if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1 && ["hidden", "clip"].includes(cs.overflowX)) {
+      if (!el.getAttribute("title")) {
+        const ident = el.tagName.toLowerCase() + "." + (el.className || "").toString().split(" ")[0];
+        out.trunc.push([ident, el.textContent.trim().slice(0, 40), el.scrollWidth, el.clientWidth]);
+      }
+    }
+  }
+  return out;
+})()
+"""
+
+
+@dataclass(frozen=True)
+class AuditedRun:
+    key: str
+    project_dir: Path
+    project_id: str
+    run_id: str
+    run_dir: Path
+    archive_html: Path
+
+
+@dataclass(frozen=True)
+class AuditEnvironment:
+    grove_home: Path
+    base_url: str
+    runs: Mapping[str, AuditedRun]
+
+
+def _drive_to_finish(
+    engine: RuntimeEngine,
+    proj: Path,
+    run_id: str,
+    handler: Any,
+    *,
+    max_ticks: int = 160,
+) -> dict[str, Any]:
+    run_dir = proj / ".grove" / "runs" / run_id
+    for _ in range(max_ticks):
+        step = engine.next_step(run_id)
+        if step["status"] in ("finished", "stopped", "failed", "attention"):
+            return step
+        dispatches = step.get("dispatch") or []
+        for disp in dispatches:
+            handler(engine, run_id, run_dir, disp)
+        if step.get("spawn_waiter"):
+            engine.wait_for_change(run_id, seconds=4.0)
+        elif not dispatches:
+            time.sleep(0.02)
+    raise AssertionError(f"Run {run_id} in {proj} did not reach terminal status within {max_ticks} ticks")
+
+
+def _build_evotrias_run(work_root: Path) -> tuple[Path, str]:
+    proj = work_root / "evotrias-poly-fit"
+    proj.mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=proj, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ui-critic@grove.local"], cwd=proj, check=True)
+    subprocess.run(["git", "config", "user.name", "Grove UI Critic"], cwd=proj, check=True)
+
+    (proj / "pkg").mkdir()
+    (proj / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (proj / "pkg" / "solver.py").write_text(
+        '"""Baseline polynomial approximation module."""\n\n'
+        "COEFF_A = 1.0\n"
+        "COEFF_B = 0.0\n"
+        "BIAS = -5.0\n\n"
+        "def predict(x: float) -> float:\n"
+        "    return COEFF_A * x + COEFF_B * (x ** 2) + BIAS\n",
+        encoding="utf-8",
+    )
+    (proj / "eval_poly.py").write_text(
+        "import argparse, json, math, sys\n"
+        "from pkg.solver import predict\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--out', required=True)\n"
+        "args = p.parse_args()\n"
+        "for i in range(1, 52):\n"
+        "    print(f'[eval] step={i:02d} probing Chebyshev node x={i/52:.3f}', flush=True)\n"
+        "targets = [(x, 2.5 * x - 0.8 * (x ** 2) + 1.2) for x in (-2.0, -1.0, 0.0, 1.0, 2.0)]\n"
+        "vals = [predict(x) for x, _ in targets]\n"
+        "if any(not math.isfinite(v) for v in vals):\n"
+        "    json.dump({'fitness': None, 'error': 'non-finite prediction'}, open(args.out, 'w'))\n"
+        "    sys.exit(1)\n"
+        "mse = sum((predict(x) - y) ** 2 for x, y in targets) / len(targets)\n"
+        "fitness = round(1.0 / (1.0 + mse), 6)\n"
+        "json.dump({'fitness': fitness, 'metrics': {'mse': round(mse, 5)}}, open(args.out, 'w'))\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=proj, check=True)
+    subprocess.run(["git", "commit", "-m", "initial baseline solver"], cwd=proj, check=True, capture_output=True)
+
+    (proj / "grove.yml").write_text(
+        "method: evotrias\n"
+        "run:\n"
+        "  max_parallel: 2\n"
+        "  seed: 42\n"
+        "  budget:\n"
+        "    walltime: 30m\n"
+        "    tasks: 24\n"
+        "  workspace:\n"
+        "    protected_paths: ['eval_poly.py']\n"
+        "inputs:\n"
+        "  goal: 在保持数值稳定的前提下最小化 Chebyshev 节点多项式逼近均方误差\n"
+        f'  evaluator: ["{sys.executable}", "eval_poly.py", "--out", "$OUTPUT_JSON"]\n'
+        "  artifact: pkg/solver.py\n"
+        "  use_worktree: true\n"
+        "  max_total_tasks: 5\n"
+        "  lineage_root_number: 2\n"
+        "  max_concurrent_tasks: 2\n"
+        "  notes_enabled: true\n"
+        "  meta_evolve_enabled: true\n",
+        encoding="utf-8",
+    )
+
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    engine.add_note(run_id, "基于 c0001 引入二次项系数 -0.8 与常数偏置校准")
+
+    variants = [
+        (1.8, -0.3, 0.5, "初步引入负二次项并修正负偏置"),
+        (2.1, float("nan"), 0.8, "尝试激进二阶项（触发非有限数值失败）"),
+        (2.2, -0.6, 1.0, "修复 NaN 并恢复稳定二阶系数"),
+        (2.45, -0.78, 1.18, "人工插话引导：精细对齐二次项与偏置"),
+        (2.35, -0.70, 1.05, "跨谱系探索局部扰动"),
+        (2.49, -0.795, 1.195, "精确收敛至目标二次系数邻域"),
+        (2.48, -0.79, 1.19, "稳健性微调验证"),
+    ]
+    v_idx = [0]
+
+    def handler(eng: RuntimeEngine, rid: str, rdir: Path, disp: Mapping[str, Any]) -> None:
+        tid = disp["task_id"]
+        role = disp["role"]
+        tdir = rdir / "tasks" / tid
+        if role == "explorer":
+            (tdir / "directions.json").write_text(
+                json.dumps({"directions": ["一阶线性斜率与偏置联合校准", "二阶曲率补偿与正则化稳定"]}),
+                encoding="utf-8",
+            )
+            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary="生成 2 条正交探索方向")
+        elif role == "executor":
+            wt_dir = proj / ".grove" / "wt" / rid / tid
+            a, b, bias, desc = variants[min(v_idx[0], len(variants) - 1)]
+            v_idx[0] += 1
+            b_expr = "float('nan')" if math.isnan(b) else f"{b:.4f}"
+            (wt_dir / "pkg" / "solver.py").write_text(
+                '"""Evolved polynomial approximation module."""\n\n'
+                f"COEFF_A = {a:.4f}\n"
+                f"COEFF_B = {b_expr}\n"
+                f"BIAS = {bias:.4f}\n\n"
+                "def predict(x: float) -> float:\n"
+                "    linear = COEFF_A * x + BIAS\n"
+                "    quad = COEFF_B * (x * x)\n"
+                "    return linear + quad\n",
+                encoding="utf-8",
+            )
+            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary=desc)
+        elif role == "notes_writer":
+            (tdir / "notes.json").write_text(
+                json.dumps(
+                    {
+                        "notes": [
+                            {
+                                "title": "负二次曲率项显著消除边界残差",
+                                "lesson": "当 COEFF_B 接近 -0.80 且 BIAS 接近 +1.20 时边界误差显著下降。",
+                                "actionable_guidance": "保持 COEFF_A 在 [2.4, 2.55] 并微调二阶项。",
+                                "evidence_summary": "修复 NaN 后拟合得分提升至 0.999+。",
+                                "confidence": 0.95,
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary="提炼演化经验笔记")
+        elif role == "meta_writer":
+            (tdir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "guidances": [
+                            {
+                                "title": "二阶邻域精细收缩",
+                                "strategy_type": "local_refinement",
+                                "diagnosis": "主干系数已进入全局最优盆地。",
+                                "actionable_plan": "以 0.01 步长精细搜索。",
+                                "max_uses": 2,
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary="提交元指导策略")
+
+    final = _drive_to_finish(engine, proj, run_id, handler)
+    assert final["status"] == "finished"
+    return proj, run_id
+
+
+def _build_greedy_run(work_root: Path) -> tuple[Path, str]:
+    proj = work_root / "greedy-hillclimb"
+    proj.mkdir(parents=True)
+    ng_dir = REPO_ROOT / "examples" / "number-guessing"
+    shutil.copy2(ng_dir / "evaluator.py", proj / "evaluator.py")
+    shutil.copy2(ng_dir / "initial_program.py", proj / "initial_program.py")
+    (proj / "grove.yml").write_text(
+        "method: greedy\n"
+        "run:\n"
+        "  max_parallel: 2\n"
+        "  seed: 11\n"
+        "inputs:\n"
+        "  goal: 基于单锚点贪心爬山快速逼近隐藏目标整数\n"
+        f'  evaluator: ["{sys.executable}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
+        "  artifact: guess.py\n"
+        "  initial_program: initial_program.py\n"
+        "  max_total_tasks: 4\n"
+        "  max_concurrent_tasks: 2\n"
+        "  max_debug_attempts: 1\n",
+        encoding="utf-8",
+    )
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    guesses = ["36000", "48000", "41900", "42410"]
+    idx = [0]
+
+    def handler(eng: RuntimeEngine, rid: str, rdir: Path, disp: Mapping[str, Any]) -> None:
+        tdir = rdir / "tasks" / disp["task_id"]
+        g = guesses[min(idx[0], len(guesses) - 1)]
+        idx[0] += 1
+        (tdir / "guess.py").write_text(f"def guess() -> int:\n    return {g}\n", encoding="utf-8")
+        eng.complete_task(rid, disp["task_id"], disp["dispatch"], status="ok", summary=f"贪心变异采样 {g}")
+
+    final = _drive_to_finish(engine, proj, run_id, handler)
+    assert final["status"] == "finished"
+    return proj, run_id
+
+
+def _build_mcts_run(work_root: Path) -> tuple[Path, str]:
+    proj = work_root / "mcts-uct-search"
+    proj.mkdir(parents=True)
+    ng_dir = REPO_ROOT / "examples" / "number-guessing"
+    shutil.copy2(ng_dir / "evaluator.py", proj / "evaluator.py")
+    shutil.copy2(ng_dir / "initial_program.py", proj / "initial_program.py")
+    (proj / "grove.yml").write_text(
+        "method: mcts\n"
+        "run:\n"
+        "  max_parallel: 2\n"
+        "  seed: 19\n"
+        "inputs:\n"
+        "  goal: 利用 UCT 上置信界与虚拟损失并行展开搜索树定位最优解\n"
+        f'  evaluator: ["{sys.executable}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
+        "  artifact: guess.py\n"
+        "  initial_program: initial_program.py\n"
+        "  max_total_tasks: 5\n"
+        "  max_concurrent_tasks: 2\n"
+        "  max_children_per_node: 2\n"
+        "  max_debug_attempts: 1\n",
+        encoding="utf-8",
+    )
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    guesses = [25000, 41000, 39000, 42300, 42420]
+    idx = [0]
+
+    def handler(eng: RuntimeEngine, rid: str, rdir: Path, disp: Mapping[str, Any]) -> None:
+        tdir = rdir / "tasks" / disp["task_id"]
+        g = guesses[min(idx[0], len(guesses) - 1)]
+        idx[0] += 1
+        (tdir / "guess.py").write_text(f"def guess() -> int:\n    return {g}\n", encoding="utf-8")
+        eng.complete_task(rid, disp["task_id"], disp["dispatch"], status="ok", summary=f"UCT 扩展节点猜测 {g}")
+
+    final = _drive_to_finish(engine, proj, run_id, handler)
+    assert final["status"] == "finished"
+    return proj, run_id
+
+
+def _build_nas_agent_run(work_root: Path) -> tuple[Path, str]:
+    proj = work_root / "tinynet-pareto-nas"
+    shutil.copytree(REPO_ROOT / "examples" / "nas-agent", proj)
+    subprocess.run(["git", "init"], cwd=proj, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ui-critic@grove.local"], cwd=proj, check=True)
+    subprocess.run(["git", "config", "user.name", "Grove UI Critic"], cwd=proj, check=True)
+    subprocess.run(["git", "add", "."], cwd=proj, check=True)
+    subprocess.run(["git", "commit", "-m", "init tinynet"], cwd=proj, check=True, capture_output=True)
+
+    (proj / "grove.yml").write_text(
+        f"""method: nas_agent
+run:
+  max_parallel: 2
+  seed: 23
+  resources:
+    gpu:
+      tokens: ["0", "1"]
+      env:
+        CUDA_VISIBLE_DEVICES: "{{tokens}}"
+  workspace:
+    mounts: ["data"]
+    protected_paths: ["scripts/probe.py", "scripts/train.py"]
+    env:
+      PYTHONPATH: "{{{{ task.workdir }}}}/src:{{{{ task.workdir }}}}"
+inputs:
+  goal: 在参数量上限 950 约束下探索 TinyNet 精度与参数量的二维帕累托前沿
+  probe_cmd: ["{sys.executable}", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
+  train_cmd: ["{sys.executable}", "scripts/train.py", "--epochs", "10", "--out", "$OUTPUT_JSON"]
+  max_architectures: 4
+  max_concurrent: 2
+  max_coder_retries: 1
+  max_params: 950
+  max_latency_ms: 150.0
+  proxy_threshold: 0.10
+  train_resources:
+    gpu: 1
+  primary_metric: accuracy
+  primary_direction: max
+  secondary_metric: params
+  secondary_direction: min
+""",
+        encoding="utf-8",
+    )
+
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    arch_specs = [
+        ("SlimBottleneck12", 12, 6),
+        ("GatedResidual16", 16, 8),
+        ("WideMLP24", 24, 12),
+        ("CompactMicro10", 10, 5),
+    ]
+    a_idx = [0]
+    injected_nan = [False]
+
+    def handler(eng: RuntimeEngine, rid: str, rdir: Path, disp: Mapping[str, Any]) -> None:
+        tid = disp["task_id"]
+        role = disp["role"]
+        raw_op = Path(disp["order_path"])
+        order_path = raw_op if raw_op.is_absolute() else (proj / raw_op)
+        order_txt = order_path.read_text(encoding="utf-8")
+        tdir = order_path.parent
+
+        if role == "architect":
+            spec = arch_specs[min(a_idx[0], len(arch_specs) - 1)]
+            a_idx[0] += 1
+            (tdir / "proposal.json").write_text(
+                json.dumps(
+                    {
+                        "arch_name": spec[0],
+                        "base_arch_id": "a0001" if a_idx[0] > 2 else None,
+                        "structural_changes": f"hidden={spec[1]}, bottleneck={spec[2]}",
+                        "hypothesis": "门控瓶颈结构改善低参数分类边界",
+                        "expected_tradeoff": "更低参数量与更高精度",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary=f"提出架构 {spec[0]}")
+        elif role == "coder":
+            wt_dir = proj / ".grove" / "wt" / rid / tid
+            model_py = wt_dir / "src" / "tinynet" / "model.py"
+            is_debug = "mode=debug" in order_txt
+            if not is_debug and not injected_nan[0] and "GatedResidual16" in order_txt:
+                injected_nan[0] = True
+                model_py.write_text(
+                    "from tinynet.blocks import Linear, Module\n"
+                    "class TinyNet(Module):\n"
+                    "    def __init__(self, in_dim=8, num_classes=4):\n"
+                    "        self.head = Linear(in_dim, num_classes, seed=1)\n"
+                    "    def forward(self, x):\n"
+                    "        return [[float('nan')] * 4 for _ in x]\n"
+                    "    def backward(self, g): return g\n"
+                    "    def parameters(self): return self.head.parameters()\n"
+                    "def build_model(in_dim=8, num_classes=4): return TinyNet(in_dim, num_classes)\n",
+                    encoding="utf-8",
+                )
+                (tdir / "impl.json").write_text('{"summary":"unstable draft"}', encoding="utf-8")
+                eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary="初步实现（触发 NaN 探针守卫）")
+            else:
+                h_dim, b_dim = 16, 8
+                for name, hd, bd in arch_specs:
+                    if name in order_txt:
+                        h_dim, b_dim = hd, bd
+                        break
+                model_py.write_text(
+                    "from tinynet.blocks import GatedBottleneckBlock, LayerNorm, Linear, Module, Sequential\n\n"
+                    "class TinyNet(Module):\n"
+                    "    def __init__(self, in_dim: int = 8, num_classes: int = 4) -> None:\n"
+                    "        self.net = Sequential([\n"
+                    f"            Linear(in_dim, {h_dim}, seed=5),\n"
+                    f"            LayerNorm({h_dim}),\n"
+                    f"            GatedBottleneckBlock({h_dim}, bottleneck_dim={b_dim}, seed=11),\n"
+                    f"            Linear({h_dim}, num_classes, seed=17),\n"
+                    "        ])\n\n"
+                    "    def forward(self, x): return self.net.forward(x)\n"
+                    "    def backward(self, g): return self.net.backward(g)\n"
+                    "    def parameters(self): return self.net.parameters()\n\n"
+                    "def build_model(in_dim: int = 8, num_classes: int = 4) -> TinyNet:\n"
+                    "    return TinyNet(in_dim, num_classes)\n",
+                    encoding="utf-8",
+                )
+                (tdir / "impl.json").write_text(json.dumps({"summary": f"h={h_dim}, b={b_dim}"}), encoding="utf-8")
+                eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary=f"实现门控瓶颈网络 h={h_dim}")
+        elif role == "reflector":
+            (tdir / "reflection.json").write_text(
+                json.dumps({"outcome": "pareto_advance", "lesson": "紧凑瓶颈模块提升参数效率"}),
+                encoding="utf-8",
+            )
+            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary="归因结构收益")
+
+    final = _drive_to_finish(engine, proj, run_id, handler)
+    assert final["status"] == "finished"
+    return proj, run_id
+
+
+def _build_prof_opt_run(work_root: Path) -> tuple[Path, str]:
+    proj = work_root / "prof-opt-kernel"
+    proj.mkdir(parents=True)
+    ws_dir = proj / "artifacts" / "prof-opt"
+    (proj / "model").mkdir()
+    (proj / "model" / "resnet.py").write_text("class Block:\n    pass\n", encoding="utf-8")
+    train_script = proj / "run_train.py"
+    train_script.write_text(
+        "import json, os, sys\n"
+        "vid, acc = sys.argv[1], float(sys.argv[2])\n"
+        "for ep in range(1, 46):\n"
+        "    print(f'[train:{vid}] step={ep:02d}/45 metric={acc - 0.05/(ep+1):.4f}', flush=True)\n"
+        "payload = {'vid': vid, 'val_acc': acc, 'status': 'ok'}\n"
+        "out_p = os.environ.get('GROVE_OUTPUT_JSON', '')\n"
+        "if out_p: json.dump(payload, open(out_p, 'w'))\n"
+        "print(json.dumps(payload), flush=True)\n",
+        encoding="utf-8",
+    )
+    (proj / "grove.yml").write_text(
+        "method: prof_opt\n"
+        "run:\n"
+        "  max_parallel: 2\n"
+        "  resources:\n"
+        "    gpu:\n"
+        "      tokens: ['0', '1']\n"
+        "      env:\n"
+        "        CUDA_VISIBLE_DEVICES: '{token}'\n"
+        "inputs:\n"
+        f"  project_root: {json.dumps(str(proj))}\n"
+        "  model_path: model/resnet.py\n"
+        "  latency_reduction_min: 0.35\n"
+        "  accuracy_budget: 0.02\n"
+        "  profile_chip: '6613'\n"
+        "  max_rounds: 2\n"
+        "  idle_round_cap: 3\n",
+        encoding="utf-8",
+    )
+    gate_src = REPO_ROOT / "methods" / "prof_opt" / "scripts" / "gate_node.sh"
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    propose_calls = [0]
+    probe_calls = [0]
+
+    def handler(eng: RuntimeEngine, rid: str, rdir: Path, disp: Mapping[str, Any]) -> None:
+        role = disp["role"]
+        tid = disp["task_id"]
+        tdir = rdir / "tasks" / tid
+
+        def done_json(obj: Mapping[str, Any], summary: str) -> None:
+            (tdir / "output.json").write_text(json.dumps(dict(obj), ensure_ascii=False), encoding="utf-8")
+            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary=summary)
+
+        if role == "po_flatten":
+            (ws_dir / "scripts").mkdir(parents=True, exist_ok=True)
+            dst = ws_dir / "scripts" / "gate_node.sh"
+            dst.write_bytes(gate_src.read_bytes())
+            dst.chmod(0o755)
+            (ws_dir / "state.json").write_text('{"completed_rounds":0,"idle_rounds":0,"winner_found":false}', encoding="utf-8")
+            done_json({"flatten_passed": True}, "工作区勘察通过")
+        elif role == "po_contract":
+            done_json({"viable": True}, "三项契约验证通过")
+        elif role == "po_baseline":
+            done_json(
+                {
+                    "status": "executed",
+                    "jobs": [{"vid": "baseline", "argv": [sys.executable, str(train_script), "baseline", "0.912"], "resources": {"gpu": 1}}],
+                },
+                "基线剖析完成并启动后台训练",
+            )
+        elif role == "po_propose":
+            propose_calls[0] += 1
+            if propose_calls[0] == 1:
+                done_json({"status": "failed", "error": "算子融合形状不匹配"}, "首轮提案张量形状异常")
+            elif propose_calls[0] == 2:
+                done_json({"status": "executed", "vid": "v001"}, "修复形状并生成变体 v001")
+            else:
+                done_json({"status": "executed", "vid": "v002"}, "生成融合变体 v002")
+        elif role == "po_repair":
+            done_json({"action": "rerun", "target": "po_propose"}, "自愈重跑提案节点")
+        elif role == "po_probe":
+            probe_calls[0] += 1
+            (ws_dir / "state.json").write_text(
+                json.dumps({"completed_rounds": probe_calls[0], "idle_rounds": 0, "winner_found": probe_calls[0] >= 2}),
+                encoding="utf-8",
+            )
+            vid = f"v00{probe_calls[0]}"
+            done_json(
+                {
+                    "status": "executed",
+                    "jobs": [{"vid": vid, "argv": [sys.executable, str(train_script), vid, f"0.91{5 + probe_calls[0]}"], "resources": {"gpu": 1}}],
+                },
+                f"变体 {vid} 时延实测达标",
+            )
+        elif role == "po_report":
+            done_json({"status": "succeeded", "winner": "v002", "reason": "时延降低 46.1%"}, "输出优胜总结报告")
+
+    final = _drive_to_finish(engine, proj, run_id, handler)
+    assert final["status"] == "finished"
+    return proj, run_id
+
+
+def _build_showcase_13_run(work_root: Path) -> tuple[Path, str]:
+    """Active (`running`) run publishing all 13 PANEL_TYPES + unknown JSON fallback + 1 malformed dropped panel."""
+    proj = work_root / "full-13-panel-showcase"
+    m_dir = proj / "methods" / "showcase_13"
+    (m_dir / "agents").mkdir(parents=True)
+    (m_dir / "agents" / "worker.md").write_text(
+        "---\nname: worker\ndescription: Showcase worker\ntools: [read, write, edit, bash, glob, grep]\n---\nRun task.\n",
+        encoding="utf-8",
+    )
+    (m_dir / "method.yml").write_text(
+        "name: showcase_13\n"
+        'spec: "3.1"\n'
+        "description: Exhaustive 13-panel active showcase\n"
+        "entry: flow.py:Showcase13\n"
+        "notes: accept\n"
+        "inputs:\n"
+        "  goal:\n"
+        "    type: string\n"
+        "    default: 覆盖全部 13 种封闭面板类型、断轴、帕累托前沿、对照实验与非致命异常降级横幅的综合基准运行\n",
+        encoding="utf-8",
+    )
+    (m_dir / "flow.py").write_text(
+        """from __future__ import annotations
+from grove.api import Method, Started, Task, TaskDone
+
+class Showcase13(Method):
+    def on_event(self, ctx, event):
+        if isinstance(event, Started):
+            return [
+                Task(name="calibrate", kind="agent", role="worker", brief="Calibrate baseline", deliverables=["cal.json"], meta={"cand": "c01"}),
+                Task(name="bad_probe", kind="script", argv=["python3", "-c", "import sys; print('singular matrix', flush=True); sys.exit(2)"], meta={"cand": "c02"}),
+            ]
+        panels = [
+            {
+                "id": "sc-stats",
+                "type": "stats",
+                "span": 2,
+                "data": {
+                    "items": [
+                        {"id": "best_gap", "value": "0.0271", "caption": "当前最优 tour_gap", "compare": "较基线 43.65 下降 −99.9%", "pin": True},
+                        {"id": "cand_prog", "value": "14", "unit": "/20", "caption": "已完成候选", "compare": "2 个在途", "pin": True},
+                        {"id": "front_cnt", "value": "4", "caption": "非支配前沿解", "compare": "满足时延约束 ≤ 22ms"},
+                        {"id": "accept_rate", "value": "64.3%", "caption": "有效改进率", "compare": "最近窗口 +12.4%"},
+                    ]
+                },
+            },
+            {
+                "id": "sc-progress-broken",
+                "type": "progress",
+                "title": "历史最优收敛曲线（含断轴与阶段标记）",
+                "overline": "SHOWCASE · PROGRESS",
+                "span": 2,
+                "caption": "纵轴在 1.2 处断开：下方压缩区保留基线 43.65，空心圆为单次尝试，底部 × 为失败评估。",
+                "data": {
+                    "x": {"label": "评估序号", "kind": "index"},
+                    "y": {"label": "tour_gap", "direction": "min", "tail": [1.2, 50.0], "tail_ticks": [43.65]},
+                    "series": [
+                        {"id": "best", "name": "历史最优", "role": "primary", "draw": "step", "points": [[0, 43.65], [1, 0.82], [3, 0.34], [6, 0.12], [9, 0.051], [12, 0.0271]]},
+                        {"id": "mean", "name": "窗口均值", "draw": "line", "points": [[1, 0.95], [3, 0.56], [6, 0.29], [9, 0.14], [12, 0.075]]},
+                        {"id": "unmapped", "name": "未知角色回退灰线", "role": "non_existent_role", "draw": "line", "points": [[1, 1.05], [6, 0.48], [12, 0.19]]},
+                    ],
+                    "attempts": [[0, 43.65], [1, 0.82], [2, None], [3, 0.34], [4, 0.61], [5, None], [6, 0.12], [7, 0.22], [8, 0.15], [9, 0.051], [10, 0.088], [11, 0.064], [12, 0.0271]],
+                    "refs": [{"value": 43.65, "label": "初始基线"}, {"value": 0.10, "label": "达标阈值", "role": "good"}],
+                    "bands": [{"from": 0.5, "to": 4.5, "label": "根探索阶段", "role": "lilac"}, {"from": 4.5, "to": 12.5, "label": "定向演化阶段"}],
+                    "marks": [{"x": 6, "y": 0.12, "label": "P1", "role": "good"}, {"x": 9, "y": 0.051, "label": "G1", "role": "amber"}],
+                    "stalls": [{"from": 6, "to": 8.6, "at": 0.12, "label": "局部平台期"}],
+                },
+            },
+            {
+                "id": "sc-scatter",
+                "type": "scatter",
+                "title": "精度与推理时延权衡前沿",
+                "overline": "SHOWCASE · SCATTER",
+                "span": 1,
+                "caption": "实心青点为二维非支配前沿，红色虚线与浅红区为硬时延上限 22ms，基线在图外。",
+                "data": {
+                    "x": {"label": "推理时延 ms", "direction": "min"},
+                    "y": {"label": "验证得分", "direction": "max"},
+                    "points": [
+                        {"id": "c01", "x": 8.4, "y": 0.872, "front": True},
+                        {"id": "c04", "x": 12.6, "y": 0.924, "front": True},
+                        {"id": "c09", "x": 18.2, "y": 0.958, "front": True},
+                        {"id": "c11", "x": 19.5, "y": 0.941, "front": True},
+                        {"id": "c05", "x": 15.8, "y": 0.895, "front": False},
+                        {"id": "c07", "x": 24.6, "y": 0.949, "front": False},
+                    ],
+                    "baseline": {"x": 64.2, "y": 0.615, "label": "base"},
+                    "constraint": {"at_most": True, "value": 22.0, "label": "时延上限 22ms"},
+                },
+            },
+            {
+                "id": "sc-bars",
+                "type": "bars",
+                "title": "候选吞吐量排行（带参照刻度）",
+                "overline": "SHOWCASE · BARS",
+                "span": 1,
+                "caption": "第一名采用三色渐变条，细竖线为上一轮参照值。",
+                "data": {
+                    "direction": "max",
+                    "x": {"label": "吞吐量 req/s"},
+                    "rows": [
+                        {"label": "c12 (最优)", "value": 842.0, "ref": 710.0, "delta": {"text": "+18.6%", "role": "good"}},
+                        {"label": "c09", "value": 786.0, "ref": 710.0},
+                        {"label": "c06", "value": 724.0, "ref": 710.0},
+                        {"label": "c03", "value": 648.0, "ref": 710.0, "delta": {"text": "−8.7%", "role": "bad"}},
+                    ],
+                },
+            },
+            {
+                "id": "sc-stems",
+                "type": "stems",
+                "title": "父子代相对改进幅度（Stems）",
+                "overline": "SHOWCASE · STEMS",
+                "span": 2,
+                "caption": "每根竖线连接父代得分与子代得分；绿色为改进，红色为退步，紫色虚线为历史最优包络。",
+                "data": {
+                    "x": {"label": "候选次序"},
+                    "y": {"label": "tour_gap", "direction": "min"},
+                    "zones": [{"to": 2, "label": "初始根方向"}],
+                    "rows": [
+                        {"x": "c01", "from": None, "to": 0.82, "kind": "root", "role": "primary"},
+                        {"x": "c02", "from": None, "to": 0.96, "kind": "root", "role": "amber"},
+                        {"x": "c03", "from": 0.82, "to": 0.34, "kind": "good", "label": "P1", "band": [0.76, 0.88]},
+                        {"x": "c04", "from": 0.34, "to": 0.51, "kind": "bad"},
+                        {"x": "c06", "from": 0.34, "to": 0.12, "kind": "good", "label": "P2"},
+                        {"x": "c09", "from": 0.12, "to": 0.051, "kind": "good"},
+                        {"x": "c12", "from": 0.051, "to": 0.0271, "kind": "good", "label": "★"},
+                    ],
+                },
+            },
+            {
+                "id": "sc-lineage",
+                "type": "lineage",
+                "title": "多谱系候选树现状",
+                "data": {
+                    "lanes": [{"id": "l1", "label": "谱系 A"}, {"id": "l2", "label": "谱系 B"}],
+                    "best": "c12",
+                    "focus": "c12",
+                    "nodes": [
+                        {"id": "c01", "label": "c01", "gen": 0, "lane": "l1", "parent": None, "quality": 0.35, "state": "done", "ref": {"meta": {"cand": "c01"}}},
+                        {"id": "c02", "label": "c02", "gen": 0, "lane": "l2", "parent": None, "quality": 0.0, "state": "failed", "ref": {"meta": {"cand": "c02"}}},
+                        {"id": "c06", "label": "c06", "gen": 1, "lane": "l1", "parent": "c01", "quality": 0.78, "state": "done", "ref": {"meta": {"cand": "c01"}}},
+                        {"id": "c12", "label": "c12", "gen": 2, "lane": "l1", "parent": "c06", "quality": 1.0, "state": "done", "badges": ["user"], "insp": ["c02"], "ref": {"meta": {"cand": "c01"}}},
+                        {"id": "c13", "label": "c13", "gen": 3, "lane": "l1", "parent": "c12", "quality": None, "state": "running", "ref": {"meta": {"cand": "c13"}}},
+                    ],
+                },
+            },
+            {
+                "id": "sc-steps",
+                "type": "steps",
+                "title": "辅助步骤拓扑",
+                "data": {
+                    "steps": [
+                        {"id": "calibrate", "title": "基线标定", "status": "done", "next": "explore"},
+                        {"id": "explore", "title": "并行搜索", "status": "running", "next": [{"to": "calibrate", "kind": "loop"}, {"to": "verify", "kind": "exit"}]},
+                        {"id": "verify", "title": "终态校验", "status": "pending", "next": []},
+                    ]
+                },
+            },
+            {
+                "id": "sc-table",
+                "type": "table",
+                "title": "候选排行榜（前 10 默认展示 + 展开全部 + 负号规范）",
+                "overline": "SHOWCASE · TABLE",
+                "span": 2,
+                "data": {
+                    "columns": ["候选", "谱系", "tour_gap", "较父代变化", "耗时 (s)", "备注"],
+                    "highlight": 2,
+                    "delta": 3,
+                    "direction_col": 2,
+                    "direction": "min",
+                    "sections": [{"at": 0, "label": "有效收敛候选"}, {"at": 10, "label": "早期探索记录"}],
+                    "rows": [
+                        [f"c{12 - i:02d}", "谱系 A" if i % 2 == 0 else "谱系 B", round(0.0271 + i * 0.031, 4), f"-{42.5 - i * 3.1:.1f}%" if i < 9 else "+6.4%", round(12.4 + i * 1.7, 1), None if i % 3 == 0 else "达标"]
+                        for i in range(12)
+                    ],
+                },
+            },
+            {
+                "id": "sc-markdown",
+                "type": "markdown",
+                "title": "方法运行说明",
+                "overline": "SHOWCASE · MARKDOWN",
+                "data": {
+                    "text": "## 演化态势摘要\\n- **主导特征**：二阶曲率修正项在 `c12` 上将残差压缩至 `0.0271`。\\n- **约束检查**：所有前沿候选均满足 `latency <= 22ms`。"
+                },
+            },
+            {
+                "id": "sc-grouped",
+                "type": "grouped",
+                "title": "分组对照实验（Grouped）",
+                "overline": "SHOWCASE · GROUPED",
+                "tools": [{"kind": "segment", "param": "split", "options": ["Protected", "Exposed"], "on": 0}],
+                "data": {
+                    "y": {"label": "得分", "range": [0.6, 0.85]},
+                    "series": [{"label": "Original", "role": "neutral"}, {"label": "OOD", "role": "primary"}],
+                    "groups": [
+                        {"label": "Baseline", "values": [0.664, 0.639], "caption": {"text": "−0.025", "role": "bad"}},
+                        {"label": "Proposed", "values": [0.785, 0.792], "role": "primary", "caption": {"text": "+0.007", "role": "good"}},
+                    ],
+                },
+            },
+            {
+                "id": "sc-tradeoff",
+                "type": "tradeoff",
+                "title": "并发度双轴权衡（Tradeoff）",
+                "overline": "SHOWCASE · TRADEOFF",
+                "data": {
+                    "x": ["c=1", "c=2", "c=4", "c=8"],
+                    "bars": {"label": "墙钟耗时 (s)", "values": [510, 320, 145, 92], "labels": ["", "−37%", "−72%", "−82%"]},
+                    "line": {"label": "最终误差", "values": [0.031, 0.029, 0.027, 0.035]},
+                    "select": 2,
+                    "knee": 2,
+                    "knee_label": "最优性价比拐点",
+                },
+            },
+            {
+                "id": "sc-deviation",
+                "type": "deviation",
+                "title": "消融实验偏差（Deviation）",
+                "overline": "SHOWCASE · DEVIATION",
+                "data": {
+                    "direction": "max",
+                    "rows": [
+                        {"label": "Full System", "value": 0.7329, "ref": True},
+                        {"label": "w/o Notes", "value": 0.7190, "ci": 0.006},
+                        {"label": "w/o Guidance", "value": 0.7085, "ci": 0.008},
+                        {"label": "+ Worktree Guard", "value": 0.7510, "ci": 0.005},
+                    ],
+                },
+            },
+            {
+                "id": "sc-slope",
+                "type": "slope",
+                "title": "分布内外迁移偏移（Slope）",
+                "overline": "SHOWCASE · SLOPE",
+                "data": {
+                    "x": {"label": "In-Distribution Score", "range": [0.62, 0.82]},
+                    "y": {"label": "Out-of-Distribution Score", "range": [0.62, 0.82]},
+                    "rows": [
+                        {"label": "Baseline A", "from": [0.66, 0.64], "to": [0.74, 0.69], "role": "coral"},
+                        {"label": "Variant B", "from": [0.73, 0.74], "to": [0.80, 0.79], "role": "primary"},
+                    ],
+                },
+            },
+            {
+                "id": "sc-unknown",
+                "type": "future_tensor_topology",
+                "title": "未知扩展面板兼容回退",
+                "overline": "SHOWCASE · JSON FALLBACK",
+                "data": {"schema_version": "4.0-exp", "layers": [8, 16, 4]},
+            },
+            {
+                "id": "malformed-progress-no-dir",
+                "type": "progress",
+                "title": "损坏的进度图",
+                "data": {"x": {"label": "step"}, "y": {"label": "score"}, "series": [{"id": "s", "points": [[0, 1.0]]}]},
+            },
+        ]
+        ctx.publish(panels)
+        if isinstance(event, TaskDone) and event.task.name == "calibrate":
+            return [
+                Task(name="explore", kind="agent", role="worker", brief="Active worker 1", deliverables=["out1.json"], meta={"cand": "c13"}),
+                Task(name="explore_queued", kind="agent", role="worker", brief="Queued worker 2", deliverables=["out2.json"], meta={"cand": "c14"}),
+            ]
+        return []
+""",
+        encoding="utf-8",
+    )
+    (proj / "grove.yml").write_text(
+        "method: ./methods/showcase_13\n"
+        "run:\n"
+        "  max_parallel: 1\n"
+        "  seed: 7\n"
+        "  budget:\n"
+        "    walltime: 1h\n"
+        "    active_time: 45m\n"
+        "    tasks: 20\n"
+        "inputs:\n"
+        "  goal: 覆盖全部 13 种封闭面板类型、断轴、帕累托前沿、对照实验与非致命异常降级横幅的综合基准运行\n",
+        encoding="utf-8",
+    )
+
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    rdir = proj / ".grove" / "runs" / run_id
+
+    s1 = engine.next_step(run_id)
+    for d in s1["dispatch"]:
+        (rdir / "tasks" / d["task_id"] / "cal.json").write_text('{"ok":true}', encoding="utf-8")
+        engine.complete_task(run_id, d["task_id"], d["dispatch"], status="ok", summary="基线标定完成")
+    engine.wait_for_change(run_id, seconds=4.0)
+    s2 = engine.next_step(run_id)
+    assert s2["status"] == "running"
+    engine.add_note(run_id, "优先验证低时延 <= 15ms 的量化分支")
+    WebExporter().export_run_archive(rdir)
+    return proj, run_id
+
+
+def _build_fallback_strip_run(work_root: Path) -> tuple[Path, str]:
+    """Bare run without custom panels or budget -> verifies '不限' budget & fallback task_strip Process view."""
+    proj = work_root / "minimal-task-strip"
+    m_dir = proj / "methods" / "bare_flow"
+    (m_dir / "agents").mkdir(parents=True)
+    (m_dir / "agents" / "runner.md").write_text(
+        "---\nname: runner\ndescription: Bare runner\ntools: [read, write]\n---\nRun task.\n",
+        encoding="utf-8",
+    )
+    (m_dir / "method.yml").write_text(
+        "name: bare_flow\n"
+        'spec: "3.1"\n'
+        "description: Bare method without custom panels\n"
+        "entry: flow.py:BareFlow\n"
+        "notes: reject\n"
+        "inputs:\n"
+        "  goal:\n"
+        "    type: string\n"
+        "    default: 验证无自定义面板推送时的公共层默认任务分组带与无预算护栏展示\n",
+        encoding="utf-8",
+    )
+    (m_dir / "flow.py").write_text(
+        """from __future__ import annotations
+from grove.api import Finish, Method, Started, Task, TaskDone
+
+class BareFlow(Method):
+    def on_event(self, ctx, event):
+        if isinstance(event, Started):
+            return [Task(name="prepare_data", kind="agent", role="runner", brief="Prepare", deliverables=["prep.json"])]
+        if isinstance(event, TaskDone) and event.task.name == "prepare_data":
+            return [Task(name="verify_schema", kind="agent", role="runner", brief="Verify", deliverables=["ver.json"])]
+        if isinstance(event, TaskDone) and event.task.name == "verify_schema":
+            return [Finish("completed", summary="公共层基础流程验证完成")]
+        return []
+""",
+        encoding="utf-8",
+    )
+    (proj / "grove.yml").write_text(
+        "method: ./methods/bare_flow\n"
+        "run:\n"
+        "  max_parallel: 1\n",
+        encoding="utf-8",
+    )
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+
+    def handler(eng: RuntimeEngine, rid: str, rdir: Path, disp: Mapping[str, Any]) -> None:
+        tdir = rdir / "tasks" / disp["task_id"]
+        for fn in ("prep.json", "ver.json"):
+            (tdir / fn).write_text('{"ok":true}', encoding="utf-8")
+        eng.complete_task(rid, disp["task_id"], disp["dispatch"], status="ok", summary=f"{disp['role']} done")
+
+    final = _drive_to_finish(engine, proj, run_id, handler)
+    assert final["status"] == "finished"
+    return proj, run_id
+
+
+@pytest.fixture(scope="module")
+def playwright_browser() -> Iterator[Browser]:
+    if not CHROME_EXECUTABLE.is_file():
+        pytest.skip(f"Chrome executable not installed at {CHROME_EXECUTABLE}")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=str(CHROME_EXECUTABLE), args=["--no-sandbox"])
+        try:
+            yield browser
+        finally:
+            browser.close()
+
+
+@pytest.fixture(scope="module")
+def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnvironment]:
+    root = tmp_path_factory.mktemp("grove_cp3_ui_audit")
+    gh = root / "grove_home"
+    work = root / "work"
+    gh.mkdir(parents=True)
+    work.mkdir(parents=True)
+
+    prev_gh = os.environ.get("GROVE_HOME")
+    os.environ["GROVE_HOME"] = str(gh)
+    srv = None
+    try:
+        builders = {
+            "evotrias": _build_evotrias_run,
+            "greedy": _build_greedy_run,
+            "mcts": _build_mcts_run,
+            "nas_agent": _build_nas_agent_run,
+            "prof_opt": _build_prof_opt_run,
+            "showcase_13": _build_showcase_13_run,
+            "fallback_strip": _build_fallback_strip_run,
+        }
+        raw_runs: dict[str, tuple[Path, str]] = {k: fn(work) for k, fn in builders.items()}
+
+        srv = create_server(grove_home=gh, host="127.0.0.1", port=0)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        projects, listed_runs = srv.registry.list_runs()
+        proj_id_by_dir = {str(Path(p["project_dir"]).resolve()): p["project_id"] for p in projects}
+        assert len(listed_runs) == 7
+
+        audited: dict[str, AuditedRun] = {}
+        exporter = WebExporter()
+        for key, (pdir, rid) in raw_runs.items():
+            rdir = pdir / ".grove" / "runs" / rid
+            archive_path = rdir / "run-page.html"
+            if not archive_path.is_file():
+                exporter.export_run_archive(rdir)
+            audited[key] = AuditedRun(
+                key=key,
+                project_dir=pdir.resolve(),
+                project_id=proj_id_by_dir[str(pdir.resolve())],
+                run_id=rid,
+                run_dir=rdir.resolve(),
+                archive_html=archive_path.resolve(),
+            )
+
+        yield AuditEnvironment(grove_home=gh, base_url=srv.url, runs=audited)
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        web_meta = gh / "web.json"
+        if web_meta.is_file():
+            try:
+                pid = int(json.loads(web_meta.read_text(encoding="utf-8")).get("pid") or 0)
+                if pid > 0 and pid != os.getpid():
+                    os.kill(pid, 15)
+            except Exception:
+                pass
+        if prev_gh is None:
+            os.environ.pop("GROVE_HOME", None)
+        else:
+            os.environ["GROVE_HOME"] = prev_gh
+
+
+def _open_ready(page: Page, url: str, theme: str) -> dict[str, Any]:
+    """Navigate cleanly (forcing full hash reload via about:blank when needed), set theme, wait for fonts, and verify DOM."""
+    page.goto("about:blank")
+    page.goto(url)
+    page.wait_for_function(
+        "document.readyState === 'complete' && document.fonts.status === 'loaded' && "
+        "document.querySelector('#app') && document.querySelector('#app').children.length > 0"
+    )
+    page.evaluate(f"document.documentElement.setAttribute('data-theme', '{theme}')")
+    page.wait_for_timeout(120)
+    return page.evaluate(CHECK_DOM_GEOMETRY_JS)
+
+
+def _assert_zero_dom_defects(result: Mapping[str, Any], context_label: str) -> None:
+    assert result["overlap"] == [], f"[{context_label}] HTML text overlap detected: {result['overlap']}"
+    assert result["svg"] == [], f"[{context_label}] SVG label/marker collision detected: {result['svg']}"
+    assert result["trunc"] == [], f"[{context_label}] Untitled text truncation detected: {result['trunc']}"
+
+
+def test_negative_dom_verifier_self_test(playwright_browser: Browser, tmp_path: Path) -> None:
+    """Mandatory negative self-test (master-plan.md §6.2.1): prove checker flags all 3 defect classes."""
+    defective_html = tmp_path / "defective_selftest.html"
+    defective_html.write_text(
+        """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"></head><body>
+  <div id="app" style="position:relative;padding:20px;font-family:monospace">
+    <div style="position:absolute;left:24px;top:24px">Overlapping Header Alpha</div>
+    <div style="position:absolute;left:28px;top:26px">Overlapping Header Beta</div>
+    <div class="untitled-clip" style="width:64px;overflow-x:hidden;white-space:nowrap">
+      This clipped text intentionally lacks a title tooltip attribute
+    </div>
+    <svg width="220" height="110">
+      <circle cx="70" cy="55" r="5" fill="#d8414f"/>
+      <text x="70" y="58" class="lab" text-anchor="middle">CollidingLabel</text>
+    </svg>
+  </div>
+</body></html>""",
+        encoding="utf-8",
+    )
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        page.goto(defective_html.as_uri())
+        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
+        assert len(res["overlap"]) > 0, f"Expected overlap > 0 on synthetic overlap, got {res}"
+        assert len(res["svg"]) > 0, f"Expected svg > 0 on synthetic marker collision, got {res}"
+        assert len(res["trunc"]) > 0, f"Expected trunc > 0 on synthetic untitled clipping, got {res}"
+    finally:
+        page.close()
+
+
+def test_all_13_panel_types_covered_and_comparative_svgs_rendered(
+    playwright_browser: Browser,
+    audit_env: AuditEnvironment,
+) -> None:
+    """Verify all 13 closed PANEL_TYPES render native charts/cards (no raw JSON stub for valid comparative panels)."""
+    sc = audit_env.runs["showcase_13"]
+    views = json.loads((sc.run_dir / "views.json").read_text(encoding="utf-8"))
+    published_types = {p["type"] for p in views["panels"]}
+    assert set(PANEL_TYPES).issubset(published_types), f"Missing PANEL_TYPES: {set(PANEL_TYPES) - published_types}"
+    assert len(views["issues"]) == 1
+    assert views["issues"][0]["panel_id"] == "malformed-progress-no-dir"
+
+    for theme in ("light", "dark"):
+        for vw, vh in ((1280, 800), (1600, 1000)):
+            page = playwright_browser.new_page(viewport={"width": vw, "height": vh})
+            try:
+                res = _open_ready(
+                    page,
+                    f"{audit_env.base_url}/#/run/{sc.run_id}/charts?project={sc.project_id}",
+                    theme,
+                )
+                _assert_zero_dom_defects(res, f"showcase_13:charts:top:{theme}:{vw}x{vh}")
+
+                # Dropped-panel non-fatal warning banner MUST appear at top of Charts tab
+                warn_text = page.locator(".warn-banner").inner_text()
+                assert "malformed-progress-no-dir" in warn_text
+
+                # Scatter out-of-range baseline callout MUST render inside SVG without collision
+                scatter_card = page.locator('.gcard[data-panel-id="sc-scatter"]')
+                assert "在图外" in (scatter_card.locator("svg").text_content() or "")
+
+                # All 4 comparative experiment panel types MUST render collision-free <svg> plots
+                for comp_id in ("sc-grouped", "sc-tradeoff", "sc-deviation", "sc-slope"):
+                    card = page.locator(f'.gcard[data-panel-id="{comp_id}"]')
+                    assert card.count() == 1, f"Missing comparative card {comp_id}"
+                    assert card.locator("svg").count() == 1, f"Expected native <svg> inside {comp_id}"
+                    assert card.locator("pre.json").count() == 0
+                    card.scroll_into_view_if_needed()
+                    page.wait_for_timeout(60)
+                    _assert_zero_dom_defects(
+                        page.evaluate(CHECK_DOM_GEOMETRY_JS),
+                        f"showcase_13:{comp_id}:{theme}:{vw}x{vh}",
+                    )
+
+                # Concrete comparative SVG anatomy checks (chart-style.md §2 & panel-contract.md §4)
+                grouped_card = page.locator('.gcard[data-panel-id="sc-grouped"]')
+                assert grouped_card.locator("svg rect.bar").count() == 4
+                assert grouped_card.locator("svg path.brk").count() >= 1
+                assert "纵轴不从 0 起，柱长不能按比例读" in grouped_card.inner_text()
+
+                tradeoff_card = page.locator('.gcard[data-panel-id="sc-tradeoff"]')
+                assert tradeoff_card.locator("svg rect.bar").count() == 4
+                assert tradeoff_card.locator("svg path.ln").count() >= 1
+                assert "最优性价比拐点" in (tradeoff_card.locator("svg").text_content() or "")
+
+                dev_card = page.locator('.gcard[data-panel-id="sc-deviation"]')
+                assert dev_card.locator("svg circle").count() == 4
+                dev_svg_txt = dev_card.locator("svg").text_content() or ""
+                assert "\u22121.9%" in dev_svg_txt
+                assert "+2.5%" in dev_svg_txt
+
+                slope_card = page.locator('.gcard[data-panel-id="sc-slope"]')
+                assert slope_card.locator("svg circle").count() == 4
+                assert slope_card.locator("svg path.head").count() == 2
+                assert "y = x" in (slope_card.locator("svg").text_content() or "")
+
+                # Unknown panel type MUST still gracefully render JSON fallback
+                unknown_card = page.locator('.gcard[data-panel-id="sc-unknown"]')
+                assert unknown_card.locator("pre.json").count() == 1
+            finally:
+                page.close()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize("viewport", [(1280, 800), (1600, 1000)])
+def test_full_matrix_live_server_views_and_interactions(
+    playwright_browser: Browser,
+    audit_env: AuditEnvironment,
+    theme: str,
+    viewport: tuple[int, int],
+) -> None:
+    """Sweep Light & Dark × 1280x800 & 1600x1000 across Home, all 5 tabs, 7 runs, Inspector, and Code Diff."""
+    vw, vh = viewport
+    ctx = playwright_browser.new_context(viewport={"width": vw, "height": vh}, color_scheme=theme)
+    page = ctx.new_page()
+    page.add_init_script(f"localStorage.setItem('grove-theme', '{theme}');")
+    tag = f"{theme}:{vw}x{vh}"
+
+    try:
+        # 1. Multi-Project Home (`/`)
+        res_home = _open_ready(page, f"{audit_env.base_url}/#/home", theme)
+        _assert_zero_dom_defects(res_home, f"home:{tag}")
+
+        # Active running run (`showcase_13`) MUST be sorted first on Home (`pages.md` §2.1)
+        first_row_text = page.locator("table.bt tbody tr").first.inner_text()
+        assert "full-13-panel-showcase" in first_row_text
+        assert "运行中" in first_row_text
+
+        # 2. Every run across Overview, Process, Charts, Tables, Records
+        for key, ar in audit_env.runs.items():
+            for tab in ("overview", "process", "charts", "tables", "records"):
+                url = f"{audit_env.base_url}/#/run/{ar.run_id}/{tab}?project={ar.project_id}"
+                res = _open_ready(page, url, theme)
+                _assert_zero_dom_defects(res, f"live:{key}:{tab}:{tag}")
+
+                # Topbar MUST NEVER overflow horizontally off-screen
+                top_overflow = page.evaluate(
+                    "() => { const t = document.querySelector('header.top'); return t ? t.scrollWidth - t.clientWidth : 0; }"
+                )
+                assert top_overflow <= 1, f"[{key}:{tab}:{tag}] Topbar overflowed horizontally by {top_overflow}px"
+
+                # Exactly ONE active project item highlighted in left sidebar (even when run_ids collide!)
+                active_nav_cnt = page.locator(".side .nav-item.on").count()
+                assert active_nav_cnt == 1, f"[{key}:{tab}:{tag}] Expected 1 active sidebar item, got {active_nav_cnt}"
+
+                # Exactly 5 run tabs, zero replay scrubbers/sliders anywhere
+                assert page.locator("nav.tabs .tab-link").count() == 5
+                assert page.locator(".rp-track, .rp-btns, svg .ghost").count() == 0
+
+                if tab == "overview":
+                    # Zero full event-stream table on Overview (`pages.md` §4)
+                    assert page.locator("[data-event-filter]").count() == 0
+                    if vw == 1280 and vh == 800:
+                        total_bottom = page.evaluate(
+                            "() => { const m = document.querySelector('main.main'); "
+                            "return Math.round(m.getBoundingClientRect().top + m.scrollHeight); }"
+                        )
+                        assert total_bottom <= 1600, (
+                            f"[{key}:overview:{tag}] Overview blocks exceeded 2 screens (1600px): {total_bottom}px"
+                        )
+                    if key == "fallback_strip":
+                        # Unset budget shows "不限" and zero progress bars
+                        assert "不限" in page.locator(".base-kpis").inner_text()
+                        assert page.locator(".base-kpis .bbar-track").count() == 0
+
+                if tab == "process":
+                    assert "现在在哪" in page.locator(".cv-head").inner_text()
+                    if key in ("evotrias", "greedy", "mcts", "nas_agent"):
+                        # Verify `best` node in lineage has strictly largest main ring radius!
+                        radii = page.evaluate(
+                            """() => [...document.querySelectorAll('.lineage-node')].map((g) => ({
+                              id: g.getAttribute('data-node-id'),
+                              r: Number(g.querySelector('circle[data-main-ring="1"]')?.getAttribute('r') || 0),
+                              txt: g.textContent || ''
+                            }))"""
+                        )
+                        best_nodes = [n for n in radii if "★" in n["txt"]]
+                        other_nodes = [n for n in radii if "★" not in n["txt"]]
+                        if best_nodes and other_nodes:
+                            assert best_nodes[0]["r"] > max(n["r"] for n in other_nodes)
+                    elif key == "prof_opt":
+                        assert page.locator(".step-node").count() == 8
+                        # Merged right-gutter on_error bus rail must terminate in a single amber arrowhead
+                        err_arrows = page.evaluate(
+                            """() => [...document.querySelectorAll('.cv-body svg path[marker-end]')]
+                              .filter((p) => (p.getAttribute('marker-end') || '').includes('ar-err-')).length"""
+                        )
+                        assert err_arrows == 1, f"Expected 1 merged on_error bus arrowhead, got {err_arrows}"
+                    elif key == "fallback_strip":
+                        assert page.locator(".task-band-node").count() == 2
+
+        # 3. Interactive Task Inspector & Unified + Side-by-Side Code Diff on real Git worktree (`evotrias`)
+        evo = audit_env.runs["evotrias"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/process?project={evo.project_id}", theme)
+        # Click repaired candidate c0002 in lineage -> must open Inspector defaulting to its agent code task!
+        page.locator('.lineage-node[data-node-id="c0002"]').click()
+        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+        page.wait_for_timeout(120)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:evotrias:c0002:{tag}")
+
+        insp_text = page.locator("#inspector").inner_text()
+        assert "# 工单" in insp_text, "Expected clicking completed lineage node to display agent order.md directly"
+        assert "pkg/solver.py" in insp_text, "Expected agent worktree changed file in Inspector"
+
+        # Switch to evaluate task chip inside Inspector to verify 40-line log tail + "看全部" expansion
+        eval_chip = page.locator("#inspector [data-open-task]").filter(has_text="evaluate")
+        assert eval_chip.count() >= 1
+        eval_chip.last.click()
+        page.wait_for_timeout(120)
+        assert "[eval] step=" in page.locator("#inspector").inner_text()
+        if page.locator("[data-load-full-log]").count() > 0:
+            page.locator("[data-load-full-log]").click()
+            page.wait_for_timeout(120)
+            assert "[eval] step=01" in page.locator("#inspector").inner_text()
+            _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:evotrias:fulllog:{tag}")
+
+        # Switch back to debug/implement code task and open Unified & Side-by-Side Code Diff + Full File!
+        code_chip = page.locator("#inspector [data-open-task]").filter(has_text="debug")
+        if code_chip.count() == 0:
+            code_chip = page.locator("#inspector [data-open-task]").filter(has_text="implement")
+        code_chip.first.click()
+        page.wait_for_timeout(120)
+        page.locator("[data-open-diff]").first.click()
+        page.wait_for_selector("#diff-Overlay:not([hidden])")
+        page.wait_for_timeout(120)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:unified:{tag}")
+        assert "COEFF_A" in page.locator("#diff-Overlay").inner_text()
+
+        page.locator('[data-diff-mode="split"]').click()
+        page.wait_for_timeout(120)
+        assert page.locator("#diff-Overlay .sbs-row").count() > 0
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:split:{tag}")
+
+        page.locator("[data-open-full-file]").first.click()
+        page.wait_for_timeout(120)
+        assert "def predict" in page.locator("#diff-Overlay").inner_text()
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:fullfile:{tag}")
+
+        # 4. Interactive Task Inspector on `steps` node (`prof_opt` `po_propose`)
+        po = audit_env.runs["prof_opt"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{po.run_id}/process?project={po.project_id}", theme)
+        page.locator('.step-node[data-step-id="po_propose"]').click()
+        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+        page.wait_for_timeout(120)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:prof_opt:steps:{tag}")
+        assert "output.json" in page.locator("#inspector").inner_text()
+
+        # 5. Tables status filter, >10-row "看全部" toggle, empty table row, unified float decimals & Records config
+        _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/tables?project={evo.project_id}", theme)
+        assert "暂无记录" in page.locator('.gcard[data-panel-id="evo-guidance"]').inner_text()
+
+        sc = audit_env.runs["showcase_13"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{sc.run_id}/tables?project={sc.project_id}", theme)
+        assert page.locator(".gt .v.first").count() >= 1
+        assert page.locator(".gt .v.second").count() >= 1
+        assert "\u2212" in page.locator(".gt").inner_text()  # True minus U+2212
+        assert "None" not in page.locator(".gt").inner_text()
+        page.locator("[data-toggle-rows]").first.click()
+        page.wait_for_timeout(80)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"tables:expanded:{tag}")
+        # Unified float decimals in column 4 (24.3, 26.0, 27.7 -> trailing .0 preserved!)
+        assert "26.0" in page.locator('.gcard[data-panel-id="sc-table"]').inner_text()
+        page.locator('[data-task-filter="failed"]').click()
+        page.wait_for_timeout(80)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"tables:filtered:{tag}")
+
+        _open_ready(page, f"{audit_env.base_url}/#/run/{sc.run_id}/records?project={sc.project_id}", theme)
+        page.locator("details.cfg-card summary").click()
+        page.wait_for_timeout(80)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"records:cfg_open:{tag}")
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize("viewport", [(1280, 800), (1600, 1000)])
+def test_exported_offline_run_page_archives_matrix(
+    playwright_browser: Browser,
+    audit_env: AuditEnvironment,
+    theme: str,
+    viewport: tuple[int, int],
+) -> None:
+    """Verify standalone offline file:// run-page.html archives across Light & Dark × 1280x800 & 1600x1000."""
+    vw, vh = viewport
+    ctx = playwright_browser.new_context(viewport={"width": vw, "height": vh}, color_scheme=theme)
+    page = ctx.new_page()
+    page.add_init_script(f"localStorage.setItem('grove-theme', '{theme}');")
+    tag = f"archive:{theme}:{vw}x{vh}"
+
+    try:
+        for key in ("evotrias", "nas_agent", "prof_opt", "showcase_13"):
+            ar = audit_env.runs[key]
+            html_text = ar.archive_html.read_text(encoding="utf-8")
+            assert html_text.count("data:font/woff2;base64,") == 3
+            uri = ar.archive_html.as_uri()
+
+            for tab in ("overview", "process", "charts", "tables", "records"):
+                res = _open_ready(page, f"{uri}#/run/{ar.run_id}/{tab}", theme)
+                _assert_zero_dom_defects(res, f"{tag}:{key}:{tab}")
+
+            if key == "evotrias":
+                _open_ready(page, f"{uri}#/run/{ar.run_id}/process", theme)
+                page.locator('.lineage-node[data-node-id="c0002"]').click()
+                page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+                page.wait_for_timeout(100)
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:inspector")
+                page.locator("[data-open-diff]").first.click()
+                page.wait_for_selector("#diff-Overlay:not([hidden])")
+                page.wait_for_timeout(100)
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:diff_unified")
+                page.locator('[data-diff-mode="split"]').click()
+                page.wait_for_timeout(100)
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:diff_split")
+    finally:
+        ctx.close()
+
+
+def test_ground_truth_numerical_recomputation_and_style_tokens(
+    playwright_browser: Browser,
+    audit_env: AuditEnvironment,
+) -> None:
+    """Rubric §6.3.3–6.3.8: recompute raw task output.json -> grove.db/views.json -> live Chrome DOM."""
+    expected_home_best: dict[str, str] = {}
+
+    for key, ar in audit_env.runs.items():
+        payload = build_run_payload(ar.run_dir, project_id=ar.project_id)
+        conn = open_db_readonly(ar.run_dir / "grove.db")
+        try:
+            run_row = dict(conn.execute("SELECT * FROM runs WHERE run_id = ?", (ar.run_id,)).fetchone())
+            task_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE run_id = ?", (ar.run_id,)).fetchall()]
+            event_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM events WHERE run_id = ?", (ar.run_id,)).fetchone()["c"])
+        finally:
+            conn.close()
+
+        assert payload["task_counts"]["total"] == len(task_rows)
+        assert payload["task_counts"]["done"] == sum(1 for t in task_rows if t["status"] == "done")
+        assert payload["task_counts"]["failed"] == sum(1 for t in task_rows if t["status"] == "failed")
+        assert len(payload["events"]) == event_cnt
+        assert payload["metrics"]["wall_seconds"] == pytest.approx(float(run_row["wall_seconds"]))
+        assert payload["metrics"]["active_seconds"] == pytest.approx(float(run_row["active_seconds"]))
+        assert payload["metrics"]["agent_seconds"] == pytest.approx(float(run_row["agent_seconds"]))
+
+        # Recompute objective best scores straight from raw script task output.json deliverables on disk
+        if key in ("evotrias", "greedy", "mcts"):
+            raw_scores: list[float] = []
+            for t in task_rows:
+                if t["kind"] == "script" and t["status"] == "done":
+                    out_p = ar.run_dir / "tasks" / t["task_id"] / "output.json"
+                    if out_p.is_file():
+                        val = json.loads(out_p.read_text(encoding="utf-8")).get("fitness")
+                        if isinstance(val, (int, float)) and math.isfinite(val):
+                            raw_scores.append(float(val))
+            assert raw_scores, f"Expected finite evaluated fitness scores on disk for {key}"
+            recomputed_best = max(raw_scores)
+            assert float(payload["best_text"]) == pytest.approx(recomputed_best, rel=1e-5)
+
+            views = json.loads((ar.run_dir / "views.json").read_text(encoding="utf-8"))
+            prog_panel = next(p for p in views["panels"] if p["type"] == "progress")
+            series_pts = prog_panel["data"]["series"][0]["points"]
+            assert float(series_pts[-1][1]) == pytest.approx(recomputed_best, rel=1e-5)
+
+        elif key == "nas_agent":
+            train_accs: list[float] = []
+            for t in task_rows:
+                if t["name"] == "train" and t["status"] == "done":
+                    out_p = ar.run_dir / "tasks" / t["task_id"] / "output.json"
+                    if out_p.is_file():
+                        obj = json.loads(out_p.read_text(encoding="utf-8"))
+                        acc = obj.get("accuracy")
+                        params = obj.get("params", 0)
+                        if isinstance(acc, (int, float)) and params <= 950:
+                            train_accs.append(float(acc))
+            assert train_accs, "Expected finite trained accuracy scores on disk for nas_agent"
+            assert float(payload["best_text"]) == pytest.approx(max(train_accs), abs=1e-4)
+
+        elif key == "prof_opt":
+            # prof_opt pins round ("1/2") and background trains ("3/3"), neither of which is a best score;
+            # per pages.md §2.1 ("当前最佳：方法钉上来的；没钉时留空"), best_text MUST be empty, NOT "3/3"!
+            assert payload["best_text"] == "", f"Non-best train ratio leaked into Home best_text: {payload['best_text']!r}"
+
+        elif key == "fallback_strip":
+            assert payload["best_text"] == ""
+            assert f"{payload['task_counts']['done']} / {payload['task_counts']['total']}" in payload["progress_text"]
+
+        expected_home_best[ar.project_dir.name] = payload["best_text"]
+
+    # Verify live Chrome DOM renders exact ground-truth Home "当前最佳" cells, Overview KPIs, fonts & glow
+    page = playwright_browser.new_page(viewport={"width": 1600, "height": 1000})
+    try:
+        _open_ready(page, f"{audit_env.base_url}/#/home", "light")
+        home_rows = page.evaluate(
+            """() => [...document.querySelectorAll('table.bt tbody tr')].map((tr) => {
+              const tds = tr.querySelectorAll('td');
+              const pname = tr.querySelector('.pname')?.textContent?.trim() || '';
+              return {pname, bestCell: tds[4] ? tds[4].textContent.trim() : ''};
+            })"""
+        )
+        assert len(home_rows) == 7
+        for row in home_rows:
+            assert row["bestCell"] == expected_home_best[row["pname"]], (
+                f"Home DOM best mismatch for {row['pname']}: got {row['bestCell']!r}, "
+                f"expected {expected_home_best[row['pname']]!r}"
+            )
+
+        evo = audit_env.runs["evotrias"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/overview?project={evo.project_id}", "light")
+        assert expected_home_best[evo.project_dir.name] in page.locator(".counters").inner_text()
+        assert "20 / 21" in page.locator(".base-kpis").inner_text().replace("\n", " ")
+
+        sc = audit_env.runs["showcase_13"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{sc.run_id}/charts?project={sc.project_id}", "dark")
+        style_facts = page.evaluate(
+            """() => {
+              const bodyFont = getComputedStyle(document.body).fontFamily;
+              const h3 = document.querySelector('.gcard .gh h3');
+              const tk = document.querySelector('.gcard svg text.tk');
+              const heroCurve = document.querySelector('.gcard[data-panel-id="sc-progress-broken"] svg path.ln.glow');
+              return {
+                bodyFont,
+                headingFont: h3 ? getComputedStyle(h3).fontFamily : '',
+                tickFont: tk ? getComputedStyle(tk).fontFamily : '',
+                strokeWidth: heroCurve ? getComputedStyle(heroCurve).strokeWidth : '',
+                glowFilter: heroCurve ? getComputedStyle(heroCurve).filter : '',
+              };
+            }"""
+        )
+        assert "Inter" in style_facts["bodyFont"]
+        assert "Space Grotesk" in style_facts["headingFont"]
+        assert "JetBrains Mono" in style_facts["tickFont"]
+        assert style_facts["strokeWidth"] == "3px"
+        assert "drop-shadow" in style_facts["glowFilter"]
+    finally:
+        page.close()

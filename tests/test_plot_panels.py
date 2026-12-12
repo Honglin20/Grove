@@ -705,3 +705,181 @@ class TestSvgAndPanelRenderers:
         assert valid == []
         assert len(issues) == 2
 
+
+
+# ---------------------------------------------------------------------------
+# 4. Comparative renderers (grouped / tradeoff / deviation / slope) & CP3 polish
+# ---------------------------------------------------------------------------
+
+
+def _svg_text_boxes(svg: str) -> list[str]:
+    return re.findall(r"<text[^>]*>([^<]*)</text>", svg)
+
+
+class TestComparativeRenderersAndPolish:
+    def test_all_four_comparative_types_render_native_svg(self) -> None:
+        panels = [
+            {
+                "id": "g",
+                "type": "grouped",
+                "data": {
+                    "y": {"label": "得分", "range": [0.6, 0.85]},
+                    "series": [{"label": "Original", "role": "neutral"}, {"label": "OOD", "role": "primary"}],
+                    "groups": [
+                        {"label": "Baseline", "values": [0.664, 0.639], "caption": {"text": "−0.025", "role": "bad"}},
+                        {"label": "Proposed", "values": [0.785, 0.792], "role": "primary"},
+                    ],
+                },
+            },
+            {
+                "id": "t",
+                "type": "tradeoff",
+                "data": {
+                    "x": ["c=1", "c=2", "c=4", "c=8"],
+                    "bars": {"label": "耗时 (s)", "values": [510, 320, 145, 92], "labels": ["", "−37%", "−72%", "−82%"]},
+                    "line": {"label": "误差", "values": [0.031, 0.029, 0.027, 0.035]},
+                    "select": 2,
+                    "knee": 2,
+                    "knee_label": "拐点",
+                },
+            },
+            {
+                "id": "d",
+                "type": "deviation",
+                "data": {
+                    "direction": "max",
+                    "rows": [
+                        {"label": "Full", "value": 0.7329, "ref": True},
+                        {"label": "w/o A", "value": 0.7190, "ci": 0.006},
+                        {"label": "+ B", "value": 0.7510, "ci": 0.005},
+                    ],
+                },
+            },
+            {
+                "id": "s",
+                "type": "slope",
+                "data": {
+                    "x": {"label": "In", "range": [0.62, 0.82]},
+                    "y": {"label": "Out", "range": [0.62, 0.82]},
+                    "rows": [
+                        {"label": "A", "from": [0.66, 0.64], "to": [0.74, 0.69], "role": "coral"},
+                        {"label": "B", "from": [0.73, 0.74], "to": [0.80, 0.79], "role": "primary"},
+                    ],
+                },
+            },
+        ]
+        for panel in panels:
+            card = render_panel(panel)
+            assert "<svg" in card, panel["id"]
+            assert 'class="json"' not in card, panel["id"]
+            svg, _legend = render_panel_svg(panel, width=560)
+            _assert_well_formed_svg(svg)
+
+        g_svg, g_lg = render_panel_svg(panels[0], width=560)
+        assert "Baseline" in g_svg and "0.792" in g_svg
+        assert "纵轴不从 0 起" in g_lg  # cut axis disclosed in legend
+        t_svg, _ = render_panel_svg(panels[1], width=560)
+        assert "−72%" in t_svg and "拐点" in t_svg
+        d_svg, _ = render_panel_svg(panels[2], width=560)
+        assert "+2.5%" in d_svg and "\u22121.9%" in d_svg
+        s_svg, s_lg = render_panel_svg(panels[3], width=560)
+        assert "y = x" in s_svg and 'class="head"' in s_svg
+        assert "前" in s_lg and "后" in s_lg
+
+    def test_comparative_types_without_plottable_arrays_fall_back_to_json(self) -> None:
+        for ptype, data in (("grouped", {"custom": True}), ("tradeoff", {}), ("deviation", {}), ("slope", {})):
+            card = render_panel({"id": f"x-{ptype}", "type": ptype, "data": data})
+            assert 'class="json"' in card, ptype
+            assert "<svg" not in card, ptype
+            with pytest.raises(ValueError):
+                render_panel_svg({"id": f"x-{ptype}", "type": ptype, "data": data})
+
+    def test_scatter_out_of_range_baseline_callout_avoids_points_and_uses_no_small_circles(self) -> None:
+        panel = {
+            "id": "sc",
+            "type": "scatter",
+            "span": 1,
+            "data": {
+                "x": {"label": "ms", "direction": "min"},
+                "y": {"label": "score", "direction": "max"},
+                "points": [
+                    {"id": "c01", "x": 8.4, "y": 0.872, "front": True},
+                    {"id": "c04", "x": 12.6, "y": 0.924, "front": True},
+                    {"id": "c09", "x": 18.2, "y": 0.958, "front": True},
+                    {"id": "c07", "x": 24.6, "y": 0.949},
+                ],
+                "baseline": {"x": 64.2, "y": 0.615, "label": "base"},
+            },
+        }
+        svg, _ = render_panel_svg(panel, width=560)
+        _assert_well_formed_svg(svg)
+        callout = svg[svg.index('data-layer="baseline"') if 'data-layer="baseline"' in svg else 0 :]
+        assert "在图外" in svg
+        # Decorative ring is drawn as a path, never as tiny <circle> markers inside the callout group
+        group = re.search(r"<g[^>]*>(?:(?!</g>).)*在图外(?:(?!</g>).)*</g>", svg, flags=re.S)
+        assert group is not None and "<circle" not in group.group(0)
+        assert callout
+
+    def test_table_empty_rows_and_unified_float_decimals(self) -> None:
+        empty_html = render_panel({"id": "te", "type": "table", "data": {"columns": ["a", "b", "c"], "rows": []}})
+        assert 'colspan="3"' in empty_html and "暂无记录" in empty_html
+
+        html_out = render_panel(
+            {
+                "id": "tf",
+                "type": "table",
+                "data": {"columns": ["名", "值", "比"], "rows": [["x", 26.0, 1.0], ["y", 24.3, 0.9988], ["z", 27.7, -0.5]]},
+            }
+        )
+        assert ">26.0<" in html_out and ">24.3<" in html_out
+        assert ">1.0000<" in html_out and ">0.9988<" in html_out and ">\u22120.5000<" in html_out
+
+        long_html = render_panel(
+            {
+                "id": "tl",
+                "type": "table",
+                "title": "长表",
+                "data": {"columns": ["名", "值"], "rows": [[f"r{i}", i] for i in range(12)]},
+            }
+        )
+        assert len(re.findall(r'data-toggle-rows="1"', long_html)) == 2
+
+    def test_steps_shared_error_target_merges_into_single_bus_arrow(self) -> None:
+        steps = [{"id": "repair", "title": "修复", "status": "done", "next": []}]
+        for i in range(5):
+            steps.append(
+                {
+                    "id": f"s{i}",
+                    "title": f"步骤 {i}",
+                    "status": "done",
+                    "next": [{"to": f"s{i + 1}" if i < 4 else "repair", "kind": "exit"}, {"to": "repair", "kind": "on_error"}],
+                }
+            )
+        svg, legend = render_panel_svg({"id": "st", "type": "steps", "data": {"steps": steps}}, width=760)
+        _assert_well_formed_svg(svg)
+        err_arrows = re.findall(r'marker-end="url\(#ar-err-\d+\)"', svg)
+        assert len(err_arrows) == 1, f"expected one merged on_error bus arrowhead, got {len(err_arrows)}"
+        assert "出错分支" in legend
+
+    def test_lineage_generation_spacing_capped_and_centered(self) -> None:
+        svg, _ = render_panel_svg(
+            {
+                "id": "ln",
+                "type": "lineage",
+                "data": {
+                    "nodes": [
+                        {"id": "a", "label": "a", "gen": 0, "lane": "l1", "parent": None, "quality": 0.3, "state": "done"},
+                        {"id": "b", "label": "b", "gen": 1, "lane": "l1", "parent": "a", "quality": 0.9, "state": "done"},
+                    ],
+                    "best": "b",
+                },
+            },
+            width=880,
+        )
+        _assert_well_formed_svg(svg)
+        g0 = re.search(r'<text x="([\d.]+)"[^>]*>G0</text>', svg)
+        g1 = re.search(r'<text x="([\d.]+)"[^>]*>G1</text>', svg)
+        assert g0 and g1
+        x0, x1 = float(g0.group(1)), float(g1.group(1))
+        assert x1 - x0 <= 240.0 + 1e-6
+        assert abs((x0 + x1) / 2.0 - 440.0) < 1.0

@@ -1004,3 +1004,37 @@ class TestWebExporterAndHeadlessUi:
                 bad_page.close()
             finally:
                 browser.close()
+
+
+# ---------------------------------------------------------------------------
+# CP3: Home "当前最佳" column never receives ratio / counter pins (pages.md §2.1)
+# ---------------------------------------------------------------------------
+
+
+def test_home_best_text_ignores_ratio_and_counter_pins() -> None:
+    from grove.web.server import _summarize_pinned_for_home
+
+    prog, best = _summarize_pinned_for_home(
+        [
+            {"id": "round", "value": "1/2", "caption": "当前轮次", "pin": True},
+            {"id": "jobs", "value": "3/3", "caption": "后台作业", "pin": True},
+        ],
+        done_tasks=4,
+        total_tasks=9,
+    )
+    assert best == ""
+    assert "1/2" in prog
+
+    prog2, best2 = _summarize_pinned_for_home(
+        [
+            {"id": "best_score", "value": "0.9512", "caption": "当前最优", "pin": True},
+            {"id": "cand_prog", "value": "14", "unit": "/20", "caption": "已完成候选", "pin": True},
+        ],
+        done_tasks=1,
+        total_tasks=2,
+    )
+    assert best2 == "0.9512"
+    assert "14/20" in prog2
+
+    prog3, best3 = _summarize_pinned_for_home([], done_tasks=2, total_tasks=5)
+    assert best3 == "" and "2 / 5" in prog3
