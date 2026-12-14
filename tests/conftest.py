@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import pytest
 
@@ -64,6 +64,45 @@ def require_symlink_privilege(tmp_path: Path) -> None:
         if winerror == 1314 or (winerror is None and exc.errno in (errno.EPERM, errno.EACCES)):
             pytest.skip(_NO_SYMLINK_PRIVILEGE_SKIP)
         raise
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _late_job_starts(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """``GROVE_TEST_SLOW_START=<seconds>``: every job Grove starts begins that many seconds late.
+
+    The job's wrapper and its script then import a ``sitecustomize`` that sleeps first, which is
+    what a slow machine, or a venv's launcher on Windows, does to a process. Off unless the
+    variable is set. The suite is meant to pass with it on: a job is a real process, and nothing
+    in the engine promises how soon one is up.
+    """
+    raw = os.environ.get("GROVE_TEST_SLOW_START", "").strip()
+    if not raw or float(raw) <= 0.0:
+        yield
+        return
+    delay_dir = tmp_path_factory.mktemp("late_start")
+    (delay_dir / "sitecustomize.py").write_text(
+        "import os, time\n"
+        "time.sleep(float(os.environ['GROVE_TEST_SLOW_START']))\n",
+        encoding="utf-8",
+    )
+    from grove.runtime.jobs import ProcessSupervisor
+
+    spawn = ProcessSupervisor.spawn_job
+
+    def late_spawn(self: ProcessSupervisor, *args: Any, **kwargs: Any) -> Any:
+        env = dict(kwargs["env"])
+        # A job started with the real interpreter on purpose keeps its fast start.
+        if "__PYVENV_LAUNCHER__" not in env:
+            env["PYTHONPATH"] = os.pathsep.join(part for part in (str(delay_dir), env.get("PYTHONPATH", "")) if part)
+            kwargs["env"] = env
+        return spawn(self, *args, **kwargs)
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(ProcessSupervisor, "spawn_job", late_spawn)
+    try:
+        yield
+    finally:
+        patch.undo()
 
 
 def _daemon_pid(grove_home: Path) -> int:
