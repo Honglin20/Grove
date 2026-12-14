@@ -16,21 +16,7 @@ dependencies = [
 [project.scripts]
 grove = "grove.cli:main"
 
-[tool.setuptools]
-include-package-data = true
-
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-grove = [
-    "py.typed",
-    "host/templates/*",
-    "host/templates/**/*",
-    "web/static/*",
-    "web/static/**/*",
-]
-
+# Packages and package data are listed in setup.py: the built-in methods live outside src/.
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

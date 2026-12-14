@@ -393,10 +393,15 @@ class LoadedMethod:
 
 
 def _builtin_methods_root() -> Path:
+    """Directory of the built-in methods: ``GROVE_METHODS_DIR``, the installed package, then the repository."""
     override = os.environ.get("GROVE_METHODS_DIR", "").strip()
     if override:
         return Path(override).expanduser().resolve()
-    return (Path(__file__).resolve().parents[3] / "methods").resolve()
+    grove_dir = Path(__file__).resolve().parents[1]
+    installed = grove_dir / "builtin_methods"
+    if installed.is_dir():
+        return installed
+    return (grove_dir.parents[1] / "methods").resolve()
 
 
 def resolve_method_dir(project_dir: Path, method_ref: str) -> Path:
@@ -417,7 +422,7 @@ def resolve_method_dir(project_dir: Path, method_ref: str) -> Path:
             candidates.append(direct_rel)
         # 2. Project-local methods/<name>/
         candidates.append((resolved_proj / "methods" / cleaned).resolve())
-        # 3. Grove repository / GROVE_METHODS_DIR methods/<name>/
+        # 3. Built-in methods (GROVE_METHODS_DIR, installed package, or repository) <name>/
         candidates.append((_builtin_methods_root() / cleaned).resolve())
 
     for cand in candidates:
