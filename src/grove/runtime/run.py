@@ -12,6 +12,7 @@ import os
 import random
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -1465,6 +1466,7 @@ class RuntimeEngine:
                 "GROVE_WORK_DIR": str(work_dir),
                 "GROVE_METHOD_DIR": str(loaded.method_dir),
                 "GROVE_PROJECT_DIR": str(self.project_dir),
+                "GROVE_PYTHON": sys.executable,
                 "GROVE_OUTPUT_JSON": str(output_json_path),
                 "OUTPUT_JSON": str(output_json_path),
             }
@@ -2189,6 +2191,7 @@ class RuntimeEngine:
                     "GROVE_RUN_DIR": str(rdir),
                     "GROVE_WORK_DIR": str(rdir / "work"),
                     "GROVE_PROJECT_DIR": str(self.project_dir),
+                    "GROVE_PYTHON": sys.executable,
                     "GROVE_OUTPUT_JSON": str(out_p),
                 }
                 if task.worktree_path:

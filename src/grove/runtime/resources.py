@@ -103,10 +103,17 @@ def _parse_pool_configs(pool_configs: Mapping[str, Any]) -> dict[str, _ParsedPoo
 
 
 def _is_tcp_port_available(port: int) -> bool:
-    """Probe real OS TCP port availability on both `127.0.0.1` and `0.0.0.0` without `SO_REUSEADDR`."""
+    """Probe real OS TCP port availability on both `127.0.0.1` and `0.0.0.0` without `SO_REUSEADDR`.
+
+    On Windows the probe sets ``SO_EXCLUSIVEADDRUSE``: otherwise a wildcard bind succeeds next to a
+    listener that holds the port on one specific address of this host, and the port would be handed
+    out twice.
+    """
     for bind_host in ("127.0.0.1", "0.0.0.0"):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 sock.bind((bind_host, port))
         except OSError:
             return False

@@ -66,9 +66,20 @@ case "${IDLE_ROUND_CAP}" in
   ''|*[!0-9]*) echo "gate_node.sh: --idle-round-cap must be a non-negative integer, got '${IDLE_ROUND_CAP}'" >&2; exit 2 ;;
 esac
 
-PY_BIN="$(command -v python3 || command -v python)"
+# The interpreter running Grove is handed over as GROVE_PYTHON; otherwise take the first of the
+# usual names that actually starts. On Windows `python3` can be the Microsoft Store alias: it is on
+# PATH but only prints an installation hint and exits with 49.
+PY_BIN=""
+for _cand in "${GROVE_PYTHON:-}" python3 python py; do
+  [ -n "${_cand}" ] || continue
+  _found="$(command -v "${_cand}" 2>/dev/null || true)"
+  if [ -n "${_found}" ] && "${_found}" -c "" >/dev/null 2>&1; then
+    PY_BIN="${_found}"
+    break
+  fi
+done
 if [ -z "${PY_BIN}" ]; then
-  echo "gate_node.sh: python3 interpreter not found" >&2
+  echo "gate_node.sh: no working Python interpreter found (set GROVE_PYTHON)" >&2
   exit 127
 fi
 
