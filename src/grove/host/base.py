@@ -558,8 +558,13 @@ def refresh_method_agents(
         k: v for k, v in previous.items() if k != "updated_at"
     }:
         write_json_object(receipt_path, receipt)
-    if changed:
-        ensure_project_git_excludes(resolved_proj, tuple(f"/{agents_rel}/{name}" for name in sorted(keep)))
+    # The runtime data and the role files are Grove's own, so keep them out of `git status`. This runs
+    # on every start: with a user-level installation nothing has written the entries into the project,
+    # and a repository created after an earlier start has a fresh info/exclude.
+    ensure_project_git_excludes(
+        resolved_proj,
+        ("/.grove/", *(f"/{agents_rel}/{name}" for name in sorted(keep))),
+    )
 
     return AgentRefreshResult(
         method_name=method_name,
