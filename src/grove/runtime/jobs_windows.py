@@ -107,6 +107,7 @@ def terminate_process_tree(
         try:
             subprocess.run(
                 ["taskkill", "/T", "/PID", str(pid)],
+                creationflags=CREATE_NO_WINDOW,
                 capture_output=True,
                 text=True,
                 errors="replace",  # taskkill prints in the console code page; never fail on decoding it
@@ -128,6 +129,7 @@ def terminate_process_tree(
     try:
         subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(pid)],
+            creationflags=CREATE_NO_WINDOW,
             capture_output=True,
             text=True,
             errors="replace",

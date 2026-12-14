@@ -197,6 +197,7 @@ def install_cli_shim(project_dir: Path, written: list[str]) -> Path:
 
 
 def _is_git_tracked(project_dir: Path, rel_entry: str) -> bool:
+    from grove.runtime._proc import NO_WINDOW
     import subprocess
 
     cleaned = rel_entry.strip("/")
@@ -205,6 +206,7 @@ def _is_git_tracked(project_dir: Path, rel_entry: str) -> bool:
     try:
         proc = subprocess.run(
             ["git", "ls-files", "--error-unmatch", cleaned],
+            creationflags=NO_WINDOW,
             cwd=project_dir,
             capture_output=True,
             text=True,
@@ -218,11 +220,13 @@ def _is_git_tracked(project_dir: Path, rel_entry: str) -> bool:
 
 def ensure_project_git_excludes(project_dir: Path, candidate_entries: Sequence[str]) -> tuple[str, ...]:
     """Append untracked Grove & host entries to ``<git_common_dir>/info/exclude`` without touching ``.gitignore``."""
+    from grove.runtime._proc import NO_WINDOW
     import subprocess
 
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
+            creationflags=NO_WINDOW,
             cwd=project_dir,
             capture_output=True,
             text=True,

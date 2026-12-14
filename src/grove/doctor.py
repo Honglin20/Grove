@@ -26,6 +26,7 @@ from typing import Any, Mapping
 from grove.host import detect_host
 from grove.runtime import jobs_posix, jobs_windows
 from grove.runtime._contracts import WorkdirSpec
+from grove.runtime._proc import NO_WINDOW
 from grove.runtime.store import SQLiteStore
 from grove.spec import (
     ACTIVE_JOB_STATUSES,
@@ -124,6 +125,7 @@ def _check_git(project_dir: Path) -> dict[str, Any]:
 
     ver_proc = subprocess.run(
         ["git", "--version"],
+        creationflags=NO_WINDOW,
         capture_output=True,
         text=True,
         check=False,
@@ -139,6 +141,7 @@ def _check_git(project_dir: Path) -> dict[str, Any]:
 
     repo_proc = subprocess.run(
         ["git", "rev-parse", "--git-common-dir"],
+        creationflags=NO_WINDOW,
         cwd=project_dir,
         capture_output=True,
         text=True,

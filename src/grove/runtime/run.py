@@ -58,6 +58,7 @@ from grove.runtime._contracts import (
     WorkdirSpec,
     WorkspaceManagerProtocol,
 )
+from grove.runtime._proc import NO_WINDOW
 from grove.runtime.loader import (
     LoadedMethod,
     MissingInputError,
@@ -403,6 +404,7 @@ def _is_git_repo(project_dir: Path) -> bool:
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--git-dir"],
+            creationflags=NO_WINDOW,
             cwd=project_dir,
             capture_output=True,
             text=True,

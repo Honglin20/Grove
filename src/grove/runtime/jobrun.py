@@ -391,7 +391,7 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
-                        creationflags=jobs_windows.CREATE_NEW_PROCESS_GROUP,
+                        creationflags=jobs_windows.CREATE_NEW_PROCESS_GROUP | jobs_windows.CREATE_NO_WINDOW,
                         close_fds=True,
                     )
                     child_pgid = proc.pid

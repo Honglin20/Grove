@@ -1550,12 +1550,14 @@ class WorkspaceGuard:
         check: bool = True,
         input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        from grove.runtime._proc import NO_WINDOW
         import subprocess
 
         env = {k: v for k, v in os.environ.items() if k not in _INHERITED_GIT_ENV_VARS}
         env["GIT_TERMINAL_PROMPT"] = "0"
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args],
+            creationflags=NO_WINDOW,
             check=False,
             capture_output=True,
             text=True,

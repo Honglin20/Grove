@@ -23,6 +23,7 @@ import yaml
 
 from grove.runtime._atomic import replace_file
 from grove.runtime._contracts import CommitSnapshot, WorkdirSpec
+from grove.runtime._proc import NO_WINDOW
 
 _INHERITED_GIT_ENV_VARS: frozenset[str] = frozenset(
     {
@@ -127,6 +128,7 @@ def _create_mount_link(src: Path, dst: Path) -> None:
         else:
             subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                creationflags=NO_WINDOW,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -392,6 +394,7 @@ class WorkspaceManager:
     ) -> subprocess.CompletedProcess[str]:
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args],
+            creationflags=NO_WINDOW,
             check=False,
             capture_output=True,
             text=True,
@@ -415,6 +418,7 @@ class WorkspaceManager:
     ) -> subprocess.CompletedProcess[bytes]:
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args],
+            creationflags=NO_WINDOW,
             check=False,
             capture_output=True,
             env=self._base_git_env(extra_env),

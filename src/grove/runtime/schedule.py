@@ -20,6 +20,7 @@ from grove.runtime._contracts import (
     WorkdirSpec,
     WorkspaceManagerProtocol,
 )
+from grove.runtime._proc import NO_WINDOW
 from grove.runtime.orders import build_dispatch_prompt, write_work_order
 from grove.runtime.store import SQLiteStore
 from grove.spec import (
@@ -53,6 +54,7 @@ def resolve_git_ref_sha(project_dir: Path, ref_expr: str) -> str | None:
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--verify", f"{ref_expr}^{{commit}}"],
+            creationflags=NO_WINDOW,
             cwd=project_dir,
             capture_output=True,
             text=True,

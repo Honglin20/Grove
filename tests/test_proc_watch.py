@@ -141,6 +141,64 @@ class TestPosixAndWindowsBackends:
         assert len(called_cmds) == 1
         assert called_cmds[0] == ["taskkill", "/T", "/F", "/PID", "4242"]
 
+    @pytest.mark.skipif(os.name != "nt", reason="console windows are a Windows concern")
+    def test_job_script_gets_no_console_window(self, tmp_path: Path) -> None:
+        """The wrapper runs without a console; a script started plainly would get a window of its own."""
+        from grove.runtime.jobs import ProcessSupervisor
+
+        script = tmp_path / "console_probe.py"
+        script.write_text(
+            textwrap.dedent(
+                """\
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+                print(f"CONSOLE_WINDOW hwnd={kernel32.GetConsoleWindow() or 'none'}", flush=True)
+                """
+            ),
+            encoding="utf-8",
+        )
+        log_path, hb_path, exit_path, out_path = _job_paths(tmp_path, "j-console")
+        sup = ProcessSupervisor()
+        job = sup.spawn_job(
+            job_id="j-console",
+            run_id="r-01",
+            task_id="t-01",
+            argv=[sys.executable, str(script)],
+            cwd=tmp_path,
+            env={},
+            log_path=log_path,
+            hb_path=hb_path,
+            exit_path=exit_path,
+            output_json_path=out_path,
+        )
+
+        outcome = sup.watch_job(job, from_offset=0, window_seconds=10.0)
+
+        assert outcome.event == WatchEventKind.EXITED
+        assert "CONSOLE_WINDOW hwnd=none" in log_path.read_text(encoding="utf-8")
+
+    def test_every_subprocess_run_outside_the_posix_backend_passes_creationflags(self) -> None:
+        """Grove runs in processes without a console; a child started plainly there opens a window on Windows."""
+        import grove
+
+        offenders: list[str] = []
+        for py_file in sorted((Path(grove.__file__).parent).rglob("*.py")):
+            if py_file.name == "jobs_posix.py":
+                continue
+            for node in ast.walk(ast.parse(py_file.read_text(encoding="utf-8"))):
+                is_run = (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "run"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "subprocess"
+                )
+                if is_run and not any(keyword.arg == "creationflags" for keyword in node.keywords):
+                    offenders.append(f"{py_file.relative_to(Path(grove.__file__).parent)}:{node.lineno}")
+        assert offenders == []
+
 
 class TestDetachedJobrunAndProcessTreeSupervision:
     def test_abort_regex_kills_entire_multi_child_process_tree_under_300ms(self, tmp_path: Path) -> None:

@@ -32,6 +32,7 @@ from grove.plot.charts import (
 from grove.plot.tokens import STATIC_DIR, chart_css
 from grove.plot.validator import PanelValidator
 from grove.runtime._atomic import replace_file
+from grove.runtime._proc import NO_WINDOW
 from grove.spec import PACKAGE_VERSION, PanelType, parse_duration_seconds, resolve_grove_home
 
 _ACTIVE_STATUS_ORDER: dict[str, int] = {
@@ -372,6 +373,7 @@ def _read_raw_diff_for_task(
         try:
             res = subprocess.run(
                 cmd,
+                creationflags=NO_WINDOW,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -449,6 +451,7 @@ def read_task_file(run_dir: Path, project_dir: Path, run_id: str, task_id: str, 
             try:
                 res = subprocess.run(
                     ["git", "-C", str(project_dir), "show", f"{git_ref}:{norm_path}"],
+                    creationflags=NO_WINDOW,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
