@@ -44,6 +44,10 @@ from grove.runtime.run import RuntimeEngine
 from grove.spec import FailReason, NotesPolicy, RunStatus, TaskKind, TaskStatus
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# The current interpreter as it can be written into a double-quoted YAML scalar: a Windows path
+# holds backslashes, which YAML reads as escape sequences there.
+PY_YAML = sys.executable.replace("\\", "/")
 GREEDY_METHOD_DIR = REPO_ROOT / "methods" / "greedy"
 GREEDY_EXAMPLE_DIR = REPO_ROOT / "examples" / "greedy"
 NUMBER_GUESSING_DIR = REPO_ROOT / "examples" / "number-guessing"
@@ -892,12 +896,21 @@ class TestDeterministicReplay:
             )
             emitted: list[dict[str, Any]] = []
 
+            def normalize_text(value: str) -> str:
+                # The traces differ only in the run directory, which may be spelled with either separator.
+                return value.replace("\\", "/").replace(sub_dir.as_posix(), "<ROOT>")
+
+            def normalize(obj: Any) -> Any:
+                if isinstance(obj, str):
+                    return normalize_text(obj)
+                if isinstance(obj, dict):
+                    return {k: normalize(v) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [normalize(v) for v in obj]
+                return obj
+
             def normalize_task(t: Task) -> dict[str, Any]:
-                d = t.to_dict()
-                # Normalize sub_dir prefix inside brief/argv so comparison tests pure determinism
-                d["brief"] = d["brief"].replace(str(sub_dir), "<ROOT>")
-                if d["argv"]:
-                    d["argv"] = [a.replace(str(sub_dir), "<ROOT>") for a in d["argv"]]
+                d = normalize(t.to_dict())
                 return d
 
             def record(items: list[Any]) -> None:
@@ -925,8 +938,8 @@ class TestDeterministicReplay:
             r4 = h.finish_failed(r3[0][0], output_json={"fitness": None, "error": "boom"})
             record(r4)
 
-            cleaned_state = json.loads(json.dumps(h.state).replace(str(sub_dir), "<ROOT>"))
-            return cleaned_state, emitted, copy.deepcopy(h.latest_panels)
+            cleaned_state = normalize(json.loads(json.dumps(h.state)))
+            return cleaned_state, emitted, normalize(copy.deepcopy(h.latest_panels))
 
         state_a, tasks_a, panels_a = run_trace(tmp_path / "run_a")
         state_b, tasks_b, panels_b = run_trace(tmp_path / "run_b")
@@ -1184,7 +1197,7 @@ class TestRuntimeEngineEndToEnd:
                     "  seed: 7",
                     "inputs:",
                     '  goal: "Guess secret integer in [1, 100000]"',
-                    '  evaluator: ["python3", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]',
+                    f'  evaluator: ["{PY_YAML}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]',
                     '  artifact: "guess.py"',
                     '  initial_program: "initial_program.py"',
                     "  use_worktree: false",
@@ -1264,10 +1277,13 @@ class TestRuntimeEngineEndToEnd:
         sandbox_examples = tmp_path / "examples"
         shutil.copytree(NUMBER_GUESSING_DIR, sandbox_examples / "number-guessing")
         (sandbox_examples / "greedy").mkdir(parents=True)
-        # Copy examples/greedy/grove.yml verbatim and lower max_total_tasks to 2 for fast E2E execution
+        # Copy examples/greedy/grove.yml verbatim and lower max_total_tasks to 2 for fast E2E execution.
+        # The example names `python3`, which on Windows is often only the Microsoft Store alias.
         raw_yml = (GREEDY_EXAMPLE_DIR / "grove.yml").read_text(encoding="utf-8")
-        fast_yml = raw_yml.replace("max_total_tasks: 12", "max_total_tasks: 2").replace(
-            "max_concurrent_tasks: 2", "max_concurrent_tasks: 1"
+        fast_yml = (
+            raw_yml.replace('"python3"', json.dumps(PY_YAML))
+            .replace("max_total_tasks: 12", "max_total_tasks: 2")
+            .replace("max_concurrent_tasks: 2", "max_concurrent_tasks: 1")
         )
         proj = sandbox_examples / "greedy"
         (proj / "grove.yml").write_text(fast_yml, encoding="utf-8")
@@ -1437,7 +1453,7 @@ class TestRuntimeEngineEndToEnd:
                     '    protected_paths: ["evaluator.py"]',
                     "inputs:",
                     '  goal: "Maximize multi-file compute() output via pkg/weights.py"',
-                    '  evaluator: ["python3", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]',
+                    f'  evaluator: ["{PY_YAML}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]',
                     '  artifact: "solution.py"',
                     "  use_worktree: true",
                     "  max_total_tasks: 3",

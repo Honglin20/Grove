@@ -1,8 +1,11 @@
 """Comprehensive CP3 Web UI DOM Geometry, Multi-Method E2E, and Ground-Truth Audit Suite.
 
-Executes Playwright + ``/usr/bin/google-chrome`` across Light & Dark themes and ``1280x800`` &
+Executes Playwright and the installed Chrome across Light & Dark themes and ``1280x800`` &
 ``1600x1000`` viewports against **both** the live read-only ``GroveWebServer`` and standalone
 offline ``WebExporter`` ``run-page.html`` archives for:
+
+The browser is taken from ``GROVE_TEST_CHROME``, else from the usual install locations; the module
+is skipped when Playwright or Chrome is missing, so ``pytest`` runs on a machine without either.
 - All 5 built-in preset methods (``evotrias``, ``greedy``, ``mcts``, ``nas_agent``, ``prof_opt``)
   driven through real ``RuntimeEngine`` transactions;
 - An active (``running``) exhaustive 13-panel showcase run covering every member of
@@ -38,15 +41,44 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 import pytest
-from playwright.sync_api import Browser, Page, sync_playwright
 
-from grove.plot.export import WebExporter
-from grove.runtime.run import RuntimeEngine
-from grove.spec import PANEL_TYPES
-from grove.web.server import build_run_payload, create_server, open_db_readonly
+pytest.importorskip("playwright", reason="the Web UI audit needs Playwright (pip install playwright)")
+
+from playwright.sync_api import Browser, Page, sync_playwright  # noqa: E402
+
+from grove.plot.export import WebExporter  # noqa: E402
+from grove.runtime.run import RuntimeEngine  # noqa: E402
+from grove.spec import PANEL_TYPES  # noqa: E402
+from grove.web.server import build_run_payload, create_server, open_db_readonly  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CHROME_EXECUTABLE = Path("/usr/bin/google-chrome")
+
+# The current interpreter as it can be written into a double-quoted YAML scalar: a Windows path
+# holds backslashes, which YAML reads as escape sequences there.
+PY_YAML = sys.executable.replace("\\", "/")
+
+
+def find_chrome() -> Path | None:
+    """The Chrome executable to drive: ``GROVE_TEST_CHROME``, else the usual install locations."""
+    from_env = os.environ.get("GROVE_TEST_CHROME", "").strip()
+    if from_env:
+        return Path(from_env).expanduser()
+    candidates = [
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/google-chrome-stable"),
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ]
+    for env_var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_var, "").strip()
+        if base:
+            candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+CHROME_EXECUTABLE = find_chrome()
 
 # 3-class deterministic DOM bounding-box verifier ported from docs/web/examples/chartkit/check_v4.py
 # Extended to inspect #app, all visible SVG <text> nodes (including steps/task_strip stitle & smeta),
@@ -256,7 +288,7 @@ def _build_evotrias_run(work_root: Path) -> tuple[Path, str]:
         "    protected_paths: ['eval_poly.py']\n"
         "inputs:\n"
         "  goal: 在保持数值稳定的前提下最小化 Chebyshev 节点多项式逼近均方误差\n"
-        f'  evaluator: ["{sys.executable}", "eval_poly.py", "--out", "$OUTPUT_JSON"]\n'
+        f'  evaluator: ["{PY_YAML}", "eval_poly.py", "--out", "$OUTPUT_JSON"]\n'
         "  artifact: pkg/solver.py\n"
         "  use_worktree: true\n"
         "  max_total_tasks: 5\n"
@@ -366,7 +398,7 @@ def _build_greedy_run(work_root: Path) -> tuple[Path, str]:
         "  seed: 11\n"
         "inputs:\n"
         "  goal: 基于单锚点贪心爬山快速逼近隐藏目标整数\n"
-        f'  evaluator: ["{sys.executable}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
+        f'  evaluator: ["{PY_YAML}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
         "  artifact: guess.py\n"
         "  initial_program: initial_program.py\n"
         "  max_total_tasks: 4\n"
@@ -404,7 +436,7 @@ def _build_mcts_run(work_root: Path) -> tuple[Path, str]:
         "  seed: 19\n"
         "inputs:\n"
         "  goal: 利用 UCT 上置信界与虚拟损失并行展开搜索树定位最优解\n"
-        f'  evaluator: ["{sys.executable}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
+        f'  evaluator: ["{PY_YAML}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
         "  artifact: guess.py\n"
         "  initial_program: initial_program.py\n"
         "  max_total_tasks: 5\n"
@@ -456,8 +488,8 @@ run:
       PYTHONPATH: "{{{{ task.workdir }}}}/src:{{{{ task.workdir }}}}"
 inputs:
   goal: 在参数量上限 950 约束下探索 TinyNet 精度与参数量的二维帕累托前沿
-  probe_cmd: ["{sys.executable}", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
-  train_cmd: ["{sys.executable}", "scripts/train.py", "--epochs", "10", "--out", "$OUTPUT_JSON"]
+  probe_cmd: ["{PY_YAML}", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
+  train_cmd: ["{PY_YAML}", "scripts/train.py", "--epochs", "10", "--out", "$OUTPUT_JSON"]
   max_architectures: 4
   max_concurrent: 2
   max_coder_retries: 1
@@ -1026,8 +1058,8 @@ class BareFlow(Method):
 
 @pytest.fixture(scope="module")
 def playwright_browser() -> Iterator[Browser]:
-    if not CHROME_EXECUTABLE.is_file():
-        pytest.skip(f"Chrome executable not installed at {CHROME_EXECUTABLE}")
+    if CHROME_EXECUTABLE is None:
+        pytest.skip("Chrome not found: install it or point GROVE_TEST_CHROME at the executable")
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=str(CHROME_EXECUTABLE), args=["--no-sandbox"])
         try:

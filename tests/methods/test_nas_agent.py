@@ -58,6 +58,10 @@ from grove.runtime.run import RuntimeEngine
 from grove.spec import FailReason, HostName, NotesPolicy, RunStatus, TaskKind, TaskStatus
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# The current interpreter as it can be written into a double-quoted YAML scalar: a Windows path
+# holds backslashes, which YAML reads as escape sequences there.
+PY_YAML = sys.executable.replace("\\", "/")
 NAS_METHOD_DIR = REPO_ROOT / "methods" / "nas_agent"
 NAS_EXAMPLE_DIR = REPO_ROOT / "examples" / "nas-agent"
 
@@ -1139,8 +1143,8 @@ run:
       PYTHONPATH: "{{{{ task.workdir }}}}/src:{{{{ task.workdir }}}}"
 inputs:
   goal: "Discover compact high-accuracy TinyNet architectures on 4-class spiral+ring dataset"
-  probe_cmd: ["{sys.executable}", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
-  train_cmd: ["{sys.executable}", "scripts/train.py", "--epochs", "35", "--out", "$OUTPUT_JSON"]
+  probe_cmd: ["{PY_YAML}", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
+  train_cmd: ["{PY_YAML}", "scripts/train.py", "--epochs", "35", "--out", "$OUTPUT_JSON"]
   max_architectures: 2
   max_concurrent: 2
   max_coder_retries: 1
@@ -1378,7 +1382,7 @@ run:
       PYTHONPATH: "{{{{ task.workdir }}}}/src:{{{{ task.workdir }}}}"
 inputs:
   goal: "Test real streaming NaN abort detection and worktree coder debug repair"
-  probe_cmd: ["{sys.executable}", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
+  probe_cmd: ["{PY_YAML}", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
   train_cmd: []
   max_architectures: 1
   max_concurrent: 1

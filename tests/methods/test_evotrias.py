@@ -59,6 +59,10 @@ from grove.runtime.run import RuntimeEngine
 from grove.spec import FailReason, HostName, TaskKind, TaskStatus
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# The current interpreter as it can be written into a double-quoted YAML scalar: a Windows path
+# holds backslashes, which YAML reads as escape sequences there.
+PY_YAML = sys.executable.replace("\\", "/")
 EVOTRIAS_DIR = REPO_ROOT / "methods" / "evotrias"
 NUMBER_GUESSING_DIR = REPO_ROOT / "examples" / "number-guessing"
 
@@ -1220,14 +1224,19 @@ class TestUserNoteCircuitBreakerPanelsAndDeterminism:
         state_a, tasks_a = run_simulation(tmp_path / "sim_a", seed=2026)
         state_b, tasks_b = run_simulation(tmp_path / "sim_b", seed=2026)
         # Strip run-root-specific absolute task dir prefix in cand["file"] before comparing state
+        # (separators first: the path may mix both on Windows)
         for st in (state_a, state_b):
             for c in st["lineage"]["cands"].values():
-                if isinstance(c.get("file"), str) and "/tasks/" in c["file"]:
-                    c["file"] = "tasks/" + c["file"].split("/tasks/", 1)[1]
+                if isinstance(c.get("file"), str):
+                    c["file"] = c["file"].replace("\\", "/")
+                    if "/tasks/" in c["file"]:
+                        c["file"] = "tasks/" + c["file"].split("/tasks/", 1)[1]
         for lst in (tasks_a, tasks_b):
             for item in lst:
-                item["brief"] = item["brief"].replace(str(tmp_path / "sim_a"), "<ROOT>").replace(
-                    str(tmp_path / "sim_b"), "<ROOT>"
+                item["brief"] = (
+                    item["brief"].replace("\\", "/")
+                    .replace((tmp_path / "sim_a").as_posix(), "<ROOT>")
+                    .replace((tmp_path / "sim_b").as_posix(), "<ROOT>")
                 )
         assert state_a == state_b
         assert tasks_a == tasks_b
@@ -1374,7 +1383,7 @@ class TestRuntimeEngineEndToEnd:
             "  seed: 42\n"
             "inputs:\n"
             "  goal: Guess secret integer in [1, 100000]\n"
-            f'  evaluator: ["{sys.executable}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
+            f'  evaluator: ["{PY_YAML}", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]\n'
             "  artifact: guess.py\n"
             "  initial_program: initial_program.py\n"
             "  max_total_tasks: 4\n"
@@ -1483,7 +1492,7 @@ class TestRuntimeEngineEndToEnd:
             "    protected_paths: ['eval_repo.py']\n"
             "inputs:\n"
             "  goal: Maximize pkg.solver.compute()\n"
-            f'  evaluator: ["{sys.executable}", "eval_repo.py", "--out", "$OUTPUT_JSON"]\n'
+            f'  evaluator: ["{PY_YAML}", "eval_repo.py", "--out", "$OUTPUT_JSON"]\n'
             "  artifact: pkg/solver.py\n"
             "  use_worktree: true\n"
             "  max_total_tasks: 3\n"

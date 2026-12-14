@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +33,6 @@ from grove.spec import MCP_TOOL_NAMES, HostName
 @pytest.fixture(autouse=True)
 def _hermetic_grove_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Guarantee every test uses an isolated temporary GROVE_HOME (never ~/.grove) and reaps any web daemon."""
-    import os
     import signal
 
     isolated = tmp_path / "grove_home"
@@ -268,8 +269,15 @@ class TestHostAdapters:
 
         shim = proj_cx / ".grove" / "bin" / "grove"
         assert shim.exists()
-        shim_proc = subprocess.run([str(shim), "--version"], capture_output=True, text=True, check=False)
-        assert shim_proc.returncode == 0
+        # The shim is a POSIX sh script; on Windows it runs through Git Bash, like the host hooks do.
+        shim_proc = subprocess.run(
+            ["bash", str(shim), "--version"] if os.name == "nt" else [str(shim), "--version"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        assert shim_proc.returncode == 0, shim_proc.stderr
         assert "0.3.1" in shim_proc.stdout
 
 
@@ -541,9 +549,6 @@ class TestMcpServerAndCliParity:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """End-to-end Wave 1 cross-slice verification across all 4 slices via real CLI & subprocesses."""
-        import os
-        import shutil
-
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
