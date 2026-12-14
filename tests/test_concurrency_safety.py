@@ -343,7 +343,14 @@ def test_grove_done_racing_another_advance_caller_launches_one_process(tmp_path:
             t.start()
         for t in threads:
             t.join(15)
+        # Grace for a second, wrongly launched process to show up.
         time.sleep(0.5)
+        # Then the script's own signal, not an assumption: starting the wrapper can take seconds,
+        # and the job row leaves `starting` only once an advance sees the wrapper's first heartbeat.
+        deadline = time.monotonic() + 30.0
+        while not _launched_pids(proj) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        engine.advance(run_id)
 
         assert not errors
         assert len(_launched_pids(proj)) == 1
