@@ -1,26 +1,493 @@
 # Grove
 
-通用科研与深度学习自动寻优底座：遵循第一性原理，把「什么时候调子代理、什么时候跑脚本」完全交给每个方法插件（`methods/<name>/`）自治，基座只提供**状态事务、工单队列、跨平台后台进程监管、流式阻塞监控（`grove_watch`）、资源令牌池、无侵入 Git Worktree 快照与全历史可回溯 Web 界面**。
+**First-Principles Autonomous Research & Optimization Runtime for Coding Agents**
 
-**状态：规范定稿阶段（2026-12-11，Spec v3.1），待进入分阶段实现。**
+[![Spec](https://img.shields.io/badge/Spec-v3.1-0f766e)](docs/spec/grove-v3.md)
+[![Version](https://img.shields.io/badge/Version-0.3.1-1d4ed8)](pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-3776ab)](pyproject.toml)
+[![Hosts](https://img.shields.io/badge/Hosts-Claude%20Code%20%7C%20CAC%20%7C%20Codex%20%7C%20OpenCode-4f46e5)](#host-integrations--the-grove-skill)
 
-一句话模型：**（当前状态 `ctx.state`，刚发生的原子事件 `event`）→（新状态 `ctx.state'`，要派的新任务 `list[Task]`）**。
-- 主会话只管无脑循环调用 `grove_next(run_id)` 后台派发业务子代理或 `grove-waiter`；
-- 子代理干完活退出前自调 `grove_done` 交单，需要监控长耗时子进程时调 `grove_watch`（补齐 CAC 等无内置 `Monitor` 宿主的原子监控能力），全程零人工介入。
+Grove 是一个面向科研实验、系统性能调优与深度学习架构搜索的**通用自治寻优底座**。它遵循第一性原理：**彻底剥离“算法调度策略”与“系统执行原语”**——什么时候派子代理改代码、什么时候跑评测/训练脚本、如何做谱系选择或早停回溯，100% 由可插拔的方法包（`methods/<name>/`）以纯 Python 状态机自治；Grove 基座严格保持领域中立，只提供原子级**持久化事务、无侵入 Git Worktree 代码快照、双层物理防作弊、跨平台后台进程树监管、流式阻塞监控（`grove_watch`）、无死锁资源/端口租约与只读可视化看板**。
 
-## 目录导览
+Grove **原生运行在宿主主会话中**（Claude Code、CAC、Codex CLI、OpenCode），不嵌套黑盒 `claude -p` 守护进程，不抢占用户交互终端，支持长达数小时的无人值守运行与运行中免中断自然语言纠偏。
 
-| 路径 | 内容 |
-|---|---|
-| `docs/spec/grove-v3.md` | 基座核心规范（v3.1）：第一性原理边界、运行协议、8 个原子工具、零人工介入防断链、Worktree/防作弊、跨宿主适配 |
-| `docs/web/` | Web 界面规范与参考原型：`pages.md`（三栏+五标签页面规范）、`chart-style.md`（绘图风格与令牌）、`panel-contract.md`（13 种面板契约） |
-| `docs/spec/methods.md` | 两个代表性方法完整定义：`prof_opt`（顺序/修复/异步占卡训练闭环）与 `evotrias`（滚动异步谱系进化） |
-| `docs/research/2026-12-10-references.md` | 外部依据与宿主实测：Orca `prof-opt` v8、FAST-Evolve、`grove-v5.1` 及宿主实测事实 |
-| `methods/prof_opt/method.yml`、`methods/evotrias/method.yml` | 两个方法的声明文件 |
-| `examples/number-guessing/`、`examples/prof-opt/` | 最小可运行任务与配置样例（`grove.yml`、评测器、起始程序） |
+---
 
-## 阅读顺序
+## 目录
 
-1. 先读 `docs/spec/grove-v3.md`：确认基座原子能力边界、工具契约与零人工介入循环。
-2. 再读 `docs/web/README.md`（及 `pages.md`、`chart-style.md`、`panel-contract.md`）：确认简洁页面骨架、Python 原生 SVG 绘图风格与面板契约。
-3. 最后读 `docs/spec/methods.md`：看具体算法如何零耦合装到基座上运行。
+- [核心设计哲学与特性](#核心设计哲学与特性)
+- [系统架构](#系统架构)
+- [环境要求与安装](#环境要求与安装)
+- [快速开始（60 秒跑通）](#快速开始60-秒跑通)
+- [内置生产级预置方法（Preset Methods）](#内置生产级预置方法preset-methods)
+- [宿主集成与 `/grove` Skill 机制](#宿主集成与-grove-skill-机制)
+- [CLI 与 MCP 2.x 原子工具对照](#cli-与-mcp-2x-原子工具对照)
+- [Web 实时看板与 ChartKit 可视化](#web-实时看板与-chartkit-可视化)
+- [开发自定义 Method 插件](#开发自定义-method-插件)
+- [配置参考（`grove.yml`）](#配置参考groveyml)
+- [仓库结构与测试验证](#仓库结构与测试验证)
+
+---
+
+## 核心设计哲学与特性
+
+1. **纯事件驱动状态机模型**
+   每个优化算法只需实现一个纯函数式状态转移接口：
+   $$(\text{ctx.state},\ \text{event}) \longrightarrow (\text{ctx.state}',\ \text{list}[\text{Task} \mid \text{Finish} \mid \text{Attention}])$$
+   方法插件仅允许导入 Python 标准库与 [`grove.api`](src/grove/api.py)，内部使用基于 `(run_seed, event_seq)` 派生的确定性随机数生成器 `ctx.rng`，保证任意复杂搜索轨迹 **100% 确定性可重放**。
+
+2. **宿主主会话原生协同（零黑盒嵌套）**
+   前景主会话通过极简无状态控制器 `/grove` 调用 `grove_next` 推进状态机，利用宿主原生后台子代理并发执行代码生成与调试，运行期间用户无需按 `Esc` 打断即可直接输入自然语言想法（经 `grove_note` 注入状态机下一拍）。
+
+3. **独立进程组监管与四层防断链 `grove_watch`**
+   针对训练/评测等长耗时任务及无原生 `Monitor` 工具的宿主（如 CAC），Grove 使用独立操作系统进程组（POSIX `start_new_session` + `killpg` / Windows Job Object）托管子进程，配合字节游标长轮询 `grove_watch`，原生支持正则早停唤醒（`until_regex`）、OOM/NaN 异常流式熔断（`fail_regex` / `abort_regex`）、静默死锁超时（`idle_timeout`）及子代理崩溃后的零丢失断点续接。
+
+4. **零侵入 Git Worktree 快照与双层物理防作弊**
+   - **零污染宿主仓库**：每个代码修改任务在独立的 `.grove/runs/<run_id>/tasks/<task_id>/work/` Git Worktree 中隔离执行，自动完成快照提交并写入私有引用空间 `refs/grove/<run_id>/<task_id>`（构建完整多父 Git Commit DAG 与 `patch.diff`），绝不触碰用户当前分支、暂存区或 `.gitignore`（排除规则仅写入 `.git/info/exclude`）。
+   - **双层物理防作弊**：第一层通过宿主 `PreToolUse` Hook 物理拦截对 `hidden_paths`（私有测试集/答案）的读取与越界写入；第二层在运行客观评测脚本前校验 `protected_paths`（如 `evaluator.py`）的 Git Blob 哈希，发现篡改自动还原并记录 `guard_violation` 失败事件；子代理无任何自报分数的通道。
+
+5. **无死锁资源令牌池与四维学术计时（4D Telemetry）**
+   在 SQLite `BEGIN IMMEDIATE` 事务下按字典序原子申请多池资源（如 GPU 编号令牌、动态空闲 TCP 端口范围），从根源消除并发死锁；自动精确统计四维指标：
+   - `wall_seconds`（日历挂钟耗时）
+   - `active_seconds`（并发区间并集去重后的真实活跃耗时）
+   - `agent_seconds`（LLM 子代理累计推理/编码工时）
+   - `resource_seconds`（各硬件资源池累计令牌秒数，如 `{"gpu": 3600.0}`）
+
+6. **克制、高信噪比的只读 Web 看板与纯 Python ChartKit**
+   采用三栏布局 + 五标签页（`总览 / 流程 / 图表 / 表格 / 记录`），内置 13 类带几何碰撞检测（`CollisionMap`）的纯 Python 原生 SVG 图表渲染器，支持一键导出零外部依赖的单文件离线归档 `run-page.html`。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    subgraph Host["Coding-Agent Host (Claude Code / CAC / Codex / OpenCode)"]
+        FG["前景主会话 (/grove Skill)<br/>无状态循环: grove_start -> grove_next"]
+        BG["后台业务子代理 (grove-&lt;method&gt;-&lt;role&gt;)<br/>读取 order.md -> 编码/调用 grove_watch -> grove_done"]
+        WT["后台守望子代理 (grove-waiter)<br/>阻塞长轮询 grove_wait 直至事件到达"]
+        HOOK["宿主安全钩子 (PreToolUse / Stop)<br/>工作树越界写拦截 & hidden_paths 防偷看"]
+    end
+
+    subgraph Core["Grove Atomic Runtime (src/grove/) — 100% 领域中立"]
+        MCP["MCP 2.x Server & CLI (1:1 原子工具对齐)"]
+        ENG["RuntimeEngine<br/>三阶段幂等事务: Reconcile -> Deliver -> Launch"]
+        SUP["ProcessSupervisor & jobrun<br/>独立进程组 / 心跳 .hb / 原子收据 .exit.json"]
+        RES["ResourcePool & BudgetTracker<br/>字典序无死锁令牌池 / 动态端口 / 4D 计时"]
+        GIT["WorkspaceManager & WorkspaceGuard<br/>Git Worktree / refs/grove/* DAG / protected_paths 哈希校验"]
+        DB[("SQLite WAL (grove.db)<br/>runs / events / tasks / dispatches / jobs / leases")]
+        WEB["Read-Only Web Server & ChartKit<br/>三栏五标签看板 + 13 类防碰撞原生 SVG + run-page.html"]
+    end
+
+    subgraph Plugin["Autonomous Method Plugins (methods/&lt;name&gt;/)"]
+        METH["Method.on_event(ctx, event) -> list[Action]<br/>仅依赖 Python 标准库 + grove.api"]
+    end
+
+    FG <-->|"stdio MCP / CLI"| MCP
+    BG <-->|"grove_watch / grove_done"| MCP
+    WT <-->|"grove_wait"| MCP
+    HOOK -->|"grove hook"| GIT
+    MCP <--> ENG
+    ENG <--> METH
+    ENG <--> SUP
+    ENG <--> RES
+    ENG <--> GIT
+    ENG <--> DB
+    DB --> WEB
+```
+
+---
+
+## 环境要求与安装
+
+- **操作系统**：Linux、macOS 或 Windows
+- **Python**：`>= 3.11`
+- **Git**：`>= 2.25`（支持 `git worktree`）
+- **可选宿主**：Claude Code、CAC、Codex CLI 或 OpenCode（亦可通过纯 CLI 或 Python API 驱动）
+
+```bash
+# 克隆仓库并以可编辑模式安装
+git clone https://github.com/Honglin20/Grove.git
+cd Grove
+pip install -e .
+
+# 运行环境自检（检查 Python、Git Worktree、SQLite WAL、本地回环端口与内置方法包）
+grove doctor
+```
+
+---
+
+## 快速开始（60 秒跑通）
+
+### 1. 在目标项目中编写 `grove.yml`
+
+以内置单文件/工作树通用爬山法 `greedy`（或进化谱系法 `evotrias`）为例：
+
+```yaml
+method: evotrias
+
+run:
+  max_parallel: 3
+  seed: 42
+  workspace:
+    protected_paths:
+      - evaluator.py
+  budget:
+    walltime: 2h
+    tasks: 40
+
+inputs:
+  goal: "优化 solver.py，在严格遵守评测器约束的前提下最大化 fitness 指标"
+  evaluator: "python3 evaluator.py {artifact}"
+  artifact: "solver.py"
+  initial_program: "solver.py"
+  use_worktree: true
+  max_total_tasks: 20
+  max_concurrent_tasks: 3
+  lineage_root_number: 3
+  direction: "max"
+  score_key: "fitness"
+```
+
+> 仓库内提供了开箱即用的完整示例工程：
+> - [`examples/number-guessing/`](examples/number-guessing/)：`evotrias` 快速起步样例
+> - [`examples/greedy/`](examples/greedy/)：`greedy` 单调爬山基线样例
+> - [`examples/mcts/`](examples/mcts/)：`mcts` 蒙特卡洛树搜索样例
+> - [`examples/nas-agent/`](examples/nas-agent/)：`nas_agent` 纯 Python 可微神经网络（TinyNet）多指标 Pareto 架构搜索微仓库
+> - [`examples/prof-opt/`](examples/prof-opt/)：`prof_opt` 性能剖析驱动的 8 节点异步训练闭环样例
+
+### 2. 一键安装宿主适配文件
+
+在目标项目目录执行：
+
+```bash
+grove install --host claude   # 支持 claude | cac | codex | opencode（省略 --host 时自动探测）
+```
+
+该命令将 `/grove` 主控技能、`grove-waiter` 守望代理、方法专属子代理角色及 MCP 服务配置非破坏性地合并至项目宿主目录，并将生成的配置路径自动登记到 `.git/info/exclude`，确保 `git status` **100% 干净零污染**。
+
+### 3. 在宿主会话中启动自动寻优
+
+打开 Claude Code（或对应宿主），直接输入：
+
+```text
+/grove
+```
+
+- **运行中实时纠偏**（无需按 `Esc` 中断）：直接在对话框输入想法，例如 `"重点尝试分块矩阵近似，参考候选 c0004 的结构"`，主会话会自动通过 `grove_note` 注入方法状态机并优先派发。
+- **打开只读 Web 实时看板**：
+  ```bash
+  grove serve --project-dir /path/to/your/project
+  ```
+- **将最优候选代码一键导出回宿主分支或补丁**：
+  ```bash
+  grove apply <run_id> <task_id> --branch feat/grove-best --patch-out best.patch
+  ```
+
+---
+
+## 内置生产级预置方法（Preset Methods）
+
+Grove 内置 **5 个零玩具代码的生产级预置方法**，全部严格通过 `grove.api` 纯状态机实现，覆盖主流自动科研与工程调优范式：
+
+| 方法名 (`method`) | 算法范式 | 核心机制与状态机特性 | 可视化面板 | 典型适用场景 |
+|---|---|---|---|---|
+| **[`evotrias`](methods/evotrias/)** | 多谱系滚动异步进化（100% 复现 FAST-Evolve 16 项行为） | `explore` 方向生成 → Root 阶段（10 次重试预算）与严格 **Root Barrier** → 谱系份额 + 局部 UCB + 退火温度父代采样 + `p_migrate=0.1` 跨谱系精英迁移 → 5 触发器 `notes_writer` 经验蒸馏（带 3 次校验重试） → 停滞检测（`window=5, patience=4`）触发 `meta_writer` 元策略指导 | `stats`, `progress`, `lineage`, `table` (×2), `markdown` | 复杂算法发现、启发式搜索、单文件或多文件仓库长周期进化 |
+| **[`greedy`](methods/greedy/)** | 并行多样化严格单调爬山（Hill-Climbing Baseline） | 始终锚定当前全局最优候选；严格单调接受准则（`max`/`min`）；并发槽位确定性分化变异视角 + 同锚点失败记忆防重；`implement → evaluate → debug` 闭环 | `stats`, `progress`, `lineage`, `table` | 快速局部调优、对照实验标准基线（Baseline） |
+| **[`mcts`](methods/mcts/)** | 动态归一化 UCT + 虚拟损失并行蒙特卡洛树搜索 | 动态 Min-Max 奖励归一化 $q \in [0, 1]$（严格尺度不变） → 闭式 UCT 选择 + **Virtual Loss**（展开时沿祖先链加虚拟在途计数、终态释放，确保并发 Worker 自动分流探索不同子树） → 渐进拓宽（Progressive Widening）与祖先轨迹回传 | `stats`, `progress`, `lineage` (含 `n=`/`Q=` 徽章), `table` | 深度多步结构改写、易陷入局部最优的非凸代码搜索空间 |
+| **[`nas_agent`](methods/nas_agent/)** | 多代理 Git Worktree 架构搜索 + 2D Pareto 前沿 | `architect` 提案 → 隔离 Worktree `coder` 实现 → 带 OOM/NaN/NCCL/静默流式熔断守卫的 `probe`（失败自动触发 Worktree `coder` Debug 修复） → 硬件参数量/延迟约束与代理分数门控 → **非阻塞异步占卡 `train`** + `reflector` 基于 `CommitInfo` Diff 的结构归因记忆 → 精确二维非支配 Pareto 前沿 | `stats`, `progress`, `scatter` (2D Pareto), `lineage`, `table` | 神经网络架构搜索（NAS）、精度-延迟/参数量多目标权衡设计 |
+| **[`prof_opt`](methods/prof_opt/)** | 剖析驱动的 8 节点自愈与异步训练流水线 | `po_flatten → po_contract → po_baseline → po_propose → po_probe → po_gate` 循环；任一执行节点失败自动转入 `po_repair` 诊断重跑或安全收尾；后台分离式异步占卡 `train` 队列 + `close()` 排空屏障保证 `po_report` 唯一汇总 | `steps` (8 节点条件流图), `stats`, `table` | 深度学习训练吞吐/算子剖析优化、多阶段系统性能工程 |
+
+---
+
+## 宿主集成与 `/grove` Skill 机制
+
+### `/grove` Skill 的源码位置与安装落点
+
+- **源码模板位置**：
+  - 主会话控制器模板：[`src/grove/host/templates/SKILL.md`](src/grove/host/templates/SKILL.md)
+  - 后台事件守望代理模板：[`src/grove/host/templates/grove-waiter.md`](src/grove/host/templates/grove-waiter.md)
+  - 四大宿主编译器：[`src/grove/host/`](src/grove/host/)（[`base.py`](src/grove/host/base.py)、[`claude.py`](src/grove/host/claude.py)、[`cac.py`](src/grove/host/cac.py)、[`codex.py`](src/grove/host/codex.py)、[`opencode.py`](src/grove/host/opencode.py)）
+- **编译与安装机制**（执行 `grove install --host <host>` 时）：
+  1. 渲染 `SKILL.md`（按宿主替换后台派发参数，如 `run_in_background` 或 `background`）与 `grove-waiter.md`；
+  2. 扫描目标方法（或全部可用方法）下的 `agents/*.md`：**100% 逐字节原样保留 Markdown 正文提示词**，仅将顶部宿主中立的 YAML Frontmatter（`tools: [read, write, edit, bash, glob, grep]`）编译为目标宿主的专属格式，并自动注入 `grove_done` 与 `grove_watch` 工具权限；
+  3. 非破坏性合并宿主 MCP 配置与安全 Hook（修改已有文件前自动生成 `.bak` 备份）；
+  4. 生成跨平台 CLI 垫片 `.grove/bin/grove`、安装收据 `.grove/install.json`，并将未追踪的生成文件写入 `<git_common_dir>/info/exclude`。
+
+| 宿主 (`--host`) | `/grove` Skill 安装路径 | 编译后子代理路径 | MCP 与 Hook 配置合并目标 |
+|---|---|---|---|
+| `claude` (Claude Code) | `.claude/skills/grove/SKILL.md` | `.claude/agents/grove-<method>-<role>.md`<br>`.claude/agents/grove-waiter.md` | `.mcp.json` + `.claude/settings.json` (`PreToolUse`/`Stop`/`SessionStart`) |
+| `cac` (CAC) | `.cac/skills/grove/SKILL.md` | `.cac/agents/grove-<method>-<role>.md`<br>`.cac/agents/grove-waiter.md` | `.mcp.json` + `.cac/settings.json`（强制注入 `grove_watch` 补齐无 `Monitor` 能力） |
+| `codex` (Codex CLI) | `.codex/skills/grove/SKILL.md` | `.codex/agents/grove-<method>-<role>.md`<br>`.codex/agents/grove-waiter.md` | `.codex/config.toml` (`[mcp_servers.grove]`) + `.grove/bin/grove` |
+| `opencode` (OpenCode) | `.opencode/skills/grove/SKILL.md` | `.opencode/agents/grove-<method>-<role>.md`<br>`.opencode/agents/grove-waiter.md` | `opencode.json` + `.opencode/plugins/grove-guard.js` (`tool.execute.before`) |
+
+### `/grove` Skill 描述的三大职责
+
+`/grove` 刻意保持极简（仅约 40 行），确保主会话在数百轮后台唤醒中零上下文膨胀、零幻觉：
+1. **初始化与单次启动横幅**：检查 `grove.yml`，若方法声明的必填 `ask` 参数缺失则一次性向用户合并提问，随后调用 `grove_start` 并打印单行启动信息（`run_id`、方法名、Web 看板地址）。
+2. **无状态事件驱动派发循环**：每次被后台子代理完成通知唤醒时，调用一次 `grove_next(run_id, exited=[...])`：
+   - 有 `headline` 则原样输出单行里程碑（无则保持静默）；
+   - 将返回的 `dispatch` 工单全部以**后台子代理**并发派发（仅传两行工单路径提示词 `grove-work-order: <order_path>`）；
+   - 若 `spawn_waiter == true`，后台启动 `grove-waiter` 阻塞监听 `grove_wait`；
+   - 遇到 `finished` 输出归档摘要结束；遇到 `attention` 暂停并汇报用户处理。
+3. **运行中免打断用户插话**：用户在运行期间发送的任何消息，主会话直接调用 `grove_note(run_id, text)` 落库并立即调一次 `grove_next` 触发响应。
+
+---
+
+## CLI 与 MCP 2.x 原子工具对照
+
+Grove 的 8 个核心运行时动作在 **MCP 2.x Server**（`grove mcp`）与 **CLI** 之间保持严格的 **1:1 语义与返回结构对齐**（所有 CLI 命令均支持 `--json` 输出机器可读 JSON）：
+
+| MCP 工具名 | 对应 CLI 命令 | 调用方 | 核心作用 |
+|---|---|---|---|
+| `grove_start` | `grove start [run_id]` | 主会话 / 用户 | 创建新运行或幂等恢复中断的运行，自启动独立只读 Web 看板 |
+| `grove_next` | `grove next [--run-id ID] [--exited ...]` | 主会话 | 执行 `Reconcile → Deliver → Launch` 三阶段事务，返回待派发工单与状态推进结果 |
+| `grove_done` | `grove done --run-id ID --task-id T --dispatch N` | 业务子代理 | 校验交付物、活跃子作业与代码快照后原子交单（不合法交单将带精确错误码打回） |
+| `grove_wait` | `grove wait --run-id ID [--seconds 300]` | `grove-waiter` | 长轮询阻塞等待任意后台脚本完成或子代理交单（未终态时强制携带 `must_continue: true`） |
+| `grove_watch` | `grove watch --run-id ID --task-id T -- <cmd...>` | 业务子代理 | 启动或按字节游标续接托管子进程，支持 `--until-regex`、`--fail-regex`、`--idle-timeout`、`--kill` |
+| `grove_note` | `grove note --run-id ID "<text>"` | 主会话 / 用户 | 向正在运行的实验非阻塞注入自然语言指导或候选干预指令 |
+| `grove_status` | `grove status [run_id]` | 任意端 | 查询当前运行进度、活跃任务、资源租约与四维计时快照 |
+| `grove_control` | `grove control --run-id ID --action stop [--jobs wait\|kill]` | 用户 | 安全停止运行（可选等待在途后台作业排空或立即终止进程组） |
+| — | `grove install [--host HOST] [--method M]` | 用户 | 编译并安装宿主 Skill、子代理角色、MCP 配置与 Git 排除项 |
+| — | `grove serve [--host 127.0.0.1] [--port PORT]` | 用户 | 启动独立只读多项目 Web 实时看板（加 `--mcp` 时运行 stdio MCP 服务） |
+| — | `grove apply <run_id> <task_id> [--branch B] [--patch-out P]` | 用户 | 将任意历史任务在 `refs/grove/*` 中的代码快照导出为新分支或 Unified Diff 补丁 |
+| — | `grove doctor [--json]` | 用户 | 执行运行环境、Git Worktree、SQLite WAL 与预置方法完整性诊断 |
+
+---
+
+## Web 实时看板与 ChartKit 可视化
+
+Grove Web 服务严格遵循**只读、极简、高信噪比**规范（详见 [`docs/web/`](docs/web/)）：
+- **三栏骨架**：左侧多项目运行导航栏、中间核心工作区、右侧滑出式任务检视器（Task Inspector，直达 `order.md` 工单、交付物、日志尾部以及 Unified / Side-by-Side / 全文代码 Diff）。
+- **五标签职责分离**：
+  - `总览`：两屏以内直接回答研究者最关心的 5 个问题（跑的什么、当前最佳、本轮变化、下一步是什么、有无异常）；
+  - `流程`：方法发布的演化谱系图（`lineage`）或有向状态步骤图（`steps`），点击节点直接联动右侧代码检视器；
+  - `图表`：纯 Python ChartKit 渲染的全部方法指标面板；
+  - `表格`：底座公共任务表 + 方法自定义排行榜（等宽对齐数字、真负号 `U+2212`、前二名徽章）；
+  - `记录`：可按事件类别过滤的完整事件流、终态总结与配置快照。
+- **全 13 类原生防碰撞面板（`PANEL_TYPES`）**：`stats`、`progress`（支持断轴 `//`、置信带、失败 `×` 标记）、`lineage`、`steps`、`bars`、`scatter`（支持 2D Pareto 阶梯前沿与约束线）、`stems`、`grouped`、`tradeoff`、`deviation`、`slope`、`table`、`markdown`。所有面板均经过 `PanelValidator` 校验（坏面板仅降级提示，绝不崩溃页面）与离线单文件 `run-page.html` 归档导出。
+
+---
+
+## 开发自定义 Method 插件
+
+新建一个自定义算法无需修改 Grove 核心任何一行代码。Grove 按以下优先级自动发现方法包：
+1. `grove.yml` 中显式指定的相对/绝对目录路径；
+2. 用户项目本地的 `<project_dir>/methods/<method_name>/`；
+3. Grove 内置的 `methods/<method_name>/`。
+
+### 1. 标准目录结构
+
+```text
+methods/my_method/
+├── method.yml          # 方法元数据、输入参数 Schema 与环境变量模板
+├── flow.py             # 纯状态机入口（继承 grove.api.Method）
+└── agents/
+    └── solver.md       # 宿主中立的子代理角色定义（YAML Frontmatter + Markdown 正文）
+```
+
+### 2. 编写 `method.yml`
+
+```yaml
+name: my_method
+spec: "3.1"
+description: "简洁自定义的迭代代码优化方法"
+entry: flow.py:MyMethod
+notes: accept                 # accept: 接收运行时 grove_note | reject: 拒绝插话
+agents: agents/*.md
+
+inputs:
+  goal:
+    type: string
+    ask: "请描述你的优化目标"   # 若 grove.yml 未填，/grove 启动时自动向用户提问
+  evaluator:
+    type: string
+    ask: "请输入评测命令（例如 python3 eval.py）"
+  max_rounds:
+    type: integer
+    default: 5
+  score_key:
+    type: string
+    default: "score"
+```
+
+### 3. 编写纯状态机 `flow.py`（仅导入标准库与 `grove.api`）
+
+```python
+from __future__ import annotations
+
+import shlex
+from grove.api import (
+    Action,
+    ContextProtocol,
+    Finish,
+    Method,
+    Note,
+    Started,
+    Task,
+    TaskDone,
+    TaskFailed,
+)
+
+
+class MyMethod(Method):
+    def on_event(self, ctx: ContextProtocol, event: object) -> list[Action]:
+        s = ctx.state
+
+        if isinstance(event, Started):
+            s.update({"round": 0, "best_score": None, "best_task": None, "notes": []})
+            return [self._make_agent_task(ctx, round_idx=0)]
+
+        if isinstance(event, Note):
+            s["notes"].append(event.text)
+            return []
+
+        if isinstance(event, TaskDone) and event.task.name == "propose":
+            # 代码任务在独立 Git Worktree 完成后，在同一快照上派发客观评测脚本
+            return [
+                Task(
+                    kind="script",
+                    name="evaluate",
+                    argv=shlex.split(ctx.inputs["evaluator"]),
+                    cwd=f"task:{event.task.id}",
+                    meta={"code_task": event.task.id, "round": s["round"]},
+                )
+            ]
+
+        if isinstance(event, (TaskDone, TaskFailed)) and event.task.name == "evaluate":
+            score_key = ctx.inputs["score_key"]
+            val = event.output.get(score_key) if isinstance(event, TaskDone) else None
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if s["best_score"] is None or float(val) > s["best_score"]:
+                    s["best_score"] = float(val)
+                    s["best_task"] = event.task.meta["code_task"]
+                    ctx.headline(f"New best {score_key}={s['best_score']:.4f} (task {s['best_task']})", notify=True)
+
+            s["round"] += 1
+            self._publish_panels(ctx)
+            if s["round"] >= ctx.inputs["max_rounds"]:
+                return [Finish("completed", summary=f"Finished {s['round']} rounds, best={s['best_score']}")]
+            return [self._make_agent_task(ctx, round_idx=s["round"])]
+
+        return []
+
+    def _make_agent_task(self, ctx: ContextProtocol, *, round_idx: int) -> Task:
+        base_ref = f"task:{ctx.state['best_task']}" if ctx.state.get("best_task") else "HEAD"
+        return Task(
+            kind="agent",
+            name="propose",
+            role="solver",
+            workdir={"from": base_ref},
+            deliverables=["plan.json"],
+            brief={
+                "goal": ctx.inputs["goal"],
+                "round": round_idx,
+                "current_best": ctx.state.get("best_score"),
+                "user_notes": list(ctx.state.get("notes", [])),
+            },
+        )
+
+    def _publish_panels(self, ctx: ContextProtocol) -> None:
+        ctx.panel(
+            "my-stats",
+            "stats",
+            title="核心指标",
+            data={
+                "items": [
+                    {"label": "当前最佳", "value": ctx.state["best_score"] or "—", "role": "accent", "pin": True},
+                    {"label": "已完成轮次", "value": f"{ctx.state['round']}/{ctx.inputs['max_rounds']}", "pin": True},
+                ]
+            },
+        )
+```
+
+### 4. 编写宿主中立角色 `agents/solver.md` 并编译安装
+
+```markdown
+---
+name: solver
+description: 在隔离工作树中改进目标代码并输出变更说明
+tools: [read, write, edit, bash, glob, grep]
+---
+
+请先完整阅读工单文件 `order.md` 中的优化目标与上下文：
+1. 在当前工作目录中完成代码修改并做快速自检；
+2. 将本次改动思路写入工单要求的交付文件 `plan.json`；
+3. 结束回复前必须调用 `grove_done` 提交工单。
+```
+
+随后在项目目录重新执行一次 `grove install`（会自动将新方法的角色编译为 `grove-my_method-solver`），即可在 `grove.yml` 中设置 `method: my_method` 并通过 `/grove` 启动！
+
+> **方法开发规范铁律**：
+> 1. `methods/<name>/*.py` **严禁**导入 `grove.runtime`、`grove.plot` 等内部包（仅允许标准库 + `grove.api`）；
+> 2. `on_event` 内**严禁**读写磁盘、启动子进程、读取系统挂钟 `time.time()` 或使用全局 `random`（随机数一律使用 `ctx.rng`）；
+> 3. 交付物文件名不得以 `report`、`summary`、`findings`、`analysis` 开头（防止与框架系统归档文件冲突）；
+> 4. 面板数据结构参考 [`docs/web/panel-contract.md`](docs/web/panel-contract.md)。
+
+---
+
+## 配置参考（`grove.yml`）
+
+```yaml
+method: nas_agent                     # 内置方法名，或自定义方法目录路径
+
+run:
+  max_parallel: 4                     # 同时并发运行的最大任务数（agent + script）
+  seed: 2026                          # 确定性随机种子（驱动 ctx.rng）
+  resources:                          # 可选：跨任务互斥资源令牌池与动态端口池
+    gpu:
+      tokens: ["0", "1"]
+      env:
+        CUDA_VISIBLE_DEVICES: "{token}"
+    port:
+      port_range: [29500, 29599]
+      env:
+        MASTER_PORT: "{port}"
+  workspace:                          # 可选：Git Worktree 挂载与双层防作弊策略
+    mounts: ["data/dataset.json"]     # 只读软链挂载大文件/数据集（提交快照前自动解绑）
+    protected_paths: ["scripts/probe.py", "scripts/train.py"]
+    hidden_paths: ["data/private_test.json"]
+    python_editable_redirect: true    # 自动注入 sitecustomize.py 将 editable 包重定向至当前 Worktree
+    env:
+      OMP_NUM_THREADS: "4"
+  budget:                             # 可选：全局硬预算上限
+    walltime: 6h
+    active_time: 4h
+    tasks: 120
+
+inputs:                               # 透传给 method.yml 声明并做强类型校验的方法参数
+  goal: "在参数量 <= 25,000 约束下最大化验证集准确率"
+```
+
+---
+
+## 仓库结构与测试验证
+
+```text
+Grove/
+├── pyproject.toml                    # 包定义与 CLI 入口 (grove = grove.cli:main)
+├── src/grove/
+│   ├── spec.py                       # 全局冻结常量、枚举、13 类面板与语义令牌表
+│   ├── api.py                        # 方法插件唯一允许导入的公共 SDK
+│   ├── cli.py                        # 12 个 CLI 子命令注册与执行器
+│   ├── mcp.py                        # MCP 2.x Server (8 个原子工具 1:1 暴露)
+│   ├── doctor.py                     # 运行环境与方法完整性自检器
+│   ├── runtime/                      # 原子运行时内核 (SQLite WAL / 三阶段调度 / 进程组监管 / Worktree / 防作弊)
+│   ├── host/                         # Claude Code / CAC / Codex / OpenCode 宿主编译器与安全 Hook
+│   ├── plot/                         # PanelValidator、13 类防碰撞原生 SVG ChartKit 与离线 HTML 导出器
+│   └── web/                          # 独立只读多项目 HTTP 看板服务端与三栏五标签前端
+├── methods/                          # 5 大内置生产级预置方法 (evotrias, greedy, mcts, nas_agent, prof_opt)
+├── examples/                         # 5 套最小可运行示例工程
+├── docs/
+│   ├── spec/                         # 核心规范 (grove-v3.md, methods.md)
+│   ├── web/                          # Web 架构、绘图风格与 13 类面板契约 (pages.md, chart-style.md, panel-contract.md)
+│   ├── architecture/                 # 总体架构与阶段验收门禁 (master-plan.md)
+│   └── status/                       # 阶段审计与验收报告 (ui-audit-report.md 等)
+└── tests/                            # 278+ 项契约、边界、并发、双层防作弊、5 方法及 Playwright DOM 几何测试
+```
+
+运行全量测试套件（使用临时隔离的 `GROVE_HOME` 防止污染本地 `~/.grove`）：
+
+```bash
+GROVE_HOME=/tmp/grove-test pytest -v
+```
