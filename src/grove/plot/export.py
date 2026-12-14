@@ -28,6 +28,13 @@ from grove.web.server import (
     read_task_file,
 )
 
+# How long ``WebExporter.ensure_server`` waits for the daemon it spawned to answer. It is an upper
+# bound: the wait ends at the first successful probe, and a daemon that exits ends it at once.
+# Under a venv on Windows the daemon is two process starts (the launcher's, then the interpreter's),
+# which has taken longer than the 6 s this used to be, and ``grove_start`` then came back without a
+# dashboard link.
+_SERVER_START_TIMEOUT_SECONDS = 30.0
+
 
 def _atomic_write_text(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -356,7 +363,7 @@ class WebExporter:
 
             proc = subprocess.Popen(cmd, **popen_kwargs)
 
-            deadline = time.monotonic() + 6.0
+            deadline = time.monotonic() + _SERVER_START_TIMEOUT_SECONDS
             while time.monotonic() < deadline:
                 live = _probe_live_server(grove_home)
                 if live is not None and (port == 0 or live[1] == port):
