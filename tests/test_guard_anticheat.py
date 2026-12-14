@@ -386,6 +386,29 @@ class TestLayer2PhysicalGitBlobVerificationAndRestoration:
         assert (wt / "src" / "candidate.py").read_text(encoding="utf-8") == "ANSWER = 42\n"
         assert not pycache.exists()
 
+    def test_crlf_checkout_of_an_untouched_commit_is_not_tampering(self, tmp_path: Path) -> None:
+        """``core.autocrlf=true`` (the Git for Windows default) makes every checkout differ from its blob."""
+        wt, base_sha = self._create_committed_worktree(tmp_path)
+        _git(wt, "config", "core.autocrlf", "true")
+        for rel in ("evaluator.py", "tests/test_suite.py"):
+            (wt / rel).unlink()
+        _git(wt, "checkout", "--", ".")
+        assert b"\r\n" in (wt / "evaluator.py").read_bytes()  # the checkout really was converted
+
+        guard = WorkspaceGuard()
+        assert guard.verify_and_restore_protected_paths(
+            worktree_path=wt, base_commit=base_sha, protected_paths=("evaluator.py", "tests/")
+        ) == (True, ())
+
+        (wt / "evaluator.py").write_bytes(b"def grade(ans: int) -> int:\r\n    return int(ans == 43)\r\n")
+        assert guard.verify_and_restore_protected_paths(
+            worktree_path=wt, base_commit=base_sha, protected_paths=("evaluator.py",)
+        ) == (False, ("evaluator.py",))
+        # The restored file is checked out by Git, so it is CRLF again and must still verify cleanly.
+        assert guard.verify_and_restore_protected_paths(
+            worktree_path=wt, base_commit=base_sha, protected_paths=("evaluator.py",)
+        ) == (True, ())
+
     def test_detects_and_restores_modified_deleted_readonly_and_same_size_mtime_spoofed_files(
         self, tmp_path: Path
     ) -> None:

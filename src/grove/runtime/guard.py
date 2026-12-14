@@ -1546,6 +1546,7 @@ class WorkspaceGuard:
         args: Sequence[str],
         *,
         check: bool = True,
+        input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = {k: v for k, v in os.environ.items() if k not in _INHERITED_GIT_ENV_VARS}
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -1557,11 +1558,38 @@ class WorkspaceGuard:
             encoding="utf-8",
             errors="replace",
             env=env,
+            input=input,
         )
         if check and proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()
             raise RuntimeError(f"Git verification failed ({' '.join(args)}) in {cwd}: {detail}")
         return proc
+
+    @staticmethod
+    def _stored_blob_shas(wt: Path, rel_files: Sequence[str]) -> dict[str, str]:
+        """Blob SHA-1 of each file as Git would store it (clean filter and end-of-line conversion applied).
+
+        Hashing the bytes on disk is wrong wherever Git converts line endings: with ``core.autocrlf=true``
+        (the Git for Windows default) every checkout differs from its blob and every protected file
+        would count as tampered. ``git hash-object`` reads the file itself, not the index, so a
+        same-size same-mtime spoof is still caught. A file Git cannot read maps to ``""``.
+        """
+        if not rel_files:
+            return {}
+        if any("\n" in rel for rel in rel_files):
+            batched = None
+        else:
+            batched = WorkspaceGuard._run_git(wt, ("hash-object", "--stdin-paths"), check=False, input="\n".join(rel_files))
+            if batched.returncode != 0:
+                batched = None
+        if batched is not None and len(batched.stdout.split()) == len(rel_files):
+            return dict(zip(rel_files, batched.stdout.split()))
+
+        shas: dict[str, str] = {}
+        for rel in rel_files:
+            proc = WorkspaceGuard._run_git(wt, ("hash-object", "--", rel), check=False)
+            shas[rel] = proc.stdout.strip() if proc.returncode == 0 else ""
+        return shas
 
     def verify_and_restore_protected_paths(
         self,
@@ -1618,6 +1646,9 @@ class WorkspaceGuard:
 
         # 3. Direct Git blob SHA-1 + mode + ancestor-symlink check for every expected file
         #    (defeats same-size same-mtime racy-git stat spoofing and symlink directory swaps!)
+        stored_shas = self._stored_blob_shas(
+            wt, [rel_file for rel_file, (exp_mode, _exp_sha) in expected_entries.items() if exp_mode != "120000"]
+        )
         for rel_file, (exp_mode, exp_sha) in expected_entries.items():
             if _first_corrupted_ancestor(wt, rel_file) is not None:
                 tampered.add(rel_file)
@@ -1642,8 +1673,7 @@ class WorkspaceGuard:
                     exp_exec = exp_mode == "100755"
                     if is_exec != exp_exec:
                         tampered.add(rel_file)
-                actual_sha = _git_blob_sha1_for_path(disk_file, is_symlink=False)
-                if actual_sha != exp_sha:
+                if stored_shas.get(rel_file, "") != exp_sha:
                     tampered.add(rel_file)
 
         # 4. Walk every protected path on disk (ignoring .gitignore!) to detect injected untracked files/symlinks
