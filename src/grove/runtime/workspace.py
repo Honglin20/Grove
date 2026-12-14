@@ -655,13 +655,20 @@ class WorkspaceManager:
         return tuple(normalized)
 
     def _unignored_exclude_pathspecs(self, repo_dir: Path, rel_paths: Sequence[str]) -> list[str]:
+        """``:(exclude)`` pathspecs for the paths that are on disk and neither ignored nor tracked.
+
+        Git refuses ``git add -A -- . :(exclude)x`` when ``x`` is tracked and ignored at the same time.
+        Such a path is left to the ``git rm --cached`` of the snapshot instead, which drops it from
+        the temporary index either way.
+        """
         specs: list[str] = []
         for rel in rel_paths:
             disk_target = repo_dir / Path(*rel.split("/"))
             if not disk_target.exists() and not _is_link_or_junction(disk_target):
                 continue
-            ign = self._run_git(repo_dir, ("check-ignore", "-q", rel), check=False)
-            if ign.returncode != 0:
+            ignored = self._run_git(repo_dir, ("check-ignore", "-q", rel), check=False).returncode == 0
+            tracked = bool(self._run_git(repo_dir, ("ls-files", "--", rel), check=False).stdout.strip())
+            if not ignored and not tracked:
                 specs.append(f":(exclude){rel}")
         return specs
 
