@@ -15,10 +15,7 @@ from grove.host.base import (
     HostAdapter,
     ParsedAgentTemplate,
     backup_before_modify,
-    load_skill_template,
-    load_waiter_template,
     record_written,
-    split_agent_frontmatter,
 )
 from grove.runtime.store import write_text_atomic
 from grove.spec import HostName
@@ -51,9 +48,8 @@ class CodexHostAdapter(HostAdapter):
 
     host_name: HostName = HostName.CODEX
     background_dispatch_param: str = "run_in_background"
-
-    def host_exclude_entries(self) -> tuple[str, ...]:
-        return ("/.codex/",)
+    config_dirname: str = ".codex"
+    shared_config_files: tuple[str, ...] = (".codex/config.toml",)
 
     def compile_agent_markdown(self, method_name: str, parsed: ParsedAgentTemplate) -> str:
         tools_list = [t.lower() for t in parsed.neutral_tools]
@@ -110,33 +106,10 @@ class CodexHostAdapter(HostAdapter):
         written: list[str],
         backups: list[str],
     ) -> None:
-        codex_dir = project_dir / ".codex"
-        skill_dir = codex_dir / "skills" / "grove"
-        agents_dir = codex_dir / "agents"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        agents_dir.mkdir(parents=True, exist_ok=True)
+        self.install_constant_files(project_dir, written)
+        self.write_method_agents(project_dir, manifests, written=written)
 
-        skill_path = skill_dir / "SKILL.md"
-        write_text_atomic(skill_path, load_skill_template(bg_param=self.background_dispatch_param))
-        record_written(skill_path, project_dir, written)
-
-        waiter_path = agents_dir / "grove-waiter.md"
-        write_text_atomic(waiter_path, self.compile_waiter_markdown(load_waiter_template()))
-        record_written(waiter_path, project_dir, written)
-
-        for manifest in manifests:
-            m_name = str(manifest["name"])
-            for agent_src in manifest.get("agent_files", ()):
-                src_path = Path(agent_src)
-                parsed = split_agent_frontmatter(
-                    src_path.read_text(encoding="utf-8"),
-                    fallback_name=src_path.stem,
-                )
-                out_agent = agents_dir / f"grove-{m_name}-{parsed.role_name}.md"
-                write_text_atomic(out_agent, self.compile_agent_markdown(m_name, parsed))
-                record_written(out_agent, project_dir, written)
-
-        self._merge_codex_config_toml(codex_dir, project_dir, written, backups)
+        self._merge_codex_config_toml(project_dir / self.config_dirname, project_dir, written, backups)
 
 
 __all__ = ["CodexHostAdapter"]

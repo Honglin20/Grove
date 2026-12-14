@@ -2,6 +2,9 @@
 
 Built strictly on ``mcp.server.mcpserver.MCPServer`` and ``ToolError`` (MCP 2.x standard),
 sharing the exact ``RuntimeEngine`` kernel with ``grove.cli``.
+
+One server entry serves every project: without ``--project-dir`` the project is taken from
+``CLAUDE_PROJECT_DIR``, which Claude Code exports to the servers it spawns for a session.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from grove.runtime.loader import MissingInputError
 from grove.runtime.notes import NoteRejectedError
-from grove.runtime.run import RuntimeEngine
+from grove.runtime.run import ActiveRunExistsError, RuntimeEngine, start_error_payload
 from grove.runtime.schedule import GroveDoneValidationError
 from grove.spec import (
     DEFAULT_WAIT_SECONDS,
@@ -24,12 +27,13 @@ from grove.spec import (
     MCP_TOOL_NAMES,
     PACKAGE_VERSION,
     SPEC_VERSION,
+    resolve_session_project_dir,
 )
 
 _T = TypeVar("_T")
 
 _SERVER_INSTRUCTIONS = (
-    "Grove Spec 3.1 atomic scheduling server. "
+    "Grove Spec 3.2 atomic scheduling server. "
     "Foreground coordinators drive runs via grove_start and grove_next. "
     "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
     "and MUST call grove_done before ending their turn. "
@@ -60,13 +64,27 @@ async def _run_engine_call(fn: Callable[[], _T]) -> _T:
     return await asyncio.to_thread(_guarded)
 
 
+async def _run_start(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Like ``_run_engine_call``, but the two refusals a session must act on come back as data, not text."""
+
+    def _guarded() -> dict[str, Any]:
+        try:
+            return fn()
+        except (MissingInputError, ActiveRunExistsError) as exc:
+            payload = start_error_payload(exc)
+            assert payload is not None
+            return {"ok": False, **payload}
+
+    return await asyncio.to_thread(_guarded)
+
+
 def create_mcp_server(
     project_dir: Path | None = None,
     *,
     engine: RuntimeEngine | None = None,
 ) -> MCPServer:
-    """Construct the ``MCPServer("grove")`` instance with all 8 canonical Spec 3.1 tools."""
-    resolved_dir = Path(project_dir).resolve() if project_dir is not None else Path.cwd().resolve()
+    """Construct the ``MCPServer("grove")`` instance with all 8 canonical Spec 3.2 tools."""
+    resolved_dir = resolve_session_project_dir(project_dir)
     active_engine = engine if engine is not None else RuntimeEngine(resolved_dir)
 
     server = MCPServer(
@@ -79,13 +97,18 @@ def create_mcp_server(
     @server.tool(
         name="grove_start",
         description=(
-            "Validate grove.yml and method inputs, refresh host role files if installed, "
-            "initialize a new run (or resume an existing non-terminal run_id), ensure the detached "
-            "read-only Web dashboard is online, and return {run_id, status, method, dashboard_url, headline}."
+            "Validate grove.yml and method inputs, compile the method's role files into this project, "
+            "initialize a new run (or resume an existing non-terminal run_id; a project holds one active "
+            "run, so starting while one exists is refused), ensure the read-only Web dashboard is online, "
+            "and return {run_id, status, method, dashboard_url, headline, agents, agents_refreshed, notes?}. "
+            "agents_refreshed is true when role files were just (re)written: run the agent checkpoint "
+            "from the skill before the first dispatch. Refusals come back as data: "
+            "{ok: false, error: 'missing_inputs', missing_inputs: {name: question}} asks the user, and "
+            "{ok: false, error: 'active_run_exists', run_id, status} names the run to resume or stop."
         ),
     )
     async def grove_start(run_id: str | None = None) -> dict[str, Any]:
-        return await _run_engine_call(lambda: active_engine.start_or_resume(run_id))
+        return await _run_start(lambda: active_engine.start_or_resume(run_id))
 
     @server.tool(
         name="grove_next",
@@ -246,8 +269,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--project-dir",
         type=Path,
-        default=Path.cwd(),
-        help="Target project directory containing grove.yml",
+        default=None,
+        help="Project directory containing grove.yml (default: $CLAUDE_PROJECT_DIR, else the working directory)",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     return run_stdio_server(args.project_dir)

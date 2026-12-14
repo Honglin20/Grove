@@ -1,4 +1,10 @@
-"""Claude Code (``.claude/`` + ``.mcp.json``) host adapter implementation (Spec v3.1 §6)."""
+"""Claude Code (``.claude/`` + ``.mcp.json``) host adapter (Spec v3.2 §6).
+
+The user scope writes ``~/.claude/skills/grove/SKILL.md``, ``~/.claude/agents/grove-waiter.md``,
+``~/.claude/settings.json`` and ``~/.claude.json``. Neither the hook nor the MCP server entry names a
+project: Claude Code exports ``CLAUDE_PROJECT_DIR`` to both, so one entry serves every project.
+Role files of a method are not installed here; see ``grove.host.base.refresh_method_agents``.
+"""
 
 from __future__ import annotations
 
@@ -9,19 +15,16 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import yaml
-
 from grove.host.base import (
+    INSTALL_SCOPE_PROJECT,
+    INSTALL_SCOPE_USER,
     HostAdapter,
     ParsedAgentTemplate,
     backup_before_modify,
-    load_skill_template,
-    load_waiter_template,
     record_written,
-    split_agent_frontmatter,
+    write_json_object,
 )
-from grove.runtime.store import write_json_atomic, write_text_atomic
-from grove.spec import HostName
+from grove.spec import GUARD_SENTINEL_NAME, HostName, resolve_grove_home
 
 _NEUTRAL_TO_CLAUDE_TOOL: dict[str, str] = {
     "read": "Read",
@@ -38,16 +41,48 @@ _REQUIRED_PERMISSIONS: tuple[str, ...] = (
     "Agent(grove-*)",
 )
 
-_HOOK_EVENTS: tuple[tuple[str, str], ...] = (
-    ("SessionStart", ""),
-    ("Stop", ""),
-    ("PreToolUse", ".*"),
-)
+# Anchored on purpose: a matcher with other characters than letters, digits and "|, " is a regular
+# expression that is tested unanchored, so a bare "Read|Edit" would also match NotebookEdit.
+_PRETOOLUSE_MATCHER = "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
+
+# Installed by earlier versions. Grove never did any work on either event, and Stop does not fire
+# for subagents at all, so every main-agent turn end paid for one Python start.
+_RETIRED_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "Stop")
 
 
 def _format_frontmatter_and_body(frontmatter: Mapping[str, Any], verbatim_body: str) -> str:
+    import yaml
+
     dumped = yaml.safe_dump(dict(frontmatter), sort_keys=False, allow_unicode=True).strip()
     return f"---\n{dumped}\n---\n{verbatim_body}"
+
+
+def _load_json_object(path: Path, *, strict: bool) -> dict[str, Any]:
+    """Read a JSON object from ``path``; a missing file is ``{}``.
+
+    A file that cannot be parsed is treated as empty for a project-scope merge (after its backup),
+    but refused for a user-scope one: ``~/.claude.json`` and ``~/.claude/settings.json`` hold state
+    that belongs to Claude Code and must never be replaced by a file holding only Grove's keys.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(
+                f"{path} exists but is not readable JSON ({exc}); repair or remove it before installing Grove"
+            ) from exc
+        return {}
+    if not isinstance(loaded, dict):
+        if strict:
+            raise ValueError(f"{path} must contain a JSON object")
+        return {}
+    return copy.deepcopy(loaded)
+
+
+def _is_grove_hook(item: Any, marker: str) -> bool:
+    return isinstance(item, dict) and marker in str(item.get("command", ""))
 
 
 class ClaudeHostAdapter(HostAdapter):
@@ -56,9 +91,29 @@ class ClaudeHostAdapter(HostAdapter):
     host_name: HostName = HostName.CLAUDE
     config_dirname: str = ".claude"
     background_dispatch_param: str = "run_in_background"
+    supports_user_scope: bool = True
+    shared_config_files: tuple[str, ...] = (".claude/settings.json", ".mcp.json")
 
-    def host_exclude_entries(self) -> tuple[str, ...]:
-        return (f"/{self.config_dirname}/", "/.mcp.json", "/.mcp.json.bak")
+    def hook_command(self) -> str:
+        """PreToolUse hook as Claude Code runs it (``sh -c``, Git Bash on Windows).
+
+        The first test exits before Python starts whenever the project has no unfinished run, which is
+        the common case for every tool call of every session on the machine.
+        """
+        src_root = str(Path(__file__).resolve().parents[2])
+        return (
+            f'[ -e "${{CLAUDE_PROJECT_DIR}}/.grove/{GUARD_SENTINEL_NAME}" ] || exit 0; '
+            f"export PYTHONPATH={shlex.quote(src_root)}; "
+            f"exec {shlex.quote(sys.executable)} -m grove hook {self.host_name} PreToolUse"
+        )
+
+    def mcp_server_entry(self, *, project_dir: Path | None) -> dict[str, Any]:
+        """``mcpServers.grove``: without ``project_dir`` the server takes its project from ``CLAUDE_PROJECT_DIR``."""
+        repo_src = str(Path(__file__).resolve().parents[2])
+        args = ["-m", "grove", "mcp"]
+        if project_dir is not None:
+            args += ["--project-dir", str(project_dir)]
+        return {"command": sys.executable, "args": args, "env": {"PYTHONPATH": repo_src}}
 
     def compile_agent_markdown(self, method_name: str, parsed: ParsedAgentTemplate) -> str:
         compiled_tools: list[str] = []
@@ -85,60 +140,33 @@ class ClaudeHostAdapter(HostAdapter):
         }
         return _format_frontmatter_and_body(fm, parsed.verbatim_body)
 
-    def _merge_mcp_json(self, project_dir: Path, written: list[str], backups: list[str]) -> None:
-        mcp_path = project_dir / ".mcp.json"
-        existing: dict[str, Any] = {}
-        if mcp_path.is_file():
-            backup_before_modify(mcp_path, project_dir, backups)
-            try:
-                loaded = json.loads(mcp_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = copy.deepcopy(loaded)
-            except (OSError, json.JSONDecodeError):
-                existing = {}
-
-        servers = existing.get("mcpServers")
-        if not isinstance(servers, dict):
-            servers = {}
-            existing["mcpServers"] = servers
-
-        repo_src = str(Path(__file__).resolve().parents[2])
-        servers["grove"] = {
-            "command": sys.executable,
-            "args": ["-m", "grove", "mcp", "--project-dir", str(project_dir)],
-            "env": {"PYTHONPATH": repo_src},
-        }
-        write_json_atomic(mcp_path, existing)
-        record_written(mcp_path, project_dir, written)
+    # ------------------------------------------------------------------
+    # Merge helpers
+    # ------------------------------------------------------------------
 
     def _merge_settings_json(
         self,
-        host_dir: Path,
-        project_dir: Path,
+        settings_path: Path,
+        root: Path,
         written: list[str],
         backups: list[str],
+        *,
+        scope: str,
     ) -> None:
-        settings_path = host_dir / "settings.json"
-        existing: dict[str, Any] = {}
-        if settings_path.is_file():
-            backup_before_modify(settings_path, project_dir, backups)
-            try:
-                loaded = json.loads(settings_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = copy.deepcopy(loaded)
-            except (OSError, json.JSONDecodeError):
-                existing = {}
+        user_scope = scope == INSTALL_SCOPE_USER
+        existing = _load_json_object(settings_path, strict=user_scope)
+        backup_before_modify(settings_path, root, backups)
 
-        # 1. enabledMcpjsonServers & enableAllProjectMcpServers
-        enabled_servers = existing.get("enabledMcpjsonServers")
-        if not isinstance(enabled_servers, list):
-            enabled_servers = []
-        if "grove" not in enabled_servers:
-            enabled_servers.append("grove")
-        existing["enabledMcpjsonServers"] = enabled_servers
-        existing["enableAllProjectMcpServers"] = True
+        if not user_scope:
+            # Approval of the project-scoped server in .mcp.json. enableAllProjectMcpServers is not
+            # Grove's to switch on: it approves every server of every project.
+            enabled_servers = existing.get("enabledMcpjsonServers")
+            if not isinstance(enabled_servers, list):
+                enabled_servers = []
+            if "grove" not in enabled_servers:
+                enabled_servers.append("grove")
+            existing["enabledMcpjsonServers"] = enabled_servers
 
-        # 2. permissions.allow
         perms = existing.get("permissions")
         if not isinstance(perms, dict):
             perms = {}
@@ -151,44 +179,120 @@ class ClaudeHostAdapter(HostAdapter):
                 allow_list.append(req)
         perms["allow"] = allow_list
 
-        # 3. hooks (SessionStart, Stop, PreToolUse) — idempotent merge
         hooks_root = existing.get("hooks")
         if not isinstance(hooks_root, dict):
             hooks_root = {}
             existing["hooks"] = hooks_root
 
+        # One PreToolUse entry, replaced in place when an earlier install wrote it.
         host_val = str(self.host_name)
-        py_quoted = shlex.quote(sys.executable)
-        proj_quoted = shlex.quote(str(project_dir))
-        for ev_name, matcher in _HOOK_EVENTS:
-            marker = f"grove hook {host_val} {ev_name}"
-            cmd_str = f"{py_quoted} -m grove hook {host_val} {ev_name} --project-dir {proj_quoted}"
-            ev_list = hooks_root.get(ev_name)
-            if not isinstance(ev_list, list):
-                ev_list = []
-                hooks_root[ev_name] = ev_list
-
-            updated_in_place = False
-            for entry in ev_list:
-                if not isinstance(entry, dict):
-                    continue
-                inner_hooks = entry.get("hooks")
-                if not isinstance(inner_hooks, list):
-                    continue
-                for h_item in inner_hooks:
-                    if isinstance(h_item, dict) and marker in str(h_item.get("command", "")):
-                        h_item["command"] = cmd_str
+        command = self.hook_command()
+        pretool_list = hooks_root.get("PreToolUse")
+        if not isinstance(pretool_list, list):
+            pretool_list = []
+            hooks_root["PreToolUse"] = pretool_list
+        updated_in_place = False
+        for entry in pretool_list:
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                for hook_item in entry["hooks"]:
+                    if _is_grove_hook(hook_item, f"grove hook {host_val} PreToolUse"):
+                        hook_item["command"] = command
+                        entry["matcher"] = _PRETOOLUSE_MATCHER
                         updated_in_place = True
-            if not updated_in_place:
-                ev_list.append(
-                    {
-                        "matcher": matcher,
-                        "hooks": [{"type": "command", "command": cmd_str}],
-                    }
-                )
+        if not updated_in_place:
+            pretool_list.append(
+                {"matcher": _PRETOOLUSE_MATCHER, "hooks": [{"type": "command", "command": command}]}
+            )
 
-        write_json_atomic(settings_path, existing)
-        record_written(settings_path, project_dir, written)
+        for ev_name in _RETIRED_HOOK_EVENTS:
+            marker = f"grove hook {host_val} {ev_name}"
+            remaining: list[Any] = []
+            for entry in hooks_root.get(ev_name) or []:
+                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                    kept_items = [item for item in entry["hooks"] if not _is_grove_hook(item, marker)]
+                    if kept_items and len(kept_items) != len(entry["hooks"]):
+                        entry = {**entry, "hooks": kept_items}
+                    elif not kept_items:
+                        continue
+                remaining.append(entry)
+            if remaining:
+                hooks_root[ev_name] = remaining
+            elif ev_name in hooks_root:
+                del hooks_root[ev_name]
+
+        write_json_object(settings_path, existing)
+        record_written(settings_path, root, written)
+
+    def retire_project_hooks(self, project_dir: Path, backups: list[str]) -> bool:
+        """Remove every Grove hook from ``<project>/.claude/settings.json``; return True when the file changed.
+
+        Called by the user-scope installation for the project it is run from: the user-level hook
+        covers that project too, so its project-level twins would only run a second time.
+        """
+        settings_path = Path(project_dir) / self.config_dirname / "settings.json"
+        existing = _load_json_object(settings_path, strict=False)
+        hooks_root = existing.get("hooks")
+        if not settings_path.is_file() or not isinstance(hooks_root, dict):
+            return False
+
+        host_val = str(self.host_name)
+        changed = False
+        for ev_name in (*_RETIRED_HOOK_EVENTS, "PreToolUse"):
+            kept_entries: list[Any] = []
+            event_changed = False
+            for entry in hooks_root.get(ev_name) or []:
+                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                    marker = f"grove hook {host_val} {ev_name}"
+                    kept_items = [item for item in entry["hooks"] if not _is_grove_hook(item, marker)]
+                    if not kept_items:
+                        event_changed = True
+                        continue
+                    if len(kept_items) != len(entry["hooks"]):
+                        entry = {**entry, "hooks": kept_items}
+                        event_changed = True
+                kept_entries.append(entry)
+            if event_changed and ev_name in hooks_root:
+                if kept_entries:
+                    hooks_root[ev_name] = kept_entries
+                else:
+                    del hooks_root[ev_name]
+                changed = True
+        if not changed:
+            return False
+
+        backup_before_modify(settings_path, project_dir, backups)
+        write_json_object(settings_path, existing)
+        return True
+
+    def _merge_project_mcp_json(self, project_dir: Path, written: list[str], backups: list[str]) -> None:
+        mcp_path = project_dir / ".mcp.json"
+        existing = _load_json_object(mcp_path, strict=False)
+        backup_before_modify(mcp_path, project_dir, backups)
+
+        servers = existing.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+            existing["mcpServers"] = servers
+        servers["grove"] = self.mcp_server_entry(project_dir=project_dir)
+        write_json_object(mcp_path, existing)
+        record_written(mcp_path, project_dir, written)
+
+    def _merge_user_mcp_json(self, home: Path, written: list[str], backups: list[str]) -> None:
+        mcp_path = home / ".claude.json"
+        existing = _load_json_object(mcp_path, strict=True)
+        backup_before_modify(mcp_path, home, backups)
+
+        servers = existing.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+            existing["mcpServers"] = servers
+        servers["grove"] = self.mcp_server_entry(project_dir=None)
+        write_json_object(mcp_path, existing)
+        record_written(mcp_path, home, written)
+
+    # ------------------------------------------------------------------
+    # Scopes
+    # ------------------------------------------------------------------
 
     def install_host_files(
         self,
@@ -198,39 +302,44 @@ class ClaudeHostAdapter(HostAdapter):
         written: list[str],
         backups: list[str],
     ) -> None:
-        host_dir = project_dir / self.config_dirname
-        skill_dir = host_dir / "skills" / "grove"
-        agents_dir = host_dir / "agents"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        agents_dir.mkdir(parents=True, exist_ok=True)
+        self.install_constant_files(project_dir, written)
+        self.write_method_agents(project_dir, manifests, written=written)
+        self._merge_project_mcp_json(project_dir, written, backups)
+        self._merge_settings_json(
+            project_dir / self.config_dirname / "settings.json",
+            project_dir,
+            written,
+            backups,
+            scope=INSTALL_SCOPE_PROJECT,
+        )
 
-        # 1. SKILL.md
-        skill_path = skill_dir / "SKILL.md"
-        write_text_atomic(skill_path, load_skill_template(bg_param=self.background_dispatch_param))
-        record_written(skill_path, project_dir, written)
+    def install_user(self, project_dir: Path | None = None) -> HostInstallReceipt:
+        """Install once for every project; ``project_dir`` only names the project to migrate hooks from."""
+        home = Path.home().resolve()
+        written: list[str] = []
+        backups: list[str] = []
 
-        # 2. Built-in grove-waiter.md
-        waiter_path = agents_dir / "grove-waiter.md"
-        write_text_atomic(waiter_path, self.compile_waiter_markdown(load_waiter_template()))
-        record_written(waiter_path, project_dir, written)
+        self.install_constant_files(home, written)
+        self._merge_settings_json(
+            home / self.config_dirname / "settings.json",
+            home,
+            written,
+            backups,
+            scope=INSTALL_SCOPE_USER,
+        )
+        self._merge_user_mcp_json(home, written, backups)
+        if project_dir is not None:
+            self.retire_project_hooks(project_dir, backups)
 
-        # 3. Method role agents (100% verbatim Markdown body!)
-        for manifest in manifests:
-            m_name = str(manifest["name"])
-            for agent_src in manifest.get("agent_files", ()):
-                src_path = Path(agent_src)
-                parsed = split_agent_frontmatter(
-                    src_path.read_text(encoding="utf-8"),
-                    fallback_name=src_path.stem,
-                )
-                compiled = self.compile_agent_markdown(m_name, parsed)
-                out_agent = agents_dir / f"grove-{m_name}-{parsed.role_name}.md"
-                write_text_atomic(out_agent, compiled)
-                record_written(out_agent, project_dir, written)
-
-        # 4. Non-destructive .mcp.json & settings.json merge
-        self._merge_mcp_json(project_dir, written, backups)
-        self._merge_settings_json(host_dir, project_dir, written, backups)
+        return self.write_install_receipt(
+            home,
+            receipt_path=resolve_grove_home() / "install.json",
+            written=written,
+            backups=backups,
+            method_names=(),
+            git_exclude_entries=(),
+            scope=INSTALL_SCOPE_USER,
+        )
 
 
 __all__ = ["ClaudeHostAdapter"]

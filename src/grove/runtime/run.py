@@ -18,7 +18,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final, Iterable, Mapping, Sequence
 
 from grove.api import (
     Action,
@@ -59,9 +59,11 @@ from grove.runtime._contracts import (
 )
 from grove.runtime.loader import (
     LoadedMethod,
+    MissingInputError,
     ProjectConfig,
     load_method,
     load_project_config,
+    parse_method_manifest,
     render_env_templates,
     resolve_method_dir,
 )
@@ -87,6 +89,7 @@ from grove.spec import (
     ACTIVE_JOB_STATUSES,
     DEFAULT_WAIT_SECONDS,
     DEFAULT_WATCH_TIMEOUT_SECONDS,
+    GUARD_SENTINEL_NAME,
     MAX_WAIT_SECONDS,
     RESUMABLE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -99,6 +102,9 @@ from grove.spec import (
     TaskStatus,
     WatchEventKind,
 )
+
+if TYPE_CHECKING:
+    from grove.host.base import AgentRefreshResult
 
 STALL_BACKOFF_SCHEDULE: Final[tuple[float, ...]] = (
     60.0,
@@ -120,8 +126,6 @@ DEFAULT_GIT_EXCLUDES: Final[tuple[str, ...]] = (
 # While idle, ``grove_wait`` re-runs the advance loop this often to reconcile finished background
 # scripts; anything that changes run state in this process wakes it immediately instead.
 WAITER_IDLE_RECONCILE_SECONDS: Final[float] = 1.0
-
-GUARD_SENTINEL_NAME: Final[str] = "guard.on"
 
 _WAIT_COND_GUARD = threading.Lock()
 _WAIT_CONDITIONS: dict[str, threading.Condition] = {}
@@ -149,6 +153,28 @@ class ActiveRunExistsError(RuntimeError):
             f"Project already has an unfinished run {run_id!r} (status={status}); "
             f"resume it with grove_start(run_id={run_id!r}) or stop it with grove_control before starting another method"
         )
+
+
+def start_error_payload(exc: BaseException) -> dict[str, Any] | None:
+    """Machine-readable form of the two ``grove_start`` refusals a session must act on, else ``None``.
+
+    ``missing_inputs`` carries the questions to ask the user; ``active_run_exists`` carries the run
+    to resume or stop. Any other exception is reported as text, as before.
+    """
+    if isinstance(exc, MissingInputError):
+        return {
+            "error": "missing_inputs",
+            "message": str(exc),
+            "missing_inputs": dict(exc.missing_prompts),
+        }
+    if isinstance(exc, ActiveRunExistsError):
+        return {
+            "error": "active_run_exists",
+            "message": str(exc),
+            "run_id": exc.run_id,
+            "status": exc.status,
+        }
+    return None
 
 
 class _MethodExecutionFailure(Exception):
@@ -1566,19 +1592,10 @@ class RuntimeEngine:
         if active_runs:
             raise ActiveRunExistsError(active_runs[0].run_id, str(active_runs[0].status))
 
-        # Refresh installed host agents if project already ran grove install
-        install_manifest = self.project_dir / ".grove" / "install.json"
-        if install_manifest.is_file():
-            try:
-                from grove.host import install_host
-                from grove.spec import HostName
-
-                inst_data = json.loads(install_manifest.read_text(encoding="utf-8"))
-                host_val = inst_data.get("host")
-                if host_val:
-                    install_host(self.project_dir, host=HostName(str(host_val)), method_ref=proj_cfg.method_ref)
-            except Exception:
-                pass
+        # No run of this project is unfinished, so no subagent binding can still be valid. Then make
+        # the project carry exactly this method's roles (files of earlier methods are removed).
+        self._drop_hook_bindings()
+        refresh = self._refresh_agents(loaded.name, loaded.agent_files)
 
         is_git = _is_git_repo(self.project_dir)
         if is_git:
@@ -1657,13 +1674,13 @@ class RuntimeEngine:
         # The run exists from here on, so the marker it owns cannot outlive a failed creation.
         self._set_guard_sentinel(True, new_run_id)
         updated = self.advance(new_run_id)
-        return {
-            "run_id": updated.run_id,
-            "status": str(updated.status),
-            "method": updated.method_name,
-            "dashboard_url": updated.dashboard_url,
-            "headline": updated.headline,
-        }
+        notes: list[str] = []
+        if not proj_cfg.max_parallel_explicit and proj_cfg.max_parallel == 1:
+            notes.append(
+                "max_parallel is 1 (the default): agent tasks are dispatched one at a time. "
+                "Set run.max_parallel in grove.yml to dispatch more of them in parallel."
+            )
+        return self._start_result(updated, refresh, notes)
 
     def _resume_existing_run(self, run_id: str) -> dict[str, Any]:
         rdir = self.run_dir(run_id)
@@ -1726,15 +1743,57 @@ class RuntimeEngine:
                 run.dashboard_url = dashboard_url
                 store.update_run(run)
 
+        # The subagents of the previous session are gone, so none of their bindings is valid, and
+        # the roles on disk follow the method as it is now (they may have been edited since).
+        with project_lock(self.project_dir):
+            self._drop_hook_bindings(run_id=run_id)
+            refresh = self._refresh_agents(run.method_name, self._method_agent_files(run.method_dir))
+
         self._set_guard_sentinel(True, run_id)
         updated = self.advance(run_id)
-        return {
+        return self._start_result(updated, refresh)
+
+    def _drop_hook_bindings(self, **scope: str) -> None:
+        """Tell the host layer that these subagents are over.
+
+        Imported on use: runtime -> host is the one backward edge between the layers.
+        """
+        from grove.host.base import clear_hook_bindings
+
+        clear_hook_bindings(self.project_dir, **scope)
+
+    @staticmethod
+    def _method_agent_files(method_dir: str) -> list[Path]:
+        """Role files of the method stored under ``method_dir``, or ``[]`` when the directory is gone."""
+        try:
+            return [Path(agent_src) for agent_src in parse_method_manifest(Path(method_dir))["agent_files"]]
+        except Exception:
+            return []
+
+    def _refresh_agents(self, method_name: str, agent_files: Sequence[Path]) -> AgentRefreshResult:
+        """Compile the method's roles into the project; a role file that does not compile stops the start."""
+        from grove.host.base import refresh_method_agents
+
+        try:
+            return refresh_method_agents(self.project_dir, method_name, agent_files)
+        except Exception as exc:
+            raise ValueError(f"Cannot compile the role files of method {method_name!r}: {exc}") from exc
+
+    @staticmethod
+    def _start_result(updated: RunRow, refresh: AgentRefreshResult, notes: Sequence[str] = ()) -> dict[str, Any]:
+        """``grove_start`` payload: run identity plus what the session needs to know about the role files."""
+        result: dict[str, Any] = {
             "run_id": updated.run_id,
             "status": str(updated.status),
             "method": updated.method_name,
             "dashboard_url": updated.dashboard_url,
             "headline": updated.headline,
+            "agents": list(refresh.agents),
+            "agents_refreshed": refresh.changed,
         }
+        if notes:
+            result["notes"] = list(notes)
+        return result
 
     def next_step(
         self,
@@ -1768,6 +1827,8 @@ class RuntimeEngine:
                         run_id=target_id,
                         exited=exited,
                     )
+                for exited_id in exited:
+                    self._drop_hook_bindings(run_id=target_id, task_id=exited_id)
 
         self.advance(target_id)
 
@@ -1879,6 +1940,7 @@ class RuntimeEngine:
                 mounts=mounts,
             )
 
+        self._drop_hook_bindings(run_id=run_id, task_id=task_id)  # the subagent is over either way
         updated_run = self.advance(run_id)
         with self._open_store(run_id) as store:
             updated_task = store.get_task(run_id, task_id)
@@ -2425,6 +2487,7 @@ class RuntimeEngine:
         if pending_logs:
             self._append_run_logs(rdir, cursor_seq, pending_logs)
 
+        self._drop_hook_bindings(run_id=run_id)
         self._release_guard_sentinel()
         self.exporter.export_run_archive(rdir)
         return {

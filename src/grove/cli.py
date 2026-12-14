@@ -17,9 +17,15 @@ from typing import Any, Callable, Sequence
 from grove.spec import (
     DEFAULT_WAIT_SECONDS,
     DEFAULT_WATCH_TIMEOUT_SECONDS,
+    INSTALL_SCOPE_PROJECT,
+    INSTALL_SCOPE_USER,
     HostName,
     PACKAGE_VERSION,
     SPEC_VERSION,
+    guard_is_on,
+    parse_hook_stdin,
+    resolve_hook_project_dir,
+    resolve_session_project_dir,
 )
 
 CommandConfigureFn = Callable[[argparse.ArgumentParser], None]
@@ -78,6 +84,16 @@ def _add_common_project_args(parser: argparse.ArgumentParser, *, with_json: bool
         parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
 
+def _add_session_project_arg(parser: argparse.ArgumentParser, *, help_tail: str) -> None:
+    """``--project-dir`` for commands a host spawns for a session: the host names the project itself."""
+    parser.add_argument(
+        "--project-dir",
+        type=Path,
+        default=None,
+        help=f"Project directory containing grove.yml (default: $CLAUDE_PROJECT_DIR, else {help_tail})",
+    )
+
+
 def _cfg_install(p: argparse.ArgumentParser) -> None:
     _add_common_project_args(p)
     p.add_argument(
@@ -86,7 +102,20 @@ def _cfg_install(p: argparse.ArgumentParser) -> None:
         default=None,
         help="Host environment adapter (auto-detected when omitted)",
     )
-    p.add_argument("--method", default=None, help="Optional method name or path to pre-install")
+    p.add_argument(
+        "--scope",
+        choices=[INSTALL_SCOPE_USER, INSTALL_SCOPE_PROJECT],
+        default=None,
+        help=(
+            "user: install once for every project (the default for Claude Code); "
+            "project: install into --project-dir (the default for the other hosts)"
+        ),
+    )
+    p.add_argument(
+        "--method",
+        default=None,
+        help="Method name or path whose role files to install into the project (project scope only)",
+    )
 
 
 def _cfg_start(p: argparse.ArgumentParser) -> None:
@@ -303,7 +332,7 @@ def _cfg_doctor(p: argparse.ArgumentParser) -> None:
 
 
 def _cfg_hook(p: argparse.ArgumentParser) -> None:
-    _add_common_project_args(p, with_json=False)
+    _add_session_project_arg(p, help_tail="the working directory")
     p.add_argument(
         "host",
         choices=[h.value for h in HostName],
@@ -311,12 +340,12 @@ def _cfg_hook(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "event",
-        help="Hook lifecycle event name (SessionStart, Stop, PreToolUse)",
+        help="Hook lifecycle event name (PreToolUse; SessionStart and Stop are accepted and ignored)",
     )
 
 
 def _cfg_mcp(p: argparse.ArgumentParser) -> None:
-    _add_common_project_args(p, with_json=False)
+    _add_session_project_arg(p, help_tail="the working directory")
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +374,7 @@ def _run_guarded(
 ) -> int:
     from grove.runtime.loader import MissingInputError
     from grove.runtime.notes import NoteRejectedError
+    from grove.runtime.run import start_error_payload
     from grove.runtime.schedule import GroveDoneValidationError
 
     try:
@@ -364,26 +394,45 @@ def _run_guarded(
         TypeError,
         RuntimeError,
     ) as exc:
+        # The two grove_start refusals a session has to act on keep their structure (same shape as the MCP tool).
+        structured = start_error_payload(exc)
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "command": command_name, "error": str(exc)}, ensure_ascii=False))
+            if structured is not None:
+                print(json.dumps({"ok": False, "command": command_name, **structured}, ensure_ascii=False))
+            else:
+                print(json.dumps({"ok": False, "command": command_name, "error": str(exc)}, ensure_ascii=False))
         else:
             print(f"grove {command_name}: {exc}", file=sys.stderr)
+            for name, question in (structured or {}).get("missing_inputs", {}).items():
+                print(f"  - {name}: {question}", file=sys.stderr)
         return 1
 
 
 def _handle_install(args: argparse.Namespace) -> int:
     def _do() -> int:
-        from grove.host import install_host
+        from grove.host import install_default_scope
 
-        receipt = install_host(args.project_dir, host=args.host, method_ref=args.method)
-        return _emit_result(
-            args,
-            receipt.to_dict(),
-            lambda d: (
-                f"Installed Grove for host={d['host']} in {d['project_dir']} "
-                f"(methods={d['method_names']}, files={len(d['written_files'])})"
-            ),
+        receipt, adapter = install_default_scope(
+            args.project_dir,
+            host=args.host,
+            method_ref=args.method,
+            scope=args.scope,
         )
+        payload = receipt.to_dict()
+        if args.scope is None and not adapter.supports_user_scope:
+            payload["notice"] = f"Host {adapter.host_name} has no user-level installation; installed for this project"
+
+        def _format(d: dict[str, Any]) -> str:
+            if d["scope"] == INSTALL_SCOPE_USER:
+                target = f"for every project (files under {d['project_dir']})"
+            else:
+                target = f"in {d['project_dir']} (methods={d['method_names']})"
+            line = f"Installed Grove for host={d['host']} {target}, files={len(d['written_files'])}"
+            if d.get("notice"):
+                line += f"\n{d['notice']}"
+            return line
+
+        return _emit_result(args, payload, _format)
 
     return _run_guarded(args, "install", _do)
 
@@ -591,15 +640,25 @@ def _handle_doctor(args: argparse.Namespace) -> int:
 
 
 def _handle_hook(args: argparse.Namespace) -> int:
-    from grove.host import execute_hook_event
-
     try:
         is_tty = sys.stdin.isatty()
     except Exception:
         is_tty = False
     stdin_text = "" if is_tty else sys.stdin.read()
+
+    if str(args.event).strip() == "PreToolUse":
+        payload = parse_hook_stdin(stdin_text)
+        if not guard_is_on(resolve_hook_project_dir(args.project_dir, payload)):
+            # The host runs this on every tool call while a run is active: with no unfinished run in
+            # the project there is nothing to guard, so allow without importing the rest of Grove.
+            return 0
+    else:
+        payload = {}
+
+    from grove.host import execute_hook_event
+
     rc, out_str, err_str = execute_hook_event(
-        project_dir=args.project_dir,
+        project_dir=resolve_hook_project_dir(args.project_dir, payload),
         host=args.host,
         event=args.event,
         stdin_text=stdin_text,
@@ -622,7 +681,7 @@ def create_default_registry() -> CommandRegistry:
     reg = CommandRegistry()
     reg.register(
         "install",
-        help="Install Grove skills, MCP config, and method agents for a host",
+        help="Install Grove once for every project (user scope) or into one project",
         configure=_cfg_install,
         handler=_handle_install,
     )
@@ -694,13 +753,13 @@ def create_default_registry() -> CommandRegistry:
     )
     reg.register(
         "hook",
-        help="Internal host lifecycle hook dispatcher (SessionStart, Stop, PreToolUse)",
+        help="Internal host hook: PreToolUse sandbox check for Grove subagents",
         configure=_cfg_hook,
         handler=_handle_hook,
     )
     reg.register(
         "mcp",
-        help="Run the MCP 2.x stdio server for a project directory",
+        help="Run the MCP 2.x stdio server for the session's project directory",
         configure=_cfg_mcp,
         handler=_handle_mcp,
     )

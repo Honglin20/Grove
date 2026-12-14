@@ -19,9 +19,11 @@ import os
 import re
 import shlex
 import stat
-import subprocess
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    import subprocess
 
 _INHERITED_GIT_ENV_VARS: frozenset[str] = frozenset(
     {
@@ -1548,6 +1550,8 @@ class WorkspaceGuard:
         check: bool = True,
         input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        import subprocess
+
         env = {k: v for k, v in os.environ.items() if k not in _INHERITED_GIT_ENV_VARS}
         env["GIT_TERMINAL_PROMPT"] = "0"
         proc = subprocess.run(

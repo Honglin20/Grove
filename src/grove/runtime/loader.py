@@ -159,6 +159,8 @@ class ProjectConfig:
     workspace: Mapping[str, Any] = field(default_factory=dict)
     budget: Mapping[str, Any] = field(default_factory=dict)
     raw_inputs: Mapping[str, Any] = field(default_factory=dict)
+    # False when grove.yml does not set run.max_parallel and the default of 1 is in effect.
+    max_parallel_explicit: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -310,6 +312,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         workspace=MappingProxyType(cleaned_workspace),
         budget=MappingProxyType(cleaned_budget),
         raw_inputs=MappingProxyType(copy.deepcopy(dict(inputs_raw))),
+        max_parallel_explicit="max_parallel" in run_raw,
     )
 
 

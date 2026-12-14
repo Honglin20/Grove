@@ -35,6 +35,7 @@ from grove.spec import (
     TERMINAL_RUN_STATUSES,
     HostName,
     TaskStatus,
+    resolve_grove_home,
 )
 
 
@@ -162,128 +163,249 @@ def _check_git(project_dir: Path) -> dict[str, Any]:
     }
 
 
-def _check_host(project_dir: Path) -> tuple[dict[str, Any], HostName | None]:
-    receipt_path = project_dir / ".grove" / "install.json"
-    if not receipt_path.is_file():
-        detected = detect_host(project_dir)
-        return (
-            {
-                "name": "host",
-                "status": "warn",
-                "ok": True,
-                "detail": f"Host not yet installed (.grove/install.json missing; detected={detected}). Run 'grove install'.",
-            },
-            None,
-        )
+def _result(name: str, status: str, detail: str) -> dict[str, Any]:
+    return {"name": name, "status": status, "ok": status != "error", "detail": detail}
 
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
     try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        host_enum = HostName(str(receipt["host"]))
-    except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
-        return (
-            {
-                "name": "host",
-                "status": "error",
-                "ok": False,
-                "detail": f"Corrupt .grove/install.json: {exc}",
-            },
-            None,
-        )
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
 
-    missing_files: list[str] = []
+
+def _missing_written_files(root: Path, receipt: Mapping[str, Any]) -> list[str]:
+    missing: list[str] = []
     for rel_str in receipt.get("written_files") or ():
-        if not isinstance(rel_str, str) or not rel_str.strip():
-            continue
-        cand = project_dir / rel_str
-        if not cand.is_file():
-            missing_files.append(rel_str)
+        if isinstance(rel_str, str) and rel_str.strip() and not (root / rel_str).is_file():
+            missing.append(rel_str)
+    return missing
 
+
+def _parse_receipt_host(receipt: Mapping[str, Any]) -> HostName | None:
+    try:
+        return HostName(str(receipt["host"]))
+    except (KeyError, ValueError):
+        return None
+
+
+def _has_grove_pretooluse_hook(settings_file: Path, host: HostName) -> bool:
+    hooks = _read_json_dict(settings_file).get("hooks") or {}
+    marker = f"grove hook {host} PreToolUse"
+    for entry in hooks.get("PreToolUse") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+            if any(isinstance(item, dict) and marker in str(item.get("command", "")) for item in entry["hooks"]):
+                return True
+    return False
+
+
+def _check_user_install() -> tuple[dict[str, Any] | None, HostName | None, Path | None]:
+    """Check the user-level installation recorded in ``$GROVE_HOME/install.json`` (``scope: user``)."""
+    receipt_path = resolve_grove_home() / "install.json"
+    receipt = _read_json_dict(receipt_path)
+    if not receipt or receipt.get("scope") != "user":
+        return (None, None, None)
+
+    host_enum = _parse_receipt_host(receipt)
+    if host_enum is None:
+        return (_result("host", "error", f"Corrupt {receipt_path}: unknown or missing 'host'"), None, None)
+
+    root = Path(str(receipt.get("project_dir") or Path.home()))
+    if missing := _missing_written_files(root, receipt):
+        return (
+            _result("host", "error", f"User-level installation for {host_enum} is missing files: {missing}"),
+            host_enum,
+            root,
+        )
+    if host_enum in (HostName.CLAUDE, HostName.CAC):
+        settings_file = root / (".claude" if host_enum is HostName.CLAUDE else ".cac") / "settings.json"
+        if not _has_grove_pretooluse_hook(settings_file, host_enum):
+            return (
+                _result(
+                    "host",
+                    "error",
+                    f"{settings_file} has no Grove PreToolUse hook; run 'grove install' again "
+                    "(an open Claude Code session may have rewritten the file)",
+                ),
+                host_enum,
+                root,
+            )
+    return (
+        _result(
+            "host",
+            "ok",
+            f"Host '{host_enum}' installed at user level for every project "
+            f"({len(receipt.get('written_files') or ())} files under {root}, v{receipt.get('version') or '?'})",
+        ),
+        host_enum,
+        root,
+    )
+
+
+def _check_project_host(project_dir: Path) -> tuple[dict[str, Any] | None, HostName | None]:
+    """Check a project-scope installation (``<project>/.grove/install.json`` with ``scope`` unset or ``project``)."""
+    receipt_path = project_dir / ".grove" / "install.json"
+    receipt = _read_json_dict(receipt_path)
+    if not receipt or receipt.get("scope") == "user":
+        return (None, None)
+
+    host_enum = _parse_receipt_host(receipt)
+    if host_enum is None:
+        return (_result("host", "error", f"Corrupt .grove/install.json: unknown or missing 'host'"), None)
+
+    missing_files = _missing_written_files(project_dir, receipt)
     shim_path = project_dir / ".grove" / "bin" / "grove"
     if not shim_path.is_file():
         if ".grove/bin/grove" not in missing_files:
             missing_files.append(".grove/bin/grove")
     elif os.name != "nt" and not os.access(shim_path, os.X_OK):
-        return (
-            {
-                "name": "host",
-                "status": "error",
-                "ok": False,
-                "detail": f"CLI shim {shim_path} is not executable",
-            },
-            host_enum,
-        )
+        return (_result("host", "error", f"CLI shim {shim_path} is not executable"), host_enum)
 
     if host_enum in (HostName.CLAUDE, HostName.CAC):
         cfg_dir = ".claude" if host_enum is HostName.CLAUDE else ".cac"
         settings_file = project_dir / cfg_dir / "settings.json"
-        if settings_file.is_file():
-            try:
-                settings_obj = json.loads(settings_file.read_text(encoding="utf-8"))
-                hooks_obj = settings_obj.get("hooks") or {}
-                for ev_name in ("SessionStart", "Stop", "PreToolUse"):
-                    if ev_name not in hooks_obj:
-                        return (
-                            {
-                                "name": "host",
-                                "status": "error",
-                                "ok": False,
-                                "detail": f"{cfg_dir}/settings.json is missing required {ev_name!r} hook entry",
-                            },
-                            host_enum,
-                        )
-            except (OSError, json.JSONDecodeError) as exc:
+        if settings_file.is_file() and not _has_grove_pretooluse_hook(settings_file, host_enum):
                 return (
-                    {
-                        "name": "host",
-                        "status": "error",
-                        "ok": False,
-                        "detail": f"Invalid JSON in {settings_file}: {exc}",
-                    },
+                    _result(
+                        "host",
+                        "error",
+                        f"{cfg_dir}/settings.json is missing the required 'PreToolUse' hook entry",
+                    ),
                     host_enum,
                 )
 
     if missing_files:
         return (
-            {
-                "name": "host",
-                "status": "error",
-                "ok": False,
-                "detail": f"Host {host_enum} installation is missing files: {missing_files}",
-            },
+            _result("host", "error", f"Host {host_enum} installation is missing files: {missing_files}"),
             host_enum,
         )
 
     methods = receipt.get("method_names") or []
     return (
-        {
-            "name": "host",
-            "status": "ok",
-            "ok": True,
-            "detail": f"Host '{host_enum}' installed cleanly (methods={methods}, files={len(receipt.get('written_files') or ())})",
-        },
+        _result(
+            "host",
+            "ok",
+            f"Host '{host_enum}' installed in this project (methods={methods}, "
+            f"files={len(receipt.get('written_files') or ())})",
+        ),
         host_enum,
     )
 
 
-def _check_mcp(project_dir: Path, installed_host: HostName | None) -> dict[str, Any]:
+def _expected_role_files(project_dir: Path) -> list[str]:
+    """File names of the role files the project's ``grove.yml`` method compiles to (``[]`` when unknown)."""
+    from grove.host.base import split_agent_frontmatter
+    from grove.runtime.loader import load_project_config, parse_method_manifest, resolve_method_dir
+
+    try:
+        method_ref = load_project_config(project_dir).method_ref
+        manifest = parse_method_manifest(resolve_method_dir(project_dir, method_ref))
+        names: list[str] = []
+        for agent_src in manifest.get("agent_files", ()):
+            src_path = Path(agent_src)
+            parsed = split_agent_frontmatter(src_path.read_text(encoding="utf-8"), fallback_name=src_path.stem)
+            names.append(f"grove-{manifest['name']}-{parsed.role_name}.md")
+    except Exception:
+        return []
+    return sorted(names)
+
+
+def _check_host(project_dir: Path) -> tuple[list[dict[str, Any]], HostName | None, Path | None]:
+    """Host integration checks: the user-level installation, a project-scope one, and the project's role files."""
+    checks: list[dict[str, Any]] = []
+    host: HostName | None = None
+    user_root: Path | None = None
+
+    user_check, user_host, user_root = _check_user_install()
+    if user_check is not None:
+        checks.append(user_check)
+        host = user_host
+
+    project_check, project_host = _check_project_host(project_dir)
+    if project_check is not None:
+        checks.append(project_check)
+        host = project_host or host
+
+    if user_check is None and project_check is None:
+        checks.append(
+            _result(
+                "host",
+                "warn",
+                f"Host not yet installed (detected={detect_host(project_dir)}). "
+                "Run 'grove install' once per machine, or 'grove install --scope project' here.",
+            )
+        )
+
+    if (project_dir / "grove.yml").is_file():
+        agents_receipt = _read_json_dict(project_dir / ".grove" / "agents.json")
+        cfg_dirname = str(agents_receipt.get("agents_dir") or "").replace("\\", "/").removesuffix("/agents")
+        if not cfg_dirname:
+            cfg_dirname = ".claude" if (host in (None, HostName.CLAUDE, HostName.CAC)) else f".{host}"
+        expected = _expected_role_files(project_dir)
+        missing = [name for name in expected if not (project_dir / cfg_dirname / "agents" / name).is_file()]
+        if expected and missing:
+            checks.append(
+                _result(
+                    "role_files",
+                    "warn",
+                    f"Role files of the project's method are not in {cfg_dirname}/agents: {missing}. "
+                    "'/grove <method>' or 'grove start' compiles them before every run.",
+                )
+            )
+        elif expected:
+            checks.append(
+                _result("role_files", "ok", f"{len(expected)} role file(s) of the project's method present in {cfg_dirname}/agents")
+            )
+
+    return (checks, host, user_root)
+
+
+def _check_mcp(
+    project_dir: Path,
+    installed_host: HostName | None,
+    user_root: Path | None,
+    project_scope: bool,
+) -> dict[str, Any]:
     try:
         from grove.mcp import MCPServer, create_mcp_server
     except ImportError as exc:
-        return {
-            "name": "mcp",
-            "status": "error",
-            "ok": False,
-            "detail": f"MCP 2.x SDK (mcp.server.mcpserver) unavailable: {exc}",
-        }
+        return _result("mcp", "error", f"MCP 2.x SDK (mcp.server.mcpserver) unavailable: {exc}")
 
     srv = create_mcp_server(project_dir)
     if not isinstance(srv, MCPServer):
-        return {
-            "name": "mcp",
-            "status": "error",
-            "ok": False,
-            "detail": f"Expected MCPServer instance, got {type(srv).__name__}",
-        }
+        return _result("mcp", "error", f"Expected MCPServer instance, got {type(srv).__name__}")
+
+    def _entry_problem(entry: Any) -> str | None:
+        """Describe why a ``grove`` server entry cannot be started, or ``None`` when it can."""
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("command"), str) or not entry["command"].strip():
+            return "does not define a command"
+        if not Path(entry["command"]).is_file():
+            return f"points at a missing interpreter {entry['command']!r}; run 'grove install' again"
+        return None
+
+    ready = f"MCPServer('grove') ready with {len(MCP_TOOL_NAMES)} canonical tools"
+
+    if user_root is not None and installed_host in (None, HostName.CLAUDE, HostName.CAC):
+        # One user-level entry serves every project, so it must not name one.
+        entry = (_read_json_dict(user_root / ".claude.json").get("mcpServers") or {}).get("grove")
+        if not isinstance(entry, Mapping):
+            return _result(
+                "mcp", "error", f"{user_root / '.claude.json'} has no mcpServers.grove entry; run 'grove install' again"
+            )
+        problem = _entry_problem(entry)
+        if problem:
+            return _result("mcp", "error", f"User-level mcpServers.grove {problem}")
+        if "--project-dir" in (entry.get("args") or []):
+            return _result(
+                "mcp",
+                "warn",
+                "User-level mcpServers.grove names one project; run 'grove install' again so it serves every project",
+            )
+        return _result("mcp", "ok", f"{ready} (user-level entry in {user_root / '.claude.json'})")
+
+    if not project_scope:
+        return _result("mcp", "ok", f"{ready} (no installation recorded)")
 
     if installed_host in (HostName.CLAUDE, HostName.CAC):
         mcp_json = project_dir / ".mcp.json"
@@ -566,8 +688,10 @@ def run_doctor(project_dir: Path | None = None) -> dict[str, Any]:
     py_check = _check_python()
     sql_check = _check_sqlite(resolved_proj)
     git_check = _check_git(resolved_proj)
-    host_check, installed_host = _check_host(resolved_proj)
-    mcp_check = _check_mcp(resolved_proj, installed_host)
+    host_checks, installed_host, user_root = _check_host(resolved_proj)
+    project_receipt = _read_json_dict(resolved_proj / ".grove" / "install.json")
+    project_scope = bool(project_receipt) and project_receipt.get("scope", "project") == "project"
+    mcp_check = _check_mcp(resolved_proj, installed_host, user_root, project_scope)
     jobs_check, orphan_jobs = _scan_orphan_jobs(resolved_proj)
     wt_check, orphan_worktrees = _scan_orphan_worktrees(resolved_proj)
 
@@ -575,7 +699,7 @@ def run_doctor(project_dir: Path | None = None) -> dict[str, Any]:
         py_check,
         sql_check,
         git_check,
-        host_check,
+        *host_checks,
         mcp_check,
         jobs_check,
         wt_check,

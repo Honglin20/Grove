@@ -158,19 +158,30 @@ class TestHostAdapters:
         assert (proj / ".mcp.json.bak").exists()
         assert (proj / ".grove" / "install.json").exists()
 
-        # Verify .gitignore untouched and git status clean!
+        # Verify .gitignore untouched, and that `git status` hides only what Grove owns: the two files it
+        # merges into are the project's own configuration and stay visible so a team can commit them.
         assert not (proj / ".gitignore").exists()
-        git_st = subprocess.run(
-            ["git", "status", "--porcelain"], cwd=proj, capture_output=True, text=True, check=True
-        ).stdout.strip()
-        assert git_st == ""
+        untracked = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"], cwd=proj, capture_output=True, text=True, check=True
+        ).stdout.split()
+        assert untracked == ["??", f"{cfg_dir}/settings.json", "??", ".mcp.json"]
+        excluded = subprocess.run(
+            ["git", "status", "--porcelain", "--ignored", "--untracked-files=all"], cwd=proj, capture_output=True, text=True, check=True
+        ).stdout.split()
+        for grove_owned in (
+            f"{cfg_dir}/skills/grove/SKILL.md",
+            f"{cfg_dir}/agents/grove-waiter.md",
+            f"{cfg_dir}/agents/grove-demo_method-author.md",
+            ".grove/bin/grove",
+        ):
+            assert grove_owned in excluded
 
         # Verify merged settings.json
         merged = json.loads((host_dir / "settings.json").read_text(encoding="utf-8"))
         assert merged["theme"] == "solarized"
         assert "custom_user_mcp" in merged["enabledMcpjsonServers"]
         assert "grove" in merged["enabledMcpjsonServers"]
-        assert merged["enableAllProjectMcpServers"] is True
+        assert "enableAllProjectMcpServers" not in merged  # approving every project's servers is not Grove's call
         allow = merged["permissions"]["allow"]
         assert "Bash(git status)" in allow
         assert "mcp__grove__*" in allow
@@ -178,11 +189,17 @@ class TestHostAdapters:
         assert "Agent(grove-*)" in allow
         assert merged["permissions"]["deny"] == ["Bash(rm -rf /)"]
 
-        for ev_name in ("SessionStart", "Stop", "PreToolUse"):
-            ev_hooks = json.dumps(merged["hooks"][ev_name])
-            assert f"grove hook {host_key} {ev_name}" in ev_hooks
-        # User's existing SessionStart hook preserved!
-        assert "echo user_hook" in json.dumps(merged["hooks"]["SessionStart"])
+        # Only PreToolUse is installed; it names no project and exits before Python when none is active.
+        assert "grove hook" not in json.dumps(merged["hooks"]["SessionStart"])
+        assert "echo user_hook" in json.dumps(merged["hooks"]["SessionStart"])  # the user's own hook stays
+        assert set(merged["hooks"]) == {"SessionStart", "PreToolUse"}
+        pretool_entries = merged["hooks"]["PreToolUse"]
+        assert len(pretool_entries) == 1
+        assert pretool_entries[0]["matcher"] == "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
+        command = pretool_entries[0]["hooks"][0]["command"]
+        assert command.startswith('[ -e "${CLAUDE_PROJECT_DIR}/.grove/guard.on" ] || exit 0; ')
+        assert command.endswith(f" -m grove hook {host_key} PreToolUse")
+        assert str(proj) not in command
 
         # Idempotency: installing a second time must NOT duplicate hooks or permissions!
         install_host(proj, host=HostName(host_key), method_ref="demo_method")
@@ -190,6 +207,12 @@ class TestHostAdapters:
         assert merged_again["permissions"]["allow"].count("mcp__grove__*") == 1
         assert merged_again["enabledMcpjsonServers"].count("grove") == 1
         assert len(merged_again["hooks"]["PreToolUse"]) == len(merged["hooks"]["PreToolUse"])
+
+        # The .bak keeps the state from before Grove first touched the file, even across reinstalls.
+        assert json.loads((host_dir / "settings.json.bak").read_text(encoding="utf-8")) == existing_settings
+        assert json.loads((proj / ".mcp.json.bak").read_text(encoding="utf-8")) == {
+            "mcpServers": {"existing_srv": {"command": "node", "args": ["srv.js"]}}
+        }
 
         # Verify .mcp.json preserved existing_srv and added grove
         mcp_cfg = json.loads((proj / ".mcp.json").read_text(encoding="utf-8"))
@@ -439,10 +462,14 @@ class TestMcpServerAndCliParity:
 
         proj, _ = _init_git_project_with_method(tmp_path / "proj_cli")
 
-        # Install via CLI
-        assert cli.main(["install", "--project-dir", str(proj), "--host", "claude", "--json"]) == 0
+        # Install via CLI (project scope: this test covers the project-level receipt and .mcp.json)
+        assert (
+            cli.main(["install", "--project-dir", str(proj), "--host", "claude", "--scope", "project", "--json"])
+            == 0
+        )
         inst_data = json.loads(capsys.readouterr().out)
         assert inst_data["host"] == "claude"
+        assert inst_data["scope"] == "project"
 
         # Doctor check via Python API and CLI
         report = run_doctor(proj)
@@ -515,6 +542,7 @@ class TestMcpServerAndCliParity:
     ) -> None:
         """End-to-end Wave 1 cross-slice verification across all 4 slices via real CLI & subprocesses."""
         import os
+        import shutil
 
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
@@ -589,25 +617,35 @@ class TestMcpServerAndCliParity:
             encoding="utf-8",
         )
 
-        # 1. Install Claude host config & verify real MCP stdio subprocess from .mcp.json works!
+        # 1. Install the way `grove install` does (user scope) and verify the real MCP stdio subprocess
+        #    from the user-level entry works. The entry names no project: Claude Code hands the project
+        #    over through CLAUDE_PROJECT_DIR, which is what the client passes here.
         assert cli.main(["install", "--project-dir", str(proj), "--host", "claude"]) == 0
-        capsys.readouterr()
+        install_out = capsys.readouterr().out
+        assert "Installed Grove for host=claude for every project" in install_out
 
-        mcp_cfg = json.loads((proj / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["grove"]
+        mcp_cfg = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]["grove"]
+        assert "--project-dir" not in mcp_cfg["args"]
 
         async def _verify_real_stdio_mcp_subprocess() -> None:
-            merged_env = {**os.environ, **(mcp_cfg.get("env") or {})}
+            merged_env = {**os.environ, **(mcp_cfg.get("env") or {}), "CLAUDE_PROJECT_DIR": str(proj)}
             params = StdioServerParameters(
                 command=mcp_cfg["command"],
                 args=mcp_cfg["args"],
                 env=merged_env,
             )
-            async with stdio_client(params) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    listed = await session.list_tools()
-                    names = {t.name for t in listed.tools}
-                    assert names == set(MCP_TOOL_NAMES)
+            # The Windows stdio client hands the server's stderr handle to the OS, which needs a real
+            # file: pytest's captured sys.stderr has none.
+            with open(tmp_path / "mcp_server.errlog", "w", encoding="utf-8") as errlog:
+                async with stdio_client(params, errlog=errlog) as (read_stream, write_stream):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        listed = await session.list_tools()
+                        names = {t.name for t in listed.tools}
+                        assert names == set(MCP_TOOL_NAMES)
+                        # The server resolved the session's project: it knows this project's run directory.
+                        status = await session.call_tool("grove_status", {"run_id": "r-no-such-run"})
+                        assert proj.name in json.dumps(status.model_dump())
 
         asyncio.run(_verify_real_stdio_mcp_subprocess())
 
@@ -620,32 +658,38 @@ class TestMcpServerAndCliParity:
         code_tid = next_data["dispatch"][0]["task_id"]
         order_abs = str((proj / next_data["dispatch"][0]["order_path"]).resolve())
 
-        # Execute the REAL hook shell command written in .claude/settings.json!
-        settings_cfg = json.loads((proj / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        # Execute the REAL hook command from the user-level settings.json the way Claude Code runs it:
+        # through a POSIX shell (sh on macOS/Linux, Git Bash on Windows) and with CLAUDE_PROJECT_DIR set.
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash is required to run the hook command the way Claude Code does")
+        settings_cfg = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
         hook_cmd = settings_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-        hook_env = {**os.environ, "PYTHONPATH": mcp_cfg["env"]["PYTHONPATH"]}
+        hook_env = {**os.environ, "CLAUDE_PROJECT_DIR": str(proj)}
 
-        bind_proc = subprocess.run(
-            hook_cmd,
-            shell=True,
-            input=json.dumps({"agent_id": "real-sub", "tool_name": "Read", "tool_input": {"file_path": order_abs}}),
-            text=True,
-            capture_output=True,
-            env=hook_env,
-            check=False,
+        def _run_hook(payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [bash, "-c", hook_cmd],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=hook_env,
+                cwd=proj,
+                check=False,
+            )
+
+        idle = _run_hook(
+            {"agent_id": "real-sub", "tool_name": "Read", "tool_input": {"file_path": str(proj / "judge.py")}}
+        )
+        assert idle.returncode == 0 and idle.stdout == ""  # no unfinished run: allowed without any guard work
+
+        bind_proc = _run_hook(
+            {"agent_id": "real-sub", "tool_name": "Read", "tool_input": {"file_path": order_abs}}
         )
         assert bind_proc.returncode == 0
 
-        deny_proc = subprocess.run(
-            hook_cmd,
-            shell=True,
-            input=json.dumps(
-                {"agent_id": "real-sub", "tool_name": "Read", "tool_input": {"file_path": str(proj / "judge.py")}}
-            ),
-            text=True,
-            capture_output=True,
-            env=hook_env,
-            check=False,
+        deny_proc = _run_hook(
+            {"agent_id": "real-sub", "tool_name": "Read", "tool_input": {"file_path": str(proj / "judge.py")}}
         )
         assert deny_proc.returncode == 2
 
@@ -696,6 +740,7 @@ class TestMcpServerAndCliParity:
         assert len(views_obj["issues"]) == 1
 
         # Verify grove apply exports patch and branch while host root git status remains 100% clean!
+        # (the role file grove_start compiled into the project is Grove's own and is excluded)
         exported_patch = tmp_path / "winner.patch"
         assert (
             cli.main(
@@ -738,7 +783,8 @@ class TestMcpServerAndCliParity:
         assert cli.main(["start", "--project-dir", str(proj), "--json"]) == 1
         refused = json.loads(capsys.readouterr().out)
         assert refused["ok"] is False
-        assert run1 in refused["error"]
+        assert refused["error"] == "active_run_exists"
+        assert (refused["run_id"], refused["status"]) == (run1, "running")
 
         assert cli.main(["start", "--project-dir", str(proj), run1, "--json"]) == 0
         resumed1 = json.loads(capsys.readouterr().out)
@@ -759,6 +805,8 @@ class TestMcpServerAndCliParity:
     def test_forged_order_md_and_order_overwrite_cannot_escape_pretooluse_sandbox(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
+        from grove.host.base import load_hook_binding
+
         proj, _ = _init_git_project_with_method(tmp_path / "proj_forged_order")
         # Update flow to spawn 2 parallel tasks so we also test cross-task re-binding rejection
         (proj / "methods" / "demo_method" / "flow.py").write_text(
@@ -837,9 +885,7 @@ class TestMcpServerAndCliParity:
         # 4. Also verify an unbound agent reading forged work/order.md does NOT bind to r-nonexistent,
         #    and rogue-1 (bound to active disp_a) reading disp_b's order.md does NOT re-bind to disp_b!
         assert _invoke_hook("Read", {"file_path": str(forged_order)}, agent_id="fresh-agent") == 0
-        bindings = json.loads((proj / ".grove" / "hook_bindings.json").read_text(encoding="utf-8"))
-        assert "fresh-agent" not in bindings
+        assert load_hook_binding(proj, "fresh-agent") is None
 
         _invoke_hook("Read", {"file_path": str(order_b_abs)}, agent_id="rogue-1")
-        bindings_after = json.loads((proj / ".grove" / "hook_bindings.json").read_text(encoding="utf-8"))
-        assert bindings_after["rogue-1"]["task_id"] == disp_a["task_id"]
+        assert load_hook_binding(proj, "rogue-1")["task_id"] == disp_a["task_id"]

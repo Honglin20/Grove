@@ -731,7 +731,12 @@ class PanelValidationIssue:
 
 @dataclass(frozen=True, slots=True)
 class HostInstallReceipt:
-    """Manifest written to ``.grove/install.json`` during non-destructive host setup."""
+    """Manifest written to ``.grove/install.json`` during non-destructive host setup.
+
+    ``scope="project"``: the file lives in the project and every path is relative to it.
+    ``scope="user"``: the file lives in ``$GROVE_HOME``, ``project_dir`` is the home directory, and
+    the paths point at the user-level host configuration (``~/.claude/...``, ``~/.claude.json``).
+    """
 
     host: HostName
     project_dir: Path
@@ -740,6 +745,8 @@ class HostInstallReceipt:
     backup_files: tuple[str, ...] = ()
     git_exclude_entries: tuple[str, ...] = ()
     installed_at: float = 0.0
+    scope: str = "project"
+    version: str = ""
 
     def __post_init__(self) -> None:
         parsed_host = self.host if isinstance(self.host, HostName) else HostName(self.host)
@@ -753,6 +760,8 @@ class HostInstallReceipt:
     def to_dict(self) -> dict[str, Any]:
         return {
             "host": str(self.host),
+            "scope": self.scope,
+            "version": self.version,
             "project_dir": str(self.project_dir),
             "method_names": list(self.method_names),
             "written_files": list(self.written_files),

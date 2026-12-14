@@ -1,22 +1,30 @@
-"""Canonical Grove v3.1 specification constants, enumerations, and duration helpers.
+"""Canonical Grove v3.2 specification constants, enumerations, and duration helpers.
 
-This module is pure, zero-dependency, and completely domain-agnostic.
+This module is pure, zero-dependency, and completely domain-agnostic. The host hook command
+imports it first on every tool call, so nothing heavy may be imported here.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Mapping
+from typing import Any, Final, Mapping
 
 PACKAGE_VERSION: Final[str] = "0.3.1"
 SPEC_VERSION: Final[str] = "3.1"
 SPEC_MAJOR_VERSION: Final[int] = 3
 COMPATIBLE_SPEC_VERSIONS: Final[frozenset[str]] = frozenset({"3.0", "3.1"})
 GROVE_HOME_ENV: Final[str] = "GROVE_HOME"
+# Created in <project>/.grove while the project has an unfinished run; the host hook exits before
+# starting Python when it is absent, and again before importing the rest of Grove.
+GUARD_SENTINEL_NAME: Final[str] = "guard.on"
+
+INSTALL_SCOPE_USER: Final[str] = "user"
+INSTALL_SCOPE_PROJECT: Final[str] = "project"
 
 _SPEC_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^(?P<major>[0-9]+)\.(?P<minor>[0-9]+)$")
 
@@ -328,6 +336,58 @@ def resolve_grove_home(env: Mapping[str, str] | None = None) -> Path:
     return (Path.home() / ".grove").resolve()
 
 
+PROJECT_DIR_ENV: Final[str] = "CLAUDE_PROJECT_DIR"
+
+
+def resolve_session_project_dir(explicit: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
+    """Project directory of the session that invoked Grove.
+
+    The explicit argument wins, then the host's ``CLAUDE_PROJECT_DIR``, then the working directory.
+    Claude Code exports that variable to the processes it spawns for a session (hooks, MCP servers),
+    which is what lets one user-level installation serve every project without naming any of them.
+    """
+    if explicit is not None and str(explicit).strip():
+        return Path(explicit).expanduser().resolve()
+    source = os.environ if env is None else env
+    from_host = source.get(PROJECT_DIR_ENV, "").strip()
+    if from_host:
+        return Path(from_host).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def parse_hook_stdin(stdin_text: str) -> dict[str, Any]:
+    """Return the JSON object a host wrote to a hook's stdin (``{}`` for anything else)."""
+    if not stdin_text or not stdin_text.strip():
+        return {}
+    try:
+        parsed = json.loads(stdin_text)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def guard_is_on(project_dir: Path) -> bool:
+    """Return True while ``project_dir`` has an unfinished run, i.e. while there is a subagent to guard."""
+    return (Path(project_dir) / ".grove" / GUARD_SENTINEL_NAME).is_file()
+
+
+def resolve_hook_project_dir(explicit: Path | None, payload: Mapping[str, Any]) -> Path:
+    """Project directory of a host hook call.
+
+    ``resolve_session_project_dir`` first; when that directory holds no ``.grove``, the nearest
+    ancestor of the session's current directory (``payload['cwd']``) that does.
+    """
+    resolved = resolve_session_project_dir(explicit)
+    if (resolved / ".grove").exists():
+        return resolved
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        for parent in (Path(raw_cwd.strip()).resolve(), *Path(raw_cwd.strip()).resolve().parents):
+            if (parent / ".grove").is_dir() or (parent / "grove.yml").is_file():
+                return parent
+    return resolved
+
+
 __all__ = [
     "ACTIVE_JOB_STATUSES",
     "ACTIVE_TASK_STATUSES",
@@ -342,7 +402,10 @@ __all__ = [
     "FORBIDDEN_DELIVERABLE_PREFIXES",
     "FailReason",
     "GROVE_HOME_ENV",
+    "GUARD_SENTINEL_NAME",
     "HostName",
+    "INSTALL_SCOPE_PROJECT",
+    "INSTALL_SCOPE_USER",
     "JobStatus",
     "MAX_PANEL_POINTS",
     "MAX_WAIT_SECONDS",
@@ -352,6 +415,7 @@ __all__ = [
     "PACKAGE_VERSION",
     "PANEL_ENVELOPE_KEYS",
     "PANEL_TYPES",
+    "PROJECT_DIR_ENV",
     "PanelType",
     "RESUMABLE_RUN_STATUSES",
     "RunStatus",
@@ -366,7 +430,11 @@ __all__ = [
     "VALID_NODE_STATES",
     "VALID_STEP_EDGE_KINDS",
     "WatchEventKind",
+    "guard_is_on",
     "is_compatible_spec_version",
     "parse_duration_seconds",
+    "parse_hook_stdin",
     "resolve_grove_home",
+    "resolve_hook_project_dir",
+    "resolve_session_project_dir",
 ]

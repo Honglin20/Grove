@@ -14,10 +14,7 @@ from grove.host.base import (
     HostAdapter,
     ParsedAgentTemplate,
     backup_before_modify,
-    load_skill_template,
-    load_waiter_template,
     record_written,
-    split_agent_frontmatter,
 )
 from grove.runtime.store import write_json_atomic, write_text_atomic
 from grove.spec import HostName
@@ -33,9 +30,8 @@ class OpenCodeHostAdapter(HostAdapter):
 
     host_name: HostName = HostName.OPENCODE
     background_dispatch_param: str = "background"
-
-    def host_exclude_entries(self) -> tuple[str, ...]:
-        return ("/.opencode/", "/opencode.json", "/opencode.json.bak")
+    config_dirname: str = ".opencode"
+    shared_config_files: tuple[str, ...] = ("opencode.json",)
 
     def compile_agent_markdown(self, method_name: str, parsed: ParsedAgentTemplate) -> str:
         tools_map: dict[str, bool] = {}
@@ -72,37 +68,15 @@ class OpenCodeHostAdapter(HostAdapter):
         written: list[str],
         backups: list[str],
     ) -> None:
-        oc_dir = project_dir / ".opencode"
-        skill_dir = oc_dir / "skills" / "grove"
-        agents_dir = oc_dir / "agents"
+        oc_dir = project_dir / self.config_dirname
         plugins_dir = oc_dir / "plugins"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        agents_dir.mkdir(parents=True, exist_ok=True)
         plugins_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. SKILL.md & grove-waiter.md
-        skill_path = skill_dir / "SKILL.md"
-        write_text_atomic(skill_path, load_skill_template(bg_param=self.background_dispatch_param))
-        record_written(skill_path, project_dir, written)
+        # 1. SKILL.md, grove-waiter.md and the method agents
+        self.install_constant_files(project_dir, written)
+        self.write_method_agents(project_dir, manifests, written=written)
 
-        waiter_path = agents_dir / "grove-waiter.md"
-        write_text_atomic(waiter_path, self.compile_waiter_markdown(load_waiter_template()))
-        record_written(waiter_path, project_dir, written)
-
-        # 2. Method agents with mode: subagent & grove_grove_done / grove_grove_watch
-        for manifest in manifests:
-            m_name = str(manifest["name"])
-            for agent_src in manifest.get("agent_files", ()):
-                src_path = Path(agent_src)
-                parsed = split_agent_frontmatter(
-                    src_path.read_text(encoding="utf-8"),
-                    fallback_name=src_path.stem,
-                )
-                out_agent = agents_dir / f"grove-{m_name}-{parsed.role_name}.md"
-                write_text_atomic(out_agent, self.compile_agent_markdown(m_name, parsed))
-                record_written(out_agent, project_dir, written)
-
-        # 3. OpenCode PreToolUse bridge plugin
+        # 2. OpenCode PreToolUse bridge plugin
         plugin_path = plugins_dir / "grove-guard.js"
         plugin_code = (
             "// Grove v3.1 OpenCode tool-boundary bridge invoking `grove hook opencode PreToolUse`\n"
