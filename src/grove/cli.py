@@ -1,4 +1,4 @@
-"""Extensible CLI entry point and subcommand registry for Grove v0.3.1 (Spec 3.1).
+"""Extensible CLI entry point and subcommand registry for Grove v0.3.1 (Spec 3.2).
 
 Mirrors the 8 atomic MCP tools (``start``, ``next``, ``done``, ``wait``, ``watch``,
 ``note``, ``status``, ``control``) plus project lifecycle commands

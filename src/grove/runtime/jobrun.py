@@ -6,8 +6,9 @@ Lifecycle invariants (grove-v3.md §3.3, §5.3):
 2. Spawn target `argv` (no shell) in `cwd` with merged `env` (`GROVE_OUTPUT_JSON`, etc.),
    streaming stdout/stderr unbuffered into `log_path` (`jobs/<job_id>.log`).
 3. Enforce real-time streaming `WatchSpec` triggers:
-   - `abort_regex`: immediately terminate entire child process group (< 300ms), record
-     `term_reason = FailReason.MATCHED_ABORT` and `matched_line`.
+   - `abort_regex`: immediately terminate entire child process group and record
+     `term_reason = FailReason.MATCHED_ABORT` and `matched_line`. The 300 ms target is
+     POSIX-only: on Windows one `taskkill` call costs 0.3-0.6 s and the whole stop 0.6-0.8 s.
    - `idle_timeout_seconds`: terminate process group when no stdout/stderr bytes arrive
      for `idle_timeout_seconds`, recording `term_reason = FailReason.IDLE_TIMEOUT`.
    - `timeout_seconds`: terminate process group on wall-clock timeout, recording
@@ -261,7 +262,7 @@ def _harvest_output_json(
     captured_regex_dict: Mapping[str, Any],
     last_stdout_json_dict: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Harvest structured output strictly per Spec 3.1 §3.3 four-tier priority."""
+    """Harvest structured output strictly per Spec 3.2 §3.3 four-tier priority."""
     # Priority 1: $GROVE_OUTPUT_JSON file (if valid JSON dict with finite values)
     if output_json_path.is_file():
         try:

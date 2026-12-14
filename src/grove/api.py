@@ -1,4 +1,4 @@
-"""Public Grove SDK for Method authors (Spec v3.1).
+"""Public Grove SDK for Method authors (Spec v3.2).
 
 Method packages under ``methods/<name>/`` may ONLY import from the Python
 standard library and ``grove.api``.
@@ -233,7 +233,7 @@ def _validate_env_mapping(env: Mapping[str, str]) -> Mapping[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class Task:
-    """Immutable descriptor for an atomic ``agent`` or ``script`` task (Spec v3.1 §3.3)."""
+    """Immutable descriptor for an atomic ``agent`` or ``script`` task (Spec v3.2 §3.3)."""
 
     kind: TaskKind
     name: str

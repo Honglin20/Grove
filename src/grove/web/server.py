@@ -1,4 +1,4 @@
-"""Detached read-only HTTP Web dashboard server for Grove v0.3.1 (Spec 3.1).
+"""Detached read-only HTTP Web dashboard server for Grove v0.3.1 (Spec 3.2).
 
 Strictly opens SQLite databases via ``?mode=ro`` (`uri=True`) so dashboard queries
 never lock, mutate, or interfere with active runtime transactions.

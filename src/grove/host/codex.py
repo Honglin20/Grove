@@ -1,4 +1,4 @@
-"""Codex CLI (``.codex/`` + ``config.toml`` + ``.grove/bin/grove``) host adapter implementation (Spec v3.1 §6)."""
+"""Codex CLI (``.codex/`` + ``config.toml`` + ``.grove/bin/grove``) host adapter implementation (Spec v3.2 §6)."""
 
 from __future__ import annotations
 

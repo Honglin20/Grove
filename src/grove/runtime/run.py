@@ -1374,7 +1374,7 @@ class RuntimeEngine:
             hb_path = jobs_dir / f"{job_id}.hb"
             exit_path = jobs_dir / f"{job_id}.exit.json"
 
-            # Assemble full task environment (Spec v3.1 §3.3)
+            # Assemble full task environment (Spec v3.2 §3.3)
             method_env = loaded.resolve_env(
                 inputs=inputs,
                 project_dir=self.project_dir,

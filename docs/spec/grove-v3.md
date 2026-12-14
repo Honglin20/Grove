@@ -1,8 +1,19 @@
-# Grove 基座规范 v3.1
+# Grove 基座规范 v3.2
 
-2026-12-11 ｜ 第三版（定稿修订） ｜ 状态：**拟议定稿，待进入实现** ｜ 配套文档：[methods.md](methods.md)（两个代表性方法的完整定义）、[docs/web/](../web/README.md)（页面规范、绘图风格与面板接口）、[2026-12-10-references.md](../research/2026-12-10-references.md)（外部材料与实测依据）
+2026-12-14 ｜ 第三版（3.2 修订） ｜ 状态：**3.2 的改动已实现；验证做到哪一步见[状态记录](../status/2026-12-14-single-run-global-install.md)** ｜ 配套文档：[methods.md](methods.md)（两个代表性方法的完整定义）、[docs/web/](../web/README.md)（页面规范、绘图风格与面板接口）、[2026-12-10-references.md](../research/2026-12-10-references.md)（外部材料与实测依据）、[ADR-0001](../architecture/adr-0001-single-active-run-and-user-level-install.md)
 
 标〔需求〕的是发起人原话或已确认裁定，标〔拟议〕的是设计，标〔实测〕的有探针或宿主验证依据。
+
+**3.2 相对 3.1 的改动。** 都在安装模型和运行内部的并发上；`flow.py` 的写法不变，`method.yml` 里写着 `spec: "3.1"` 的方法不用改。
+
+1. 安装分两个作用域。Claude Code 上 `grove install` 默认装到用户级，一台机器装一次。方法的角色文件不再随安装写进项目，改成每次 `grove_start` 刷新到项目的 agents 目录（§六、§5.7）。
+2. 一个项目同一时间只有一个未结束的运行，有就不能新建（§5.7）。
+3. 宿主 Hook 只留 `PreToolUse`；项目里没有未结束的运行时，Hook 不启动 Python 就放行（§5.5）。
+4. `grove_start` 的返回多了 `agents`、`agents_refreshed`、`notes`；缺输入、已有运行这两种拒绝改成按数据返回（§4.1）。
+5. 脚本任务的环境变量多了 `GROVE_PYTHON`（§3.3）。
+6. 每个运行一把锁；事件交付改成条件更新；脚本作业先登记、再起进程；认领在一个事务里完成（§5.2）。
+7. 内置方法随 wheel 分发（§3.1）。
+8. 新增“已知偏差与设计限制”（§九）和“实现前要先实测的前提”（§十）。
 
 ---
 
@@ -38,6 +49,7 @@
 ```text
 grove/
 ├── pyproject.toml              # 包名 grove，CLI 入口 grove；核心第三方依赖仅 mcp 与 PyYAML；Python >= 3.11
+├── setup.py                    # setuptools 的包配置写在这里；把 methods/ 装成 grove.builtin_methods.<name>
 ├── README.md
 ├── docs/
 │   ├── spec/
@@ -48,7 +60,7 @@ grove/
 │   ├── architecture/           # ADR 与架构边界记录
 │   └── status/
 ├── src/grove/                  # 基座源码（零算法耦合）
-├── methods/                    # 每个方法一个自包含目录
+├── methods/                    # 每个方法一个自包含目录；打包时装成 grove.builtin_methods.<name>
 │   ├── prof_opt/               # 顺序/有向图闭环示例
 │   └── evotrias/               # 滚动异步搜索示例
 ├── examples/                   # 可直接运行的最小示例项目
@@ -61,14 +73,16 @@ grove/
 src/grove/
 ├── __main__.py                 # python -m grove → cli.main
 ├── api.py                      # 方法作者唯一可 import 的接口：Method, Task, Finish, Attention 及 5 种事件
-├── spec.py                     # 规范版本号（"3.1"）、任务/事件/状态枚举常量
+├── spec.py                     # 规范版本号（"3.2"）、任务/事件/状态枚举常量、Hook 输入与哨兵的解析
 ├── cli.py                      # CLI 入口（install/start/next/done/wait/watch/note/status/control/serve/apply/doctor）
 ├── mcp.py                      # 8 个原子 MCP 工具薄封装（与 CLI 共享同一 runtime 内核）
 ├── doctor.py                   # 环境自检：解释器、宿主落点、MCP、权限、残留作业与孤儿工作树
 ├── runtime/
 │   ├── store.py                # SQLite 原子存储（runs/events/tasks/dispatches/jobs/leases 6 张表）
-│   ├── loader.py               # 发现 methods/<name>、校验 method.yml 与用户输入、按包加载 flow.py
+│   ├── loader.py               # 发现 methods/<name>（项目目录、内置方法、仓库）、校验 method.yml 与用户输入、按包加载 flow.py
 │   ├── run.py                  # 核心推进事务：对账(reconcile) → 交付(deliver) → 执行(launch)
+│   ├── locks.py                # 每个运行一把锁（advance.lock）、每个项目一把锁（start.lock）
+│   ├── _proc.py                # 起子进程时共用的参数（Windows 上的 CREATE_NO_WINDOW）
 │   ├── schedule.py             # 工单认领、派发号递增、grove_done 即时验货、waiter 单例租约、异常退出秒级回收
 │   ├── orders.py               # 生成 tasks/<id>/order.md 与极简派发提示
 │   ├── jobs.py                 # 跨平台脱离宿主进程监管统一接口（POSIX setsid/killpg + Windows Job/TaskTree）
@@ -82,7 +96,7 @@ src/grove/
 │   ├── workspace.py            # Git Worktree 无侵入快照（临时索引、私有 refs/grove/*、只读挂载、路径隔离）
 │   └── guard.py                # 双层物理防作弊守卫（PreToolUse 读写/命令拦截 + 评测前 Git 保护路径校验还原）
 ├── host/
-│   ├── base.py                 # 宿主适配器抽象：目录落点、Agent Frontmatter 编译、权限白名单、后台派发参数名
+│   ├── base.py                 # 宿主适配器抽象：目录落点、安装作用域、角色文件刷新、Agent Frontmatter 编译、权限白名单、后台派发参数名、Hook 绑定
 │   ├── claude.py               # Claude Code（.claude/）
 │   ├── cac.py                  # CAC（.cac/，与 Claude 同构但无内置 Monitor，强依赖 grove_watch 原语）
 │   ├── codex.py                # Codex CLI（.codex/）
@@ -100,7 +114,7 @@ src/grove/
 
 ---
 
-## 三、方法与基座契约规范（Spec 3.1）
+## 三、方法与基座契约规范（Spec 3.2）
 
 ### 3.1 方法包结构（`methods/<name>/`）
 
@@ -121,7 +135,7 @@ methods/<name>/
 | 字段 | 必填 | 含义 |
 |---|---|---|
 | `name` | 是 | 方法唯一标识，必须与目录名一致（`[a-z0-9_]+`） |
-| `spec` | 是 | 遵循的基座规范版本（当前 `"3.1"`，兼容 `"3.0"`；主版本号不一致拒绝启动） |
+| `spec` | 是 | 遵循的基座规范版本（当前 `"3.2"`，兼容 `"3.0"`、`"3.1"`；主版本号不是 3 就拒绝启动，次版本号只作记录） |
 | `description` | 是 | 一句话说明，`/grove` 列出可用方法及 Web 界面展示用 |
 | `entry` | 是 | `<模块文件>:<类名>`，如 `flow.py:Evotrias` |
 | `notes` | 否 | `accept`（默认）或 `reject`：运行中是否接收用户通过 `grove_note` 插入指令 |
@@ -130,6 +144,13 @@ methods/<name>/
 | `env` | 否 | 注入该方法所有任务的环境变量模板，支持 `{{ inputs.x }}`、`{{ run.dir }}`、`{{ work.dir }}`、`{{ project.dir }}`、`{{ method.dir }}`、`{{ task.workdir }}` |
 
 **包隔离规则**：每个方法目录作为独立 Python 包加载，允许内部相对导入（`from . import selection`）；只允许外部导入 Python 标准库与 `grove.api`。要魔改某个方法，直接复制整个目录改名，不做跨方法继承。
+
+**方法目录从哪里找**（`grove.yml` 的 `method:` 写方法名时，取第一个含 `method.yml` 的）：
+
+1. `<项目>/methods/<name>/`：项目自己的方法，与内置方法同名时用它。
+2. 内置方法：环境变量 `GROVE_METHODS_DIR` 指定的目录 → 已安装包里的 `grove/builtin_methods/<name>/` → 仓库根的 `methods/<name>/`。`pip install grove` 装上的 wheel 带着全部内置方法，不依赖仓库目录。
+
+`method:` 也可以直接写一个目录路径（绝对路径，或相对项目的路径）。
 
 ### 3.2 状态机运行协议（`grove.api`）
 
@@ -211,11 +232,11 @@ Task(
 - **`workdir`（`agent` 与 `script` 均可用）**：申请独立 Git Worktree（见 4.8）。`from` 可取 `"HEAD"`（默认，指运行启动时的根快照 `refs/grove/<run_id>/root`）、任意 Git ref 或 `"task:<task_id>"`。可选 `parents: list[str]` 记录多父代/参考任务号（如交叉变异的 inspiration），基座原样存入 `tasks.ref_task_ids` 供 Git 谱系 DAG 回溯渲染。
 - **`cwd`（`script` 专用）**：未申请独立 `workdir` 时，可写 `"task:<task_id>"` 复用指定任务的工作树目录，或留空默认在项目目录/只读快照运行。
 - **`watch`（`script` 专用，纯流式监控原语）**：
-  - `abort_regex`：stdout/stderr 任意行命中任一正则时，`jobrun.py` 毫秒级终止整棵进程组、释放资源令牌并记 `TaskFailed(reason="matched_abort", matched_line=...)`。
+  - `abort_regex`：stdout/stderr 任意行命中任一正则时，`jobrun.py` 立即终止整棵进程组、释放资源令牌并记 `TaskFailed(reason="matched_abort", matched_line=...)`。耗时见 §5.3：Windows 上一次 `taskkill` 就要 0.3–0.6 s，从命中到作业结束约 0.6–0.8 s；POSIX 上这轮没有复测。
   - `idle_timeout`：连续指定时长无任何新字节输出（应对分布式死锁/挂起），自动终止进程组并记 `TaskFailed(reason="idle_timeout")`。
   - `output_regex`（可选，无侵入工程适配原语）：面向不写 `$OUTPUT_JSON`、也不打 JSON 的原生工程训练脚本（如普通 `train.py`），`jobrun.py` 按命名捕获组提取最后一次匹配的键值并合并入 `output_json`（数值字符串自动尝试转 `float/int`），无需改造原仓库一行代码。
 - **脚本输出收割优先级**：`$GROVE_OUTPUT_JSON` 文件 > `watch.output_regex` 命名捕获组 > stdout 最后一个合法 JSON 对象 > `{}`。
-- **注入环境变量**：`GROVE_RUN_ID`、`GROVE_TASK_ID`、`GROVE_DISPATCH`、`GROVE_TASK_DIR`、`GROVE_RUN_DIR`、`GROVE_WORK_DIR`、`GROVE_METHOD_DIR`、`GROVE_PROJECT_DIR`、`GROVE_WORK_TREE`（如有工作树）、`GROVE_OUTPUT_JSON`，叠加资源令牌渲染出的变量、`method.yml` 的 `env`、`grove.yml` 的 `workspace.env` 与任务级 `env`。
+- **注入环境变量**：`GROVE_RUN_ID`、`GROVE_TASK_ID`、`GROVE_DISPATCH`、`GROVE_TASK_DIR`、`GROVE_RUN_DIR`、`GROVE_WORK_DIR`、`GROVE_METHOD_DIR`、`GROVE_PROJECT_DIR`、`GROVE_PYTHON`（正在运行 Grove 的解释器）、`GROVE_WORK_TREE`（如有工作树）、`GROVE_OUTPUT_JSON`，叠加资源令牌渲染出的变量、`method.yml` 的 `env`、`grove.yml` 的 `workspace.env` 与任务级 `env`。脚本要再起 Python 时用 `$GROVE_PYTHON`，不要写死 `python3`：Windows 上的 `python3` 常常只是微软商店的别名。
 - **交付文件命名守卫**：`deliverables` 文件名不得以 `report`、`summary`、`findings`、`analysis`（不区分大小写）开头（规避 Claude Code / CAC 子代理内置 `Write` 工具文件名拦截限制）。
 
 ### 3.4 工单（`order.md`）与 `grove_done` 自交单契约
@@ -258,7 +279,7 @@ artifact: guess.py
 method: evotrias                         # 方法名（methods/<name>）或本地自定义方法目录路径
 
 run:                                     # 基座运行配置段（全段可省，均有安全默认值）
-  max_parallel: 4                        # 同时在飞的业务 agent 任务上限（默认 1；grove-waiter 不占此名额）
+  max_parallel: 4                        # 同时在飞的业务 agent 任务上限（默认 1，grove-waiter 不占此名额；没写这一项时 grove_start 在 notes 里提示一次）
   resources:                             # 通用原子资源令牌池（名称与环境变量完全由用户定义，基座不硬编码设备名）
     gpu:
       tokens: ["0", "1", "2", "3"]
@@ -295,7 +316,7 @@ CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何�
 
 | 工具 | 调用方 | 参数 | 原子职责与返回 |
 |---|---|---|---|
-| `grove_start(run_id?)` | 主会话 | 空为新建运行；传 `run_id` 为断点恢复（`resume`） | 校验配置、安装当前方法 Agent、初始化/对账恢复运行、确保独立 Web 服务在线，返回 `{run_id, status, dashboard_url, headline}` |
+| `grove_start(run_id?)` | 主会话 | 空为新建运行；传 `run_id` 为断点恢复（`resume`） | 校验配置、把当前方法的角色文件刷新进项目、新建或续行运行、确保独立 Web 服务在线。成功返回 `{run_id, status, method, dashboard_url, headline, agents, agents_refreshed, notes?}`：`agents` 是刷新后的角色名列表，`agents_refreshed` 表示这次改写了角色文件，`notes` 是给人看的提示。两种拒绝按数据返回，不是一段报错文本：`{ok: false, error: "missing_inputs", missing_inputs: {输入名: 要问的问题}}`、`{ok: false, error: "active_run_exists", run_id, status}`（§5.7） |
 | `grove_next(run_id?, exited=[])` | 主会话 | `run_id`（单活跃运行时可省）；`exited` 为刚收到宿主结束通知的子代理 `task_id` 列表 | 先执行推进（对账→交付→起后台脚本）并秒级回收 `exited` 中漏调 `grove_done` 的异常任务；返回 `{dispatch: [{task_id, role, order_path}], spawn_waiter: bool, headline?, status, finished?}` |
 | `grove_done(run_id, task_id, dispatch, status="ok", summary="")` | 业务子代理 | `order.md` 首行三元组 + `"ok"\|"failed"` + 简短摘要 | **当场验货 + 秒级推进**：检查交付文件非空、检查该任务名下无悬空受管进程、若有工作树立刻生成 Git 提交快照与 `patch.diff`；校验不过**直接返回错误让子代理当场补救**；校验通过立刻在服务端推进状态机并拉起后续 `script` 作业 |
 | `grove_wait(run_id, seconds=900)` | `grove-waiter` 看守子代理 | 单次最长阻塞 1200s（安全低于宿主工具超时与 stdio 空闲上限） | 服务端零 Token 阻塞监听该运行的后台脚本完成/异常或退避定时器到期；有状态变化毫秒级返回 `{changed: true, terminal: true}`；窗口到期仍无事件返回 `{changed: false, terminal: false, must_continue: true, instruction: "..."}` |
@@ -329,9 +350,11 @@ CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何�
 ### 5.1 主会话无脑循环与空闲插话
 
 ```text
-终端初始化（每项目一次）：grove install
+终端初始化（每台机器一次，Claude Code）：grove install
 会话启动：/grove evotrias <一句话目标与参数>
+  → Skill 先调 grove_status()：项目里有未结束的运行就续行它；用户要换方法，先问是续行还是停掉
   → Skill 从自然语言与 grove.yml 提取参数，缺项合并一次确认 → 写 grove.yml → grove_start()
+  → 返回里 agents_refreshed 为真：先用一个不调工具的探针确认新角色能派发（最多 5 次），不行就提示重开会话后发“继续”
   → 打印唯一启动横幅（含 Web 看板 URL）
 
 主会话极简事件驱动循环：
@@ -352,26 +375,29 @@ CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何�
 
 ### 5.2 推进事务与万次迭代存储模型（`runtime/store.py` & `run.py`）
 
-每次基座入口被触发（`grove_done`、`grove_next`、`grove_wait`、`grove_note`、`grove_start`）均按顺序执行三步：
+每次基座入口被触发（`grove_done`、`grove_next`、`grove_wait`、`grove_note`、`grove_start`）均按顺序执行三步。推进期间持有该运行的锁（`runtime/locks.py`：进程内的可重入锁，加上 `<运行目录>/advance.lock` 上的 OS 文件锁，进程退出即释放），所以同一运行的多个调用方是串行推进的；`grove_wait` 阻塞等待时不持锁。
 
 1. **对账（Reconcile）**：扫描活跃 `jobs` 的 `.exit.json` 与 `.hb` 心跳文件，为已结束或失联的后台脚本生成唯一待交付事件写入 `events` 表（幂等，不提前翻转任务状态）。
 2. **交付（Deliver）**：按 `event_seq` 顺序逐条取出未交付事件，每条事件开**单个 SQLite `BEGIN IMMEDIATE` 事务**：
+   - 事务内重读事件行，已标记为交付的直接跳过；标记已交付是条件更新（`WHERE … AND delivered = 0`），两个调用方同时取到同一事件时只有一个交付它；
    - 先将该事件归属的 `task` 翻至终态（确保 `ctx.tasks` 精确一致，解决多训练同时结束时的收尾竞态）；
    - 更新四维计时统计并检查基座预算；
    - 调用 `method.on_event(ctx, event)`；
    - 将返回的 `Task` 写入 `tasks` 表，将最新 `ctx.state` **覆盖写入 `runs.state_json`**（可选每 200 个事件写一条稀疏检查点，**严禁在每个事件行重复存储全量 `ctx.state`**，保证 10,000+ 次迭代、`30,000+` 事件下 `grove.db` 体积稳定在几十 MB 以内），若调用了 `ctx.publish` 则经逐张校验后原子覆盖 `views.json`，推进 `runs.event_cursor`，原子提交。
-3. **执行（Launch）**：扫描 `status='ready'` 且 `kind='script'` 的任务，在单个 `BEGIN IMMEDIATE` 事务内**按资源名字典序一次性原子租借**所需的全部令牌（如同时租 2 张 `gpu` + 1 个动态空闲 `port`，拿不全则保持排队等待，绝不半租死锁），写入 `jobs(status='starting')`，派生脱离宿主的 `jobrun.py` 进程，确认首个心跳后翻为 `running`。
+3. **执行（Launch）**：扫描 `status='ready'` 且 `kind='script'` 的任务，在单个 `BEGIN IMMEDIATE` 事务内**按资源名字典序一次性原子租借**所需的全部令牌（如同时租 2 张 `gpu` + 1 个动态空闲 `port`，拿不全则保持排队等待，绝不半租死锁），写入 `jobs(status='starting')`，派生脱离宿主的 `jobrun.py` 进程，确认首个心跳后翻为 `running`。进程在事务提交之后才派生；派生失败就释放令牌、删除作业行、任务放回 `ready`。“作业行写了、进程还没起来就崩溃”这一段由对账收尾。
+
+方法返回值不合规时，整个事件事务回滚，事件保持未交付，运行进入 `attention` 并写明原因。不合规指：`on_event` 抛异常；返回的不是 `Task`、`Finish`、`Attention` 的序列；`Finish` 或 `Attention` 多于一个，或者和 `Task` 混在一起返回；脚本任务请求了 `grove.yml` 的 `run.resources` 里没有声明的资源池（报错带池名；补上声明后 `grove_start(run_id)` 续行）。
 
 ### 5.3 跨平台进程监管（POSIX 与 Windows 双一等公民）
 
-- **独立包装器 `jobrun.py`**：启动第一件事写 `.hb` 心跳（记录 `pid`、操作系统进程启动时间戳 `create_time`、PGID）；逐行流式写 `jobs/<job_id>.log` 并执行 `watch` 正则/静默检查；进程退出后按优先级收割 `output_json`、释放切面，最后通过临时文件 `os.replace` **原子写入 `.exit.json`**。宿主客户端退出完全不影响后台训练继续运行。
+- **独立包装器 `jobrun.py`**：启动第一件事写 `.hb` 心跳（记录 `pid`、操作系统进程启动时间戳 `create_time`、PGID）；逐行流式写 `jobs/<job_id>.log` 并执行 `watch` 正则/静默检查；进程退出后按优先级收割 `output_json`、释放切面，最后通过临时文件 `os.replace` **原子写入 `.exit.json`**。宿主客户端退出完全不影响后台训练继续运行。作业是 `grove_watch`、`grove_wait` 在监听时按临时给出的正则或超时终止的，退出文件里记的是监视方的原因（`matched_abort`、`idle_timeout`、`timeout`），不是子进程当时的退出码。
 - **POSIX 后端（Linux/macOS，主力多卡训练环境）**：`start_new_session=True`（`setsid` 独立进程组），判活核对 `/proc/<pid>/stat`（macOS 用 `ps -o lstart=`）启动时间防 PID 回绕复用；终止时向 `-pgid` 发送 `SIGTERM → 宽限期 → SIGKILL`，确保 `torchrun` / DDP 多卡子进程树 100% 干净回收无僵尸占卡。
-- **Windows 后端**：`CREATE_NEW_PROCESS_GROUP` + 进程创建时间核对 + Job Object / `taskkill /T /F` 整树回收。
+- **Windows 后端**：`CREATE_NEW_PROCESS_GROUP` + 进程创建时间核对 + `taskkill /T /F` 整树回收（没有用 Job Object，见 §九）。基座在 Windows 上起的子进程一律带 `CREATE_NO_WINDOW`：包装进程自己没有控制台，不带这个标志，它再启动的脚本会各开一个控制台窗口。终止时给的宽限期不短于 0.5 s 的，先发一次不带 `/F` 的 `taskkill /T`，等宽限期过了再 `/F`；abort 和监听路径要的是几十毫秒的宽限期，直接 `/F`。
 
 ### 5.4 无侵入 Git Worktree 与永久谱系 DAG（`runtime/workspace.py`）
 
 1. **原仓库零污染**：
-   - `grove install` 自动把 `/.grove/`、`/grove.yml` 及宿主本地配置项追加到 **`.git/info/exclude`**（不触碰 `.gitignore`）。
+   - 新建运行时把 `/.grove/`、`/grove.yml`、`/.grove_pyshim/` 追加到 **`.git/info/exclude`**（不触碰 `.gitignore`）；每次启动（含续行）再加上 `/.grove/` 和这次刷新的角色文件。用户级安装不往项目里写东西，所以这件事由启动来做。已经被 Git 跟踪的路径不加排除项，也不去动它。项目级安装另外排除它写进项目的文件；`.claude/settings.json`、`.mcp.json` 这类项目自己的配置不排除，团队要提交仍然可以。
    - 运行启动时，复制临时索引文件 `GIT_INDEX_FILE=<tmp>` 执行 `git add -A && git write-tree && git commit-tree` 生成根快照 `refs/grove/<run_id>/root`（含用户当前未提交的本地修改），全程**不触碰原仓库 `HEAD`、分支列表 `refs/heads/*` 与暂存区 `.git/index`**。
 2. **隔离检出与大目录挂载**：
    - 任务带 `workdir` 时，`git worktree add --detach .grove/wt/<run_id>/<task_id> <base_sha>`；
@@ -386,12 +412,14 @@ CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何�
 吸取 FAST-Evolve 仅拦 `Read/Write` 却漏拦 `Bash` 的教训，Grove 采用 **“工具层实时拦截 + 评测前 Git 物理还原”** 双保险：
 
 1. **第一层：`PreToolUse` 边界守卫（支持 Hook 的宿主实时生效）**：
-   - 子代理首次读取 `tasks/<task_id>/order.md` 时自动完成 `agent_id → task_id` 无竞态绑定；
+   - Hook 只装 `PreToolUse` 一项，matcher 限定为 `^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$`。命令第一步检查哨兵 `<项目>/.grove/guard.on`，文件不存在就 `exit 0`。哨兵在运行创建或续行时写入，项目里没有未结束的运行时删除，所以没有运行在跑的项目，每次工具调用不启动 Python；
+   - 子代理首次读取 `tasks/<task_id>/order.md` 时自动完成 `agent_id → task_id` 绑定。一个子代理一个绑定文件（`.grove/bindings/<sha256(agent_key)>.json`），并发的子代理各写各的；任务结束、续行、新建运行时删除；
    - **写隔离**：`Write / Edit` 仅允许落在当前任务的 `[task_dir, worktree_dir, shared_work_dir]`；任何对**宿主项目根目录**、`mounts` 挂载数据集目录、`protected_paths` 的写入一律 `DENY`；
    - **读与命令隔离**：任何对 `hidden_paths`（黑盒裁判源码/测试集答案）或其他运行目录的 `Read / Glob / Grep` 以及命令参数中包含 `hidden_paths` / 越界写宿主根目录的 `Bash` 调用一律 `DENY`。
 2. **第二层：评测前 Git 校验与物理还原（100% 跨宿主生效，不依赖任何 Hook）**：
    - 即便在无 `PreToolUse` Hook 的宿主上，子代理通过 `Bash` 脚本强行篡改了工作树内的 `protected_paths`（如 `tests/`、`evaluator.py`）：基座在启动后续 `script` 评测任务前，强制比对工作树内 `protected_paths` 与 `base_commit` 的 Git Blob Hash；一旦发现被篡改，立即从 `base_commit` 物理强制覆写还原，并按配置直接判该任务 `TaskFailed(reason="guard_violation")` 或在纯净还原态下执行客观计分，同时校验宿主根目录 `git status` 未发生意外漂移。
    - **客观计分与语义汇报彻底分离**：所有评测/训练分数仅从基座托管的 `script` 进程产物收割，子代理 `grove_done` 只允许传文本 `summary`，物理上不存在子代理自报分数的接口。
+   - **设计限制**：没有绑定到任务的调用方一律放行，未知工具名也放行。主会话必须在项目里正常读写，而 Hook 收到的输入里没有可靠的“这是子代理”标记；子代理能调哪些工具由宿主按角色文件的 `tools` 限制，守卫只管它调用的路径。其余限制见 §九。
 
 ### 5.6 四维学术对比计量（`runtime/budget.py`）
 
@@ -403,6 +431,19 @@ CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何�
 | `active_seconds` | 至少有 1 个业务 `agent` 或 `script` 处于运行态的时间区间**并集**长度 | **真实有效运行耗时**（精准扣除周末关机离线等待空窗，且并行任务不重复叠加） |
 | `agent_seconds` | `∑ duration`（所有业务子代理派发执行秒数总和） | LLM 思考与编码侧开销 |
 | `resource_seconds` | `dict[pool_name, float]`：`∑ (leased_token_count × job_duration_s)`（例如 `{"gpu": 45000.0}` 即 12.5 GPU 卡时） | **纯硬件算力卡时开销**（跨单卡/多卡/异构芯片天然可比） |
+
+### 5.7 一个项目一个运行；角色文件随方法刷新（`runtime/run.py`、`host/base.py`）
+
+1. **一个项目同一时间最多一个未结束的运行**（`running`、`stalled`、`attention` 都算未结束）。`grove_start()` 不带 `run_id` 时，先在项目锁（`<项目>/.grove/start.lock`）里查有没有这样的运行，有就返回 `active_run_exists` 和它的 `run_id`、状态：想接着跑就 `grove_start(run_id)`，想换方法先用 `grove_control(run_id, action="stop")` 停掉。检查和创建在同一把锁里，两个会话同时新建也只有一个成功。已结束的运行留在 `.grove/runs/` 里，看板上随时能查。
+2. **角色文件随方法刷新。** 每次 `grove_start`（新建和续行都是）把方法的 `agents/*.md` 编译成 `<项目>/.claude/agents/grove-<method>-<role>.md`（其他宿主在各自的配置目录下）：
+   - 编译结果和磁盘上的文件相同就不重写；
+   - 上一次刷新记在 `.grove/agents.json` 里，其中不属于本次方法的文件删除；这个目录里不是 Grove 写的文件不动；
+   - 一个角色文件编译不了，启动失败，报错指出是哪个角色；
+   - 所以一个项目的 agents 目录里，Grove 的角色始终只有当前方法这一组。
+3. **续行**：上个会话里还在飞的 agent 任务放回 `ready`，对应的派发记为中止，下一次 `grove_next` 重新派发；后台脚本作业不受影响。运行中不要不带 `run_id` 再调 `grove_start()`。
+4. **会话自检**（写在 SKILL.md 里）：`agents_refreshed` 为真时，主会话先用一个不调用工具的探针确认 `agents[0]` 能派发，最多试 5 次；都不行就不派工单，告诉用户角色文件已经写好、重开会话后发“继续”即可续行。已经开着的会话不一定马上认出新写的 agent 文件，这一步把“派工单时才发现”提前到派工单之前。
+
+多方法并发不在 3.2 的范围里；要在一个项目里换方法，先停掉当前的运行。
 
 ---
 
@@ -418,16 +459,25 @@ tools: [read, write, edit, bash, glob, grep]
 正文写角色做法（严禁出现宿主专属工具名或 {{ 模板变量 }}）……
 ```
 
-`grove install --host <claude|cac|codex|opencode>`（默认自动探测当前环境已装宿主）在安装方法角色时，**保持 Markdown 正文 100% 原样不动，仅由宿主适配器编译 YAML Frontmatter 并合并宿主权限配置**：
+`grove install [--host <claude|cac|codex|opencode>] [--scope user|project]`（宿主默认自动探测）有两个作用域：
+
+| 作用域 | 装到哪里 | 写什么 |
+|---|---|---|
+| `user` | 用户主目录。Claude Code 的默认值，目前也只有它支持 | 不随方法变的部分：`~/.claude/skills/grove/SKILL.md`、`~/.claude/agents/grove-waiter.md`、`~/.claude/settings.json`（权限白名单、一条 `PreToolUse` Hook）、`~/.claude.json` 的 `mcpServers.grove`。都不带项目路径：Hook 和 MCP 服务从 `CLAUDE_PROJECT_DIR` 取项目目录（`grove mcp --project-dir` 优先于它）。收据在 `$GROVE_HOME/install.json` |
+| `project` | 一个项目。其余宿主的默认值 | 上面这些写到项目里（`.claude/`、`.mcp.json`），MCP 条目带 `--project-dir`；另外装方法的角色文件和 `.grove/bin/grove` 命令行垫片。收据在 `<项目>/.grove/install.json` |
+
+用户级安装之后，方法的角色文件由 `grove_start` 刷新进项目（§5.7），所以 `--method` 只对 `--scope project` 有意义。在某个项目里执行用户级安装时，会顺带移除该项目 `.claude/settings.json` 里 Grove 的 Hook：用户级那一条已经覆盖它，留着只会让同一个 Hook 跑两遍。
+
+无论哪个作用域，安装方法角色时**保持 Markdown 正文原样不动，仅由宿主适配器编译 YAML Frontmatter 并合并宿主权限配置**：
 
 | 宿主 | 落点目录 | Frontmatter 与工具名编译 | 后台派发与免弹窗权限预配置 |
 |---|---|---|---|
-| **Claude Code** | `.claude/{skills,agents,settings.json}` + `.mcp.json` | `grove-<method>-<role>.md`；自动追加 `mcp__grove__grove_done`、`mcp__grove__grove_watch` | `run_in_background: true`；在 `.claude/settings.json` 自动合并 `enabledMcpjsonServers: ["grove"]` 与 `permissions.allow: ["mcp__grove__*", "Skill(grove)", "Agent(grove-*)"]`（防止后台子代理因无法弹窗授权被静默拒权） |
-| **CAC** | `.cac/{skills,agents,settings.json}` + `.mcp.json` | 与 Claude Code 同构；因 CAC 无内置 `Monitor` 工具，子代理监控子进程统一走自动注入的 `mcp__grove__grove_watch` | `run_in_background: true`；同样合并 `.cac/settings.json` 免弹窗白名单与 `SessionStart / Stop / PreToolUse` Hooks |
+| **Claude Code** | 用户级：`~/.claude/{skills,agents,settings.json}` + `~/.claude.json`；项目级：`.claude/{skills,agents,settings.json}` + `.mcp.json` | `grove-<method>-<role>.md`；自动追加 `mcp__grove__grove_done`、`mcp__grove__grove_watch` | `run_in_background: true`；合并 `permissions.allow: ["mcp__grove__*", "Skill(grove)", "Agent(grove-*)"]`（防止后台子代理因无法弹窗授权被静默拒权）；项目级安装另外把 `grove` 加进 `enabledMcpjsonServers`。不写 `enableAllProjectMcpServers`：那个开关会批准所有项目的所有 MCP 服务，不是 Grove 该动的 |
+| **CAC** | 项目级：`.cac/{skills,agents,settings.json}` + `.mcp.json` | 与 Claude Code 同构；因 CAC 无内置 `Monitor` 工具，子代理监控子进程统一走自动注入的 `mcp__grove__grove_watch` | `run_in_background: true`；同样合并 `.cac/settings.json` 免弹窗白名单与 `PreToolUse` Hook。用户级的目录布局没有在真实安装上核实过，所以不提供 |
 | **OpenCode** | `.opencode/{skills,agents,plugins}` + `opencode.json` | 编译 `mode: subagent`、小写工具映射表及 `grove_grove_done`、`grove_grove_watch` | `background: true`（注入 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`） |
 | **Codex CLI** | `.codex/` + `config.toml` + `.grove/bin/grove` | 编译 Codex 子代理配置与 MCP `grove` 服务；同时就绪 CLI 垫片兜底 | 支持原生 MCP 调用及 `.grove/bin/grove done / watch` 命令行等价调用 |
 
-安装铁律：**只合并、不覆盖**，修改任何已有配置文件前自动备份 `.bak`，所有写入路径同步登记 `.grove/install.json` 与 `.git/info/exclude`。
+安装铁律：**只合并、不覆盖**。修改已有的配置文件之前先备份成 `.bak`；`.bak` 已经存在就不动它，留在那里的是用户装 Grove 之前的版本。用户级的 `~/.claude.json`、`~/.claude/settings.json` 读不出合法 JSON 时拒绝安装，而不是用一份只有 Grove 键的文件去替换。写入的路径和备份记进收据（`install.json`）；项目级安装写进项目的文件和备份登记到 `.git/info/exclude`。没有卸载命令，要撤掉安装得按收据手动删除，或从 `.bak` 恢复。
 
 ---
 
@@ -456,3 +506,56 @@ Web 界面的完整规范以 **[docs/web/](../web/README.md)**（[pages.md](../w
 4. **Step 4 — 跨宿主适配器与零人工介入主循环验证**：`host/{base,claude,cac,opencode,codex}.py`、`SKILL.md`、`grove-waiter.md`、权限白名单合并与 `doctor.py`，完成 Claude Code / CAC 落点与长时无人值守循环实测。
 5. **Step 5 — 简洁 Web 界面、Python SVG 图表套件与机器视觉验收**：按 [docs/web/](../web/README.md) 实现 `plot/*`（首批 6 种核心渲染器 `steps/stats/progress/lineage/table/markdown` + 设计令牌）与 `web/*`（独立只读服务、主页 + 五标签页 + 检查器/代码差异视图、`run-page.html` 导出与 DOM 零重叠确定性检查）。
 6. **Step 6 — 两个代表性方法落盘与端到端回归**：按 [methods.md](methods.md) 落盘 `methods/evotrias/` 与 `methods/prof_opt/`，跑通示例项目与全套崩溃恢复/防作弊/架构边界测试。
+7. **3.2 修订（2026-12-14）**：用户级安装与角色文件刷新、一个项目一个运行、运行锁与交付/启动顺序的修正、Hook 只留 `PreToolUse`、内置方法进 wheel。取舍见 [ADR-0001](../architecture/adr-0001-single-active-run-and-user-level-install.md)，进度见[状态记录](../status/2026-12-14-single-run-global-install.md)。
+
+---
+
+## 九、已知偏差与设计限制
+
+下面每条都是 3.2 的实现有意或暂时接受的做法，不是遗漏。改掉之前，用到对应功能时要自己留神。数字是 2026-12-14 在一台 Windows 11 机器上量的。
+
+**守卫**
+
+1. 没有绑定到任务的调用方一律放行，未知工具名也放行（§5.5）。一个没读工单就去读 `hidden_paths` 的子代理，第一层守卫拦不住，靠角色文件的写法和工具集限制。
+2. Bash 命令的越界判定是启发式的：看命令文本里有没有出现受保护路径和越界写宿主根目录的写法，不做完整的 shell 解析。
+3. `mounts` 没有物理只读。Windows 上是 Junction，POSIX 上是软链，子代理有权限就能写进挂载的数据集；“只读”只是约定。
+4. 第二层守卫只覆盖带工作树的 `script` 任务：发现受保护路径被改，就从基准快照还原并判 `guard_violation`。没有“还原后继续计分”这个选项。
+5. `deliverable_missing` 没有专门的自动补派。等价的做法是 `grove_done` 当场校验交付文件、校验不过直接报错，以及子代理异常退出后的回收重派（最多 2 次）。
+
+**作业与资源**
+
+6. Windows 上整棵进程树的回收只用 `taskkill /T /F`，没有用 Job Object。`taskkill` 单次 0.3–0.6 s，所以从命中 abort 正则到作业结束约 0.6–0.8 s（8 次实测，含脚本启动约 0.2 s 共 0.77–0.97 s），不是 300 ms。
+7. 作业行写成 `starting` 之后进程没起来（超时），对账把它记为失败，没有“再起一次”。
+8. 预算耗尽后，已经在飞的 agent 任务不结算，它们的结果不计入。
+
+**安装与宿主**
+
+9. 用户级安装只有 Claude Code。CAC 的用户级目录布局没有在真实安装上核实；Codex、OpenCode 两个适配器都没有在真实宿主上跑过。三者只提供项目级安装。
+10. 没有卸载命令。
+11. 会话自检（§5.7）依赖宿主在派发时如实报告“未知的 agent 类型”。这一点还没有在真实 Claude Code 会话里验证。
+
+**其它**
+
+12. 看板进程（`grove serve`）按 `GROVE_HOME` 复用，是脱离会话的后台进程，没有停止命令，只能手动结束。
+13. 方法状态里的路径用宿主原生的分隔符（Windows 上是反斜杠），会进状态、面板和提交信息。
+14. `examples/*/grove.yml` 里写的是 `python3`，Windows 上要换成实际可用的解释器。
+15. 界面：lineage 没有标题时兜底显示“候选树”；图例位置是固定的；主页钉住哪些指标靠关键词猜；归档页的“看全部”只显示 40 行。
+16. 一个项目一个方法。要在同一个项目里并行比较多个方法，得复制项目目录。
+
+---
+
+## 十、实现前要先实测的前提
+
+下面 9 条是设计依赖的事实。3.1 定稿时一条都没测〔拟议〕；3.2 起在这张表里记状态，数字和复现方法见[状态记录](../status/2026-12-14-single-run-global-install.md)。标“未测”的不代表有问题，只表示还没有证据。
+
+| # | 要测什么 | 不过的话 | 状态（2026-12-14） |
+|---|---|---|---|
+| 1 | 脱离宿主的脚本进程，在宿主退出之后是否还活着（这台 Windows 机器） | 后台任务退回“会话内等待”，超长任务靠续行 | 部分。包装进程不随父进程退出，有单元测试（`test_survivor_process_outlives_parent_exit`）；宿主（Claude Code）真实退出之后作业接着跑，没有在真机上验过 |
+| 2 | 会话中途新写进去的 agent 文件，宿主能不能马上认出来 | 退回“提示安装、重开会话” | 未测。已按退路做成会话自检（§5.7）：认不出就提示重开会话 |
+| 3 | `grove_wait` 单次几分钟、连续几个小时，MCP 连接是否稳定。通过标准：实测的空闲窗口不小于单次上限 20 分钟的 1.5 倍 | 缩短单次时长，多调几次 | 未测。单次上限仍是 1200 s |
+| 4 | Stop hook 连续续行的上限到底是几次 | 主循环只靠 `grove_wait`，hook 只做兜底 | 不再相关。3.2 不装 Stop Hook，主循环只靠后台子代理和 `grove_wait` |
+| 5 | CAC 的落点 | 只验文件落点和收据 | 只验了文件落点和收据（项目级）。CAC 的用户级布局不清楚，所以不提供 |
+| 6 | 插话时宿主的行为：工具调用进行中用户发消息，是排队还是要打断；按 Esc 之后子代理是否被杀 | `requeue` 和在飞超时的用法按实测结果写进 skill | 未测 |
+| 7 | Windows 上按进程树终止作业是否杀得干净；心跳里的进程号加启动时间能否可靠判活 | Windows 后端改用作业对象 | 部分。“父进程加子进程”的树杀得干净、按启动时间防进程号复用，有单元测试；`torchrun` 这类多层进程树没有实测。中止耗时见 §九第 6 条 |
+| 8 | 两个客户端（两个会话，或命令行和会话）同时调 `grove_next`、`grove_wait`、报结果 | 规定一个运行同时只许一个派发会话，第二个只读 | 部分。同一运行的并发调用由运行锁串行化、并发认领不相交，有单元测试；第二个会话新建运行会被拒绝。真实的双会话没有测 |
+| 9 | 在已经有 `settings.json` 和 `.mcp.json` 的真实项目上安装，合并是否保住原有内容 | 安装只提示、不改，由用户手工粘贴 | 部分。合并逻辑在临时主目录上有单元测试；用户真实主目录上的安装还没做，做之前先备份 |

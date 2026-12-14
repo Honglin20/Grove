@@ -178,7 +178,7 @@ class ProjectConfig:
 
 
 def load_project_config(project_dir: Path) -> ProjectConfig:
-    """Read and validate ``<project_dir>/grove.yml`` (Spec v3.1 §3.5)."""
+    """Read and validate ``<project_dir>/grove.yml`` (Spec v3.2 §3.5)."""
     resolved_proj = Path(project_dir).resolve()
     cfg_path = resolved_proj / "grove.yml"
     if not cfg_path.is_file():
@@ -559,7 +559,7 @@ def parse_method_manifest(method_dir: Path) -> dict[str, Any]:
     spec_ver = str(raw.get("spec", "")).strip()
     if not is_compatible_spec_version(spec_ver):
         raise ValueError(
-            f"Incompatible method spec version {spec_ver!r} in {yml_path} (requires major version 3, e.g. '3.1')"
+            f"Incompatible method spec version {spec_ver!r} in {yml_path} (requires major version 3, e.g. '3.2')"
         )
 
     description = raw.get("description")

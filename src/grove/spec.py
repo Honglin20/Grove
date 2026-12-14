@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any, Final, Mapping
 
 PACKAGE_VERSION: Final[str] = "0.3.1"
-SPEC_VERSION: Final[str] = "3.1"
+SPEC_VERSION: Final[str] = "3.2"
 SPEC_MAJOR_VERSION: Final[int] = 3
-COMPATIBLE_SPEC_VERSIONS: Final[frozenset[str]] = frozenset({"3.0", "3.1"})
+COMPATIBLE_SPEC_VERSIONS: Final[frozenset[str]] = frozenset({"3.0", "3.1", "3.2"})
 GROVE_HOME_ENV: Final[str] = "GROVE_HOME"
 # Created in <project>/.grove while the project has an unfinished run; the host hook exits before
 # starting Python when it is absent, and again before importing the rest of Grove.
@@ -197,7 +197,7 @@ SPARSE_STATE_CHECKPOINT_INTERVAL: Final[int] = 200
 
 
 class PanelType(StrEnum):
-    """All 13 closed panel types in Spec v3.1 (docs/web/panel-contract.md §4)."""
+    """All 13 closed panel types in Spec v3.2 (docs/web/panel-contract.md §4)."""
 
     # General (6)
     PROGRESS = "progress"

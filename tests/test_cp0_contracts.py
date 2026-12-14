@@ -85,7 +85,7 @@ from grove.spec import (
 
 
 # ---------------------------------------------------------------------------
-# 1. Spec v3.1 Constants & StrEnums
+# 1. Spec v3.2 Constants & StrEnums
 # ---------------------------------------------------------------------------
 
 
@@ -93,8 +93,9 @@ class TestSpecConstantsAndEnums:
     def test_versions_and_compatibility(self) -> None:
         assert PACKAGE_VERSION == "0.3.1"
         assert grove.__version__ == "0.3.1"
-        assert SPEC_VERSION == "3.1"
+        assert SPEC_VERSION == "3.2"
         assert is_compatible_spec_version("3.1") is True
+        assert is_compatible_spec_version("3.2") is True
         assert is_compatible_spec_version("3.0") is True
         assert is_compatible_spec_version("3.2") is True
         assert is_compatible_spec_version("2.9") is False

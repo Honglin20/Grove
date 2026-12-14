@@ -2,7 +2,7 @@
 
 **First-Principles Autonomous Research & Optimization Runtime for Coding Agents**
 
-[![Spec](https://img.shields.io/badge/Spec-v3.1-0f766e)](docs/spec/grove-v3.md)
+[![Spec](https://img.shields.io/badge/Spec-v3.2-0f766e)](docs/spec/grove-v3.md)
 [![Version](https://img.shields.io/badge/Version-0.3.1-1d4ed8)](pyproject.toml)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-3776ab)](pyproject.toml)
 [![Hosts](https://img.shields.io/badge/Hosts-Claude%20Code%20%7C%20CAC%20%7C%20Codex%20%7C%20OpenCode-4f46e5)](#host-integrations--the-grove-skill)
@@ -106,12 +106,15 @@ flowchart TB
 - **可选宿主**：Claude Code、CAC、Codex CLI 或 OpenCode（亦可通过纯 CLI 或 Python API 驱动）
 
 ```bash
-# 克隆仓库并以可编辑模式安装
+# 在仓库目录里安装。内置方法随包一起安装，装完不依赖仓库目录
+pip install .
+
+# 要改基座代码时，用可编辑模式
 git clone https://github.com/Honglin20/Grove.git
 cd Grove
 pip install -e .
 
-# 运行环境自检（检查 Python、Git Worktree、SQLite WAL、本地回环端口与内置方法包）
+# 运行环境自检（解释器、Git、SQLite、回环端口、宿主安装与当前方法的角色文件）
 grove doctor
 ```
 
@@ -156,15 +159,20 @@ inputs:
 > - [`examples/nas-agent/`](examples/nas-agent/)：`nas_agent` 纯 Python 可微神经网络（TinyNet）多指标 Pareto 架构搜索微仓库
 > - [`examples/prof-opt/`](examples/prof-opt/)：`prof_opt` 性能剖析驱动的 8 节点异步训练闭环样例
 
-### 2. 一键安装宿主适配文件
-
-在目标项目目录执行：
+### 2. 安装宿主适配文件
 
 ```bash
-grove install --host claude   # 支持 claude | cac | codex | opencode（省略 --host 时自动探测）
+grove install                    # 省略 --host 时自动探测；支持 claude | cac | codex | opencode
+grove install --scope project    # 只装进当前项目
 ```
 
-该命令将 `/grove` 主控技能、`grove-waiter` 守望代理、方法专属子代理角色及 MCP 服务配置非破坏性地合并至项目宿主目录，并将生成的配置路径自动登记到 `.git/info/exclude`，确保 `git status` **100% 干净零污染**。
+- **Claude Code**：默认装到用户级，一台机器装一次。`/grove` 主控技能、`grove-waiter` 守望代理、权限白名单、`PreToolUse` Hook 和 MCP 服务条目写在 `~/.claude` 下，不带项目路径；之后在任何项目里都能直接用 `/grove`。
+- **方法的角色文件不属于安装**：每次 `grove_start` 把当前方法的角色编译到项目的 `.claude/agents/`，所以改了 `agents/*.md` 不用重装，下次启动生效。
+- **其他宿主**（CAC、Codex CLI、OpenCode）：装进当前项目。这三个适配器的文件落点只有单元测试，没有在真实宿主上跑过。
+
+已有的配置文件只合并、不覆盖，改之前备份成 `.bak`。Grove 写进项目的文件和运行数据登记到 `.git/info/exclude`，不出现在 `git status` 里；`.claude/settings.json`、`.mcp.json` 这类项目自己的配置不隐藏。
+
+一个项目同一时间只跑一个方法：项目里有未结束的运行时，不带 `run_id` 的 `grove_start` 会拒绝新建，并返回那个运行的 `run_id` 和状态。
 
 ### 3. 在宿主会话中启动自动寻优
 
@@ -208,29 +216,29 @@ Grove 内置 **5 个零玩具代码的生产级预置方法**，全部严格通�
   - 主会话控制器模板：[`src/grove/host/templates/SKILL.md`](src/grove/host/templates/SKILL.md)
   - 后台事件守望代理模板：[`src/grove/host/templates/grove-waiter.md`](src/grove/host/templates/grove-waiter.md)
   - 四大宿主编译器：[`src/grove/host/`](src/grove/host/)（[`base.py`](src/grove/host/base.py)、[`claude.py`](src/grove/host/claude.py)、[`cac.py`](src/grove/host/cac.py)、[`codex.py`](src/grove/host/codex.py)、[`opencode.py`](src/grove/host/opencode.py)）
-- **编译与安装机制**（执行 `grove install --host <host>` 时）：
-  1. 渲染 `SKILL.md`（按宿主替换后台派发参数，如 `run_in_background` 或 `background`）与 `grove-waiter.md`；
-  2. 扫描目标方法（或全部可用方法）下的 `agents/*.md`：**100% 逐字节原样保留 Markdown 正文提示词**，仅将顶部宿主中立的 YAML Frontmatter（`tools: [read, write, edit, bash, glob, grep]`）编译为目标宿主的专属格式，并自动注入 `grove_done` 与 `grove_watch` 工具权限；
-  3. 非破坏性合并宿主 MCP 配置与安全 Hook（修改已有文件前自动生成 `.bak` 备份）；
-  4. 生成跨平台 CLI 垫片 `.grove/bin/grove`、安装收据 `.grove/install.json`，并将未追踪的生成文件写入 `<git_common_dir>/info/exclude`。
+- **编译与安装机制**：
+  1. `grove install [--host <host>] [--scope user|project]` 渲染 `SKILL.md`（按宿主替换后台派发参数，如 `run_in_background` 或 `background`）与 `grove-waiter.md`；非破坏性合并宿主 MCP 配置与 `PreToolUse` Hook（修改已有文件前自动生成 `.bak` 备份，已有的备份不覆盖）；写安装收据：用户级在 `$GROVE_HOME/install.json`，项目级在 `.grove/install.json`。
+  2. 方法角色文件由 `grove_start` 编译（用户级安装不写角色文件；`--scope project --method <name>` 会顺带装一次）：扫描方法下的 `agents/*.md`，**逐字节原样保留 Markdown 正文提示词**，仅将顶部宿主中立的 YAML Frontmatter（`tools: [read, write, edit, bash, glob, grep]`）编译为目标宿主的专属格式，并自动注入 `grove_done` 与 `grove_watch` 工具权限。内容相同不重写，上一个方法留下的角色文件删除。
+  3. 项目级安装另外生成跨平台 CLI 垫片 `.grove/bin/grove`，并把写进项目的文件登记到 `<git_common_dir>/info/exclude`。
 
 | 宿主 (`--host`) | `/grove` Skill 安装路径 | 编译后子代理路径 | MCP 与 Hook 配置合并目标 |
 |---|---|---|---|
-| `claude` (Claude Code) | `.claude/skills/grove/SKILL.md` | `.claude/agents/grove-<method>-<role>.md`<br>`.claude/agents/grove-waiter.md` | `.mcp.json` + `.claude/settings.json` (`PreToolUse`/`Stop`/`SessionStart`) |
-| `cac` (CAC) | `.cac/skills/grove/SKILL.md` | `.cac/agents/grove-<method>-<role>.md`<br>`.cac/agents/grove-waiter.md` | `.mcp.json` + `.cac/settings.json`（强制注入 `grove_watch` 补齐无 `Monitor` 能力） |
+| `claude` (Claude Code) | 用户级 `~/.claude/skills/grove/SKILL.md`<br>项目级 `.claude/skills/grove/SKILL.md` | waiter 在安装目录的 `agents/` 下；角色文件在项目里：<br>`.claude/agents/grove-<method>-<role>.md` | 用户级：`~/.claude/settings.json`（`PreToolUse`、权限白名单）+ `~/.claude.json`<br>项目级：`.mcp.json` + `.claude/settings.json` |
+| `cac` (CAC) | `.cac/skills/grove/SKILL.md` | `.cac/agents/grove-<method>-<role>.md`<br>`.cac/agents/grove-waiter.md` | `.mcp.json` + `.cac/settings.json`（`PreToolUse` Hook；强制注入 `grove_watch` 补齐无 `Monitor` 能力） |
 | `codex` (Codex CLI) | `.codex/skills/grove/SKILL.md` | `.codex/agents/grove-<method>-<role>.md`<br>`.codex/agents/grove-waiter.md` | `.codex/config.toml` (`[mcp_servers.grove]`) + `.grove/bin/grove` |
 | `opencode` (OpenCode) | `.opencode/skills/grove/SKILL.md` | `.opencode/agents/grove-<method>-<role>.md`<br>`.opencode/agents/grove-waiter.md` | `opencode.json` + `.opencode/plugins/grove-guard.js` (`tool.execute.before`) |
 
-### `/grove` Skill 描述的三大职责
+### `/grove` Skill 的职责
 
-`/grove` 刻意保持极简（仅约 40 行），确保主会话在数百轮后台唤醒中零上下文膨胀、零幻觉：
-1. **初始化与单次启动横幅**：检查 `grove.yml`，若方法声明的必填 `ask` 参数缺失则一次性向用户合并提问，随后调用 `grove_start` 并打印单行启动信息（`run_id`、方法名、Web 看板地址）。
+`/grove` 刻意保持极简，不让主会话记任务表、读业务代码：
+1. **初始化与单次启动横幅**：先查项目里有没有未结束的运行（有就续行它，用户要换方法时先问是续行还是停掉）；检查 `grove.yml`，若方法声明的必填 `ask` 参数缺失则一次性向用户合并提问，随后调用 `grove_start` 并打印单行启动信息（`run_id`、方法名、Web 看板地址）。
 2. **无状态事件驱动派发循环**：每次被后台子代理完成通知唤醒时，调用一次 `grove_next(run_id, exited=[...])`：
    - 有 `headline` 则原样输出单行里程碑（无则保持静默）；
    - 将返回的 `dispatch` 工单全部以**后台子代理**并发派发（仅传两行工单路径提示词 `grove-work-order: <order_path>`）；
    - 若 `spawn_waiter == true`，后台启动 `grove-waiter` 阻塞监听 `grove_wait`；
    - 遇到 `finished` 输出归档摘要结束；遇到 `attention` 暂停并汇报用户处理。
 3. **运行中免打断用户插话**：用户在运行期间发送的任何消息，主会话直接调用 `grove_note(run_id, text)` 落库并立即调一次 `grove_next` 触发响应。
+4. **角色自检**：`grove_start` 改写了角色文件时，先派一个不调用工具的探针确认新角色能派发，再派第一张工单。
 
 ---
 
@@ -240,7 +248,7 @@ Grove 的 8 个核心运行时动作在 **MCP 2.x Server**（`grove mcp`）与 *
 
 | MCP 工具名 | 对应 CLI 命令 | 调用方 | 核心作用 |
 |---|---|---|---|
-| `grove_start` | `grove start [run_id]` | 主会话 / 用户 | 创建新运行或幂等恢复中断的运行，自启动独立只读 Web 看板 |
+| `grove_start` | `grove start [run_id]` | 主会话 / 用户 | 把方法的角色文件刷新进项目，创建新运行或恢复中断的运行，自启动独立只读 Web 看板；项目里已有未结束的运行时拒绝新建 |
 | `grove_next` | `grove next [--run-id ID] [--exited ...]` | 主会话 | 执行 `Reconcile → Deliver → Launch` 三阶段事务，返回待派发工单与状态推进结果 |
 | `grove_done` | `grove done --run-id ID --task-id T --dispatch N` | 业务子代理 | 校验交付物、活跃子作业与代码快照后原子交单（不合法交单将带精确错误码打回） |
 | `grove_wait` | `grove wait --run-id ID [--seconds 300]` | `grove-waiter` | 长轮询阻塞等待任意后台脚本完成或子代理交单（未终态时强制携带 `must_continue: true`） |
@@ -248,7 +256,7 @@ Grove 的 8 个核心运行时动作在 **MCP 2.x Server**（`grove mcp`）与 *
 | `grove_note` | `grove note --run-id ID "<text>"` | 主会话 / 用户 | 向正在运行的实验非阻塞注入自然语言指导或候选干预指令 |
 | `grove_status` | `grove status [run_id]` | 任意端 | 查询当前运行进度、活跃任务、资源租约与四维计时快照 |
 | `grove_control` | `grove control --run-id ID --action stop [--jobs wait\|kill]` | 用户 | 安全停止运行（可选等待在途后台作业排空或立即终止进程组） |
-| — | `grove install [--host HOST] [--method M]` | 用户 | 编译并安装宿主 Skill、子代理角色、MCP 配置与 Git 排除项 |
+| — | `grove install [--host HOST] [--scope user\|project] [--method M]` | 用户 | 安装宿主 Skill、MCP 配置、权限白名单与 `PreToolUse` Hook（Claude Code 默认用户级，其余宿主项目级） |
 | — | `grove serve [--host 127.0.0.1] [--port PORT]` | 用户 | 启动独立只读多项目 Web 实时看板（加 `--mcp` 时运行 stdio MCP 服务） |
 | — | `grove apply <run_id> <task_id> [--branch B] [--patch-out P]` | 用户 | 将任意历史任务在 `refs/grove/*` 中的代码快照导出为新分支或 Unified Diff 补丁 |
 | — | `grove doctor [--json]` | 用户 | 执行运行环境、Git Worktree、SQLite WAL 与预置方法完整性诊断 |
@@ -290,7 +298,7 @@ methods/my_method/
 
 ```yaml
 name: my_method
-spec: "3.1"
+spec: "3.2"
 description: "简洁自定义的迭代代码优化方法"
 entry: flow.py:MyMethod
 notes: accept                 # accept: 接收运行时 grove_note | reject: 拒绝插话
@@ -401,7 +409,7 @@ class MyMethod(Method):
         )
 ```
 
-### 4. 编写宿主中立角色 `agents/solver.md` 并编译安装
+### 4. 编写宿主中立角色 `agents/solver.md`
 
 ```markdown
 ---
@@ -416,7 +424,7 @@ tools: [read, write, edit, bash, glob, grep]
 3. 结束回复前必须调用 `grove_done` 提交工单。
 ```
 
-随后在项目目录重新执行一次 `grove install`（会自动将新方法的角色编译为 `grove-my_method-solver`），即可在 `grove.yml` 中设置 `method: my_method` 并通过 `/grove` 启动！
+在 `grove.yml` 中设置 `method: my_method` 就能通过 `/grove` 启动：`grove_start` 会把这个方法的角色编译为 `grove-my_method-solver`，不需要重新安装。用的是项目级安装、想一次装好，可以再跑一次 `grove install --method my_method`。
 
 > **方法开发规范铁律**：
 > 1. `methods/<name>/*.py` **严禁**导入 `grove.runtime`、`grove.plot` 等内部包（仅允许标准库 + `grove.api`）；

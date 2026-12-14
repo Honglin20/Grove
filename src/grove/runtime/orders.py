@@ -1,4 +1,4 @@
-"""Work-order (``order.md``) generation, immutable dispatch archiving, and header parsing (Spec v3.1 §3.4 & §4.2)."""
+"""Work-order (``order.md``) generation, immutable dispatch archiving, and header parsing (Spec v3.2 §3.4 & §4.2)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _rel_display(path: Path, project_dir: Path) -> str:
 
 
 def build_dispatch_prompt(order_rel_path: str) -> str:
-    """Return the fixed 2-line minimal subagent dispatch prompt (Spec v3.1 §3.4)."""
+    """Return the fixed 2-line minimal subagent dispatch prompt (Spec v3.2 §3.4)."""
     norm = order_rel_path.replace("\\", "/")
     return (
         f"grove-work-order: {norm}\n"
@@ -67,7 +67,7 @@ def render_work_order_markdown(
     mounts: Sequence[str] = (),
     active_watch_jobs: Sequence[JobRow] = (),
 ) -> str:
-    """Render complete Spec v3.1 §3.4 ``order.md`` content including active-watch crash recovery hints."""
+    """Render complete Spec v3.2 §3.4 ``order.md`` content including active-watch crash recovery hints."""
     writable_parts: list[str] = []
     if task.worktree_path:
         wt_disp = _rel_display(Path(task.worktree_path), project_dir)
