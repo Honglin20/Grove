@@ -23,6 +23,7 @@ _PROCESS_QUERY_LIMITED_INFORMATION: Final[int] = 0x1000
 _STILL_ACTIVE: Final[int] = 259
 _WIN32_UNIX_TIME_OFFSET_SECONDS: Final[float] = 11644473600.0
 _HUNDRED_NANOSECONDS_PER_SECOND: Final[float] = 10_000_000.0
+_POLITE_REQUEST_MIN_GRACE_SECONDS: Final[float] = 0.5
 
 
 class _FILETIME(ctypes.Structure):
@@ -103,7 +104,10 @@ def terminate_process_tree(
     if not is_process_alive(pid, expected_create_time):
         return
 
-    if grace_seconds > 0.0:
+    # The polite request only reaches processes that own a window, and costs a taskkill call of its
+    # own (0.3-0.5 s measured on Windows 11). It is worth making only when the processes get longer
+    # than that to act on it; the abort and watch paths ask for a few hundredths of a second.
+    if grace_seconds >= _POLITE_REQUEST_MIN_GRACE_SECONDS:
         try:
             subprocess.run(
                 ["taskkill", "/T", "/PID", str(pid)],

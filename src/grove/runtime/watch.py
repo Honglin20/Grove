@@ -67,33 +67,66 @@ def _load_exit_receipt(exit_path_str: str) -> JobExitReceipt | None:
         return None
 
 
+def _rewrite_receipt(
+    exit_path_str: str,
+    receipt: JobExitReceipt,
+    reason: FailReason,
+    matched_line: str | None,
+) -> JobExitReceipt:
+    """Store ``receipt`` with another termination reason; the original comes back when that fails."""
+    from grove.runtime.jobrun import atomic_write_json
+
+    updated = JobExitReceipt(
+        job_id=receipt.job_id,
+        exit_code=receipt.exit_code,
+        finished_at=receipt.finished_at,
+        term_reason=reason,
+        matched_line=matched_line if matched_line is not None else receipt.matched_line,
+        output_json=receipt.output_json,
+        final_offset=receipt.final_offset,
+    )
+    try:
+        atomic_write_json(Path(exit_path_str), updated.to_dict(), fsync=False)
+        return updated
+    except OSError:
+        return receipt
+
+
 def _override_killed_receipt_reason(
     exit_path_str: str,
     reason: FailReason,
     *,
     matched_line: str | None = None,
 ) -> JobExitReceipt | None:
+    """Record ``reason`` on a receipt that says the wrapper was killed; leave any other verdict alone."""
     receipt = _load_exit_receipt(exit_path_str)
-    if receipt is None:
-        return None
-    if receipt.term_reason == FailReason.KILLED:
-        from grove.runtime.jobrun import atomic_write_json
+    if receipt is None or receipt.term_reason != FailReason.KILLED:
+        return receipt
+    return _rewrite_receipt(exit_path_str, receipt, reason, matched_line)
 
-        updated = JobExitReceipt(
-            job_id=receipt.job_id,
-            exit_code=receipt.exit_code,
-            finished_at=receipt.finished_at,
-            term_reason=reason,
-            matched_line=matched_line if matched_line is not None else receipt.matched_line,
-            output_json=receipt.output_json,
-            final_offset=receipt.final_offset,
-        )
-        try:
-            atomic_write_json(Path(exit_path_str), updated.to_dict(), fsync=False)
-            return updated
-        except OSError:
-            return receipt
-    return receipt
+
+def _await_receipt(
+    exit_path_str: str,
+    reason: FailReason,
+    *,
+    matched_line: str | None = None,
+) -> JobExitReceipt | None:
+    """Wait briefly for the receipt of a job that has just been terminated, then record ``reason`` on it.
+
+    The wrapper cannot know why its child died. On Windows it is terminated last and may record the
+    child's death as a plain exit just before it goes; on POSIX it is signalled and writes ``killed``.
+    Either way the watcher ended the job and knows the reason, so its record stands.
+    """
+    deadline = time.monotonic() + 1.0
+    while True:
+        receipt = _load_exit_receipt(exit_path_str)
+        if receipt is not None:
+            if receipt.term_reason == reason and (matched_line is None or receipt.matched_line == matched_line):
+                return receipt
+            return _rewrite_receipt(exit_path_str, receipt, reason, matched_line)
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.01)
 
 
 def _parse_job_watch_spec(job: JobRow) -> WatchSpec:
@@ -167,14 +200,11 @@ def _await_or_terminate_on_fail_match(
                 )
             time.sleep(0.005)
 
-    if supervisor is not None:
-        supervisor.terminate_job(job, grace_seconds=0.05)
+    if supervisor is None:
+        return _override_killed_receipt_reason(job.exit_path, FailReason.MATCHED_ABORT, matched_line=matched_line)
 
-    return _override_killed_receipt_reason(
-        job.exit_path,
-        FailReason.MATCHED_ABORT,
-        matched_line=matched_line,
-    )
+    supervisor.terminate_job(job, grace_seconds=0.05)
+    return _await_receipt(job.exit_path, FailReason.MATCHED_ABORT, matched_line=matched_line)
 
 
 def watch_job(
@@ -402,7 +432,7 @@ def watch_job(
                 settled_idle = _load_exit_receipt(job.exit_path)
                 if settled_idle is None and supervisor is not None:
                     supervisor.terminate_job(job, grace_seconds=0.1)
-                    settled_idle = _override_killed_receipt_reason(job.exit_path, FailReason.IDLE_TIMEOUT)
+                    settled_idle = _await_receipt(job.exit_path, FailReason.IDLE_TIMEOUT)
                 return WatchOutcome(
                     job_id=job.job_id,
                     event=WatchEventKind.IDLE_TIMEOUT,
@@ -423,7 +453,7 @@ def watch_job(
                 settled_to = _load_exit_receipt(job.exit_path)
                 if settled_to is None and supervisor is not None:
                     supervisor.terminate_job(job, grace_seconds=0.1)
-                    settled_to = _override_killed_receipt_reason(job.exit_path, FailReason.TIMEOUT)
+                    settled_to = _await_receipt(job.exit_path, FailReason.TIMEOUT)
                 return WatchOutcome(
                     job_id=job.job_id,
                     event=WatchEventKind.TIMEOUT,
