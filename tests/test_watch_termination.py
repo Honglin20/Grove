@@ -20,6 +20,11 @@ import pytest
 from grove.runtime._contracts import JobExitReceipt, WatchSpec
 from grove.spec import FailReason, WatchEventKind
 
+# How long a watch waits for a job to reach the state its test asserts on: an upper bound that only
+# matters when the job does not get there (a job is a Python process, and starting one can take
+# seconds on Windows when `sys.executable` is a venv's redirector).
+JOB_WINDOW_SECONDS = 30.0
+
 
 def _read_receipt(path: Path) -> JobExitReceipt:
     return JobExitReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -59,7 +64,7 @@ class TestWatcherTerminatedJobs:
         sup = ProcessSupervisor()
         job = _spawn(sup, jobs_dir, "j-dyn-abort", script)
 
-        outcome = sup.watch_job(job, watch=WatchSpec(abort_regex=(r"DIVERGED",)), window_seconds=10.0)
+        outcome = sup.watch_job(job, watch=WatchSpec(abort_regex=(r"DIVERGED",)), window_seconds=JOB_WINDOW_SECONDS)
 
         assert outcome.event == WatchEventKind.FAIL_MATCHED
         receipt = _read_receipt(jobs_dir / "j-dyn-abort.exit.json")
@@ -87,7 +92,7 @@ class TestWatcherTerminatedJobs:
             watch=WatchSpec(abort_regex=(r"DIVERGED",)),
         )
 
-        outcome = sup.watch_job(job, from_offset=0, window_seconds=10.0)
+        outcome = sup.watch_job(job, from_offset=0, window_seconds=JOB_WINDOW_SECONDS)
 
         assert outcome.event == WatchEventKind.FAIL_MATCHED
         receipt = _read_receipt(jobs_dir / "j-owned-abort.exit.json")
@@ -102,7 +107,7 @@ class TestWatcherTerminatedJobs:
         sup = ProcessSupervisor()
         job = _spawn(sup, jobs_dir, "j-dyn-idle", script)
 
-        outcome = sup.watch_job(job, watch=WatchSpec(idle_timeout_seconds=0.5), window_seconds=10.0)
+        outcome = sup.watch_job(job, watch=WatchSpec(idle_timeout_seconds=0.5), window_seconds=JOB_WINDOW_SECONDS)
 
         assert outcome.event == WatchEventKind.IDLE_TIMEOUT
         assert _read_receipt(jobs_dir / "j-dyn-idle.exit.json").term_reason == FailReason.IDLE_TIMEOUT
@@ -126,7 +131,7 @@ class TestWatcherTerminatedJobs:
         sup = ProcessSupervisor()
         job = _spawn(sup, jobs_dir, "j-dyn-wall", script)
 
-        outcome = sup.watch_job(job, watch=WatchSpec(timeout_seconds=0.6), window_seconds=10.0)
+        outcome = sup.watch_job(job, watch=WatchSpec(timeout_seconds=0.6), window_seconds=JOB_WINDOW_SECONDS)
 
         assert outcome.event == WatchEventKind.TIMEOUT
         assert _read_receipt(jobs_dir / "j-dyn-wall.exit.json").term_reason == FailReason.TIMEOUT
@@ -140,7 +145,10 @@ class TestWatcherTerminatedJobs:
         sup = ProcessSupervisor()
         job = _spawn(sup, jobs_dir, "j-plain-exit", script)
 
-        outcome = sup.watch_job(job, watch=WatchSpec(idle_timeout_seconds=0.5), window_seconds=10.0)
+        # The idle clock starts when the child is launched, so the budget has to cover the
+        # interpreter's start (up to several seconds on Windows with a venv launcher); a budget the
+        # script cannot meet would make the job idle by the rules, which is not this case.
+        outcome = sup.watch_job(job, watch=WatchSpec(idle_timeout_seconds=30.0), window_seconds=JOB_WINDOW_SECONDS)
 
         assert outcome.event == WatchEventKind.EXITED
         assert _read_receipt(jobs_dir / "j-plain-exit.exit.json").term_reason != FailReason.IDLE_TIMEOUT

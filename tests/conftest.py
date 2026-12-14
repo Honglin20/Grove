@@ -13,6 +13,7 @@ developer's real file through ``GIT_CONFIG_GLOBAL`` (identity, ``core.autocrlf``
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -37,6 +38,32 @@ def _private_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for var in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(var, str(home))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(_GLOBAL_GITCONFIG) if _GLOBAL_GITCONFIG is not None else os.devnull)
+
+
+_NO_SYMLINK_PRIVILEGE_SKIP = (
+    "no symlink privilege on this machine (Windows WinError 1314): creating symbolic links "
+    "requires a privilege this session lacks, so the symlink-based scenarios cannot run"
+)
+
+
+@pytest.fixture()
+def require_symlink_privilege(tmp_path: Path) -> None:
+    """Skip tests that create symbolic links when the OS denies it.
+
+    The probe lives in its own subdirectory of ``tmp_path`` so its files never end up
+    inside a project/worktree directory a test may hash or assert on via ``git status``.
+    """
+    probe_dir = tmp_path / "_symlink_probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    target = probe_dir / "target"
+    target.mkdir(exist_ok=True)
+    try:
+        (probe_dir / "link").symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        winerror = getattr(exc, "winerror", None)
+        if winerror == 1314 or (winerror is None and exc.errno in (errno.EPERM, errno.EACCES)):
+            pytest.skip(_NO_SYMLINK_PRIVILEGE_SKIP)
+        raise
 
 
 def _daemon_pid(grove_home: Path) -> int:

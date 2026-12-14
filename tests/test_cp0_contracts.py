@@ -798,7 +798,9 @@ class TestInternalRuntimeContracts:
         ):
             assert getattr(proto, "_is_runtime_protocol", False) is True
 
-    def test_security_and_sqlite_row_enum_coercion(self, tmp_path: Path) -> None:
+    def test_security_and_sqlite_row_enum_coercion(
+        self, tmp_path: Path, require_symlink_privilege: None
+    ) -> None:
         # 1. Git flag injection and whitespace in workdir['from'] rejected
         for bad_ref in ("--upload-pack=evil", "-f", "HEAD ~1", "main\nbranch"):
             with pytest.raises(ValueError):
@@ -1018,11 +1020,13 @@ class TestCp0ReviewRegressions:
         tv = TaskView(id="t-err", name="step", kind="agent", status="done", dir=task_dir)
         err = TaskError(reason=FailReason.EXIT, message="non-zero")
 
-        # NotADirectoryError handled gracefully when strict=False, raised when strict=True
+        # Parent-path-is-a-file read error: handled gracefully when strict=False, raised when strict=True.
+        # strict=True re-raises the OS error, so the concrete class is platform-specific
+        # (NotADirectoryError on POSIX, FileNotFoundError on Windows) — both are OSError.
         done_ev = TaskDone(task=tv)
         assert done_ev.json("existing_file.txt/sub.json") is None
         assert done_ev.json("existing_file.txt/sub.json", default={"fallback": 1}) == {"fallback": 1}
-        with pytest.raises(NotADirectoryError):
+        with pytest.raises(OSError):
             done_ev.json("existing_file.txt/sub.json", strict=True)
 
         # TaskDone commit type validation

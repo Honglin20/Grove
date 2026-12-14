@@ -1078,15 +1078,32 @@ def _drive_engine_to_completion(
     agent_executor: Any,
     *,
     inject_note_at_completed: tuple[int, str] | None = None,
-    timeout_s: float = 30.0,
+    timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Drive real RuntimeEngine loop (grove_next -> agent -> grove_done / grove_wait) until finished."""
+    """Drive real RuntimeEngine loop (grove_next -> agent -> grove_done / grove_wait) until finished.
+
+    ``timeout_s`` has to cover the evaluator jobs, which are real processes: the runs in this file
+    take 9-15 s on Windows 11.
+    """
     deadline = time.monotonic() + timeout_s
     note_sent = False
     while time.monotonic() < deadline:
         step = engine.next_step(run_id)
         if step.get("finished"):
             return step["finished"]
+
+        # Run what this step claimed before anything else: a claimed dispatch that is left alone
+        # keeps its task `running` for good, and the run then waits for it until the timeout.
+        dispatches = step.get("dispatch") or []
+        for disp in dispatches:
+            summary = agent_executor(disp)
+            engine.complete_task(
+                run_id,
+                disp["task_id"],
+                disp["dispatch"],
+                status="ok",
+                summary=summary,
+            )
 
         if inject_note_at_completed is not None and not note_sent:
             target_cnt, note_txt = inject_note_at_completed
@@ -1100,17 +1117,7 @@ def _drive_engine_to_completion(
                     engine.add_note(run_id, note_txt)
                     continue
 
-        dispatches = step.get("dispatch") or []
         if dispatches:
-            for disp in dispatches:
-                summary = agent_executor(disp)
-                engine.complete_task(
-                    run_id,
-                    disp["task_id"],
-                    disp["dispatch"],
-                    status="ok",
-                    summary=summary,
-                )
             continue
 
         if step.get("spawn_waiter"):
@@ -1257,6 +1264,15 @@ class TestMctsRuntimeEngineE2E:
         )
 
         engine = RuntimeEngine(repo)
+        # A project-level install leaves .claude/ and .mcp.json visible to git by design; record
+        # the status before the run and require the run itself to leave it unchanged.
+        status_before = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
         started = engine.start_or_resume()
         run_id = started["run_id"]
         step_counter = [0]
@@ -1281,7 +1297,10 @@ class TestMctsRuntimeEngineE2E:
         finished = _drive_engine_to_completion(engine, run_id, execute_wt_agent)
         assert finished["status"] == str(RunStatus.FINISHED)
 
-        # Host repository working tree and git status must remain 100% clean and untouched!
+        # Host repository working tree must remain untouched by the run: the tracked solver
+        # is unchanged, `git status --porcelain` is byte-identical to the pre-run snapshot
+        # (only the by-design install artifacts remain), and nothing under `.grove/`
+        # (worktrees, run state) ever leaks into the host repo status.
         host_solver = (repo / "pkg" / "solver.py").read_text(encoding="utf-8")
         assert "return 10.0" in host_solver
         git_status = subprocess.run(
@@ -1291,7 +1310,8 @@ class TestMctsRuntimeEngineE2E:
             capture_output=True,
             text=True,
         )
-        assert git_status.stdout.strip() == ""
+        assert git_status.stdout == status_before
+        assert ".grove" not in git_status.stdout
 
         # Private refs/grove/<run_id>/* permanent Commit DAG snapshots exist and best > initial
         refs_proc = subprocess.run(

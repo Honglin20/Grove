@@ -80,6 +80,20 @@ def find_chrome() -> Path | None:
 
 CHROME_EXECUTABLE = find_chrome()
 
+# Captured at import (collection) time, before the private-home fixture of conftest points
+# USERPROFILE/HOME at a per-test sandbox.
+_REAL_HOME = {name: os.environ.get(name, "") for name in ("USERPROFILE", "HOME")}
+
+
+def browser_env() -> dict[str, str]:
+    """Environment for the browser process alone.
+
+    Chrome refuses to start for remote debugging while USERPROFILE/HOME do not name the real home
+    ("DevTools remote debugging requires a non-default data directory"). The test process keeps its
+    sandbox; only the browser is started with the real values.
+    """
+    return {**os.environ, **{name: value for name, value in _REAL_HOME.items() if value}}
+
 # 3-class deterministic DOM bounding-box verifier ported from docs/web/examples/chartkit/check_v4.py
 # Extended to inspect #app, all visible SVG <text> nodes (including steps/task_strip stitle & smeta),
 # small point markers (<= 14px) with 1px halo plus lineage primary node rings, and untitled overflow-x clipping.
@@ -221,8 +235,20 @@ def _drive_to_finish(
     handler: Any,
     *,
     max_ticks: int = 160,
+    max_seconds: float = 300.0,
 ) -> dict[str, Any]:
+    """Play every agent task of ``run_id`` with ``handler`` until the run is terminal.
+
+    A step that hands out nothing to play is spent on background scripts, so the loop then waits
+    for the engine's signal. ``spawn_waiter`` cannot be the condition for that: it is true only for
+    the caller that takes the run's waiter lease, and the lease outlives a wait by a minute, so a
+    wait that ends before the scripts do is followed by steps without ``spawn_waiter`` and still
+    nothing to play. Polling those steps used to use up ``max_ticks`` while a script was still
+    running (a script is a real process; ten seconds from launch to result has been measured on
+    Windows).
+    """
     run_dir = proj / ".grove" / "runs" / run_id
+    started = time.monotonic()
     for _ in range(max_ticks):
         step = engine.next_step(run_id)
         if step["status"] in ("finished", "stopped", "failed", "attention"):
@@ -230,10 +256,10 @@ def _drive_to_finish(
         dispatches = step.get("dispatch") or []
         for disp in dispatches:
             handler(engine, run_id, run_dir, disp)
-        if step.get("spawn_waiter"):
+        if not dispatches:
+            if time.monotonic() - started >= max_seconds:
+                raise AssertionError(f"Run {run_id} in {proj} did not reach terminal status within {max_seconds:g} s")
             engine.wait_for_change(run_id, seconds=4.0)
-        elif not dispatches:
-            time.sleep(0.02)
     raise AssertionError(f"Run {run_id} in {proj} did not reach terminal status within {max_ticks} ticks")
 
 
@@ -1061,7 +1087,7 @@ def playwright_browser() -> Iterator[Browser]:
     if CHROME_EXECUTABLE is None:
         pytest.skip("Chrome not found: install it or point GROVE_TEST_CHROME at the executable")
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=str(CHROME_EXECUTABLE), args=["--no-sandbox"])
+        browser = pw.chromium.launch(executable_path=str(CHROME_EXECUTABLE), args=["--no-sandbox"], env=browser_env())
         try:
             yield browser
         finally:

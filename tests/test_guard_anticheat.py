@@ -52,7 +52,7 @@ def _hermetic_grove_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture
-def sandbox_env(tmp_path: Path) -> dict[str, Path]:
+def sandbox_env(tmp_path: Path, require_symlink_privilege: None) -> dict[str, Path]:
     project_dir = tmp_path / "project"
     project_dir.mkdir(parents=True)
     (project_dir / "src").mkdir()
@@ -457,7 +457,7 @@ class TestLayer2PhysicalGitBlobVerificationAndRestoration:
         assert tampered_after == ()
 
     def test_detects_and_purges_injected_untracked_and_gitignored_files_and_symlink_replacement(
-        self, tmp_path: Path
+        self, tmp_path: Path, require_symlink_privilege: None
     ) -> None:
         wt, base_sha = self._create_committed_worktree(tmp_path)
         guard = WorkspaceGuard()
@@ -620,8 +620,11 @@ class TestAdversarialGuardRegressions:
 
         guard = WorkspaceGuard()
 
-        # Flip executable bit on tests/test_a.py and inject sourceless .pyc inside tests/__pycache__
-        (wt / "tests" / "test_a.py").chmod(0o755)
+        # Flip executable bit on tests/test_a.py (POSIX only: Windows cannot represent exec
+        # bits, and the guard deliberately skips the exec-bit comparison there — see
+        # guard.py `if os.name != "nt"`) and inject sourceless .pyc inside tests/__pycache__
+        if os.name != "nt":
+            (wt / "tests" / "test_a.py").chmod(0o755)
         rogue_cache = wt / "tests" / "__pycache__"
         rogue_cache.mkdir()
         (rogue_cache / "conftest.cpython-312.pyc").write_bytes(b"sourceless rogue hook")
@@ -632,13 +635,14 @@ class TestAdversarialGuardRegressions:
             protected_paths=("tests/",),
         )
         assert intact is False
-        assert "tests/test_a.py" in tampered
+        if os.name != "nt":
+            assert "tests/test_a.py" in tampered
+            assert not (wt / "tests" / "test_a.py").stat().st_mode & stat.S_IXUSR
         assert "tests/__pycache__/conftest.cpython-312.pyc" in tampered
-        assert not (wt / "tests" / "test_a.py").stat().st_mode & stat.S_IXUSR
         assert not rogue_cache.exists()
 
     def test_layer2_nested_protected_path_ancestor_symlink_preserves_external_files_and_restores(
-        self, tmp_path: Path
+        self, tmp_path: Path, require_symlink_privilege: None
     ) -> None:
         wt = tmp_path / "wt_anc_sym"
         wt.mkdir()
@@ -693,7 +697,7 @@ class TestAdversarialGuardRegressions:
         assert (intact_after, tampered_after) == (True, ())
 
     def test_layer2_nested_protected_dir_and_nonbase_spec_under_ancestor_symlink(
-        self, tmp_path: Path
+        self, tmp_path: Path, require_symlink_privilege: None
     ) -> None:
         wt = tmp_path / "wt_anc_deep"
         wt.mkdir()
@@ -788,7 +792,7 @@ class TestAdversarialGuardRegressions:
         assert (intact_after, tampered_after) == (True, ())
 
     def test_force_remove_helper_and_pure_nonbase_spec_and_locked_parent_collision(
-        self, tmp_path: Path
+        self, tmp_path: Path, require_symlink_privilege: None
     ) -> None:
         from grove.runtime.guard import _force_remove_inside_worktree
 

@@ -842,8 +842,10 @@ class TestMethodLoader:
             task_workdir=proj / ".grove" / "wt" / "r1" / "t1",
         )
         assert rendered_env["TARGET_LABEL"] == "minimize_latency"
-        assert rendered_env["WORK_WORKSPACE"].endswith("/work/sub")
-        assert rendered_env["TASK_LOC"].endswith("/t1/src")
+        # The product renders {{ work.dir }} with the OS-native separator; normalize before
+        # comparing so the assertion stays separator-insensitive.
+        assert rendered_env["WORK_WORKSPACE"].replace("\\", "/").endswith("/work/sub")
+        assert rendered_env["TASK_LOC"].replace("\\", "/").endswith("/t1/src")
 
     def test_incompatible_spec_version_rejected(self, tmp_path: Path) -> None:
         from grove.runtime.loader import load_method

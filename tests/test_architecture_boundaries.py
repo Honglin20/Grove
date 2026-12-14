@@ -288,7 +288,8 @@ def scan_grove_layers(grove_root: Path = GROVE_SRC, *, repo_root: Path = REPO_RO
     # 1. Top-level src/grove/*.py
     if grove_root.exists():
         for py_file in sorted(grove_root.glob("*.py")):
-            rel = str(py_file.relative_to(repo_root)) if py_file.is_relative_to(repo_root) else py_file.name
+            # as_posix(): violation filepaths are compared against posix-style strings below
+            rel = py_file.relative_to(repo_root).as_posix() if py_file.is_relative_to(repo_root) else py_file.name
             top_layer = "top_strict" if py_file.name in STRICT_TOP_LEVEL_FILES else "top_public"
             source = py_file.read_text(encoding="utf-8")
             all_violations.extend(scan_source(source, filepath=rel, layer=top_layer))
@@ -299,7 +300,7 @@ def scan_grove_layers(grove_root: Path = GROVE_SRC, *, repo_root: Path = REPO_RO
         if not layer_dir.exists():
             continue
         for py_file in sorted(layer_dir.rglob("*.py")):
-            rel = str(py_file.relative_to(repo_root)) if py_file.is_relative_to(repo_root) else str(py_file)
+            rel = py_file.relative_to(repo_root).as_posix() if py_file.is_relative_to(repo_root) else py_file.as_posix()
             source = py_file.read_text(encoding="utf-8")
             all_violations.extend(scan_source(source, filepath=rel, layer=layer))
 

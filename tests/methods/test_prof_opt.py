@@ -1207,13 +1207,15 @@ class TestProfOptRuntimeEngineE2E:
         )
         finish_agent(d_flat, {"flatten_passed": True})
 
-        # 2. po_contract uses real grove_watch (engine.watch_subprocess) to probe a live command
+        # 2. po_contract uses real grove_watch (engine.watch_subprocess) to probe a live command.
+        # The window is an upper bound that only matters if the probe does not end; starting two
+        # Python processes (the wrapper and the probe) can take seconds on Windows.
         d_con = claim_single_agent("po_contract")
         watch_res = engine.watch_subprocess(
             run_id,
             d_con["task_id"],
             argv=[sys.executable, "-c", "print('CONTRACT_PROBE_OK', flush=True)"],
-            timeout=10,
+            timeout=30,
         )
         assert watch_res["terminal"] is True
         assert watch_res["exit_code"] == 0
@@ -1276,7 +1278,9 @@ class TestProfOptRuntimeEngineE2E:
         seen_headlines: list[str] = []
         while time.monotonic() < gate_deadline:
             wait_gate_0 = engine.wait_for_change(run_id, seconds=2)
-            assert wait_gate_0["terminal"] is True
+            # The gate is a real process, so a window can expire with nothing changed while it is
+            # still running; what must hold is that a change, when there is one, ends the wait.
+            assert not wait_gate_0["changed"] or wait_gate_0["terminal"] is True
             step_r1 = engine.next_step(run_id)
             if step_r1.get("headline"):
                 seen_headlines.append(str(step_r1["headline"]))

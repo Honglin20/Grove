@@ -493,17 +493,17 @@ class TestPep660EditableSubprocessRedirection:
         (wt / "flat_pkg" / "__init__.py").write_text('ORIGIN = "WORKTREE_FLAT"\n', encoding="utf-8")
         (wt / "attr_pkg" / "__init__.py").write_text('ORIGIN = "WORKTREE_ATTR"\n', encoding="utf-8")
 
-        # Simulate a real user-site packages directory containing:
+        # Simulate the artifacts a PEP 660 editable install drops into a site directory:
         # 1) A classic .pth pointing directly to <repo>/src
         # 2) A setuptools-style PEP 660 __editable___flat_finder.py placing _EditableFinder
         #    at the FRONT of sys.meta_path (index 0, ahead of PathFinder/PYTHONPATH!) with module-global MAPPING
         # 3) An instance-based _EditableFinder on sys.meta_path with `_mapping` attribute
-        user_base = tmp_path / "fake_user_base"
-        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-        if os.name == "nt":
-            user_site = user_base / f"Python{sys.version_info.major}{sys.version_info.minor}" / "site-packages"
-        else:
-            user_site = user_base / "lib" / py_ver / "site-packages"
+        # The directory is activated explicitly via site.addsitedir() in the subprocesses
+        # below: a venv interpreter never processes a fake PYTHONUSERBASE (site.ENABLE_USER_SITE
+        # is False inside a venv), so relying on user-site startup processing would make the
+        # whole scenario interpreter-dependent.
+        user_base = tmp_path / "fake_site_root"
+        user_site = user_base / "site-packages"
         user_site.mkdir(parents=True)
 
         (user_site / "__editable___demo_src.pth").write_text(f"{repo / 'src'}\n", encoding="utf-8")
@@ -538,8 +538,8 @@ class TestPep660EditableSubprocessRedirection:
             encoding="utf-8",
         )
 
-        probe_code = (
-            "import json, pathlib, demo_pkg, flat_pkg, attr_pkg\n"
+        probe_report = (
+            "import json, pathlib\n"
             "print(json.dumps({\n"
             "    'demo_origin': demo_pkg.ORIGIN,\n"
             "    'demo_file': str(pathlib.Path(demo_pkg.__file__).resolve()),\n"
@@ -549,15 +549,39 @@ class TestPep660EditableSubprocessRedirection:
             "    'attr_file': str(pathlib.Path(attr_pkg.__file__).resolve()),\n"
             "}))\n"
         )
+        # Both probes install the fake site's .pth files explicitly (site.addsitedir is exactly
+        # what `site` itself runs over a site directory), then import the three packages.
+        probe_control = (
+            "import site\n"
+            f"site.addsitedir({str(user_site)!r})\n"
+            "import demo_pkg, flat_pkg, attr_pkg\n" + probe_report
+        )
+        probe_shim = (
+            "import importlib.util, os, site, sys\n"
+            f"site.addsitedir({str(user_site)!r})\n"
+            # Real interpreter startup order is: `site` processes a site directory's .pth files
+            # (editable finders installed), and only afterwards executes sitecustomize. Here the
+            # shim's sitecustomize already ran at startup via PYTHONPATH — but at that time the
+            # finders above were not installed yet, so its rewrite had nothing to work on.
+            # Re-executing the shim by file path restores that production order.
+            f"_spec = importlib.util.spec_from_file_location("
+            f"'_grove_shim_replay', {str(wt / '.grove_pyshim' / 'sitecustomize.py')!r})\n"
+            "_mod = importlib.util.module_from_spec(_spec)\n"
+            "sys.modules['_grove_shim_replay'] = _mod\n"
+            "_spec.loader.exec_module(_mod)\n"
+            # The startup load must still have happened, from the shim built for THIS worktree
+            "assert 'sitecustomize' in sys.modules, 'shim sitecustomize was not imported at startup'\n"
+            "assert sys.modules['sitecustomize']._WT_TARGET == os.path.realpath("
+            f"{str(wt)!r}), sys.modules['sitecustomize']._WT_TARGET\n"
+            "import demo_pkg, flat_pkg, attr_pkg\n" + probe_report
+        )
 
         # 1. Control proof: WITHOUT python_editable_redirect, PEP 660 _EditableFinder at meta_path[0]
         #    hijacks imports back to HOST repo even when worktree is on PYTHONPATH!
         env_no_shim = dict(os.environ)
-        env_no_shim["PYTHONUSERBASE"] = str(user_base)
-        env_no_shim.pop("PYTHONNOUSERSITE", None)
         env_no_shim["PYTHONPATH"] = build_worktree_pythonpath(wt, python_editable_redirect=False)
         proc_stale = subprocess.run(
-            [sys.executable, "-c", probe_code],
+            [sys.executable, "-c", probe_control],
             cwd=str(wt),
             env=env_no_shim,
             capture_output=True,
@@ -573,8 +597,6 @@ class TestPep660EditableSubprocessRedirection:
         # 2. Active shim proof: WITH python_editable_redirect=True, all three packages
         #    transparently resolve to the isolated worktree!
         env_with_shim = dict(os.environ)
-        env_with_shim["PYTHONUSERBASE"] = str(user_base)
-        env_with_shim.pop("PYTHONNOUSERSITE", None)
         py_path = build_worktree_pythonpath(
             wt,
             existing_pythonpath="/opt/custom_extra",
@@ -585,7 +607,7 @@ class TestPep660EditableSubprocessRedirection:
         env_with_shim["PYTHONPATH"] = py_path
 
         proc_redirected = subprocess.run(
-            [sys.executable, "-c", probe_code],
+            [sys.executable, "-c", probe_shim],
             cwd=str(wt),
             env=env_with_shim,
             capture_output=True,

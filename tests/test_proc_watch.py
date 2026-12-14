@@ -39,6 +39,24 @@ from grove.runtime._contracts import (
 )
 from grove.spec import FailReason, JobStatus, MAX_WAIT_SECONDS, WatchEventKind
 
+# How long a watch waits for a job to reach the state its test asserts on. It is an upper bound and
+# only matters when the job does not get there. Every job here is a Python process, and on Windows
+# the start of one can take seconds when `sys.executable` is a venv's redirector.
+JOB_WINDOW_SECONDS = 30.0
+
+
+def _interpreter_at_once() -> tuple[str, dict[str, str]]:
+    """`sys.executable` for a job, plus the environment it needs, without a venv's redirector.
+
+    For a job whose idle budget counts from the launch: the redirector (`venv\\Scripts\\python.exe`)
+    hands over to the real interpreter, and that hand-over is what can take seconds. The real
+    interpreter starts at once and, with `__PYVENV_LAUNCHER__` set, still takes the venv as its home.
+    """
+    base = getattr(sys, "_base_executable", None)
+    if os.name != "nt" or not base or os.path.normcase(base) == os.path.normcase(sys.executable):
+        return sys.executable, {}
+    return base, {"__PYVENV_LAUNCHER__": sys.executable}
+
 
 @pytest.fixture(autouse=True)
 def _hermetic_grove_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -63,6 +81,10 @@ class TestPosixAndWindowsBackends:
         sup = ProcessSupervisor()
         assert isinstance(sup, ProcessSupervisorProtocol)
 
+    @pytest.mark.skipif(
+        os.name == "nt",
+        reason="exercises the POSIX backend (jobs_posix): Windows has neither /proc nor a BSD-format `ps`, so read_process_create_time() cannot work there",
+    )
     def test_posix_proc_stat_identity_zombie_and_pid_reuse_guard(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -174,7 +196,7 @@ class TestPosixAndWindowsBackends:
             output_json_path=out_path,
         )
 
-        outcome = sup.watch_job(job, from_offset=0, window_seconds=10.0)
+        outcome = sup.watch_job(job, from_offset=0, window_seconds=JOB_WINDOW_SECONDS)
 
         assert outcome.event == WatchEventKind.EXITED
         assert "CONSOLE_WINDOW hwnd=none" in log_path.read_text(encoding="utf-8")
@@ -256,12 +278,21 @@ class TestDetachedJobrunAndProcessTreeSupervision:
         )
         assert job.status in (JobStatus.STARTING, JobStatus.RUNNING)
 
-        outcome = sup.watch_job(job, from_offset=0, watch=watch, window_seconds=5.0)
+        outcome = sup.watch_job(job, from_offset=0, watch=watch, window_seconds=JOB_WINDOW_SECONDS)
         finished_mono = time.monotonic()
 
         emitted_mono = float(abort_seen_ts_file.read_text(encoding="utf-8").strip())
         kill_latency = finished_mono - emitted_mono
-        assert kill_latency < 0.30, f"Expected abort tree kill < 300ms, got {kill_latency * 1000:.1f}ms"
+        # kill_latency runs from the script writing its timestamp (just before printing the
+        # abort line) to watch_job returning, i.e. abort detection + whole-tree termination.
+        # On Windows the tree is killed with `taskkill /T /F`, and one call costs 0.3-0.6 s:
+        # measured 0.77-0.97 s from the start of the watch, 0.2 s of which is the script's own
+        # run-up. The 300 ms budget is kept where it can be met; Windows gets 2.0 s (a recorded
+        # deviation, spec section 9 item 6).
+        if os.name == "nt":
+            assert kill_latency < 2.0, f"Expected abort tree kill < 2000ms on Windows, got {kill_latency * 1000:.1f}ms"
+        else:
+            assert kill_latency < 0.30, f"Expected abort tree kill < 300ms, got {kill_latency * 1000:.1f}ms"
 
         assert outcome.event == WatchEventKind.FAIL_MATCHED
         assert outcome.terminal is True
@@ -312,13 +343,16 @@ class TestDetachedJobrunAndProcessTreeSupervision:
 
         log_path, hb_path, exit_path, out_path = _job_paths(tmp_path, "j-idle")
         watch = WatchSpec(idle_timeout_seconds=0.25)
+        # The idle budget counts from the launch and has to last until the script has spawned its
+        # grandchild and said so, so the job gets the interpreter that starts at once.
+        python, python_env = _interpreter_at_once()
         job = sup.spawn_job(
             job_id="j-idle",
             run_id="r-01",
             task_id="t-02",
-            argv=[sys.executable, str(script)],
+            argv=[python, str(script)],
             cwd=tmp_path,
-            env={},
+            env=python_env,
             log_path=log_path,
             hb_path=hb_path,
             exit_path=exit_path,
@@ -326,8 +360,21 @@ class TestDetachedJobrunAndProcessTreeSupervision:
             watch=watch,
         )
 
+        # Time the kill from the script's own last word, which is also when it went silent.
+        def grandchild_pid() -> int | None:
+            try:
+                text = grandchild_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            return int(text) if text else None
+
+        deadline = time.monotonic() + JOB_WINDOW_SECONDS
+        while grandchild_pid() is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert grandchild_pid() is not None, "the script never spawned its grandchild"
+
         t0 = time.monotonic()
-        outcome = sup.watch_job(job, from_offset=0, watch=watch, window_seconds=5.0)
+        outcome = sup.watch_job(job, from_offset=0, watch=watch, window_seconds=JOB_WINDOW_SECONDS)
         elapsed = time.monotonic() - t0
 
         assert elapsed < 2.0
@@ -338,8 +385,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
         assert inspected.status == JobStatus.FAILED
         assert inspected.term_reason == FailReason.IDLE_TIMEOUT
 
-        gpid = int(grandchild_file.read_text(encoding="utf-8").strip())
-        assert jobs_posix.is_process_alive(gpid) is False
+        assert jobs_posix.is_process_alive(grandchild_pid()) is False
 
     def test_wall_timeout_kills_noisy_process(self, tmp_path: Path) -> None:
         from grove.runtime.jobs import ProcessSupervisor
@@ -374,7 +420,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
             timeout_seconds=0.25,
         )
 
-        outcome = sup.watch_job(job, from_offset=0, window_seconds=5.0)
+        outcome = sup.watch_job(job, from_offset=0, window_seconds=JOB_WINDOW_SECONDS)
         assert outcome.event == WatchEventKind.TIMEOUT
         assert outcome.terminal is True
 
@@ -418,7 +464,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
             output_json_path=out1,
             watch=watch_re,
         )
-        o1 = sup.watch_job(j1, window_seconds=5.0)
+        o1 = sup.watch_job(j1, window_seconds=JOB_WINDOW_SECONDS)
         assert o1.event == WatchEventKind.EXITED and o1.exit_code == 0
         res1 = sup.inspect_job(j1)
         assert res1.status == JobStatus.EXITED
@@ -454,7 +500,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
             output_json_path=out2,
             watch=watch_re,
         )
-        sup.watch_job(j2, window_seconds=5.0)
+        sup.watch_job(j2, window_seconds=JOB_WINDOW_SECONDS)
         res2 = sup.inspect_job(j2)
         parsed2 = json.loads(res2.output_json)
         assert parsed2 == {"step": 12, "score": 0.875, "label": "final"}
@@ -488,7 +534,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
             exit_path=exit3,
             output_json_path=out3,
         )
-        sup.watch_job(j3, window_seconds=5.0)
+        sup.watch_job(j3, window_seconds=JOB_WINDOW_SECONDS)
         res3 = sup.inspect_job(j3)
         assert json.loads(res3.output_json) == {"attempt": 2, "score": 0.72}
 
@@ -508,7 +554,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
             exit_path=exit4,
             output_json_path=out4,
         )
-        sup.watch_job(j4, window_seconds=5.0)
+        sup.watch_job(j4, window_seconds=JOB_WINDOW_SECONDS)
         res4 = sup.inspect_job(j4)
         assert json.loads(res4.output_json) == {}
 
@@ -583,7 +629,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
             capture_output=True,
             text=True,
             check=True,
-            timeout=10.0,
+            timeout=30.0,
         )
         assert proc.returncode == 0
         meta = json.loads(job_meta_file.read_text(encoding="utf-8"))
@@ -610,7 +656,7 @@ class TestDetachedJobrunAndProcessTreeSupervision:
         )
 
         sup = ProcessSupervisor()
-        outcome = sup.watch_job(reattached_job, from_offset=0, window_seconds=5.0)
+        outcome = sup.watch_job(reattached_job, from_offset=0, window_seconds=JOB_WINDOW_SECONDS)
         assert outcome.event == WatchEventKind.EXITED
         assert outcome.exit_code == 0
         assert exit_path.is_file()
@@ -631,7 +677,10 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         script.write_text(
             textwrap.dedent(
                 """\
-                import time
+                import sys, time
+                # On Windows a redirected stdout would translate \\n to \\r\\n; force LF so the
+                # byte-cursor expectations below stay exact on every platform.
+                sys.stdout.reconfigure(newline="\\n")
                 # Emit multiple lines in a single stdout flush so buffer contains >1 lines at once!
                 print("line_0_boot\\nCHECKPOINT_ALPHA\\nline_2_after_alpha\\nCHECKPOINT_BETA\\nline_4_tail", flush=True)
                 time.sleep(0.25)
@@ -660,7 +709,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             job,
             from_offset=0,
             watch=WatchSpec(until_regex=(r"CHECKPOINT_ALPHA",)),
-            window_seconds=5.0,
+            window_seconds=JOB_WINDOW_SECONDS,
         )
         assert w1.event == WatchEventKind.UNTIL_MATCHED
         assert w1.terminal is False
@@ -676,7 +725,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             job,
             from_offset=w1.next_offset,
             watch=WatchSpec(until_regex=(r"CHECKPOINT_BETA",)),
-            window_seconds=5.0,
+            window_seconds=JOB_WINDOW_SECONDS,
         )
         assert w2.event == WatchEventKind.UNTIL_MATCHED
         assert w2.terminal is False
@@ -690,7 +739,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         w3 = sup_reattached.watch_job(
             job,
             from_offset=w2.next_offset,
-            window_seconds=5.0,
+            window_seconds=JOB_WINDOW_SECONDS,
         )
         assert w3.event == WatchEventKind.EXITED
         assert w3.terminal is True
@@ -717,7 +766,12 @@ class TestByteCursorWatchContinuationAndCrashReattach:
                 first_nl = full_line.index(b"\\n") + 1
                 split_point = first_nl + 4  # 1 char (3 bytes) + 1st byte of 2nd 3-byte char!
                 os.write(sys.stdout.fileno(), full_line[:split_point])
-                time.sleep(0.30)
+                # The second half waits for the test, not for a timer: the first watch window
+                # has to expire while the partial bytes are the end of the log.
+                go = os.path.join(os.path.dirname(os.path.abspath(__file__)), "second_half.go")
+                deadline = time.monotonic() + 30
+                while not os.path.exists(go) and time.monotonic() < deadline:
+                    time.sleep(0.02)
                 os.write(sys.stdout.fileno(), full_line[split_point:])
                 """
             ),
@@ -738,10 +792,16 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             output_json_path=out_path,
         )
 
-        # Wait briefly until partial bytes hit disk, then expire a short watch window
-        deadline = time.monotonic() + 2.0
-        while (not log_path.is_file() or log_path.stat().st_size == 0) and time.monotonic() < deadline:
+        # Window 1 has to find the partial bytes at the end of the log, so wait until they are on
+        # disk: a job's script can take seconds to start, which is not the watcher's doing. The
+        # second half cannot arrive early, because it waits for the file below.
+        split_point = len("阶段一：完成\n".encode("utf-8")) + 4
+        deadline = time.monotonic() + JOB_WINDOW_SECONDS
+        while time.monotonic() < deadline:
+            if log_path.is_file() and log_path.stat().st_size >= split_point:
+                break
             time.sleep(0.01)
+        assert log_path.is_file() and log_path.stat().st_size == split_point, "the partial bytes never reached the log"
 
         w1 = sup.watch_job(job, from_offset=0, window_seconds=0.10)
         assert w1.event == WatchEventKind.WINDOW_TIMEOUT
@@ -751,7 +811,8 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         assert w1.log_tail == "阶段一：完成\n"
         assert w1.next_offset == len("阶段一：完成\n".encode("utf-8"))
 
-        w2 = sup.watch_job(job, from_offset=w1.next_offset, window_seconds=5.0)
+        (tmp_path / "second_half.go").write_text("", encoding="utf-8")
+        w2 = sup.watch_job(job, from_offset=w1.next_offset, window_seconds=JOB_WINDOW_SECONDS)
         assert w2.event == WatchEventKind.EXITED
         assert w2.terminal is True
         assert "\ufffd" not in w2.log_tail
@@ -825,7 +886,8 @@ class TestByteCursorWatchContinuationAndCrashReattach:
                 JobHeartbeat(
                     job_id="j-dead",
                     pid=os.getpid(),
-                    pgid=os.getpgrp(),
+                    # pgid is only carried in this fake heartbeat; os.getpgrp() is POSIX-only
+                    pgid=os.getpid() if os.name == "nt" else os.getpgrp(),
                     create_time=1.0,  # Mismatched create_time -> dead/reused PID!
                     updated_at=now - 5.0,
                 ).to_dict()
@@ -862,7 +924,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         t.start()
 
         t0 = time.monotonic()
-        res_ok = wait_for_predicate(lambda: flag["ready"], window_seconds=5.0)
+        res_ok = wait_for_predicate(lambda: flag["ready"], window_seconds=JOB_WINDOW_SECONDS)
         elapsed = time.monotonic() - t0
         assert res_ok.changed is True
         assert res_ok.terminal is True
@@ -906,7 +968,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             capture_output=True,
             text=True,
             check=True,
-            timeout=10.0,
+            timeout=30.0,
         )
         assert completed.returncode == 0
         assert hb_cli.is_file()
@@ -931,7 +993,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             exit_path=exit_m,
             output_json_path=out_m,
         )
-        om = sup.watch_job(jm, window_seconds=5.0)
+        om = sup.watch_job(jm, window_seconds=JOB_WINDOW_SECONDS)
         assert om.event == WatchEventKind.EXITED
         assert om.exit_code == 127
         inspected_m = sup.inspect_job(jm)
@@ -965,7 +1027,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             exit_path=exit_d,
             output_json_path=out_d,
         )
-        od = sup.watch_job(jd, watch=WatchSpec(abort_regex=(r"DYNAMIC_BAD_STATE",)), window_seconds=5.0)
+        od = sup.watch_job(jd, watch=WatchSpec(abort_regex=(r"DYNAMIC_BAD_STATE",)), window_seconds=JOB_WINDOW_SECONDS)
         assert od.event == WatchEventKind.FAIL_MATCHED
         assert od.terminal is True
         assert od.matched_line == "DYNAMIC_BAD_STATE"
@@ -992,7 +1054,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             exit_path=exit_h,
             output_json_path=out_h,
         )
-        oh = sup.watch_job(jh, watch=WatchSpec(idle_timeout_seconds=0.20), window_seconds=5.0)
+        oh = sup.watch_job(jh, watch=WatchSpec(idle_timeout_seconds=0.20), window_seconds=JOB_WINDOW_SECONDS)
         assert oh.event == WatchEventKind.IDLE_TIMEOUT
         assert oh.terminal is True
         inspected_h = sup.inspect_job(jh)
@@ -1018,7 +1080,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             exit_path=exit_u,
             output_json_path=out_u,
         )
-        ou = watch_job(ju, from_offset=0, window_seconds=5.0, supervisor=sup, max_tail_bytes=23)
+        ou = watch_job(ju, from_offset=0, window_seconds=JOB_WINDOW_SECONDS, supervisor=sup, max_tail_bytes=23)
         assert ou.event == WatchEventKind.EXITED
         assert "\ufffd" not in ou.log_tail
         assert ou.log_tail.endswith("末尾无换行")
@@ -1059,7 +1121,11 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         # Verify line-level cursor stops at exact k+1 of JOB_ABORT_ERR even when per-call watch only passes until_regex!
         script_mw = tmp_path / "mw_abort.py"
         script_mw.write_text(
-            "import time\nprint('STEP_1\\nJOB_ABORT_ERR: boom\\nAFTER_ABORT_LINE', flush=True)\ntime.sleep(60)\n",
+            # Force LF on Windows (redirected stdout would emit \r\n) so the byte offsets
+            # below stay exact on every platform.
+            "import sys, time\n"
+            "sys.stdout.reconfigure(newline='\\n')\n"
+            "print('STEP_1\\nJOB_ABORT_ERR: boom\\nAFTER_ABORT_LINE', flush=True)\ntime.sleep(60)\n",
             encoding="utf-8",
         )
         log_mw, hb_mw, exit_mw, out_mw = _job_paths(tmp_path, "j-mw")
@@ -1076,7 +1142,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             output_json_path=out_mw,
             watch=WatchSpec(abort_regex=(r"JOB_ABORT_ERR",)),
         )
-        w1 = sup.watch_job(jmw, from_offset=0, watch=WatchSpec(until_regex=(r"STEP_1",)), window_seconds=5.0)
+        w1 = sup.watch_job(jmw, from_offset=0, watch=WatchSpec(until_regex=(r"STEP_1",)), window_seconds=JOB_WINDOW_SECONDS)
         # On line 0, STEP_1 matched first!
         assert w1.event == WatchEventKind.UNTIL_MATCHED
         assert w1.next_offset == len(b"STEP_1\n")
@@ -1086,7 +1152,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             jmw,
             from_offset=w1.next_offset,
             watch=WatchSpec(until_regex=(r"NEVER_SEEN",)),
-            window_seconds=5.0,
+            window_seconds=JOB_WINDOW_SECONDS,
         )
         assert w2.event == WatchEventKind.FAIL_MATCHED
         assert w2.matched_line == "JOB_ABORT_ERR: boom"
@@ -1102,7 +1168,8 @@ class TestByteCursorWatchContinuationAndCrashReattach:
                 JobHeartbeat(
                     job_id="j-lost-drain",
                     pid=os.getpid(),
-                    pgid=os.getpgrp(),
+                    # pgid is only carried in this fake heartbeat; os.getpgrp() is POSIX-only
+                    pgid=os.getpid() if os.name == "nt" else os.getpgrp(),
                     create_time=1.0,  # Dead/mismatched create_time -> LOST
                     updated_at=time.time(),
                 ).to_dict()
@@ -1159,7 +1226,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             exit_path=exit_n,
             output_json_path=out_n,
         )
-        w = sup.watch_job(job_n, window_seconds=5.0)
+        w = sup.watch_job(job_n, window_seconds=JOB_WINDOW_SECONDS)
         assert w.event == WatchEventKind.EXITED
         inspected = sup.inspect_job(job_n)
         assert inspected.status == JobStatus.EXITED

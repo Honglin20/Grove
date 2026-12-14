@@ -21,6 +21,47 @@ from grove.runtime._contracts import WebExporterProtocol
 from grove.web.server import create_server, open_db_readonly
 
 
+def find_chrome() -> Path | None:
+    """The Chrome executable to drive: ``GROVE_TEST_CHROME``, else the usual install locations.
+
+    Same detection as ``tests/test_ui_layout_dom.py::find_chrome``; the old hardcoded
+    ``/usr/bin/google-chrome`` check skipped this test on Windows where Chrome is present.
+    """
+    from_env = os.environ.get("GROVE_TEST_CHROME", "").strip()
+    if from_env:
+        return Path(from_env).expanduser()
+    candidates = [
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/google-chrome-stable"),
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ]
+    for env_var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_var, "").strip()
+        if base:
+            candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+CHROME_EXECUTABLE = find_chrome()
+
+# Captured at import (collection) time, before the private-home fixture of conftest points
+# USERPROFILE/HOME at a per-test sandbox.
+_REAL_HOME = {name: os.environ.get(name, "") for name in ("USERPROFILE", "HOME")}
+
+
+def browser_env() -> dict[str, str]:
+    """Environment for the browser process alone.
+
+    Chrome refuses to start for remote debugging while USERPROFILE/HOME do not name the real home
+    ("DevTools remote debugging requires a non-default data directory"). The test process keeps its
+    sandbox; only the browser is started with the real values.
+    """
+    return {**os.environ, **{name: value for name, value in _REAL_HOME.items() if value}}
+
+
 def _init_sqlite_run_db(
     db_path: Path,
     *,
@@ -785,7 +826,10 @@ class TestWebExporterAndHeadlessUi:
             except ProcessLookupError:
                 pass
 
-    @pytest.mark.skipif(not Path("/usr/bin/google-chrome").exists(), reason="Chrome binary unavailable")
+    @pytest.mark.skipif(
+        CHROME_EXECUTABLE is None,
+        reason="Chrome not found: install it or point GROVE_TEST_CHROME at the executable",
+    )
     def test_headless_chrome_dom_geometry_zero_overlaps_and_inspector_flow(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -938,7 +982,7 @@ class TestWebExporterAndHeadlessUi:
         """
 
         with playwright_sync.sync_playwright() as p:
-            browser = p.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+            browser = p.chromium.launch(executable_path=str(CHROME_EXECUTABLE), args=["--no-sandbox"], env=browser_env())
             try:
                 for vw, vh in ((1280, 800), (1600, 1000)):
                     page = browser.new_page(viewport={"width": vw, "height": vh})
