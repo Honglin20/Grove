@@ -31,6 +31,7 @@ from grove.plot.charts import (
 )
 from grove.plot.tokens import STATIC_DIR, chart_css
 from grove.plot.validator import PanelValidator
+from grove.runtime._atomic import replace_file
 from grove.spec import PACKAGE_VERSION, PanelType, parse_duration_seconds, resolve_grove_home
 
 _ACTIVE_STATUS_ORDER: dict[str, int] = {
@@ -1251,7 +1252,7 @@ def write_web_metadata(srv: GroveWebServer, *, grove_home: Path | None = None) -
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp_name, meta_path)
+        replace_file(tmp_name, meta_path)
     finally:
         if os.path.exists(tmp_name):
             try:

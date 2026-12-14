@@ -21,6 +21,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import yaml
 
+from grove.runtime._atomic import replace_file
 from grove.runtime._contracts import CommitSnapshot, WorkdirSpec
 
 _INHERITED_GIT_ENV_VARS: frozenset[str] = frozenset(
@@ -177,7 +178,7 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
-        os.replace(tmp_name, path)
+        replace_file(tmp_name, path)
     except BaseException:
         try:
             os.unlink(tmp_name)

@@ -35,11 +35,13 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping, Sequence
 
 from grove.runtime import jobs_posix, jobs_windows
+from grove.runtime._atomic import replace_file
 from grove.runtime._contracts import JobExitReceipt, JobHeartbeat, WatchSpec
 from grove.spec import FailReason
 
@@ -121,7 +123,7 @@ def atomic_write_json(target: Path, payload: Mapping[str, Any], *, fsync: bool =
             handle.flush()
             if fsync:
                 os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        replace_file(tmp_path, target)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -780,8 +782,40 @@ def main(cli_args: Sequence[str] | None = None) -> int:
             }
         )
 
-    execute_jobrun(config)
+    try:
+        execute_jobrun(config)
+    except Exception as exc:
+        # stderr is DEVNULL out here: without a receipt the engine would only learn of this from the
+        # process disappearing, and the cause would be lost with it.
+        return _record_wrapper_crash(config, exc)
     return 0
+
+
+def _record_wrapper_crash(config: JobRunConfig, exc: BaseException) -> int:
+    """Append the traceback to the job log and write a ``lost`` receipt for a wrapper that died itself."""
+    detail = f"grove.jobrun wrapper crashed: {type(exc).__name__}: {exc}"
+    try:
+        config.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(config.log_path, "ab") as log_file:
+            log_file.write(f"\n{detail}\n{traceback.format_exc()}\n".encode("utf-8"))
+    except OSError:
+        pass
+
+    final_offset = config.log_path.stat().st_size if config.log_path.is_file() else 0
+    receipt = JobExitReceipt(
+        job_id=config.job_id,
+        exit_code=-1,
+        finished_at=time.time(),
+        term_reason=FailReason.LOST,
+        matched_line=detail,
+        output_json={},
+        final_offset=final_offset,
+    )
+    try:
+        atomic_write_json(config.exit_path, receipt.to_dict(), fsync=True)
+    except OSError:
+        pass
+    return 1
 
 
 if __name__ == "__main__":

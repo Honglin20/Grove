@@ -11,6 +11,8 @@ import json
 import os
 import random
 import secrets
+import sqlite3
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -61,7 +63,9 @@ from grove.runtime.loader import (
     load_method,
     load_project_config,
     render_env_templates,
+    resolve_method_dir,
 )
+from grove.runtime.locks import HeldLock, project_lock, run_lock, run_lock_path
 from grove.runtime.notes import enqueue_user_note
 from grove.runtime.schedule import (
     SUBAGENT_WATCH_ORIGIN,
@@ -74,8 +78,10 @@ from grove.runtime.schedule import (
 )
 from grove.runtime.store import (
     SQLiteStore,
+    project_registry_id,
     update_project_registry,
     write_json_atomic,
+    write_text_atomic,
 )
 from grove.spec import (
     ACTIVE_JOB_STATUSES,
@@ -110,6 +116,39 @@ DEFAULT_GIT_EXCLUDES: Final[tuple[str, ...]] = (
     "/grove.yml",
     "/.grove_pyshim/",
 )
+
+# While idle, ``grove_wait`` re-runs the advance loop this often to reconcile finished background
+# scripts; anything that changes run state in this process wakes it immediately instead.
+WAITER_IDLE_RECONCILE_SECONDS: Final[float] = 1.0
+
+GUARD_SENTINEL_NAME: Final[str] = "guard.on"
+
+_WAIT_COND_GUARD = threading.Lock()
+_WAIT_CONDITIONS: dict[str, threading.Condition] = {}
+_REGISTRY_CACHE: dict[str, tuple[Any, ...]] = {}
+
+
+def _run_condition(run_dir: Path) -> threading.Condition:
+    """Process-wide condition variable keyed by run directory (shared by every ``RuntimeEngine``)."""
+    key = os.path.normcase(str(Path(run_dir).resolve()))
+    with _WAIT_COND_GUARD:
+        cond = _WAIT_CONDITIONS.get(key)
+        if cond is None:
+            cond = threading.Condition()
+            _WAIT_CONDITIONS[key] = cond
+        return cond
+
+
+class ActiveRunExistsError(RuntimeError):
+    """Raised by ``grove_start`` when the project already holds a non-terminal run (one active run per project)."""
+
+    def __init__(self, run_id: str, status: str) -> None:
+        self.run_id = run_id
+        self.status = status
+        super().__init__(
+            f"Project already has an unfinished run {run_id!r} (status={status}); "
+            f"resume it with grove_start(run_id={run_id!r}) or stop it with grove_control before starting another method"
+        )
 
 
 class _MethodExecutionFailure(Exception):
@@ -318,7 +357,14 @@ class _FallbackExporter(WebExporterProtocol):
             summary_json.write_text("{}\n", encoding="utf-8")
         return out
 
-    def ensure_server(self, *, project_dir: Path, host: str = "127.0.0.1", port: int = 0) -> str:
+    def ensure_server(
+        self,
+        *,
+        project_dir: Path,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        run_id: str | None = None,
+    ) -> str:
         return f"http://{host}:{port or 8765}"
 
 
@@ -526,6 +572,11 @@ class RuntimeEngine:
     def _sync_registry(self, run: RunRow, cfg: Mapping[str, Any]) -> None:
         inputs = cfg.get("inputs") or {}
         goal = str(inputs.get("goal") or inputs.get("objective") or "")
+        # Rewrite the registry file only when something the Home page shows actually changed.
+        payload = (run.run_id, str(run.status), run.method_name, goal, float(run.updated_at or 0.0))
+        cache_key = project_registry_id(self.project_dir)
+        if _REGISTRY_CACHE.get(cache_key) == payload:
+            return
         update_project_registry(
             self.project_dir,
             latest_run_id=run.run_id,
@@ -533,13 +584,26 @@ class RuntimeEngine:
             method_name=run.method_name,
             goal=goal,
         )
+        _REGISTRY_CACHE[cache_key] = payload
 
     # ------------------------------------------------------------------
     # Three-Phase Advance: Reconcile -> Deliver -> Launch
     # ------------------------------------------------------------------
 
     def advance(self, run_id: str) -> RunRow:
-        """Execute the 3-phase ``Reconcile -> Deliver -> Launch`` transaction loop for ``run_id``."""
+        """Execute the 3-phase ``Reconcile -> Deliver -> Launch`` loop for ``run_id`` under the run lock.
+
+        Every caller mutates run state through this lock (threads in one process plus any other
+        process), so two entry points can never deliver the same event or launch the same script twice.
+        """
+        rdir = self.run_dir(run_id)
+        if not (rdir / "grove.db").is_file():
+            raise FileNotFoundError(f"Run {run_id!r} not found at {rdir / 'grove.db'}")
+        with run_lock(rdir):
+            return self._advance_locked(run_id)
+
+    def _advance_locked(self, run_id: str) -> RunRow:
+        """Advance body; callers must already hold the run lock."""
         rdir = self.run_dir(run_id)
         with self._open_store(run_id) as store:
             run = store.get_run(run_id)
@@ -615,7 +679,78 @@ class RuntimeEngine:
             final_run = store.get_run(run_id)
             assert final_run is not None
             self._sync_registry(final_run, cfg)
+            if final_run.status in TERMINAL_RUN_STATUSES:
+                # No subagent of this run can be alive any more: let the host hook take its fast path.
+                self._release_guard_sentinel()
+            else:
+                # Heals a run that predates the marker, or one whose marker was deleted by hand.
+                self._set_guard_sentinel(True, run_id)
             return final_run
+
+    @staticmethod
+    def _wake(run_dir: Path) -> None:
+        """Wake every ``grove_wait`` blocked on this run in this process."""
+        cond = _run_condition(run_dir)
+        with cond:
+            cond.notify_all()
+
+    def _refresh_declared_pools(self, run_cfg: dict[str, Any], *, method_dir: str) -> bool:
+        """On resume, resource-pool declarations follow the current ``grove.yml`` of the same method.
+
+        Lets the user declare a pool the run asked for, then resume, without recreating the run.
+        Returns ``True`` when ``run_cfg['resources']`` was replaced.
+        """
+        try:
+            proj_cfg = load_project_config(self.project_dir)
+            current_dir = resolve_method_dir(self.project_dir, proj_cfg.method_ref)
+        except Exception:
+            return False
+        if os.path.normcase(str(current_dir)) != os.path.normcase(str(Path(method_dir).resolve())):
+            return False
+        run_cfg["resources"] = dict(proj_cfg.resources or {})
+        return True
+
+    def _set_guard_sentinel(self, active: bool, run_id: str | None = None) -> None:
+        """Create or remove ``<project>/.grove/guard.on``, the marker the host hook checks before doing any work."""
+        marker = self.project_dir / ".grove" / GUARD_SENTINEL_NAME
+        try:
+            if active:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                if not marker.exists():
+                    write_text_atomic(marker, f"{run_id or ''}\n")
+            elif marker.is_file():
+                marker.unlink()
+        except OSError:
+            pass
+
+    def _release_guard_sentinel(self) -> None:
+        """Remove the marker once no run of this project is unfinished.
+
+        A finished run may still be advanced again while a newer run is active, so the terminal state
+        of one run alone must not switch the guard off for its successor.
+        """
+        marker = self.project_dir / ".grove" / GUARD_SENTINEL_NAME
+        if marker.is_file() and not self._list_resumable_runs():
+            self._set_guard_sentinel(False)
+
+    def _list_resumable_runs(self) -> list[RunRow]:
+        """Return every non-terminal run of this project (newest first)."""
+        active: list[tuple[float, RunRow]] = []
+        if not self.runs_root.is_dir():
+            return []
+        for child in sorted(self.runs_root.iterdir()):
+            db_file = child / "grove.db"
+            if not db_file.is_file():
+                continue
+            try:
+                with SQLiteStore(db_file) as st:
+                    row = st.get_run(child.name)
+            except sqlite3.Error:
+                continue
+            if row is not None and row.status in RESUMABLE_RUN_STATUSES:
+                active.append((row.updated_at, row))
+        active.sort(key=lambda item: item[0], reverse=True)
+        return [row for _, row in active]
 
     def _phase1_reconcile(
         self,
@@ -812,6 +947,12 @@ class RuntimeEngine:
                     if run.status is not RunStatus.RUNNING:
                         break
 
+                    # Our undelivered snapshot was read outside this transaction: if another caller
+                    # delivered this event meanwhile, skip it instead of handing it to the method twice.
+                    fresh_row = store.get_event(run_id, ev_row.seq)
+                    if fresh_row is None or fresh_row.delivered or ev_row.seq <= int(run.event_cursor):
+                        continue
+
                     payload: dict[str, Any] = json.loads(ev_row.payload_json or "{}")
 
                     # 1. Flip event's TaskRow to terminal state FIRST inside BEGIN IMMEDIATE!
@@ -896,6 +1037,26 @@ class RuntimeEngine:
                                     )
                         except BaseException as exc:
                             raise _MethodExecutionFailure(exc) from exc
+
+                    # A script task asking for a pool the project never declared is a configuration
+                    # error, not contention: surface it once and pause the run instead of letting every
+                    # later launch attempt raise.
+                    declared_pools = set((cfg.get("run") or {}).get("resources") or {})
+                    for act in actions:
+                        if isinstance(act, Task):
+                            for pool_name in act.to_dict().get("resources") or {}:
+                                if str(pool_name) not in declared_pools:
+                                    raise _MethodExecutionFailure(
+                                        ValueError(
+                                            f"Script task {act.name!r} requests undeclared resource pool {pool_name!r}; "
+                                            f"declare it under run.resources in grove.yml and resume the run"
+                                        )
+                                    )
+                    signals = [act for act in actions if isinstance(act, (Finish, Attention))]
+                    if len(signals) > 1 or (signals and len(actions) != 1):
+                        raise _MethodExecutionFailure(
+                            TypeError("Finish and Attention must each be returned alone, without Task items")
+                        )
 
                     # 3. Persist newly scheduled TaskRows
                     finish_action: Finish | None = None
@@ -996,12 +1157,13 @@ class RuntimeEngine:
                     run.event_cursor = max(run.event_cursor, ev_row.seq)
                     run.updated_at = now
                     store.update_run(run)
-                    store.mark_event_delivered(
+                    if not store.mark_event_delivered(
                         run_id,
                         ev_row.seq,
                         state_json=serialized_state,
                         delivered_at=now,
-                    )
+                    ):
+                        raise RuntimeError(f"Event #{ev_row.seq} of run {run_id!r} was delivered concurrently")
 
                     pending_views = ctx._published_payload
                     pending_logs = list(ctx._logs)
@@ -1174,21 +1336,9 @@ class RuntimeEngine:
                     guard_violation_occurred = True
                     continue
 
-            # Atomic multi-pool resource leasing (all-or-nothing, lexicographical deadlock prevention)
             job_id = store.next_job_id(run_id, task.task_id)
             requests: dict[str, int] = json.loads(task.resources_json or "{}")
             resource_env: dict[str, str] = {}
-            if requests:
-                acquired = resource_pool.try_acquire(
-                    run_id=run_id,
-                    holder_kind="job",
-                    holder_id=job_id,
-                    requests=requests,
-                )
-                if acquired is None:
-                    # Insufficient free tokens right now -> keep task queued in READY without deadlock!
-                    continue
-                _, resource_env = acquired
 
             output_json_path = task_dir / "output.json"
             log_path = jobs_dir / f"{job_id}.log"
@@ -1213,6 +1363,67 @@ class RuntimeEngine:
                 task_workdir=exec_cwd,
             )
             task_custom_env: dict[str, str] = json.loads(task.env_json or "{}")
+
+            raw_argv: list[str] = json.loads(task.argv_json or "[]")
+            out_str = str(output_json_path)
+            resolved_argv = [
+                arg.replace("$GROVE_OUTPUT_JSON", out_str).replace("$OUTPUT_JSON", out_str)
+                for arg in raw_argv
+            ]
+            watch_spec = (
+                WatchSpec.from_mapping(json.loads(task.watch_json)) if task.watch_json else None
+            )
+
+            # Reserve the job BEFORE spawning (grove-v3.md §5.2): one transaction re-reads the task (a
+            # concurrent launcher may have taken it), leases all tokens atomically in pool-name order,
+            # writes the pid-less `starting` job row and flips the task RUNNING. If the process dies
+            # between this commit and the spawn, reconcile waits out the startup grace and records `lost`
+            # instead of leaving an untracked process behind.
+            now_launch = time.time()
+            with store.transaction():
+                fresh_task = store.get_task(run_id, task.task_id)
+                if fresh_task is None or fresh_task.status is not TaskStatus.READY:
+                    continue
+                if requests:
+                    acquired = resource_pool.try_acquire(
+                        run_id=run_id,
+                        holder_kind="job",
+                        holder_id=job_id,
+                        requests=requests,
+                    )
+                    if acquired is None:
+                        # Insufficient free tokens right now -> keep task queued in READY without deadlock!
+                        continue
+                    _, resource_env = acquired
+                store.insert_job(
+                    JobRow(
+                        job_id=job_id,
+                        run_id=run_id,
+                        task_id=task.task_id,
+                        status=JobStatus.STARTING,
+                        argv_json=json.dumps(resolved_argv, ensure_ascii=False),
+                        cwd=str(exec_cwd),
+                        origin="script",
+                        resources_json=task.resources_json,
+                        log_path=str(log_path),
+                        hb_path=str(hb_path),
+                        exit_path=str(exit_path),
+                        output_json_path=str(output_json_path),
+                        started_at=now_launch,
+                    )
+                )
+                store.update_task(
+                    replace(
+                        fresh_task,
+                        status=TaskStatus.RUNNING,
+                        worktree_path=wt_path_str,
+                        base_commit=base_commit,
+                        parent_task_id=parent_tid,
+                        ref_task_ids_json=ref_tids_json,
+                        log_path=str(log_path),
+                        started_at=fresh_task.started_at if fresh_task.started_at is not None else now_launch,
+                    )
+                )
 
             full_env: dict[str, str] = {
                 **os.environ,
@@ -1251,16 +1462,6 @@ class RuntimeEngine:
                             else f"{shim_dir}{os.pathsep}{exec_cwd}"
                         )
 
-            raw_argv: list[str] = json.loads(task.argv_json or "[]")
-            out_str = str(output_json_path)
-            resolved_argv = [
-                arg.replace("$GROVE_OUTPUT_JSON", out_str).replace("$OUTPUT_JSON", out_str)
-                for arg in raw_argv
-            ]
-            watch_spec = (
-                WatchSpec.from_mapping(json.loads(task.watch_json)) if task.watch_json else None
-            )
-
             try:
                 spawned = self.supervisor.spawn_job(
                     job_id=job_id,
@@ -1277,30 +1478,31 @@ class RuntimeEngine:
                     timeout_seconds=task.timeout_seconds,
                 )
             except BaseException:
-                if requests:
-                    resource_pool.release_for_holder(run_id=run_id, holder_id=job_id)
-                    store.release_leases_for_holder(run_id, job_id, released_at=time.time())
+                # Nothing was spawned: give the reservation back so a later advance can retry cleanly.
+                with store.transaction():
+                    store.delete_job(job_id)
+                    cur_task = store.get_task(run_id, task.task_id)
+                    if (
+                        cur_task is not None
+                        and cur_task.status is TaskStatus.RUNNING
+                        and cur_task.log_path == str(log_path)
+                    ):
+                        store.update_task(
+                            replace(
+                                cur_task,
+                                status=TaskStatus.READY,
+                                log_path=fresh_task.log_path,
+                                started_at=fresh_task.started_at,
+                            )
+                        )
+                    if requests:
+                        resource_pool.release_for_holder(run_id=run_id, holder_id=job_id)
+                        store.release_leases_for_holder(run_id, job_id, released_at=time.time())
                 raise
 
-            persisted_job = replace(
-                spawned,
-                origin="script",
-                resources_json=task.resources_json,
-            )
+            # The authoritative row (pid, heartbeat, resolved watch) replaces the reservation.
             with store.transaction():
-                store.insert_job(persisted_job)
-                store.update_task(
-                    replace(
-                        task,
-                        status=TaskStatus.RUNNING,
-                        worktree_path=wt_path_str,
-                        base_commit=base_commit,
-                        parent_task_id=parent_tid,
-                        ref_task_ids_json=ref_tids_json,
-                        log_path=str(log_path),
-                        started_at=task.started_at if task.started_at is not None else spawned.started_at,
-                    )
-                )
+                store.replace_job(replace(spawned, origin="script", resources_json=task.resources_json))
 
         return guard_violation_occurred
 
@@ -1334,13 +1536,35 @@ class RuntimeEngine:
     # ------------------------------------------------------------------
 
     def start_or_resume(self, run_id: str | None = None) -> dict[str, Any]:
-        """``grove_start``: start a new run from ``grove.yml`` or resume an existing non-terminal ``run_id``."""
-        if run_id is not None and run_id.strip():
-            return self._resume_existing_run(run_id.strip())
+        """``grove_start``: start a new run from ``grove.yml`` or resume an existing non-terminal ``run_id``.
 
+        A project holds at most one non-terminal run. Starting while one exists raises
+        ``ActiveRunExistsError``; the check and the creation share the project lock, so two sessions
+        racing to start cannot both succeed.
+        """
+        if run_id is not None and run_id.strip():
+            target = run_id.strip()
+            with run_lock(self.run_dir(target)):
+                return self._resume_existing_run(target)
+        return self._start_new_run()
+
+    def _start_new_run(self) -> dict[str, Any]:
         proj_cfg: ProjectConfig = load_project_config(self.project_dir)
         loaded: LoadedMethod = load_method(self.project_dir, proj_cfg.method_ref)
         resolved_inputs = loaded.validate_inputs(proj_cfg.raw_inputs)
+        with project_lock(self.project_dir):
+            return self._create_run_locked(proj_cfg, loaded, resolved_inputs)
+
+    def _create_run_locked(
+        self,
+        proj_cfg: ProjectConfig,
+        loaded: LoadedMethod,
+        resolved_inputs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Create the first run of a project; callers hold the project lock."""
+        active_runs = self._list_resumable_runs()
+        if active_runs:
+            raise ActiveRunExistsError(active_runs[0].run_id, str(active_runs[0].status))
 
         # Refresh installed host agents if project already ran grove install
         install_manifest = self.project_dir / ".grove" / "install.json"
@@ -1421,13 +1645,17 @@ class RuntimeEngine:
                 )
 
             try:
-                dashboard_url: str | None = self.exporter.ensure_server(project_dir=self.project_dir)
+                dashboard_url: str | None = self.exporter.ensure_server(
+                    project_dir=self.project_dir, run_id=new_run_id
+                )
             except Exception:
                 dashboard_url = None
             if dashboard_url is not None:
                 run_row.dashboard_url = dashboard_url
                 store.update_run(run_row)
 
+        # The run exists from here on, so the marker it owns cannot outlive a failed creation.
+        self._set_guard_sentinel(True, new_run_id)
         updated = self.advance(new_run_id)
         return {
             "run_id": updated.run_id,
@@ -1454,12 +1682,33 @@ class RuntimeEngine:
             last_ts = all_events[-1].created_at if all_events else run.updated_at
             after_sec = max(0.0, now - last_ts)
 
+            cfg = json.loads(run.config_json or "{}")
+            run_cfg = cfg.get("run") or {}
+            if self._refresh_declared_pools(run_cfg, method_dir=run.method_dir):
+                run.config_json = json.dumps(cfg, ensure_ascii=False)
+
             self._write_stall_state(rdir, retries=0, wake_at=None, delay=0.0)
             with store.transaction():
                 run.status = RunStatus.RUNNING
                 run.attention_message = None
                 run.updated_at = now
                 store.update_run(run)
+                # The subagents of the previous session are gone: put their in-flight agent tasks back
+                # into the queue so the next grove_next re-dispatches them (dispatch numbers keep rising).
+                for in_flight in store.list_tasks(run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,)):
+                    for disp in store.list_dispatches(run_id, task_id=in_flight.task_id):
+                        if disp.status is DispatchStatus.RUNNING:
+                            store.update_dispatch(
+                                replace(
+                                    disp,
+                                    status=DispatchStatus.ABORTED,
+                                    error_reason=FailReason.AGENT_ABORTED,
+                                    error_message="Subagent interrupted; task requeued on resume",
+                                    finished_at=now,
+                                    duration_seconds=max(0.0, now - disp.started_at),
+                                )
+                            )
+                    store.update_task(replace(in_flight, status=TaskStatus.READY))
                 # Enqueue Resumed only when there is no undelivered crash-rollback event awaiting replay
                 if not undelivered:
                     store.enqueue_event(
@@ -1470,13 +1719,14 @@ class RuntimeEngine:
                     )
 
             try:
-                dashboard_url = self.exporter.ensure_server(project_dir=self.project_dir)
+                dashboard_url = self.exporter.ensure_server(project_dir=self.project_dir, run_id=run_id)
             except Exception:
                 dashboard_url = run.dashboard_url
             if dashboard_url != run.dashboard_url:
                 run.dashboard_url = dashboard_url
                 store.update_run(run)
 
+        self._set_guard_sentinel(True, run_id)
         updated = self.advance(run_id)
         return {
             "run_id": updated.run_id,
@@ -1494,6 +1744,15 @@ class RuntimeEngine:
     ) -> dict[str, Any]:
         """``grove_next``: reclaim exited agents, advance state, claim dispatches, and manage waiter lease."""
         target_id = self._resolve_target_run_id(run_id)
+        rdir = self.run_dir(target_id)
+        with run_lock(rdir):
+            try:
+                return self._next_step_locked(target_id, exited=tuple(exited or ()))
+            finally:
+                self._wake(rdir)
+
+    def _next_step_locked(self, target_id: str, *, exited: Sequence[str] = ()) -> dict[str, Any]:
+        """``grove_next`` body; callers hold the run lock."""
         rdir = self.run_dir(target_id)
 
         if exited:
@@ -1576,6 +1835,23 @@ class RuntimeEngine:
     ) -> dict[str, Any]:
         """``grove_done``: verify deliverables & active watch jobs, snapshot worktree, and advance run."""
         rdir = self.run_dir(run_id)
+        with run_lock(rdir):
+            try:
+                return self._complete_task_locked(run_id, task_id, dispatch, status=status, summary=summary)
+            finally:
+                self._wake(rdir)
+
+    def _complete_task_locked(
+        self,
+        run_id: str,
+        task_id: str,
+        dispatch: int,
+        *,
+        status: str,
+        summary: str,
+    ) -> dict[str, Any]:
+        """``grove_done`` body; callers hold the run lock."""
+        rdir = self.run_dir(run_id)
         with self._open_store(run_id) as store:
             run = store.get_run(run_id)
             if run is None:
@@ -1623,10 +1899,16 @@ class RuntimeEngine:
         *,
         seconds: int | float = DEFAULT_WAIT_SECONDS,
     ) -> dict[str, Any]:
-        """``grove_wait``: zero-token blocking monitor for background script completion or stall backoff wakeup."""
-        clamped = min(max(0.05, float(seconds)), float(MAX_WAIT_SECONDS))
+        """``grove_wait``: zero-token blocking monitor for background script completion or stall backoff wakeup.
 
-        with self._open_store(run_id) as store:
+        Sleeps on an in-process condition that every state-changing entry point signals, and re-runs the
+        advance loop at most once per ``WAITER_IDLE_RECONCILE_SECONDS`` while idle to reconcile background
+        scripts that finished on their own (their ``.exit.json`` is written by a detached process).
+        """
+        clamped = min(max(0.05, float(seconds)), float(MAX_WAIT_SECONDS))
+        rdir = self.run_dir(run_id)
+
+        with run_lock(rdir), self._open_store(run_id) as store:
             initial_run = store.get_run(run_id)
             if initial_run is None:
                 raise ValueError(f"Run {run_id!r} not found")
@@ -1644,9 +1926,10 @@ class RuntimeEngine:
             store.update_run(initial_run)
 
         deadline = time.monotonic() + clamped
+        cond = _run_condition(rdir)
         while True:
-            cur_run = self.advance(run_id)
-            with self._open_store(run_id) as store:
+            with run_lock(rdir), self._open_store(run_id) as store:
+                cur_run = self.advance(run_id)
                 ready_agents_now = {
                     t.task_id
                     for t in store.list_tasks(run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))
@@ -1681,13 +1964,29 @@ class RuntimeEngine:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 return WaitOutcome(changed=False, terminal=False).to_payload()
-            time.sleep(min(0.05, remaining))
+            # Sleep without holding the run lock.
+            with cond:
+                cond.wait(timeout=min(WAITER_IDLE_RECONCILE_SECONDS, remaining))
 
-    def watch_subprocess(
+    def watch_subprocess(self, run_id: str, task_id: str, **kwargs: Any) -> dict[str, Any]:
+        """``grove_watch`` under the run lock; parameters are documented on ``_watch_subprocess_locked``.
+
+        The lock is laid down around the long poll itself (``HeldLock.suspend``) so that a subagent
+        blocked in a 20-minute window never stalls ``grove_done`` / ``grove_next`` of its siblings.
+        """
+        rdir = self.run_dir(run_id)
+        with HeldLock(run_lock_path(rdir)) as held:
+            try:
+                return self._watch_subprocess_locked(run_id, task_id, held=held, **kwargs)
+            finally:
+                self._wake(rdir)
+
+    def _watch_subprocess_locked(
         self,
         run_id: str,
         task_id: str,
         *,
+        held: HeldLock,
         job_id: str | None = None,
         argv: Sequence[str] | None = None,
         cwd: str | None = None,
@@ -1776,18 +2075,6 @@ class RuntimeEngine:
                 else:
                     exec_cwd = self.project_dir
 
-                resource_env: dict[str, str] = {}
-                if resources:
-                    acquired = res_pool.try_acquire(
-                        run_id=run_id,
-                        holder_kind="job",
-                        holder_id=new_jid,
-                        requests=resources,
-                    )
-                    if acquired is None:
-                        raise RuntimeError(f"Requested resources {dict(resources)!r} are currently unavailable")
-                    _, resource_env = acquired
-
                 jobs_dir = rdir / "jobs"
                 jobs_dir.mkdir(parents=True, exist_ok=True)
                 task_dir = rdir / "tasks" / task_id
@@ -1796,6 +2083,38 @@ class RuntimeEngine:
                 hb_p = jobs_dir / f"{new_jid}.hb"
                 exit_p = jobs_dir / f"{new_jid}.exit.json"
                 out_p = jobs_dir / f"{new_jid}.output.json"
+
+                # Reserve the job row BEFORE spawning (grove-v3.md §5.2) and lease its tokens in the
+                # same transaction, so a crash in between reconciles as `lost` instead of orphaning a process.
+                resource_env: dict[str, str] = {}
+                with store.transaction():
+                    if resources:
+                        acquired = res_pool.try_acquire(
+                            run_id=run_id,
+                            holder_kind="job",
+                            holder_id=new_jid,
+                            requests=resources,
+                        )
+                        if acquired is None:
+                            raise RuntimeError(f"Requested resources {dict(resources)!r} are currently unavailable")
+                        _, resource_env = acquired
+                    store.insert_job(
+                        JobRow(
+                            job_id=new_jid,
+                            run_id=run_id,
+                            task_id=task_id,
+                            status=JobStatus.STARTING,
+                            argv_json=json.dumps([str(a) for a in argv], ensure_ascii=False),
+                            cwd=str(exec_cwd),
+                            origin=SUBAGENT_WATCH_ORIGIN,
+                            resources_json=json.dumps(dict(resources or {}), ensure_ascii=False),
+                            log_path=str(log_p),
+                            hb_path=str(hb_p),
+                            exit_path=str(exit_p),
+                            output_json_path=str(out_p),
+                            started_at=time.time(),
+                        )
+                    )
 
                 child_env: dict[str, str] = {
                     **os.environ,
@@ -1829,9 +2148,12 @@ class RuntimeEngine:
                         timeout_seconds=None,
                     )
                 except BaseException:
-                    if resources:
-                        res_pool.release_for_holder(run_id=run_id, holder_id=new_jid)
-                        store.release_leases_for_holder(run_id, new_jid, released_at=time.time())
+                    # Nothing was spawned: give the reservation back so the subagent can retry.
+                    with store.transaction():
+                        store.delete_job(new_jid)
+                        if resources:
+                            res_pool.release_for_holder(run_id=run_id, holder_id=new_jid)
+                            store.release_leases_for_holder(run_id, new_jid, released_at=time.time())
                     raise
 
                 target_job = replace(
@@ -1839,7 +2161,7 @@ class RuntimeEngine:
                     origin=SUBAGENT_WATCH_ORIGIN,
                     resources_json=json.dumps(dict(resources or {})),
                 )
-                store.insert_job(target_job)
+                store.replace_job(target_job)
             else:
                 # Mode 3: Continue monitoring existing watched job
                 found = store.get_job(job_id)
@@ -1847,12 +2169,18 @@ class RuntimeEngine:
                     raise ValueError(f"Managed job {job_id!r} not found for task {task_id!r}")
                 target_job = found
 
-            outcome = self.supervisor.watch_job(
-                target_job,
-                from_offset=from_offset,
-                watch=watch_spec,
-                window_seconds=window_seconds,
-            )
+            # The long poll must not keep the run lock: sibling subagents' grove_done / grove_next
+            # would otherwise wait behind it for the whole window.
+            held.suspend()
+            try:
+                outcome = self.supervisor.watch_job(
+                    target_job,
+                    from_offset=from_offset,
+                    watch=watch_spec,
+                    window_seconds=window_seconds,
+                )
+            finally:
+                held.resume()
             reconciled = self.supervisor.inspect_job(target_job)
             reconciled = replace(reconciled, last_offset=outcome.next_offset)
             store.update_job(reconciled)
@@ -1868,6 +2196,15 @@ class RuntimeEngine:
 
     def add_note(self, run_id: str, text: str) -> dict[str, Any]:
         """``grove_note``: validate ``notes: accept | reject`` policy, enqueue ``Note``, and advance."""
+        rdir = self.run_dir(run_id)
+        with run_lock(rdir):
+            try:
+                return self._add_note_locked(run_id, text)
+            finally:
+                self._wake(rdir)
+
+    def _add_note_locked(self, run_id: str, text: str) -> dict[str, Any]:
+        """``grove_note`` body; callers hold the run lock."""
         rdir = self.run_dir(run_id)
         with self._open_store(run_id) as store:
             run = store.get_run(run_id)
@@ -1898,6 +2235,14 @@ class RuntimeEngine:
     def get_status(self, run_id: str | None = None) -> dict[str, Any]:
         """``grove_status``: return run status, fresh 4D telemetry, task summary, and dashboard URL."""
         target_id = self._resolve_target_run_id(run_id, allow_terminal=True)
+        rdir = self.run_dir(target_id)
+        if not (rdir / "grove.db").is_file():
+            raise FileNotFoundError(f"Run {target_id!r} not found at {rdir / 'grove.db'}")
+        with run_lock(rdir):
+            return self._get_status_locked(target_id)
+
+    def _get_status_locked(self, target_id: str) -> dict[str, Any]:
+        """``grove_status`` body; callers hold the run lock."""
         with self._open_store(target_id) as store:
             pre = store.get_run(target_id)
             if pre is None:
@@ -1964,6 +2309,15 @@ class RuntimeEngine:
         if jobs not in ("wait", "kill"):
             raise ValueError(f"jobs policy must be 'wait' or 'kill', got {jobs!r}")
 
+        rdir = self.run_dir(run_id)
+        with run_lock(rdir):
+            try:
+                return self._control_run_locked(run_id, action=action, jobs=jobs)
+            finally:
+                self._wake(rdir)
+
+    def _control_run_locked(self, run_id: str, *, action: str, jobs: str) -> dict[str, Any]:
+        """``grove_control`` body; callers hold the run lock."""
         rdir = self.run_dir(run_id)
         now = time.time()
         pending_views: tuple[list[dict[str, Any]], list[PanelValidationIssue]] | None = None
@@ -2071,6 +2425,7 @@ class RuntimeEngine:
         if pending_logs:
             self._append_run_logs(rdir, cursor_seq, pending_logs)
 
+        self._release_guard_sentinel()
         self.exporter.export_run_archive(rdir)
         return {
             "run_id": run_id,

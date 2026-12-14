@@ -245,108 +245,139 @@ def claim_agent_dispatches(
     workspace_cfg: Mapping[str, Any],
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Claim up to ``max_parallel`` ready business ``agent`` tasks and write their ``order.md`` files."""
+    """Claim up to ``max_parallel`` ready business ``agent`` tasks and write their ``order.md`` files.
+
+    Selection and the ``READY -> RUNNING`` flip happen inside one ``BEGIN IMMEDIATE`` transaction per
+    task, so two callers can never claim the same task: the loser re-reads inside its own transaction,
+    sees the task ``RUNNING``, and moves on. The work-order file is written after the claim commits; if
+    that write fails the claim is rolled back (task back to ``READY``, dispatch row removed).
+    """
     if run.status is not RunStatus.RUNNING:
         return []
 
-    ts = time.time() if now is None else float(now)
-    running_agents = store.list_tasks(run.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,))
-    available_slots = max(0, int(max_parallel) - len(running_agents))
-    if available_slots <= 0:
-        return []
-
-    ready_agents = store.list_tasks(run.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))[
-        :available_slots
-    ]
+    ts = time.time() if now is None else now
     mounts = tuple(workspace_cfg.get("mounts") or ())
     protected_paths = tuple(workspace_cfg.get("protected_paths") or ())
     editable_redir = bool(workspace_cfg.get("python_editable_redirect", False))
 
     claimed: list[dict[str, Any]] = []
-    for task in ready_agents:
-        task_dir = run_dir / "tasks" / task.task_id
-        task_dir.mkdir(parents=True, exist_ok=True)
-
-        wt_path_str = task.worktree_path
-        base_commit = task.base_commit
-        parent_tid = task.parent_task_id
-        ref_tids_json = task.ref_task_ids_json
-
-        if task.workdir_json and not wt_path_str:
-            spec = WorkdirSpec.from_mapping(json.loads(task.workdir_json))
-            base_commit = resolve_task_base_commit(
-                store=store,
-                project_dir=project_dir,
-                run=run,
-                spec=spec,
+    while True:
+        # 1. Claim ONE task atomically: re-count in-flight agents, take the first READY task, flip it
+        #    RUNNING and record its dispatch number.
+        with store.transaction():
+            running_agents = store.list_tasks(run.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,))
+            if len(running_agents) >= int(max_parallel):
+                break
+            ready_agents = store.list_tasks(run.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))
+            if not ready_agents:
+                break
+            task = ready_agents[0]
+            dispatch_num = task.dispatch_count + 1
+            updated_task = replace(
+                task,
+                status=TaskStatus.RUNNING,
+                dispatch_count=dispatch_num,
+                started_at=task.started_at if task.started_at is not None else ts,
             )
-            wt_path = workspace.prepare_worktree(
-                project_dir=project_dir,
+            disp_row = DispatchRow(
                 run_id=run.run_id,
                 task_id=task.task_id,
-                spec=spec,
-                root_commit=run.root_commit or base_commit,
-                mounts=mounts,
-                python_editable_redirect=editable_redir,
+                dispatch=dispatch_num,
+                status=DispatchStatus.RUNNING,
+                order_path="",
+                started_at=ts,
             )
-            wt_path_str = str(wt_path)
-            if parent_tid is None:
-                parent_tid = spec.source_task_id or (spec.parents[0] if spec.parents else None)
-            ref_tids_json = json.dumps(list(spec.parents))
-
-        active_watches = reconcile_task_watch_jobs(
-            store=store,
-            supervisor=supervisor,
-            resource_pool=resource_pool,
-            run_id=run.run_id,
-            task_id=task.task_id,
-            now=ts,
-        )
-
-        dispatch_num = task.dispatch_count + 1
-        updated_task = replace(
-            task,
-            status=TaskStatus.RUNNING,
-            dispatch_count=dispatch_num,
-            worktree_path=wt_path_str,
-            base_commit=base_commit,
-            parent_task_id=parent_tid,
-            ref_task_ids_json=ref_tids_json,
-            started_at=task.started_at if task.started_at is not None else ts,
-        )
-
-        task_env = {**dict(base_env), **json.loads(task.env_json or "{}")}
-        order_abs, _ = write_work_order(
-            run=run,
-            task=updated_task,
-            dispatch=dispatch_num,
-            project_dir=project_dir,
-            run_dir=run_dir,
-            work_dir=work_dir,
-            task_dir=task_dir,
-            inputs=inputs,
-            env=task_env,
-            protected_paths=protected_paths,
-            mounts=mounts,
-            active_watch_jobs=active_watches,
-        )
-        order_rel = (
-            order_abs.resolve().relative_to(project_dir.resolve()).as_posix()
-            if order_abs.resolve().is_relative_to(project_dir.resolve())
-            else order_abs.as_posix()
-        )
-
-        disp_row = DispatchRow(
-            run_id=run.run_id,
-            task_id=task.task_id,
-            dispatch=dispatch_num,
-            status=DispatchStatus.RUNNING,
-            order_path=order_rel,
-            started_at=ts,
-        )
-        with store.transaction():
             store.update_task(updated_task)
             store.insert_dispatch(disp_row)
+
+        # 2. Outside the transaction: prepare the worktree, reconcile watched children, write order.md.
+        task_dir = run_dir / "tasks" / task.task_id
+        task_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            wt_path_str = task.worktree_path
+            base_commit = task.base_commit
+            parent_tid = task.parent_task_id
+            ref_tids_json = task.ref_task_ids_json
+
+            if task.workdir_json and not wt_path_str:
+                spec = WorkdirSpec.from_mapping(json.loads(task.workdir_json))
+                base_commit = resolve_task_base_commit(
+                    store=store,
+                    project_dir=project_dir,
+                    run=run,
+                    spec=spec,
+                )
+                wt_path = workspace.prepare_worktree(
+                    project_dir=project_dir,
+                    run_id=run.run_id,
+                    task_id=task.task_id,
+                    spec=spec,
+                    root_commit=run.root_commit or base_commit,
+                    mounts=mounts,
+                    python_editable_redirect=editable_redir,
+                )
+                wt_path_str = str(wt_path)
+                if parent_tid is None:
+                    parent_tid = spec.source_task_id or (spec.parents[0] if spec.parents else None)
+                ref_tids_json = json.dumps(list(spec.parents))
+
+            active_watches = reconcile_task_watch_jobs(
+                store=store,
+                supervisor=supervisor,
+                resource_pool=resource_pool,
+                run_id=run.run_id,
+                task_id=task.task_id,
+                now=ts,
+            )
+
+            updated_task = replace(
+                updated_task,
+                worktree_path=wt_path_str,
+                base_commit=base_commit,
+                parent_task_id=parent_tid,
+                ref_task_ids_json=ref_tids_json,
+            )
+
+            task_env = {**dict(base_env), **json.loads(task.env_json or "{}")}
+            order_abs, _ = write_work_order(
+                run=run,
+                task=updated_task,
+                dispatch=dispatch_num,
+                project_dir=project_dir,
+                run_dir=run_dir,
+                work_dir=work_dir,
+                task_dir=task_dir,
+                inputs=inputs,
+                env=task_env,
+                protected_paths=protected_paths,
+                mounts=mounts,
+                active_watch_jobs=active_watches,
+            )
+            order_rel = (
+                order_abs.resolve().relative_to(project_dir.resolve()).as_posix()
+                if order_abs.resolve().is_relative_to(project_dir.resolve())
+                else order_abs.as_posix()
+            )
+        except BaseException:
+            # Roll the claim back so the task is picked up by a later grove_next instead of hanging RUNNING.
+            with store.transaction():
+                current = store.get_task(run.run_id, task.task_id)
+                if current is not None and current.dispatch_count == dispatch_num:
+                    store.update_task(
+                        replace(
+                            current,
+                            status=TaskStatus.READY,
+                            dispatch_count=task.dispatch_count,
+                            started_at=task.started_at,
+                        )
+                    )
+                store.delete_dispatch(run.run_id, task.task_id, dispatch_num)
+            raise
+
+        # 3. Persist the resolved worktree metadata and the order path now that order.md exists.
+        with store.transaction():
+            store.update_task(updated_task)
+            store.update_dispatch(replace(disp_row, order_path=order_rel))
 
         claimed.append(
             {

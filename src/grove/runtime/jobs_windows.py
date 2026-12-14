@@ -109,6 +109,7 @@ def terminate_process_tree(
                 ["taskkill", "/T", "/PID", str(pid)],
                 capture_output=True,
                 text=True,
+                errors="replace",  # taskkill prints in the console code page; never fail on decoding it
                 check=False,
                 timeout=5.0,
             )
@@ -129,6 +130,7 @@ def terminate_process_tree(
             ["taskkill", "/T", "/F", "/PID", str(pid)],
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=10.0,
         )

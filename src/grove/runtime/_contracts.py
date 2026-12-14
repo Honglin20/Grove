@@ -956,7 +956,16 @@ class WebExporterProtocol(Protocol):
         """
         ...
 
-    def ensure_server(self, *, project_dir: Path, host: str = "127.0.0.1", port: int = 0) -> str: ...
+    def ensure_server(
+        self,
+        *,
+        project_dir: Path,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        run_id: str | None = None,
+    ) -> str:
+        """Return the dashboard URL; when ``run_id`` is given the URL opens that run's page directly."""
+        ...
 
 
 __all__ = [

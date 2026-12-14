@@ -502,6 +502,7 @@ class FakePanelValidator(PanelValidatorProtocol):
 class FakeExporter(WebExporterProtocol):
     def __init__(self) -> None:
         self.exported_dirs: list[Path] = []
+        self.server_requests: list[str | None] = []
 
     def export_run_archive(self, run_dir: Path) -> Path:
         self.exported_dirs.append(run_dir)
@@ -511,7 +512,15 @@ class FakeExporter(WebExporterProtocol):
         (run_dir / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
         return out_html
 
-    def ensure_server(self, *, project_dir: Path, host: str = "127.0.0.1", port: int = 0) -> str:
+    def ensure_server(
+        self,
+        *,
+        project_dir: Path,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        run_id: str | None = None,
+    ) -> str:
+        self.server_requests.append(run_id)
         return "http://127.0.0.1:18765"
 
 

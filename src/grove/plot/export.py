@@ -16,6 +16,8 @@ from typing import Any
 
 from grove import cli as grove_cli
 from grove.plot.tokens import STATIC_DIR, chart_css
+from grove.runtime._atomic import replace_file
+from grove.runtime.locks import file_lock
 from grove.spec import resolve_grove_home
 from grove.web.server import (
     build_run_payload,
@@ -33,7 +35,7 @@ def _atomic_write_text(target: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-        os.replace(tmp_name, target)
+        replace_file(tmp_name, target)
     finally:
         if os.path.exists(tmp_name):
             try:
@@ -286,78 +288,82 @@ class WebExporter:
                 return f"http://{bound_host}:{bound_port}/#/run/{target_run}/overview"
             return f"http://{bound_host}:{bound_port}/"
 
-        live = _probe_live_server(grove_home)
-        if live is not None and (port == 0 or live[1] == port):
-            return _format_url(live[0], live[1])
-
-        # Remove any stale web.json before spawning so wait loop never reads a previous port
         meta_path = grove_home / "web.json"
-        if meta_path.exists() and (live is None or (port != 0 and live[1] != port)):
-            try:
-                meta_path.unlink()
-            except OSError:
-                pass
 
-        # Prefer `python -m grove serve` when CLI subcommand is bound; fall back to `python -m grove.web.server`
-        serve_entry = grove_cli.DEFAULT_REGISTRY.get("serve")
-        if serve_entry.handler is not None:
-            cmd = [
-                sys.executable,
-                "-m",
-                "grove",
-                "serve",
-                "--project-dir",
-                str(resolved_proj),
-                "--host",
-                host,
-                "--port",
-                str(port),
-            ]
-        else:
-            cmd = [
-                sys.executable,
-                "-m",
-                "grove.web.server",
-                "--project-dir",
-                str(resolved_proj),
-                "--host",
-                host,
-                "--port",
-                str(port),
-            ]
-
-        env = dict(os.environ)
-        env["GROVE_HOME"] = str(grove_home)
-        src_root = str(Path(__file__).resolve().parents[2])
-        existing_py = env.get("PYTHONPATH", "")
-        py_parts = [p for p in existing_py.split(os.pathsep) if p]
-        if src_root not in py_parts:
-            env["PYTHONPATH"] = os.pathsep.join([src_root, *py_parts])
-
-        popen_kwargs: dict[str, Any] = {
-            "cwd": str(resolved_proj if resolved_proj.is_dir() else grove_home),
-            "env": env,
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                subprocess, "DETACHED_PROCESS", 0
-            )
-        else:
-            popen_kwargs["start_new_session"] = True
-
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-
-        deadline = time.monotonic() + 6.0
-        while time.monotonic() < deadline:
+        # Callers race here whenever two runs start at once: whoever takes the lock first spawns the
+        # server, everyone else re-probes under the lock and reuses it instead of spawning a second daemon.
+        with file_lock(grove_home / "web.lock"):
             live = _probe_live_server(grove_home)
             if live is not None and (port == 0 or live[1] == port):
                 return _format_url(live[0], live[1])
-            if proc.poll() is not None:
-                break
-            time.sleep(0.05)
+
+            # Remove any stale web.json before spawning so wait loop never reads a previous port
+            if meta_path.exists() and (live is None or (port != 0 and live[1] != port)):
+                try:
+                    meta_path.unlink()
+                except OSError:
+                    pass
+
+            # Prefer `python -m grove serve` when CLI subcommand is bound; fall back to `python -m grove.web.server`
+            serve_entry = grove_cli.DEFAULT_REGISTRY.get("serve")
+            if serve_entry.handler is not None:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "grove",
+                    "serve",
+                    "--project-dir",
+                    str(resolved_proj),
+                    "--host",
+                    host,
+                    "--port",
+                    str(port),
+                ]
+            else:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "grove.web.server",
+                    "--project-dir",
+                    str(resolved_proj),
+                    "--host",
+                    host,
+                    "--port",
+                    str(port),
+                ]
+
+            env = dict(os.environ)
+            env["GROVE_HOME"] = str(grove_home)
+            src_root = str(Path(__file__).resolve().parents[2])
+            existing_py = env.get("PYTHONPATH", "")
+            py_parts = [p for p in existing_py.split(os.pathsep) if p]
+            if src_root not in py_parts:
+                env["PYTHONPATH"] = os.pathsep.join([src_root, *py_parts])
+
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(resolved_proj if resolved_proj.is_dir() else grove_home),
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                    subprocess, "DETACHED_PROCESS", 0
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                live = _probe_live_server(grove_home)
+                if live is not None and (port == 0 or live[1] == port):
+                    return _format_url(live[0], live[1])
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
 
         raise RuntimeError("Failed to start detached Grove read-only Web server")
 

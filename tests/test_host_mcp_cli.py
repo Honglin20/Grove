@@ -734,18 +734,27 @@ class TestMcpServerAndCliParity:
         run1 = start1["run_id"]
         assert (start1["dashboard_url"] or "").endswith(f"#/run/{run1}/overview")
 
+        # One active run per project: a second start is refused and names the run to resume or stop.
+        assert cli.main(["start", "--project-dir", str(proj), "--json"]) == 1
+        refused = json.loads(capsys.readouterr().out)
+        assert refused["ok"] is False
+        assert run1 in refused["error"]
+
+        assert cli.main(["start", "--project-dir", str(proj), run1, "--json"]) == 0
+        resumed1 = json.loads(capsys.readouterr().out)
+        assert resumed1["run_id"] == run1
+        assert (resumed1["dashboard_url"] or "").endswith(f"#/run/{run1}/overview")
+
+        # Once the first run is stopped the project accepts a new one, with its own dashboard URL.
+        assert cli.main(["control", "--project-dir", str(proj), "--run-id", run1, "--json"]) == 0
+        capsys.readouterr()
+
         time.sleep(0.02)
         assert cli.main(["start", "--project-dir", str(proj), "--json"]) == 0
         start2 = json.loads(capsys.readouterr().out)
         run2 = start2["run_id"]
         assert run2 != run1
         assert (start2["dashboard_url"] or "").endswith(f"#/run/{run2}/overview")
-
-        time.sleep(0.02)
-        assert cli.main(["start", "--project-dir", str(proj), run1, "--json"]) == 0
-        resumed1 = json.loads(capsys.readouterr().out)
-        assert resumed1["run_id"] == run1
-        assert (resumed1["dashboard_url"] or "").endswith(f"#/run/{run1}/overview")
 
     def test_forged_order_md_and_order_overwrite_cannot_escape_pretooluse_sandbox(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

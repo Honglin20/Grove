@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from grove.runtime._atomic import replace_file
 from grove.runtime._contracts import (
     DispatchRow,
     EventRow,
@@ -214,7 +215,7 @@ def write_text_atomic(target: Path, content: str, *, mode: int | None = None) ->
             os.fsync(handle.fileno())
         if mode is not None:
             os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target)
+        replace_file(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -637,6 +638,14 @@ class SQLiteStore:
         ).fetchall()
         return [_row_to_event(r) for r in rows]
 
+    def get_event(self, run_id: str, seq: int) -> EventRow | None:
+        """Return the event row ``seq`` of ``run_id`` (read inside the caller's transaction to be consistent)."""
+        row = self._conn.execute(
+            "SELECT * FROM events WHERE run_id = ? AND seq = ?",
+            (run_id, int(seq)),
+        ).fetchone()
+        return _row_to_event(row) if row is not None else None
+
     def list_events(self, run_id: str, *, delivered_only: bool = False) -> list[EventRow]:
         if delivered_only:
             rows = self._conn.execute(
@@ -657,8 +666,12 @@ class SQLiteStore:
         *,
         state_json: str,
         delivered_at: float | None = None,
-    ) -> None:
-        """Mark ``seq`` delivered, single-copy overwrite ``runs.state_json``, and write sparse checkpoint every 200 events."""
+    ) -> bool:
+        """Mark ``seq`` delivered, single-copy overwrite ``runs.state_json``, and write sparse checkpoint every 200 events.
+
+        The event flip is conditional on ``delivered = 0`` and returns ``False`` (without touching the run row)
+        when another caller already delivered it, so a stale read can never hand one event to the method twice.
+        """
         ts = time.time() if delivered_at is None else float(delivered_at)
         sparse_checkpoint = (
             state_json
@@ -666,14 +679,16 @@ class SQLiteStore:
             else None
         )
         with self.transaction():
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 UPDATE events
                 SET delivered = 1, delivered_at = ?, checkpoint_state_json = ?
-                WHERE run_id = ? AND seq = ?
+                WHERE run_id = ? AND seq = ? AND delivered = 0
                 """,
                 (ts, sparse_checkpoint, run_id, seq),
             )
+            if cursor.rowcount != 1:
+                return False
             self._conn.execute(
                 """
                 UPDATE runs
@@ -682,6 +697,7 @@ class SQLiteStore:
                 """,
                 (state_json, seq, ts, run_id),
             )
+            return True
 
     # ------------------------------------------------------------------
     # 3. tasks
@@ -924,6 +940,14 @@ class SQLiteStore:
             ).fetchall()
         return [_row_to_dispatch(r) for r in rows]
 
+    def delete_dispatch(self, run_id: str, task_id: str, dispatch: int) -> None:
+        """Remove a dispatch row (only used to roll back a claim whose work-order file could not be written)."""
+        with self.transaction():
+            self._conn.execute(
+                "DELETE FROM dispatches WHERE run_id = ? AND task_id = ? AND dispatch = ?",
+                (run_id, task_id, int(dispatch)),
+            )
+
     # ------------------------------------------------------------------
     # 5. jobs
     # ------------------------------------------------------------------
@@ -1018,6 +1042,60 @@ class SQLiteStore:
     def get_job(self, job_id: str) -> JobRow | None:
         row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         return _row_to_job(row) if row is not None else None
+
+    def delete_job(self, job_id: str) -> None:
+        """Remove a job row (only used to roll back a pre-spawn ``starting`` row when spawning failed)."""
+        with self.transaction():
+            self._conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+
+    def replace_job(self, job: JobRow) -> None:
+        """Overwrite the whole row of ``job.job_id`` (the authoritative post-spawn row replaces its reservation)."""
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO jobs (
+                    job_id, run_id, task_id, status, argv_json, cwd, origin,
+                    env_json, watch_json, resources_json, pid, pgid, proc_create_time,
+                    log_path, hb_path, exit_path, output_json_path, last_offset,
+                    exit_code, term_reason, matched_line, output_json, timeout_seconds,
+                    started_at, heartbeat_at, finished_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?
+                )
+                """,
+                (
+                    job.job_id,
+                    job.run_id,
+                    job.task_id,
+                    str(job.status),
+                    job.argv_json,
+                    job.cwd,
+                    job.origin,
+                    job.env_json,
+                    job.watch_json,
+                    job.resources_json,
+                    job.pid,
+                    job.pgid,
+                    job.proc_create_time,
+                    job.log_path,
+                    job.hb_path,
+                    job.exit_path,
+                    job.output_json_path,
+                    job.last_offset,
+                    job.exit_code,
+                    str(job.term_reason) if job.term_reason is not None else None,
+                    job.matched_line,
+                    job.output_json,
+                    job.timeout_seconds,
+                    job.started_at,
+                    job.heartbeat_at,
+                    job.finished_at,
+                ),
+            )
 
     def list_jobs(
         self,
