@@ -23,6 +23,7 @@ from grove.runtime._contracts import (
     WatchOutcome,
     WatchSpec,
 )
+from grove.runtime._proc import interpreter_launch
 from grove.runtime.jobrun import JobRunConfig, atomic_write_json
 from grove.spec import ACTIVE_JOB_STATUSES, DEFAULT_WATCH_TIMEOUT_SECONDS, FailReason, JobStatus
 
@@ -144,7 +145,10 @@ class ProcessSupervisor:
         spec_path = hb_p.parent / f".{job_id}.jobrun.json"
         atomic_write_json(spec_path, run_cfg.to_dict(), fsync=False)
 
-        wrapper_argv = [sys.executable, "-m", "grove.runtime.jobrun", "--spec", str(spec_path)]
+        # Without a venv's launcher, which would give the wrapper a console of its own
+        # (grove.runtime._proc).
+        launch = interpreter_launch()
+        wrapper_argv = [launch.executable, "-m", "grove.runtime.jobrun", "--spec", str(spec_path)]
         wrapper_env = dict(os.environ)
         wrapper_env.update(clean_env)
         wrapper_env.setdefault("PYTHONUNBUFFERED", "1")
@@ -154,6 +158,7 @@ class ProcessSupervisor:
         wrapper_env["PYTHONPATH"] = os.pathsep.join(
             part for part in (str(Path(__file__).resolve().parents[2]), wrapper_env.get("PYTHONPATH", "")) if part
         )
+        wrapper_env.update(launch.env)
 
         started_at = time.time()
         if os.name == "nt":

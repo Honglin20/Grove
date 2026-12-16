@@ -44,6 +44,7 @@ from typing import Any, BinaryIO, Mapping, Sequence
 from grove.runtime import jobs_posix, jobs_windows
 from grove.runtime._atomic import replace_file
 from grove.runtime._contracts import JobExitReceipt, JobHeartbeat, WatchSpec
+from grove.runtime._proc import interpreter_for
 from grove.spec import FailReason
 
 _INT_RE: re.Pattern[str] = re.compile(r"^[+-]?[0-9]+$")
@@ -376,6 +377,13 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
     merged_env["GROVE_OUTPUT_JSON"] = str(config.output_json_path)
     merged_env.setdefault("PYTHONUNBUFFERED", "1")
 
+    # A task that names this venv's launcher for its interpreter gets the interpreter behind it
+    # (grove.runtime._proc), so that the flags this wrapper starts it with are the ones that apply.
+    child_argv = list(config.argv)
+    if child_argv:
+        child_argv[0], handover_env = interpreter_for(child_argv[0], merged_env, str(config.cwd))
+        merged_env.update(handover_env)
+
     term_reason: FailReason | None = None
     matched_line: str | None = None
     raw_returncode: int | None = None
@@ -386,7 +394,7 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
             try:
                 if os.name == "nt":
                     proc = subprocess.Popen(
-                        list(config.argv),
+                        child_argv,
                         cwd=str(config.cwd),
                         env=merged_env,
                         stdin=subprocess.DEVNULL,
@@ -399,7 +407,7 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
                     child_ctime = jobs_windows.read_process_create_time(proc.pid)
                 else:
                     proc = subprocess.Popen(
-                        list(config.argv),
+                        child_argv,
                         cwd=str(config.cwd),
                         env=merged_env,
                         stdin=subprocess.DEVNULL,

@@ -6,7 +6,6 @@ import json
 import os
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
@@ -17,6 +16,7 @@ from typing import Any
 from grove import cli as grove_cli
 from grove.plot.tokens import STATIC_DIR, chart_css
 from grove.runtime._atomic import replace_file
+from grove.runtime._proc import interpreter_launch
 from grove.runtime.locks import file_lock
 from grove.spec import resolve_grove_home
 from grove.web.server import (
@@ -312,10 +312,13 @@ class WebExporter:
                     pass
 
             # Prefer `python -m grove serve` when CLI subcommand is bound; fall back to `python -m grove.web.server`
+            # Without a venv's launcher, which would keep a console of its own open for as long as
+            # the daemon runs (grove.runtime._proc).
+            launch = interpreter_launch()
             serve_entry = grove_cli.DEFAULT_REGISTRY.get("serve")
             if serve_entry.handler is not None:
                 cmd = [
-                    sys.executable,
+                    launch.executable,
                     "-m",
                     "grove",
                     "serve",
@@ -328,7 +331,7 @@ class WebExporter:
                 ]
             else:
                 cmd = [
-                    sys.executable,
+                    launch.executable,
                     "-m",
                     "grove.web.server",
                     "--project-dir",
@@ -346,6 +349,7 @@ class WebExporter:
             py_parts = [p for p in existing_py.split(os.pathsep) if p]
             if src_root not in py_parts:
                 env["PYTHONPATH"] = os.pathsep.join([src_root, *py_parts])
+            env.update(launch.env)
 
             popen_kwargs: dict[str, Any] = {
                 "cwd": str(resolved_proj if resolved_proj.is_dir() else grove_home),
