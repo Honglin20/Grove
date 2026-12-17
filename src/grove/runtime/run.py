@@ -1562,8 +1562,33 @@ class RuntimeEngine:
         )
 
     # ------------------------------------------------------------------
-    # Eight+One Canonical High-Level Operations Backing MCP & CLI
+    # High-level operations backing MCP & CLI
     # ------------------------------------------------------------------
+
+    def _require_idle_project(self) -> None:
+        """Call under project_lock before replacing roles or creating a run."""
+        active = self._list_resumable_runs()
+        if active:
+            raise ActiveRunExistsError(active[0].run_id, str(active[0].status))
+
+    def prepare(self, method: str) -> dict[str, Any]:
+        """Compile native roles and describe the proposed method without importing its flow or starting it."""
+        with project_lock(self.project_dir):
+            self._require_idle_project()
+            manifest = parse_method_manifest(resolve_method_dir(self.project_dir, method))
+            existing = None
+            if (self.project_dir / "grove.yml").is_file():
+                existing = load_project_config(self.project_dir).to_dict()
+                existing.pop("project_dir")
+            refresh = self._refresh_agents(manifest["name"], manifest["agent_files"])
+            return {
+                "method": manifest["name"],
+                "inputs_schema": {k: dict(v) for k, v in manifest["inputs_schema"].items()},
+                "existing_config": existing,
+                "agents": list(refresh.agents),
+                "agents_refreshed": refresh.changed,
+                "confirmation_required": True,
+            }
 
     def start_or_resume(self, run_id: str | None = None) -> dict[str, Any]:
         """``grove_start``: start a new run from ``grove.yml`` or resume an existing non-terminal ``run_id``.
@@ -1592,9 +1617,7 @@ class RuntimeEngine:
         resolved_inputs: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Create the first run of a project; callers hold the project lock."""
-        active_runs = self._list_resumable_runs()
-        if active_runs:
-            raise ActiveRunExistsError(active_runs[0].run_id, str(active_runs[0].status))
+        self._require_idle_project()
 
         # No run of this project is unfinished, so no subagent binding can still be valid. Then make
         # the project carry exactly this method's roles (files of earlier methods are removed).

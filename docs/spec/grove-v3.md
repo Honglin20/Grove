@@ -6,7 +6,7 @@
 
 **3.2 相对 3.1 的改动。** 都在安装模型和运行内部的并发上；`flow.py` 的写法不变，`method.yml` 里写着 `spec: "3.1"` 的方法不用改。
 
-1. 安装分两个作用域。Claude Code 上 `grove install` 默认装到用户级，一台机器装一次。方法的角色文件不再随安装写进项目，改成每次 `grove_start` 刷新到项目的 agents 目录（§六、§5.7）。
+1. 安装分两个作用域。Claude Code 上 `grove install` 默认装到用户级，一台机器装一次。方法的角色文件不再随安装写进项目，改成由 `grove_prepare` 和 `grove_start` 刷新到项目的 agents 目录（§六、§5.7）。
 2. 一个项目同一时间只有一个未结束的运行，有就不能新建（§5.7）。
 3. 宿主 Hook 只留 `PreToolUse`；项目里没有未结束的运行时，Hook 不启动 Python 就放行（§5.5）。
 4. `grove_start` 的返回多了 `agents`、`agents_refreshed`、`notes`；缺输入、已有运行这两种拒绝改成按数据返回（§4.1）。
@@ -76,7 +76,7 @@ src/grove/
 ├── api.py                      # 方法作者唯一可 import 的接口：Method, Task, Finish, Attention 及 5 种事件
 ├── spec.py                     # 规范版本号（"3.2"）、任务/事件/状态枚举常量、Hook 输入与哨兵的解析
 ├── cli.py                      # CLI 入口（install/start/next/done/wait/watch/note/status/control/serve/apply/doctor）
-├── mcp.py                      # 8 个原子 MCP 工具薄封装（与 CLI 共享同一 runtime 内核）
+├── mcp.py                      # 9 个原子 MCP 工具薄封装（与 CLI 共享同一 runtime 内核）
 ├── doctor.py                   # 环境自检：解释器、宿主落点、MCP、权限、残留作业与孤儿工作树
 ├── runtime/
 │   ├── store.py                # SQLite 原子存储（runs/events/tasks/dispatches/jobs/leases 6 张表）
@@ -311,13 +311,14 @@ inputs:                                  # 方法专属输入段，按 methods/<
 
 ## 四、原子工具集与零人工介入长轮询规范（重点）
 
-### 4.1 MCP 工具全集（8 个纯调度/系统原语）
+### 4.1 MCP 工具全集（9 个纯调度/系统原语）
 
-CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何不支持子代理继承 MCP 的宿主均可无缝退回 `.grove/bin/grove <cmd>` CLI 调用：
+以下 9 个 MCP 工具与 CLI 共用运行时。新建时主会话必须先取得用户确认，不能用 CLI 绕过。用户直接运行 `grove start` 的行为不变。
 
 | 工具 | 调用方 | 参数 | 原子职责与返回 |
 |---|---|---|---|
-| `grove_start(run_id?)` | 主会话 | 空为新建运行；传 `run_id` 为断点恢复（`resume`） | 校验配置、把当前方法的角色文件刷新进项目、新建或续行运行、确保独立 Web 服务在线。成功返回 `{run_id, status, method, dashboard_url, headline, agents, agents_refreshed, notes?}`：`agents` 是刷新后的角色名列表，`agents_refreshed` 表示这次改写了角色文件，`notes` 是给人看的提示。两种拒绝按数据返回，不是一段报错文本：`{ok: false, error: "missing_inputs", missing_inputs: {输入名: 要问的问题}}`、`{ok: false, error: "active_run_exists", run_id, status}`（§5.7） |
+| `grove_prepare(method)` | 主会话 | 方法名或路径 | 项目锁内拒绝活跃运行，解析清单并编译原生角色。返回 `method, inputs_schema, existing_config, agents, agents_refreshed, confirmation_required`。不执行方法代码、不写 grove.yml、不建运行、不启看板 |
+| `grove_start(run_id?, confirmed?)` | 主会话 | 新建需传 `confirmed=true`，续行传原 `run_id` | 未确认新建返回 `confirmation_required`。校验输入并刷新角色后返回 `run_id, status, method, dashboard_url, headline, agents, agents_refreshed, notes?`。缺项返回 `missing_inputs`，已有运行返回 `active_run_exists`（§5.7） |
 | `grove_next(run_id?, exited=[])` | 主会话 | `run_id`（单活跃运行时可省）；`exited` 为刚收到宿主结束通知的子代理 `task_id` 列表 | 先执行推进（对账→交付→起后台脚本）并秒级回收 `exited` 中漏调 `grove_done` 的异常任务；返回 `{dispatch: [{task_id, role, order_path}], spawn_waiter: bool, headline?, status, finished?}` |
 | `grove_done(run_id, task_id, dispatch, status="ok", summary="")` | 业务子代理 | `order.md` 首行三元组 + `"ok"\|"failed"` + 简短摘要 | **当场验货 + 秒级推进**：检查交付文件非空、检查该任务名下无悬空受管进程、若有工作树立刻生成 Git 提交快照与 `patch.diff`；校验不过**直接返回错误让子代理当场补救**；校验通过立刻在服务端推进状态机并拉起后续 `script` 作业 |
 | `grove_wait(run_id, seconds=900)` | `grove-waiter` 看守子代理 | 单次最长阻塞 1200s（安全低于宿主工具超时与 stdio 空闲上限） | 服务端零 Token 阻塞监听该运行的后台脚本完成/异常或退避定时器到期；有状态变化毫秒级返回 `{changed: true, terminal: true}`；窗口到期仍无事件返回 `{changed: false, terminal: false, must_continue: true, instruction: "..."}` |
@@ -354,8 +355,8 @@ CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何�
 终端初始化（每台机器一次，Claude Code）：grove install
 会话启动：/grove evotrias <一句话目标与参数>
   → Skill 先调 grove_status()：项目里有未结束的运行就续行它；用户要换方法，先问是续行还是停掉
-  → Skill 从自然语言与 grove.yml 提取参数，缺项合并一次确认 → 写 grove.yml → grove_start()
-  → 返回里 agents_refreshed 为真：先用一个不调工具的探针确认新角色能派发（最多 5 次），不行就提示重开会话后发“继续”
+  → 新建先调用 grove_prepare(method)，问齐缺项，展示完整配置并结束本轮。已有配置也必须确认
+  → 修改后重新展示并等待确认。确认后复查配置和角色，探测通过再保存 grove.yml → grove_start(confirmed=true)
   → 打印唯一启动横幅（含 Web 看板 URL）
 
 主会话极简事件驱动循环：
@@ -435,15 +436,15 @@ CLI 子命令（`grove <cmd>`）与以下 8 个 MCP 工具一一镜像，任何�
 
 ### 5.7 一个项目一个运行；角色文件随方法刷新（`runtime/run.py`、`host/base.py`）
 
-1. **一个项目同一时间最多一个未结束的运行**（`running`、`stalled`、`attention` 都算未结束）。`grove_start()` 不带 `run_id` 时，先在项目锁（`<项目>/.grove/start.lock`）里查有没有这样的运行，有就返回 `active_run_exists` 和它的 `run_id`、状态：想接着跑就 `grove_start(run_id)`，想换方法先用 `grove_control(run_id, action="stop")` 停掉。检查和创建在同一把锁里，两个会话同时新建也只有一个成功。已结束的运行留在 `.grove/runs/` 里，看板上随时能查。
-2. **角色文件随方法刷新。** 每次 `grove_start`（新建和续行都是）把方法的 `agents/*.md` 编译成 `<项目>/.claude/agents/grove-<method>-<role>.md`（其他宿主在各自的配置目录下）：
+1. **一个项目同一时间最多一个未结束的运行**（`running`、`stalled`、`attention` 都算未结束）。`grove_prepare` 或 `grove_start(confirmed=true)` 新建时，先在项目锁（`<项目>/.grove/start.lock`）里查有没有这样的运行，有就返回 `active_run_exists` 和它的 `run_id`、状态：想接着跑就 `grove_start(run_id)`，想换方法先用 `grove_control(run_id, action="stop")` 停掉。检查和创建在同一把锁里，两个会话同时新建也只有一个成功。已结束的运行留在 `.grove/runs/` 里，看板上随时能查。
+2. **角色文件随方法刷新。** `grove_prepare` 和 `grove_start`（新建和续行都是）把方法的 `agents/*.md` 编译成 `<项目>/.claude/agents/grove-<method>-<role>.md`（其他宿主在各自的配置目录下）：
    - 编译结果和磁盘上的文件相同就不重写；
    - 上一次刷新记在 `.grove/agents.json` 里，其中不属于本次方法的文件删除；这个目录里不是 Grove 写的文件不动；
    - 一个角色文件编译不了，启动失败，报错指出是哪个角色；
    - 所以一个项目的 agents 目录里，Grove 的角色始终只有当前方法这一组。
 3. **续行**：上个会话里还在飞的 agent 任务放回 `ready`，对应的派发记为中止，下一次 `grove_next` 重新派发；后台脚本作业不受影响。运行中不要不带 `run_id` 再调 `grove_start()`。
-4. **会话自检**（写在 SKILL.md 里）：`agents_refreshed` 为真时，主会话先用一个不调用工具的探针确认 `agents[0]` 能派发，最多试 5 次；都不行就不派工单，告诉用户角色文件已经写好、重开会话后发“继续”即可续行。
-   〔实测〕Claude Code 2.1.333（2026-12-16，无头会话）：角色文件是 `grove_start` 在这一轮对话里写入的，这一轮里派发不了，隔几秒再探也不行；同一个进程的下一轮对话也不行，再下一轮才行。原因是宿主在每轮对话开始时定下这一轮能用的 agent 列表，它发现新的 agents 目录是在下一次用户输入的时候。新开的会话启动时就加载，立即能派发。所以这是每个项目每种方法的第一次 `/grove`（以及换方法后的第一次）要付出的一步：重开会话，发“继续”；续行会把没派出去的 agent 任务放回队列（第 3 条）。同一个方法再启动时角色文件没有变化，`agents_refreshed` 为假，不做自检。自检的作用是把这件事在派工单之前说清楚，不是等一会儿就能过去。
+4. **确认与自检**。每次新建都先展示最终方案，用普通文本询问并结束该轮。主会话仅在用户明确认可这份方案后传入确认标记。MCP 检查标记，不解析用户对话。若配置、输入定义或方案有变，重新确认。取消只保留准备阶段的角色和管理文件。
+   确认后若有角色，保存配置前探测 `agents[0]`，即使第二次准备没有改写文件也要探测。宿主未识别时结束本轮，在原会话收到“继续”后再试。运行中派发遇到未知角色，先重试探测，再按原 ID 续行。
 
 多方法并发不在 3.2 的范围里；要在一个项目里换方法，先停掉当前的运行。
 
@@ -468,7 +469,7 @@ tools: [read, write, edit, bash, glob, grep]
 | `user` | 用户主目录。Claude Code 的默认值，目前也只有它支持 | 不随方法变的部分：`~/.claude/skills/grove/SKILL.md`、`~/.claude/agents/grove-waiter.md`、`~/.claude/settings.json`（权限白名单、一条 `PreToolUse` Hook）、`~/.claude.json` 的 `mcpServers.grove`。都不带项目路径：Hook 和 MCP 服务从 `CLAUDE_PROJECT_DIR` 取项目目录（`grove mcp --project-dir` 优先于它）。收据在 `$GROVE_HOME/install.json` |
 | `project` | 一个项目。其余宿主的默认值 | 上面这些写到项目里（`.claude/`、`.mcp.json`），MCP 条目带 `--project-dir`；另外装方法的角色文件和 `.grove/bin/grove` 命令行垫片。收据在 `<项目>/.grove/install.json` |
 
-用户级安装之后，方法的角色文件由 `grove_start` 刷新进项目（§5.7），所以 `--method` 只对 `--scope project` 有意义。在某个项目里执行用户级安装时，会顺带移除该项目 `.claude/settings.json` 里 Grove 的 Hook：用户级那一条已经覆盖它，留着只会让同一个 Hook 跑两遍。
+用户级安装之后，方法的角色文件由 `grove_prepare` 和 `grove_start` 刷新进项目（§5.7），所以 `--method` 只对 `--scope project` 有意义。在某个项目里执行用户级安装时，会顺带移除该项目 `.claude/settings.json` 里 Grove 的 Hook：用户级那一条已经覆盖它，留着只会让同一个 Hook 跑两遍。
 
 无论哪个作用域，安装方法角色时**保持 Markdown 正文原样不动，仅由宿主适配器编译 YAML Frontmatter 并合并宿主权限配置**：
 
@@ -535,7 +536,7 @@ Web 界面的完整规范以 **[docs/web/](../web/README.md)**（[pages.md](../w
 
 10. 用户级安装只有 Claude Code。CAC 的用户级目录布局没有在真实安装上核实；Codex、OpenCode 两个适配器都没有在真实宿主上跑过。三者只提供项目级安装。
 11. 没有卸载命令。
-12. 会话自检（§5.7）依赖宿主在派发时如实报告“未知的 agent 类型”。Claude Code 2.1.333 上已实测（2026-12-16）：派发时如实报告 `Agent type '…' not found`。在这个宿主上，角色文件是哪一轮对话写入的，哪一轮就派发不了，所以项目里每种方法的第一次 `/grove` 都要重开会话再发“继续”（§5.7 第 4 条）。
+12. Claude Code 2.1.333 的无头实测中，新角色到第三轮才可用。准备和确认分轮后仍需检查宿主是否已识别角色（§5.7）。
 
 **其它**
 
@@ -554,7 +555,7 @@ Web 界面的完整规范以 **[docs/web/](../web/README.md)**（[pages.md](../w
 | # | 要测什么 | 不过的话 | 状态（2026-12-16） |
 |---|---|---|---|
 | 1 | 脱离宿主的脚本进程，在宿主退出之后是否还活着（这台 Windows 机器） | 后台任务退回“会话内等待”，超长任务靠续行 | 部分。包装进程不随父进程退出，有单元测试（`test_survivor_process_outlives_parent_exit`）；宿主（Claude Code）真实退出之后作业接着跑，没有在真机上验过 |
-| 2 | 会话中途新写进去的 agent 文件，宿主能不能马上认出来 | 退回“提示安装、重开会话” | 已测，认不出来（2026-12-16，Claude Code 2.1.333，无头会话）。写入文件的那一轮里隔几秒再探仍然不行，同一进程的下一轮也不行，再下一轮才行；宿主在每轮对话开始时定下这一轮的 agent 列表。按退路处理：会话自检提示重开会话，重开后立即能派发（§5.7 第 4 条）。交互式界面没有单独驱动 |
+| 2 | 宿主何时识别新角色 | 确认后探测，失败则同一会话下轮再试 | 旧流程在 Claude Code 2.1.333 的无头会话中到第三轮才识别。新流程仍需交互式验证 |
 | 3 | `grove_wait` 单次几分钟、连续几个小时，MCP 连接是否稳定。通过标准：实测的空闲窗口不小于单次上限 20 分钟的 1.5 倍 | 缩短单次时长，多调几次 | 未测长时间。真机上验到的是：waiter 调的 `grove_wait`（`seconds=900`）在状态变化时返回并唤醒了主会话，最长的一次等了约 45 秒（2026-12-16）。单次上限仍是 1200 s |
 | 4 | Stop hook 连续续行的上限到底是几次 | 主循环只靠 `grove_wait`，hook 只做兜底 | 不再相关。3.2 不装 Stop Hook，主循环只靠后台子代理和 `grove_wait` |
 | 5 | CAC 的落点 | 只验文件落点和收据 | 只验了文件落点和收据（项目级）。CAC 的用户级布局不清楚，所以不提供 |

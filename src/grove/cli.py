@@ -1,6 +1,6 @@
 """Extensible CLI entry point and subcommand registry for Grove v0.3.1 (Spec 3.2).
 
-Mirrors the 8 atomic MCP tools (``start``, ``next``, ``done``, ``wait``, ``watch``,
+Mirrors the MCP tools (``prepare``, ``start``, ``next``, ``done``, ``wait``, ``watch``,
 ``note``, ``status``, ``control``) plus project lifecycle commands
 (``install``, ``serve``, ``apply``, ``doctor``).
 """
@@ -116,6 +116,11 @@ def _cfg_install(p: argparse.ArgumentParser) -> None:
         default=None,
         help="Method name or path whose role files to install into the project (project scope only)",
     )
+
+
+def _cfg_prepare(p: argparse.ArgumentParser) -> None:
+    _add_common_project_args(p)
+    p.add_argument("method", help="Method name or path to prepare")
 
 
 def _cfg_start(p: argparse.ArgumentParser) -> None:
@@ -437,6 +442,16 @@ def _handle_install(args: argparse.Namespace) -> int:
     return _run_guarded(args, "install", _do)
 
 
+def _handle_prepare(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).prepare(args.method)
+        return _emit_result(args, res, lambda d: json.dumps(d, ensure_ascii=False, indent=2))
+
+    return _run_guarded(args, "prepare", _do)
+
+
 def _handle_start(args: argparse.Namespace) -> int:
     def _do() -> int:
         from grove.runtime.run import RuntimeEngine
@@ -684,6 +699,12 @@ def create_default_registry() -> CommandRegistry:
         help="Install Grove once for every project (user scope) or into one project",
         configure=_cfg_install,
         handler=_handle_install,
+    )
+    reg.register(
+        "prepare",
+        help="Compile method roles and show inputs without writing grove.yml or starting a run",
+        configure=_cfg_prepare,
+        handler=_handle_prepare,
     )
     reg.register(
         "start",

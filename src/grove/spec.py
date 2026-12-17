@@ -175,6 +175,7 @@ FORBIDDEN_DELIVERABLE_PREFIXES: Final[tuple[str, ...]] = (
 )
 
 MCP_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "grove_prepare",
     "grove_start",
     "grove_next",
     "grove_done",

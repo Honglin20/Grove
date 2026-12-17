@@ -8,8 +8,8 @@ Covers:
   Codex config.toml & executable .grove/bin/grove CLI shim.
 - grove hook <host> <event>: order.md Read -> agent_id binding + PreToolUse GuardProtocol enforcement.
 - grove.doctor: Python/SQLite/Git/host/MCP diagnostics + orphan job & orphan worktree detection.
-- grove.mcp: MCPServer("grove") from mcp.server.mcpserver (8 canonical tools, anti-drop descriptions, ToolError propagation).
-- grove.cli: 1:1 bound subcommand handlers (install, start, next, done, wait, watch, note, status, control, apply, doctor, hook).
+- grove.mcp: MCPServer("grove") from mcp.server.mcpserver (canonical tools, anti-drop descriptions, ToolError propagation).
+- grove.cli: bound subcommand handlers (install, prepare, start, next, done, wait, watch, note, status, control, apply, doctor, hook).
 """
 
 from __future__ import annotations
@@ -368,7 +368,7 @@ class TestPreToolUseHookEnforcement:
 
 
 class TestMcpServerAndCliParity:
-    def test_mcp_server_uses_mcp2_registers_all_8_tools_and_executes_lifecycle(
+    def test_mcp_server_uses_mcp2_registers_all_tools_and_executes_lifecycle(
         self, tmp_path: Path
     ) -> None:
         from mcp.server.mcpserver import MCPServer
@@ -391,9 +391,14 @@ class TestMcpServerAndCliParity:
             assert "from_offset" in (by_name["grove_watch"].description or "")
             assert "terminal" in (by_name["grove_wait"].description or "").lower()
 
-            # 1. grove_start
-            r_start = await server.call_tool("grove_start", {})
+            # 1. Even a fully populated config must go through confirmation.
+            preview = await server.call_tool("grove_prepare", {"method": "demo_method"})
+            assert json.loads(preview.content[0].text)["confirmation_required"] is True
+            refused = await server.call_tool("grove_start", {})
+            assert json.loads(refused.content[0].text)["error"] == "confirmation_required"
+            r_start = await server.call_tool("grove_start", {"confirmed": True})
             start_data = json.loads(r_start.content[0].text)
+            assert start_data["agents_refreshed"] is False
             run_id = start_data["run_id"]
             assert start_data["status"] == "running"
 
@@ -648,6 +653,17 @@ class TestMcpServerAndCliParity:
                         listed = await session.list_tools()
                         names = {t.name for t in listed.tools}
                         assert names == set(MCP_TOOL_NAMES)
+                        original = (proj / "grove.yml").read_bytes()
+                        prepared = await session.call_tool("grove_prepare", {"method": "greedy"})
+                        proposal = json.loads(prepared.content[0].text)
+                        assert proposal["existing_config"]["method"] == "wt_flow"
+                        assert proposal["agents"] == ["grove-greedy-mutator"]
+                        assert proposal["inputs_schema"]["evaluator"]["ask"]
+                        assert proposal["inputs_schema"]["max_total_tasks"]["default"] == 30
+                        refused = await session.call_tool("grove_start", {})
+                        assert json.loads(refused.content[0].text)["error"] == "confirmation_required"
+                        assert (proj / "grove.yml").read_bytes() == original
+                        assert not (proj / ".grove" / "runs").exists()
                         # The server resolved the session's project: it knows this project's run directory.
                         status = await session.call_tool("grove_status", {"run_id": "r-no-such-run"})
                         assert proj.name in json.dumps(status.model_dump())

@@ -13,21 +13,42 @@ A project runs **one method at a time**: it holds at most one unfinished run, an
 
 1. Call `grove_status()` with no `run_id` (it resolves the project's run).
 2. If the `status` is `running`, `stalled` or `attention`, a run is active. Do **not** edit `grove.yml` and do **not** start another run:
-   - The user wants to continue it (or names the same method): resume it (Section 1, step 4).
+   - The user wants to continue it (or names the same method): resume it (Section 1, Resume).
    - The user names a different method: say in one sentence which run is active (`run_id`, method, status) and that a project runs one method at a time, then ask whether to continue that run or stop it first with `grove_control(run_id, action="stop")`.
-3. Any other status, or an error saying that no run exists: nothing is active, continue below.
+3. A terminal status or an error saying no run exists: continue below. On other errors stop and report them.
 
-## 1. Initialization & Single Startup Banner
+## 1. Prepare, confirm and start
 
-1. Inspect `grove.yml` in the project directory, creating or updating it from the user's request (`/grove <method>` sets `method: <method>`).
-2. If any required `ask` inputs in the target method's `method.yml` are missing from `grove.yml`, ask the user in a **single** consolidated question, write the confirmed `grove.yml`, and proceed.
-3. Call `grove_start()`. It compiles the method's role files into this project before creating the run.
-   - `{"ok": false, "error": "missing_inputs", "missing_inputs": {...}}`: `missing_inputs` maps each input name to its question. Ask, write `grove.yml`, call again.
-   - `{"ok": false, "error": "active_run_exists", "run_id": ..., "status": ...}`: go back to Section 0.
-   - Never call `grove_start()` without `run_id` while a run is active; to resume, always pass the `run_id`.
-4. To resume an existing run, call `grove_start(run_id="<run_id>")`. Tasks whose subagents were interrupted go back into the queue automatically.
-5. Print **one concise startup banner** showing `run_id`, `method`, `status`, and `dashboard_url`. If the result carries `notes`, relay them in one line.
-6. If the result has `agents_refreshed == true` and a non-empty `agents` list, run the agent checkpoint (Section 4) with `agents[0]` before the first `grove_next`.
+### Every new run requires explicit user confirmation
+
+1. Use the requested method or read it from `grove.yml`. If neither is available, ask which method to use.
+   Call `grove_prepare(method="<name or path>")` before gathering inputs. It installs the native roles without creating a run.
+2. Draft the configuration in chat only. Use `inputs_schema` for questions (`ask`), types and defaults. Treat
+   `existing_config` and project clues as suggestions. Mark inferred or migrated values and omit unrelated inputs.
+   Ask for unresolved values together and wait for answers before step 3. Never invent an answer or silently change a default.
+3. Show the complete final proposal in the user's language, including method, all effective inputs, command,
+   budget, concurrency, resources and workspace settings where applicable. Redact secret values. **Even with a complete existing
+   grove.yml**, ask in plain text whether to save this exact configuration and start (e.g. “确认按以上配置保存并启动吗？”).
+   **End the turn** and wait for a new user message. Do not use AskUserQuestion for this confirmation.
+   Do not write or edit `grove.yml`, start a run, or call `grove_next` before approval. Never bypass this via CLI.
+4. Only explicit approval of the displayed final proposal in a later user message counts. A method invocation,
+   existing file, silence, previous run's approval or answers supplying missing values cannot authorize a start.
+   On edits or new values show the revised proposal and ask again. On cancellation stop without saving or starting.
+5. After approval, recheck `grove_prepare` for the same method. If the configuration or schema changed, return to
+   step 2. If `agents` is non-empty, run Section 4 with `agents[0]` **before saving**, even if `agents_refreshed`
+   is false. Only after success save the approved `grove.yml` if needed and call `grove_start(confirmed=true)`.
+   On `missing_inputs` or `confirmation_required`, return to step 2 and obtain fresh approval.
+   On `active_run_exists` from either tool, return to Section 0. Stop on any other error.
+
+### Resume
+
+Call `grove_start(run_id="<run_id>")` directly. Keep the run's configuration. Never create a replacement run.
+
+### After successful start or resume
+
+Print **one concise startup banner** showing `run_id`, `method`, `status`, and `dashboard_url`. Relay `notes` in one line.
+If roles were refreshed by this call or a checkpoint is still pending, run Section 4 with the affected agent
+before the first `grove_next`. Otherwise enter Section 2.
 
 ## 2. Stateless Event-Driven Loop (`grove_next`)
 
@@ -51,20 +72,22 @@ On startup and after every background wakeup, execute exactly one step:
 
 ## 3. Seamless User Interjection (Zero Esc Needed)
 
-Whenever the user types a message while a run is active:
+Only during an active run. Handle pending configuration replies and checkpoint retries in Sections 1 and 4 first.
+For ordinary user notes:
 1. Call `grove_note(run_id="<run_id>", text="<user message>")`.
 2. Immediately call `grove_next(run_id="<run_id>")` and follow Section 2.
 
 ## 4. Agent Checkpoint
 
-`grove_start` compiles the method's role files into this project's agents directory. A session that was already open may not have loaded files written moments ago, and a dispatch to an agent type the host does not know fails on the spot, before any work is done. Check it once, cheaply:
+The host may discover roles written by `grove_prepare` only on a later user turn.
 
 1. Dispatch **one** foreground probe (without `{{BG_PARAM}}`) to the agent `grove-<method>-<role>` with the prompt:
    ```text
    Grove agent checkpoint. Do not call any tools and do not read any files. Reply with exactly: GROVE_AGENT_OK
    ```
 2. The reply contains `GROVE_AGENT_OK`: the agent is loaded. Carry on.
-3. The host reports the agent type as unknown or not found: the files exist but this session has not picked them up yet. Wait a few seconds (a Bash `sleep 3` is fine) and probe again. Make at most **5 attempts** in total.
-4. Still failing after 5 attempts: do **not** launch work orders and do **not** start another run. Tell the user in two sentences that the role files are written under `<project>/.claude/agents/` but the current session has not loaded them, and that reopening the session in this project and sending "继续" (continue) resumes the run. Then stop.
-
-The same rule applies to any later dispatch the host rejects with an unknown agent type: probe with up to 5 attempts, then stop and tell the user to reopen the session and send "继续".
+3. Unknown agent type (including a rejected dispatch): stop this turn. No sleeps, same-turn retries, fallback
+   agents, new runs or further work orders. Name the pending agent and ask the user to send “继续” in this
+   session to retry. For a pending new run, keep the approved proposal unsaved and retry step 5 of Section 1.
+   For an existing run, retry the failed agent checkpoint before resuming that run by ID to reclaim unlaunched orders.
+4. On any other failure or unexpected reply, stop and report it.

@@ -7,7 +7,7 @@
   role files change, and removes the roles of the method that ran before.
 - The hook binds one agent per file, does nothing while the project has no unfinished run, and its
   bindings are dropped once the subagent is over.
-- The two ``grove_start`` refusals come back as structured data from the MCP tool and from the CLI.
+- Preparation, confirmation and start refusals come back as structured data.
 """
 
 from __future__ import annotations
@@ -462,6 +462,52 @@ def test_a_bound_subagent_cannot_edit_the_grove_control_files(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
+def test_prepare_without_config_compiles_roles_without_executing_flow(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    proj = _make_project(tmp_path / "proj", ask=True)
+    config = proj / "grove.yml"
+    config.unlink()
+    (proj / "methods/alpha/flow.py").write_text("raise RuntimeError('must not run')", encoding="utf-8")
+    assert cli.main(["prepare", "alpha", "--project-dir", str(proj), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["existing_config"] is None and result["confirmation_required"] is True
+    assert result["inputs_schema"]["goal"]["ask"] == "What is the goal?"
+    assert result["agents"] == ["grove-alpha-worker"] and result["agents_refreshed"] is True
+    assert "Do the worker work." in (proj / ".claude/agents/grove-alpha-worker.md").read_text(encoding="utf-8")
+    assert not config.exists() and not (proj / ".grove/runs").exists() and not guard_is_on(proj)
+
+
+def test_confirmation_required_for_each_new_run_but_not_resume(tmp_path: Path) -> None:
+    from grove.mcp import create_mcp_server
+
+    proj = _make_project(tmp_path / "proj", ask=True)
+    config = proj / "grove.yml"
+    original = b"method: alpha\ninputs: {goal: approved}\n"
+    config.write_bytes(original)
+    engine = _engine(proj)
+    server = create_mcp_server(proj, engine=engine)
+
+    async def call(name: str, **args: Any) -> dict[str, Any]:
+        return _tool_json(await server.call_tool(name, args))
+
+    async def exercise() -> None:
+        for args in ({}, {"confirmed": False}, {"run_id": " "}):
+            assert (await call("grove_start", **args))["error"] == "confirmation_required"
+        for changed in (True, False):
+            draft = await call("grove_prepare", method="alpha")
+            assert draft["confirmation_required"] is True and draft["agents_refreshed"] is changed
+            assert draft["existing_config"]["inputs"] == {"goal": "approved"}
+        assert config.read_bytes() == original and not (proj / ".grove/runs").exists()
+        run_id = (await call("grove_start", confirmed=True))["run_id"]
+        busy = await call("grove_prepare", method="greedy")
+        assert busy["error"] == "active_run_exists" and busy["run_id"] == run_id
+        assert (proj / ".claude/agents/grove-alpha-worker.md").is_file()
+        assert (await call("grove_start", run_id=run_id))["run_id"] == run_id
+        engine.control_run(run_id)
+        assert (await call("grove_start"))["error"] == "confirmation_required"
+
+    asyncio.run(exercise())
+
+
 def test_grove_start_refusals_are_structured_data(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from mcp.server.mcpserver.exceptions import ToolError
 
@@ -472,12 +518,12 @@ def test_grove_start_refusals_are_structured_data(tmp_path: Path, capsys: pytest
     server = create_mcp_server(proj, engine=engine)
 
     async def _exercise() -> tuple[dict[str, Any], dict[str, Any], str]:
-        missing = _tool_json(await server.call_tool("grove_start", {}))
+        missing = _tool_json(await server.call_tool("grove_start", {"confirmed": True}))
         (proj / "grove.yml").write_text(
             "method: methods/alpha\nrun:\n  max_parallel: 4\ninputs:\n  goal: ship it\n", encoding="utf-8"
         )
-        run_id = _tool_json(await server.call_tool("grove_start", {}))["run_id"]
-        return missing, _tool_json(await server.call_tool("grove_start", {})), run_id
+        run_id = _tool_json(await server.call_tool("grove_start", {"confirmed": True}))["run_id"]
+        return missing, _tool_json(await server.call_tool("grove_start", {"confirmed": True})), run_id
 
     missing, active, run_id = asyncio.run(_exercise())
     assert missing["ok"] is False and missing["error"] == "missing_inputs"
@@ -560,10 +606,15 @@ def test_skill_template_carries_the_agent_checkpoint() -> None:
         "missing_inputs",
         "active_run_exists",
         "grove_status()",
-        "5 attempts",
+        "Even with a complete existing",
+        "confirmation_required",
+        "On cancellation stop without saving",
+        "show the revised proposal and ask again",
     ):
         assert required in skill, required
-    assert "sleep 3" in skill and "继续" in skill
+    assert "sleep 3" not in skill and "继续" in skill
+    assert skill.index("grove_prepare(") < skill.index("End the turn") < skill.index("before saving")
+    assert skill.index("before saving") < skill.index("grove_start(confirmed=true)")
 
 
 def test_waiter_template_unchanged() -> None:

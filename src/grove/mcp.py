@@ -1,4 +1,4 @@
-"""MCP 2.x stdio server exposing the 8 canonical domain-agnostic Grove scheduling primitives.
+"""MCP 2.x stdio server exposing Grove scheduling primitives.
 
 Built strictly on ``mcp.server.mcpserver.MCPServer`` and ``ToolError`` (MCP 2.x standard),
 sharing the exact ``RuntimeEngine`` kernel with ``grove.cli``.
@@ -34,7 +34,9 @@ _T = TypeVar("_T")
 
 _SERVER_INSTRUCTIONS = (
     "Grove Spec 3.2 atomic scheduling server. "
-    "Foreground coordinators drive runs via grove_start and grove_next. "
+    "Before every new run call grove_prepare, show the full proposed configuration and end the turn "
+    "for explicit user confirmation before writing grove.yml or calling grove_start. "
+    "Resume an existing run with grove_start(run_id). Drive runs via grove_next. "
     "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
     "and MUST call grove_done before ending their turn. "
     "Whenever grove_watch or grove_wait returns terminal == false (must_continue == true), "
@@ -83,7 +85,7 @@ def create_mcp_server(
     *,
     engine: RuntimeEngine | None = None,
 ) -> MCPServer:
-    """Construct the ``MCPServer("grove")`` instance with all 8 canonical Spec 3.2 tools."""
+    """Construct the ``MCPServer("grove")`` instance with all Grove tools."""
     resolved_dir = resolve_session_project_dir(project_dir)
     active_engine = engine if engine is not None else RuntimeEngine(resolved_dir)
 
@@ -95,8 +97,23 @@ def create_mcp_server(
     )
 
     @server.tool(
+        name="grove_prepare",
+        description=(
+            "Prepare native agents for a method name or path before asking for input. Returns inputs_schema, "
+            "existing_config (possibly for another method), agents and agents_refreshed. Does not write "
+            "grove.yml or start a run. Always show the proposal and wait for explicit confirmation, even "
+            "when all inputs are known. Refuses with active_run_exists if the project is busy."
+        ),
+    )
+    async def grove_prepare(method: str) -> dict[str, Any]:
+        return await _run_start(lambda: active_engine.prepare(method))
+
+    @server.tool(
         name="grove_start",
         description=(
+            "For a new run, pass confirmed=true ONLY after the user explicitly approved the final proposal "
+            "in a later turn and the skill's agent checkpoint passed. Otherwise returns confirmation_required. "
+            "Resuming with run_id needs no confirmation. "
             "Validate grove.yml and method inputs, compile the method's role files into this project, "
             "initialize a new run (or resume an existing non-terminal run_id; a project holds one active "
             "run, so starting while one exists is refused), ensure the read-only Web dashboard is online, "
@@ -107,7 +124,13 @@ def create_mcp_server(
             "{ok: false, error: 'active_run_exists', run_id, status} names the run to resume or stop."
         ),
     )
-    async def grove_start(run_id: str | None = None) -> dict[str, Any]:
+    async def grove_start(run_id: str | None = None, confirmed: bool = False) -> dict[str, Any]:
+        if not (run_id or "").strip() and not confirmed:
+            return {
+                "ok": False,
+                "error": "confirmation_required",
+                "instruction": "Call grove_prepare, show the full configuration and wait for explicit user approval.",
+            }
         return await _run_start(lambda: active_engine.start_or_resume(run_id))
 
     @server.tool(

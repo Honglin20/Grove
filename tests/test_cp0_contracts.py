@@ -189,6 +189,7 @@ class TestSpecConstantsAndEnums:
 
     def test_mcp_tool_names_and_auxiliary_enums(self) -> None:
         assert tuple(MCP_TOOL_NAMES) == (
+            "grove_prepare",
             "grove_start",
             "grove_next",
             "grove_done",
