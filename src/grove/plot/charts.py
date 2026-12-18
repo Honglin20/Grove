@@ -1490,6 +1490,230 @@ def render_steps(data: Mapping[str, Any], width: int = 760, height: int | None =
 # 4. lineage Renderer (Current-State Tree Canvas — docs/web/pages.md §5)
 # ---------------------------------------------------------------------------
 
+# Card layout, used when a node carries a ``name`` or a ``summary`` (docs/web/panel-contract.md §4).
+# A card is as wide as two lines of a 40-character purpose need; a row is taller than the tallest card (a
+# two-line name, a summary and badges are four lines), so two cards of one column never touch.
+_CARD_W: float = 260.0
+_CARD_COL_GAP: float = 48.0
+_CARD_ROW: float = 100.0
+_CARD_LINE: float = 18.0
+_CARD_MARGIN: float = 16.0
+# Beyond this many nodes a card per node is no longer readable or cheap to draw; the circles stay.
+_CARD_NODE_CAP: int = 240
+
+
+def _node_text(node: Mapping[str, Any], key: str) -> str:
+    """The node's ``key`` as one line of text, or ``""`` when it is missing or not a string."""
+    raw = node.get(key)
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.split())
+
+
+def _join_fitting(parts: list[str], max_px: float, *, font_px: float) -> str:
+    """``a · b · c`` with as many whole parts as fit in ``max_px``; an ellipsis when some are left out."""
+    out = ""
+    for idx, part in enumerate(parts):
+        candidate = part if not out else f"{out} · {part}"
+        if text_px_width(candidate + (" · …" if idx < len(parts) - 1 else ""), font_px=font_px) <= max_px:
+            out = candidate
+        else:
+            return f"{out} · …" if out else part
+    return out
+
+
+def _render_lineage_cards(
+    nodes: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    raw_lanes: list[dict[str, Any]],
+    kids: dict[str, list[dict[str, Any]]],
+    lane_tone: dict[str, str],
+    data: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Draw every node as a card: its name, its summary and its badges, one column per generation.
+
+    Rows are assigned leaf by leaf and then tidied per column, so two cards of one column are always at least
+    one row apart; the canvas grows with the number of rows instead of squeezing them.
+    """
+    best_id = str(data.get("best")) if data.get("best") is not None else None
+    rows: dict[str, float] = {}
+    counter = 0.0
+
+    def assign(node: dict[str, Any], lane_id: str, block: list[str]) -> None:
+        nonlocal counter
+        nid = str(node["id"])
+        children = [c for c in kids.get(nid, ()) if str(c.get("lane")) == lane_id]
+        if not children:
+            rows[nid] = counter
+            counter += 1.0
+        else:
+            for child in children:
+                assign(child, lane_id, block)
+            rows[nid] = (rows[str(children[0]["id"])] + rows[str(children[-1]["id"])]) / 2.0
+
+    def tidy(block: list[str]) -> None:
+        gen_of = {nid: int(by_id[nid].get("gen") or 0) for nid in block}
+        gens = sorted(set(gen_of.values()))
+        for gen in gens:
+            column = sorted((nid for nid in block if gen_of[nid] == gen), key=lambda nid: rows[nid])
+            for prev, cur in zip(column, column[1:]):
+                if rows[cur] < rows[prev] + 1.0:
+                    rows[cur] = rows[prev] + 1.0
+        # Parents return to the middle of their children as far as their neighbours in the column allow.
+        for gen in reversed(gens[:-1]):
+            column = sorted((nid for nid in block if gen_of[nid] == gen), key=lambda nid: rows[nid])
+            for idx, nid in enumerate(column):
+                lane_id = str(by_id[nid].get("lane"))
+                children = [c for c in kids.get(nid, ()) if str(c.get("lane")) == lane_id]
+                if not children:
+                    continue
+                low = rows[column[idx - 1]] + 1.0 if idx > 0 else float("-inf")
+                high = rows[column[idx + 1]] - 1.0 if idx + 1 < len(column) else float("inf")
+                want = (rows[str(children[0]["id"])] + rows[str(children[-1]["id"])]) / 2.0
+                rows[nid] = min(max(want, low), high)
+
+    for lane in raw_lanes:
+        lid = str(lane["id"])
+        block: list[str] = []
+        for root_node in (
+            n for n in nodes if n.get("lane") == lid and by_id.get(str(n.get("parent") or ""), {}).get("lane") != lid
+        ):
+            assign(root_node, lid, block)
+        if block:
+            tidy(block)
+            counter = max(rows[nid] for nid in block) + 1.6
+    for n in sorted((q for q in nodes if str(q["id"]) not in rows), key=lambda q: -int(q.get("gen") or 0)):
+        rows[str(n["id"])] = counter
+        counter += 1.0
+
+    max_gen = max(int(n.get("gen") or 0) for n in nodes)
+    top = 14.0
+    col_x = lambda gen: _CARD_MARGIN + gen * (_CARD_W + _CARD_COL_GAP)  # noqa: E731
+    row_y = lambda row: top + row * _CARD_ROW  # noqa: E731
+    w = _CARD_MARGIN + max_gen * (_CARD_W + _CARD_COL_GAP) + _CARD_W + _CARD_MARGIN
+    h = top + (max(rows.values()) + 1.0) * _CARD_ROW + 30.0
+
+    out: list[str] = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.0f} {h:.0f}" class="lin-cards" width="{w:.0f}" height="{h:.0f}" role="img">']
+    for g in range(max_gen + 1):
+        gx = col_x(g) + _CARD_W / 2.0
+        out.append(_svg_text(gx, h - 10.0, f"G{g}", "tk"))
+
+    def card_box(n: dict[str, Any]) -> tuple[float, float]:
+        return col_x(int(n.get("gen") or 0)), row_y(rows[str(n["id"])]) + _CARD_ROW / 2.0
+
+    for n in nodes:
+        parent = by_id.get(str(n.get("parent") or ""))
+        if parent is None:
+            continue
+        px, py = card_box(parent)
+        cx, cy = card_box(n)
+        mx = (px + _CARD_W + cx) / 2.0
+        role = "bad" if n.get("state") == "failed" else lane_tone.get(str(n.get("lane")), "dim")
+        d = f"M{px + _CARD_W:.1f},{py:.1f} C{mx:.1f},{py:.1f} {mx:.1f},{cy:.1f} {cx:.1f},{cy:.1f}"
+        out.append(_svg_path(d, "ln", role=role, sw=1.6, op=0.6))
+
+    for n in nodes:
+        nid = str(n["id"])
+        state = str(n.get("state") or "done")
+        name = _node_text(n, "name")
+        summary = _node_text(n, "summary")
+        badges = [str(b) for b in (n.get("badges") or ()) if str(b).strip()]
+        tag = str(n.get("label") or nid)
+        is_best = nid == best_id
+        if is_best:
+            name = f"★ {name or tag}"
+        # The id ends the name line while the name fits beside it. A longer name wraps onto a second line and
+        # takes the whole width: what the step was for matters more than its id.
+        name_x, edge = 30.0, _CARD_W - 12.0
+        tag_w = text_px_width(tag, font_px=10.5)
+        tag_moved = bool(name) and text_px_width(name, font_px=12.5) > edge - name_x - tag_w - 10.0
+        name_lines = _wrap_text(name, edge - name_x - (0.0 if tag_moved else tag_w + 10.0), font_px=12.5) if name else []
+        badge_parts = [("人工" if b == "user" else b) for b in badges[:5]]
+        with_id = _join_fitting(badge_parts, edge - 12.0 - tag_w - 10.0, font_px=10.5)
+        badges_text = _join_fitting(badge_parts, edge - 12.0, font_px=10.5)
+        # On the last line the id yields its place when it would cost a badge
+        tag_last = tag_moved and with_id == badges_text
+        if tag_last:
+            badges_text = with_id
+        head = len(name_lines) or 1
+        lines = head + (1 if summary else 0) + (1 if (badges_text or tag_last) else 0)
+        card_h = lines * _CARD_LINE + _CARD_LINE
+        x = col_x(int(n.get("gen") or 0))
+        y = row_y(rows[nid]) + (_CARD_ROW - card_h) / 2.0
+
+        tone = lane_tone.get(str(n.get("lane")), "dim")
+        if is_best:
+            stroke_role, sw = "primary", 2.4
+        elif state == "failed":
+            stroke_role, sw = "bad", 1.5
+        elif state == "running":
+            stroke_role, sw = "primary", 1.5
+        elif state == "pending":
+            stroke_role, sw = "faint", 1.3
+        else:
+            stroke_role, sw = tone, 1.2
+        raw_q = n.get("quality")
+        q_val = float(raw_q) if (isinstance(raw_q, (int, float)) and not isinstance(raw_q, bool)) else 0.45
+        dot_r = 6.6 if is_best else 3.8 + min(1.0, max(0.0, q_val)) * 1.6
+
+        dash_attr = ' stroke-dasharray="5 4"' if state in ("running", "pending") else ""
+        title = " · ".join(part for part in (tag, name, summary, badges_text) if part)
+        # A node marked ``clickable: false`` has no task to inspect (the start node of a tree): no ref, no hand
+        clickable = n.get("clickable") is not False
+        ref_attr = (
+            f' data-ref="{esc(json.dumps(dict(n.get("ref") or {"meta": {"cand": nid}}), ensure_ascii=False))}"'
+            if clickable
+            else ""
+        )
+        # Everything below is written in the group's own coordinates: the group is already at (x, y).
+        line1_y = _CARD_LINE * 1.5 - 4.5
+        last_y = line1_y + _CARD_LINE * (lines - 1)
+        out.append(
+            f'<g class="lineage-node" data-node-id="{esc(nid)}" data-node-state="{esc(state)}" data-card="1"'
+            f' data-node-name="{esc(_node_text(n, "name") or tag)}" data-node-summary="{esc(summary)}"'
+            f'{ref_attr} transform="translate({x:.1f},{y:.1f})" style="cursor:{"pointer" if clickable else "default"}">'
+        )
+        out.append(f"<title>{esc(title)}</title>")
+        if is_best:
+            out.append(_svg_rect(-4.0, -4.0, _CARD_W + 8.0, card_h + 8.0, role="primary", op=0.14, rx=13.0))
+        out.append(_svg_rect(0.0, 0.0, _CARD_W, card_h, cls="card", stroke=stroke_role, sw=sw, rx=10.0, extra=dash_attr))
+        out.append(_svg_circle(18.0, line1_y - 4.0, dot_r, "ring2", stroke=stroke_role, sw=2.2 if is_best else 1.8,
+                               extra=f' data-main-ring="1"{dash_attr}'))
+        if state == "done":
+            out.append(_svg_circle(18.0, line1_y - 4.0, dot_r * 0.46, "dot", role=stroke_role, op=round(0.35 + 0.65 * q_val, 2)))
+        elif state == "failed":
+            out.append(_svg_circle(18.0, line1_y - 4.0, dot_r * 0.38, "dot", role="bad", op=0.7))
+        for idx, line in enumerate(name_lines):
+            out.append(_svg_text(name_x, line1_y + _CARD_LINE * idx, line, "cname", "start", role="ink",
+                                 weight=700 if is_best else 600, size=12.5))
+        if not tag_moved:
+            out.append(_svg_text(edge, line1_y, tag, "cmeta", "end", role="dim", size=10.5))
+        if summary:
+            sum_role = "bad" if state == "failed" else ("ink3" if state == "running" else "ink2")
+            out.append(_svg_text(12.0, line1_y + _CARD_LINE * head, _fit_text(summary, _CARD_W - 24.0, font_px=11.5), "csum", "start",
+                                 role=sum_role, size=11.5))
+        if badges_text:
+            out.append(_svg_text(12.0, last_y, _fit_text(badges_text, edge - 12.0 - (tag_w + 10.0 if tag_last else 0.0), font_px=10.5),
+                                 "cmeta", "start", role="dim", size=10.5))
+        if tag_last:
+            out.append(_svg_text(edge, last_y, tag, "cmeta", "end", role="dim", size=10.5))
+        out.append("</g>")
+
+    out.append("</svg>")
+
+    lg_items: list[tuple[str, str, str, str | None]] = [
+        ("dot", lane_tone[str(l["id"])], str(l.get("label") or l["id"]), None) for l in raw_lanes
+    ]
+    if best_id and best_id in by_id:
+        lg_items.append(("dot", "primary", "当前最优 ★", None))
+    if any(n.get("state") == "running" for n in nodes):
+        lg_items.append(("ring", "primary", "进行中（虚线边框）", None))
+    if any(n.get("state") == "failed" for n in nodes):
+        lg_items.append(("dot", "bad", "失败", None))
+    if any("user" in (n.get("badges") or ()) for n in nodes):
+        lg_items.append(("dot", "amber", "人工插入", None))
+    return "".join(out), render_legend(lg_items)
+
 
 def render_lineage(data: Mapping[str, Any], width: int = 860, height: int = 430) -> tuple[str, str]:
     nodes = [dict(n) for n in (data.get("nodes") or ())]
@@ -1526,6 +1750,9 @@ def render_lineage(data: Mapping[str, Any], width: int = 860, height: int = 430)
             kids.setdefault(pid, []).append(n)
     for group in kids.values():
         group.sort(key=lambda item: float(item.get("order") or 0))
+
+    if len(nodes) <= _CARD_NODE_CAP and any(_node_text(n, "name") or _node_text(n, "summary") for n in nodes):
+        return _render_lineage_cards(nodes, by_id, raw_lanes, kids, lane_tone, data)
 
     slots = 0.0
     lane_gap = 0.9
@@ -1668,11 +1895,13 @@ def render_lineage(data: Mapping[str, Any], width: int = 860, height: int = 430)
         stroke_role = "bad" if state == "failed" else ("faint" if state == "pending" else ("primary" if (nid == best_id or state == "running") else tone))
 
         resolved_ref = n.get("ref") if isinstance(n.get("ref"), Mapping) else {"meta": {"cand": nid}}
-        ref_json = esc(json.dumps(dict(resolved_ref), ensure_ascii=False))
+        # A node marked ``clickable: false`` has no task to inspect (the start node of a tree): no ref, no hand
+        clickable = n.get("clickable") is not False
+        ref_attr = f' data-ref="{esc(json.dumps(dict(resolved_ref), ensure_ascii=False))}"' if clickable else ""
 
         out.append(
             f'<g class="lineage-node" data-node-id="{esc(nid)}" data-node-state="{esc(state)}"'
-            f' data-ref="{ref_json}" transform="translate({nx:.1f},{ny:.1f})" style="cursor:pointer">'
+            f'{ref_attr} transform="translate({nx:.1f},{ny:.1f})" style="cursor:{"pointer" if clickable else "default"}">'
         )
 
         # Best outer halo (diameter >= 37 > 14, not classified as small marker)
@@ -2292,6 +2521,109 @@ def render_markdown(data: Mapping[str, Any]) -> str:
     return f'<div class="md">{"".join(out)}</div>'
 
 
+# A ``key: value`` line (the run inputs at the top of a work order) and a list item with its indentation.
+_DOC_KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.\-]{0,40}):\s*(.*)$")
+_DOC_ITEM_RE = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
+_DOC_MIN_KV_ROWS = 3
+
+
+def render_document(text: str) -> str:
+    """A Markdown document set out for reading, unlike the flattened ``render_markdown`` of panel notes.
+
+    Headings keep their level, lists nest by indentation, a fenced block stays code, and a run of ``key: value``
+    lines becomes a two-column table. The text is escaped before any inline rule of ``_render_inline_markdown``.
+    """
+    out: list[str] = []
+    para: list[str] = []
+    kv: list[tuple[str, str]] = []
+    code_lines: list[str] = []
+    # One [indent, tag, item open] per open list, the outermost first
+    lists: list[list[Any]] = []
+    in_fence = False
+
+    def close_para() -> None:
+        if para:
+            out.append("<p>" + "<br>".join(_render_inline_markdown(ln) for ln in para) + "</p>")
+            para.clear()
+
+    def close_kv() -> None:
+        if len(kv) >= _DOC_MIN_KV_ROWS:
+            rows = "".join(
+                f"<tr><th>{esc(k)}</th><td>{_render_inline_markdown(v) or '—'}</td></tr>" for k, v in kv
+            )
+            out.append(f'<table class="kv"><tbody>{rows}</tbody></table>')
+        else:
+            para.extend(f"{k}: {v}" for k, v in kv)
+            close_para()
+        kv.clear()
+
+    def close_text() -> None:
+        close_para()
+        close_kv()
+
+    def close_list() -> None:
+        indent, tag, item_open = lists.pop()
+        out.append("</li>" if item_open else "")
+        out.append(f"</{tag}>")
+
+    def close_lists(depth: int = 0) -> None:
+        while len(lists) > depth:
+            close_list()
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            close_text()
+            close_lists()
+            if in_fence:
+                out.append("<pre><code>" + esc("\n".join(code_lines)) + "</code></pre>")
+                code_lines.clear()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            code_lines.append(raw)
+            continue
+        if not stripped:
+            close_text()
+            continue
+        item = _DOC_ITEM_RE.match(raw)
+        if item:
+            close_text()
+            indent = len(item.group(1).replace("\t", "    ")) // 2
+            tag = "ol" if item.group(2)[0].isdigit() else "ul"
+            while lists and lists[-1][0] > indent:
+                close_list()
+            if not lists or lists[-1][0] < indent or lists[-1][1] != tag:
+                if lists and lists[-1][0] == indent and lists[-1][1] != tag:
+                    close_list()
+                out.append(f"<{tag}>")
+                lists.append([indent, tag, False])
+            if lists[-1][2]:
+                out.append("</li>")
+            out.append("<li>" + _render_inline_markdown(item.group(3)))
+            lists[-1][2] = True
+            continue
+        close_lists()
+        if stripped.startswith(("# ", "## ", "### ", "#### ", "##### ")):
+            close_text()
+            level = min(4, len(stripped) - len(stripped.lstrip("#")))
+            out.append(f"<h{level}>{_render_inline_markdown(stripped.lstrip('#').strip())}</h{level}>")
+            continue
+        pair = _DOC_KV_RE.match(stripped)
+        if pair:
+            close_para()
+            kv.append((pair.group(1), pair.group(2)))
+            continue
+        close_kv()
+        para.append(stripped)
+
+    close_text()
+    close_lists()
+    if code_lines:
+        out.append("<pre><code>" + esc("\n".join(code_lines)) + "</code></pre>")
+    return f'<div class="doc">{"".join(out)}</div>'
+
+
 # ---------------------------------------------------------------------------
 # 9–12. Comparative Experiment Renderers: grouped / tradeoff / deviation / slope
 # (docs/web/panel-contract.md §4, modeled on docs/web/examples/chartkit/chartkit.py)
@@ -2365,6 +2697,32 @@ def _fit_text(text: str, max_px: float, *, font_px: float) -> str:
     while out and text_px_width(out + "…", font_px=font_px) > max_px:
         out = out[:-1]
     return (out + "…") if out else text[:1]
+
+
+def _wrap_text(text: str, max_px: float, *, font_px: float, max_lines: int = 2) -> list[str]:
+    """``text`` on up to ``max_lines`` lines that each fit ``max_px``; the last line is cut when the text runs longer.
+
+    A line breaks after a space or a light punctuation mark when one falls in the latter half of what fits, so
+    that a clause is kept whole where that can be done.
+    """
+    lines: list[str] = []
+    rest = text
+    while rest and len(lines) < max_lines:
+        if text_px_width(rest, font_px=font_px) <= max_px:
+            lines.append(rest)
+            break
+        if len(lines) == max_lines - 1:
+            lines.append(_fit_text(rest, max_px, font_px=font_px))
+            break
+        fits = 1
+        while fits < len(rest) and text_px_width(rest[: fits + 1], font_px=font_px) <= max_px:
+            fits += 1
+        cut = max(rest.rfind(sep, 0, fits) + 1 for sep in (" ", "，", "、", "；", ",", ";"))
+        if cut < fits // 2:
+            cut = fits
+        lines.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    return lines
 
 
 def render_grouped(data: Mapping[str, Any], width: int = 560, height: int = 300) -> tuple[str, str] | None:
@@ -2931,6 +3289,7 @@ __all__ = [
     "render_bars",
     "render_controls",
     "render_deviation",
+    "render_document",
     "render_grouped",
     "render_legend",
     "render_lineage",

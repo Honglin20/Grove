@@ -124,6 +124,47 @@ def open(
     return cand
 
 
+def _clip_text(text: object, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else f"{clean[: limit - 1]}…"
+
+
+def _node_name(cand: Mapping[str, Any], cands: Mapping[str, Any] | None = None) -> str:
+    """What the candidate was minted for, as the panels call it.
+
+    In order: the user's note it answers; the meta-guidance it carries out; the direction a root opens a lineage
+    on; and for a variant of a parent, whether it borrows from other lineages, and which generation it is.
+    """
+    direction = str(cand.get("direction") or "").strip()
+    if cand.get("tag") == "user":
+        return _clip_text(f"人工指定：{direction}", 40) if direction else "人工指定"
+    guidance = cand.get("guidance")
+    if isinstance(guidance, Mapping) and str(guidance.get("title") or "").strip():
+        return _clip_text(guidance["title"], 40)
+    if not cand.get("parent"):
+        return f"起点 · {_clip_text(direction, 30)}" if direction and direction != "自由探索" else "起点候选"
+    lane = str(cand.get("lane") or cand.get("id"))
+    foreign = isinstance(cands, Mapping) and any(
+        isinstance(cands.get(str(ref)), Mapping) and str(cands[str(ref)].get("lane") or ref) != lane
+        for ref in (cand.get("refs") or ())
+    )
+    return f"{'跨谱系借鉴' if foreign else '谱系内变异'} · 第 {int(cand.get('gen', 0)) + 1} 代"
+
+
+def _node_summary(cand: Mapping[str, Any]) -> str:
+    """What came of the candidate in the agent's words; its stage while there is nothing yet."""
+    if cand.get("outcome") == "all_failed":
+        return _clip_text(cand.get("last_error") or "失败", 120)
+    if str(cand.get("last_summary") or "").strip():
+        return _clip_text(cand["last_summary"], 120)
+    stage = str(cand.get("stage") or "")
+    if stage == "debug":
+        return f"调试中（第 {int(cand.get('attempt', 1))}/{int(cand.get('max_attempts', 1))} 次）"
+    if stage == "evaluate":
+        return "评测中"
+    return "实现中"
+
+
 def roots(s: dict[str, Any]) -> int:
     """Return total number of minted root candidates."""
     cands = s.get("lineage", {}).get("cands", {})
@@ -657,7 +698,10 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
         if c.get("tag") == "user":
             badges.append("user")
         if outcome == "repaired":
-            badges.append("repaired")
+            badges.append("修复")
+        raw_fit = c.get("fitness")
+        if isinstance(raw_fit, (int, float)) and not isinstance(raw_fit, bool):
+            badges.append(f"{float(raw_fit):.6g}")
         g_info = c.get("guidance")
         if isinstance(g_info, Mapping) and g_info.get("id"):
             badges.append(str(g_info["id"]))
@@ -678,6 +722,8 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "id": cid,
                 "label": cid,
+                "name": _node_name(c, cands_map),
+                "summary": _node_summary(c),
                 "gen": int(c.get("gen", 0)),
                 "lane": str(c.get("lane") or cid),
                 "parent": parent_ref,

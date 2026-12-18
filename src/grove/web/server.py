@@ -22,8 +22,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
+from grove.host.transcripts import find_transcript, read_transcript
 from grove.plot.charts import (
     extract_pinned_stats,
+    render_document,
     render_panel,
     render_panel_svg,
     render_stats,
@@ -275,6 +277,91 @@ def _fallback_goal_from_inputs(inputs: Mapping[str, Any], *, limit: int = 3) -> 
     return " · ".join(parts)
 
 
+def match_tasks_by_ref(tasks: Sequence[Mapping[str, Any]], ref_obj: Any) -> list[Mapping[str, Any]]:
+    """Tasks a ``ref`` filter points at (``docs/web/panel-contract.md`` §6): by task ``name`` and by ``meta`` keys."""
+    if not isinstance(ref_obj, Mapping):
+        return []
+    name = ref_obj.get("name")
+    meta = ref_obj.get("meta")
+    if not (isinstance(name, str) and name) and not isinstance(meta, Mapping):
+        return []
+    matched: list[Mapping[str, Any]] = []
+    for task in tasks:
+        if isinstance(name, str) and name and task.get("name") != name:
+            continue
+        if isinstance(meta, Mapping):
+            task_meta = task.get("meta") if isinstance(task.get("meta"), Mapping) else {}
+            if any(str(task_meta.get(key)) != str(value) for key, value in meta.items()):
+                continue
+        matched.append(task)
+    return matched
+
+
+_PLAN_MARKUP_RE: re.Pattern[str] = re.compile(r"[`*_]{1,3}")
+
+
+def _clip_plan(text: str, limit: int) -> str:
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+
+
+def read_task_plan(run_dir: Path, task_id: str, *, limit: int = 80) -> str:
+    """The sentence an agent wrote to ``tasks/<task_id>/plan.md`` before starting, or ``""``.
+
+    Agents write Markdown: a heading such as ``## 目的`` on the first line and the sentence under it. The first
+    line that is not a heading is the plan; a file of headings only gives its first heading.
+    """
+    path = run_dir / "tasks" / task_id / "plan.md"
+    try:
+        if not path.is_file():
+            return ""
+        headings: list[str] = []
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            text = _PLAN_MARKUP_RE.sub("", stripped.lstrip("#>*+- ").strip())
+            text = " ".join(text.split())
+            if not text:
+                continue
+            if stripped.startswith("#"):
+                headings.append(text)
+                continue
+            return _clip_plan(text, limit)
+        return _clip_plan(headings[0], limit) if headings else ""
+    except OSError:
+        return ""
+    return ""
+
+
+def name_nodes_after_their_plans(process_panel: dict[str, Any], run_dir: Path, tasks: Sequence[Mapping[str, Any]]) -> int:
+    """Rename tree nodes whose agent stated a purpose in ``plan.md``: the agent's own words outrank the method's label.
+
+    A node's ``ref`` names its tasks. The first purpose stated for it gives the name: every order asks for one, a
+    repair's included, and a repair does not change what the candidate set out to do. Returns how many nodes were
+    renamed.
+    """
+    if process_panel.get("type") != PanelType.LINEAGE:
+        return 0
+    data = process_panel.get("data")
+    if not isinstance(data, dict):
+        return 0
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return 0
+    agent_tasks = [t for t in tasks if t.get("kind") == "agent"]
+    agent_tasks.sort(key=lambda t: float(t.get("created_at") or 0.0))
+    renamed = 0
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        matched = match_tasks_by_ref(agent_tasks, node.get("ref"))
+        for task in matched:
+            plan = read_task_plan(run_dir, str(task.get("task_id") or ""))
+            if plan:
+                node["name"] = plan
+                renamed += 1
+                break
+    return renamed
+
+
 def parse_unified_diff(raw_diff: str) -> list[dict[str, Any]]:
     """Parse a unified Git patch into structured per-file hunks for Unified & Side-by-Side views."""
     if not raw_diff or not raw_diff.strip():
@@ -522,6 +609,45 @@ def read_full_task_log(run_dir: Path, task_id: str, *, job_id: str | None = None
     return {"task_id": task_id, "log": text, "total_lines": len(lines)}
 
 
+def transcript_summary(project_dir: Path, run_id: str, task_id: str, *, agent_id: str | None = None) -> dict[str, Any]:
+    """Where the conversation of the subagent behind one dispatch is, without reading it."""
+    location = find_transcript(project_dir, run_id, task_id, agent_id=agent_id)
+    if location is None:
+        return {"found": False}
+    try:
+        size_bytes = location.path.stat().st_size
+    except OSError:
+        size_bytes = 0
+    return {
+        "found": True,
+        "host": location.host,
+        "path": str(location.path),
+        "matched_by": location.matched_by,
+        "size_bytes": size_bytes,
+    }
+
+
+def read_agent_transcript(run_dir: Path, project_dir: Path, run_id: str, task_id: str, dispatch: int) -> dict[str, Any]:
+    """The conversation of the subagent that served ``dispatch`` of ``task_id`` (`docs/web/pages.md` §5)."""
+    db_path = run_dir / "grove.db"
+    conn = open_db_readonly(db_path)
+    try:
+        row = conn.execute(
+            "SELECT agent_session_id FROM dispatches WHERE run_id = ? AND task_id = ? AND dispatch = ?",
+            (run_id, task_id, int(dispatch)),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise KeyError(f"No dispatch {dispatch} for task {task_id!r} in run {run_id!r}")
+
+    location = find_transcript(project_dir, run_id, task_id, agent_id=dict(row).get("agent_session_id"))
+    payload: dict[str, Any] = {"task_id": task_id, "dispatch": int(dispatch), "found": False, "messages": []}
+    if location is not None:
+        payload = {**read_transcript(location), "task_id": task_id, "dispatch": int(dispatch)}
+    return payload
+
+
 def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: str) -> dict[str, Any]:
     """Assemble full Task Inspector payload (`docs/web/pages.md` §4)."""
     db_path = run_dir / "grove.db"
@@ -556,19 +682,25 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
             order_txt = arch_op.read_text(encoding="utf-8", errors="replace")
         elif op.is_file():
             order_txt = op.read_text(encoding="utf-8", errors="replace")
-        dispatches.append(
-            {
-                "dispatch": d_num,
-                "status": dd.get("status"),
-                "summary": dd.get("summary") or "",
-                "error_reason": dd.get("error_reason"),
-                "error_message": dd.get("error_message"),
-                "started_at": dd.get("started_at"),
-                "finished_at": dd.get("finished_at"),
-                "duration_seconds": dd.get("duration_seconds"),
-                "order_md": order_txt,
-            }
-        )
+        dispatch_info: dict[str, Any] = {
+            "dispatch": d_num,
+            "status": dd.get("status"),
+            "summary": dd.get("summary") or "",
+            "error_reason": dd.get("error_reason"),
+            "error_message": dd.get("error_message"),
+            "started_at": dd.get("started_at"),
+            "finished_at": dd.get("finished_at"),
+            "duration_seconds": dd.get("duration_seconds"),
+            "agent_session_id": dd.get("agent_session_id"),
+            "order_md": order_txt,
+            # The same text set out for the reading view; empty when there is no order
+            "order_html": render_document(order_txt) if order_txt else "",
+        }
+        if str(td.get("kind")) == "agent":
+            dispatch_info["transcript"] = transcript_summary(
+                project_dir, run_id, task_id, agent_id=dd.get("agent_session_id")
+            )
+        dispatches.append(dispatch_info)
 
     deliv_names = _safe_json_loads(td.get("deliverables_json"), [])
     deliverables: list[dict[str, Any]] = []
@@ -790,6 +922,9 @@ def build_run_payload(
         else:
             chart_panels.append(render_panel(p))
 
+    if process_panel is not None:
+        name_nodes_after_their_plans(process_panel, run_dir, all_tasks)
+
     # Build Process Canvas & Overview compact Process Strip
     process_strip: list[dict[str, str]] = []
     if process_panel is not None and process_panel["type"] == PanelType.STEPS:
@@ -819,18 +954,23 @@ def build_run_payload(
     elif process_panel is not None and process_panel["type"] == PanelType.LINEAGE:
         svg_html, legend_html = render_panel_svg(process_panel, width=880)
         nodes_list = process_panel["data"].get("nodes") or []
+        # A node a method marks ``clickable: false`` is no candidate (the start node of a tree): not counted
+        counted = [n for n in nodes_list if n.get("clickable") is not False]
         best_nid = process_panel["data"].get("best")
-        running_n = sum(1 for n in nodes_list if n.get("state") == "running")
-        done_n = sum(1 for n in nodes_list if n.get("state") == "done")
+        running_n = sum(1 for n in counted if n.get("state") == "running")
+        done_n = sum(1 for n in counted if n.get("state") == "done")
         now_parts = [f"已完成 {done_n} 个节点"]
         if running_n > 0:
             now_parts.append(f"{running_n} 个进行中")
         if best_nid:
             now_parts.append(f"当前最优 {best_nid}")
-        for n in nodes_list[-8:]:
+        for n in counted[-8:]:
+            full_label = str(n.get("name") or n.get("label") or n["id"])
             process_strip.append(
                 {
-                    "label": str(n.get("label") or n["id"]),
+                    # A node's name says what it set out to do; the bare id is only the fallback
+                    "label": full_label if len(full_label) <= 22 else f"{full_label[:21]}…",
+                    "title": full_label,
                     "status": str(n.get("state") or "done"),
                 }
             )
@@ -1199,6 +1339,16 @@ class _GroveRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(read_full_task_log(run_dir, task_id, job_id=q1("job_id")))
                 return
 
+            if raw_path == "/api/agent-transcript":
+                run_id, task_id, raw_dispatch = q1("run_id"), q1("task_id"), q1("dispatch")
+                if not run_id or not task_id or raw_dispatch is None:
+                    self._send_json({"error": "Missing run_id, task_id or dispatch"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                dispatch_num = int(raw_dispatch)
+                run_dir, proj_dir, _, _ = reg.locate_run_dir(run_id, project_filter=q1("project"))
+                self._send_json(read_agent_transcript(run_dir, proj_dir, run_id, task_id, dispatch_num))
+                return
+
             if raw_path == "/api/diff":
                 run_id, task_id = q1("run_id"), q1("task_id")
                 if not run_id or not task_id:
@@ -1322,11 +1472,13 @@ __all__ = [
     "main",
     "open_db_readonly",
     "parse_unified_diff",
+    "read_agent_transcript",
     "read_full_task_log",
     "read_task_diff",
     "read_task_file",
     "run_server",
     "serve",
+    "transcript_summary",
     "validate_safe_rel_path",
     "write_web_metadata",
 ]

@@ -1,5 +1,9 @@
 """Pure synchronous Hill-Climbing / Greedy mutation state machine (``master-plan.md`` §5.2).
 
+One round mutates the single current global best candidate in ``max_concurrent_tasks`` different
+directions at once, waits until every one of them has been evaluated, and takes the best of them as
+the root of the next round. Nothing is dispatched from an anchor while that anchor's round is open.
+
 Imports ONLY Python standard library modules and ``grove.api``. Performs zero external I/O.
 """
 
@@ -30,6 +34,10 @@ _MAX_RECENT_ANCHOR_FAILURES: Final[int] = 32
 _MAX_BRIEF_FAILURES: Final[int] = 6
 _PANEL_SAMPLE_CAP: Final[int] = 900
 _NODE_SAMPLE_CAP: Final[int] = 1800
+_NAME_CAP: Final[int] = 40
+_SUMMARY_CAP: Final[int] = 120
+# The lineage's root: the code the first round starts from. It is no candidate, so it has an id of its own.
+_START_ID: Final[str] = "start"
 
 MUTATION_FOCI: Final[tuple[tuple[str, str], ...]] = (
     (
@@ -59,6 +67,23 @@ MUTATION_FOCI: Final[tuple[tuple[str, str], ...]] = (
 )
 
 _FOCUS_DESCRIPTIONS: Final[dict[str, str]] = dict(MUTATION_FOCI)
+
+# What a focus is called on the panels. The brief keeps the English name, which an agent can quote back.
+_FOCUS_LABELS: Final[dict[str, str]] = {
+    "algorithmic_structure": "算法结构重构",
+    "parameter_calibration": "参数校准",
+    "local_refinement": "局部精修",
+    "boundary_and_stability": "边界与稳定性",
+    "heuristic_scoring": "启发式打分",
+    "simplification_fusion": "简化融合",
+    "user_note": "人工指定",
+}
+
+_OUTCOME_LABELS: Final[dict[str, str]] = {
+    "accepted": "选中",
+    "rejected": "落选",
+    "failed": "失败",
+}
 
 
 def _extract_score(output_json: Mapping[str, Any], score_key: str) -> float | None:
@@ -107,13 +132,27 @@ def _format_delta(delta: float) -> str:
     return f"{sign}{body}"
 
 
+def _clip(text: str, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else f"{clean[: limit - 1]}…"
+
+
+def _start_label(inputs: Mapping[str, Any]) -> str:
+    """What the first round starts from, as the lineage's root and the table's parent column name it."""
+    initial = str(inputs.get("initial_program") or "").strip()
+    if initial:
+        return Path(initial).name
+    return "HEAD" if inputs.get("use_worktree") else str(inputs.get("artifact") or "起点")
+
+
 def _build_eval_argv(evaluator_template: Sequence[Any], artifact_path: str) -> list[str]:
     """Substitute ``$ARTIFACT`` with the candidate's artifact path (``$OUTPUT_JSON`` is resolved by runtime)."""
     return [str(token).replace("$ARTIFACT", artifact_path) for token in evaluator_template]
 
 
 class Greedy(Method):
-    """Hill-Climbing / Greedy mutation baseline anchored on the single current global best candidate."""
+    """Hill-Climbing / Greedy mutation baseline: each round proposes ``max_concurrent_tasks`` mutations of the
+    current global best and the best of them, if strictly better, becomes the next round's anchor."""
 
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         s = ctx.state
@@ -137,6 +176,9 @@ class Greedy(Method):
                 eval_seq=0,
                 bare=0,
                 reevaluate=None,
+                round_no=0,
+                round_members=[],
+                rounds=[],
             )
             ctx.headline(f"Greedy 0/{ctx.inputs['max_total_tasks']} · starting hill-climbing", notify=False)
             return self._refill(ctx)
@@ -219,9 +261,8 @@ class Greedy(Method):
             ctx.publish(self._build_panels(ctx))
 
     # ------------------------------------------------------------------
-    # Core Hill-Climbing Transitions & Rolling Refill
+    # Rounds: open, judge, close
     # ------------------------------------------------------------------
-
     def _pop_reevaluate_tasks(self, ctx: ContextProtocol) -> list[Task]:
         s = ctx.state
         cid = s.get("reevaluate")
@@ -237,6 +278,11 @@ class Greedy(Method):
         cands = state["candidates"]
         return [cands[cid] for cid in state["cand_order"] if cands[cid]["status"] == "running"]
 
+    def _round_open(self, state: Mapping[str, Any]) -> bool:
+        """True while any member of the current round is still being implemented, debugged or evaluated."""
+        cands = state["candidates"]
+        return any(cid in cands and cands[cid]["status"] == "running" for cid in state["round_members"])
+
     def _record_eval_point(
         self,
         state: dict[str, Any],
@@ -244,6 +290,7 @@ class Greedy(Method):
         cand: Mapping[str, Any],
         score: float | None,
         improved: bool,
+        best: float | None = None,
     ) -> None:
         state["eval_seq"] = int(state["eval_seq"]) + 1
         state["eval_history"].append(
@@ -251,7 +298,7 @@ class Greedy(Method):
                 "idx": state["eval_seq"],
                 "cand": cand["id"],
                 "score": score,
-                "best": state["best_score"],
+                "best": state["best_score"] if best is None else best,
                 "improved": improved,
                 "tag": cand["tag"],
             }
@@ -278,6 +325,39 @@ class Greedy(Method):
         if len(history) > _MAX_RECENT_ANCHOR_FAILURES:
             del history[: len(history) - _MAX_RECENT_ANCHOR_FAILURES]
 
+    def _judge(self, ctx: ContextProtocol, scored: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+        """Close a set of scored candidates at once: the best of them wins if it strictly beats the global best."""
+        s = ctx.state
+        direction = str(ctx.inputs["direction"])
+        winner: dict[str, Any] | None = None
+        for cand in scored:
+            sc = cand["score"]
+            if sc is None:
+                continue
+            if _is_strict_improvement(float(sc), s["best_score"], direction) and (
+                winner is None or _is_strict_improvement(float(sc), float(winner["score"]), direction)
+            ):
+                winner = cand
+        best_after = float(winner["score"]) if winner is not None else s["best_score"]
+
+        for cand in scored:
+            improved = cand is winner
+            cand["status"] = "done"
+            cand["stage"] = "done"
+            cand["outcome"] = "accepted" if improved else "rejected"
+            s["completed"] = int(s["completed"]) + 1
+            self._record_eval_point(s, cand=cand, score=cand["score"], improved=improved, best=best_after)
+            if not improved:
+                self._record_anchor_non_improvement(s, cand, outcome="rejected")
+
+        if winner is not None:
+            if s["first_score"] is None:
+                s["first_score"] = float(winner["score"])
+            s["best_cand_id"] = winner["id"]
+            s["best_score"] = float(winner["score"])
+            s["improvements"] = int(s["improvements"]) + 1
+        return winner
+
     def _handle_valid_score(
         self,
         ctx: ContextProtocol,
@@ -286,9 +366,6 @@ class Greedy(Method):
         out_json: Mapping[str, Any],
     ) -> list[Action]:
         s = ctx.state
-        direction = str(ctx.inputs["direction"])
-        improved = _is_strict_improvement(score_val, s["best_score"], direction)
-
         cand["score"] = score_val
         raw_metrics = out_json.get("metrics")
         if isinstance(raw_metrics, Mapping):
@@ -298,27 +375,14 @@ class Greedy(Method):
                 if v is None or isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v))
             }
 
-        if s["first_score"] is None:
-            s["first_score"] = score_val
-
-        if improved:
-            s["best_cand_id"] = cand["id"]
-            s["best_score"] = score_val
-            s["improvements"] = int(s["improvements"]) + 1
-            cand["outcome"] = "accepted"
+        if cand["tag"] == "user":
+            # A user-directed candidate is not part of a round and is judged as soon as it is scored.
+            winner = self._judge(ctx, [cand])
+            self._emit_throttled_headline(ctx, improved=winner is not None)
         else:
-            cand["outcome"] = "rejected"
-
-        cand["status"] = "done"
-        cand["stage"] = "done"
-        s["completed"] = int(s["completed"]) + 1
-
-        self._record_eval_point(s, cand=cand, score=score_val, improved=improved)
-        if not improved:
-            self._record_anchor_non_improvement(s, cand, outcome="rejected")
-
-        self._emit_throttled_headline(ctx, improved=improved)
-        return self._refill(ctx)
+            cand["status"] = "scored"
+            cand["stage"] = "wait_round"
+        return self._after_settlement(ctx)
 
     def _handle_attempt_failure(
         self,
@@ -345,8 +409,24 @@ class Greedy(Method):
         cand["outcome"] = "failed"
         s["completed"] = int(s["completed"]) + 1
         self._record_anchor_non_improvement(s, cand, outcome="failed")
+        if cand["tag"] == "user":
+            self._emit_throttled_headline(ctx, improved=False)
+        return self._after_settlement(ctx)
 
-        self._emit_throttled_headline(ctx, improved=False)
+    def _after_settlement(self, ctx: ContextProtocol) -> list[Action]:
+        """Close the round once none of its members is in flight, then refill."""
+        s = ctx.state
+        if s["round_members"] and not self._round_open(s):
+            members = [s["candidates"][cid] for cid in s["round_members"]]
+            s["round_members"] = []
+            scored = [c for c in members if c["status"] == "scored"]
+            winner = self._judge(ctx, scored)
+            for rnd in reversed(s["rounds"]):
+                if rnd["winner"] is None and not rnd.get("closed"):
+                    rnd["winner"] = winner["id"] if winner is not None else ""
+                    rnd["closed"] = True
+                    break
+            self._emit_round_headline(ctx, winner=winner, size=len(members))
         return self._refill(ctx)
 
     def _emit_throttled_headline(self, ctx: ContextProtocol, *, improved: bool) -> None:
@@ -354,25 +434,33 @@ class Greedy(Method):
         completed = int(s["completed"])
         max_total = int(ctx.inputs["max_total_tasks"])
         best_disp = (
-            f"{_format_score(s['best_score'])} ({s['best_cand_id']})"
-            if s["best_score"] is not None
-            else "—"
+            f"{_format_score(s['best_score'])} ({s['best_cand_id']})" if s["best_score"] is not None else "—"
         )
         if improved:
-            text = (
-                f"Greedy {completed}/{max_total} · new best {best_disp} "
-                f"· improvements {s['improvements']}"
-            )
+            text = f"Greedy {completed}/{max_total} · new best {best_disp} · improvements {s['improvements']}"
             ctx.headline(text, notify=True)
         elif completed > 0 and completed % 5 == 0:
+            ctx.headline(f"Greedy {completed}/{max_total} · best {best_disp} · improvements {s['improvements']}", notify=True)
+        else:
+            ctx.headline(f"Greedy {completed}/{max_total} · best {best_disp}", notify=False)
+
+    def _emit_round_headline(self, ctx: ContextProtocol, *, winner: dict[str, Any] | None, size: int) -> None:
+        s = ctx.state
+        completed = int(s["completed"])
+        max_total = int(ctx.inputs["max_total_tasks"])
+        round_no = int(s["round_no"])
+        if winner is not None:
             text = (
-                f"Greedy {completed}/{max_total} · best {best_disp} "
-                f"· improvements {s['improvements']}"
+                f"Greedy {completed}/{max_total} · round {round_no}: best of {size} is {winner['id']} "
+                f"({_format_score(winner['score'])}), now the anchor · improvements {s['improvements']}"
             )
             ctx.headline(text, notify=True)
-        else:
-            text = f"Greedy {completed}/{max_total} · best {best_disp}"
-            ctx.headline(text, notify=False)
+            return
+        best_disp = (
+            f"{_format_score(s['best_score'])} ({s['best_cand_id']})" if s["best_score"] is not None else "—"
+        )
+        text = f"Greedy {completed}/{max_total} · round {round_no}: none of {size} beat {best_disp}"
+        ctx.headline(text, notify=completed > 0 and completed % 5 == 0)
 
     def _refill(self, ctx: ContextProtocol) -> list[Action]:
         s = ctx.state
@@ -381,21 +469,47 @@ class Greedy(Method):
         max_total = max(1, int(inp["max_total_tasks"]))
 
         spawned: list[Action] = [*self._pop_reevaluate_tasks(ctx)]
-        while len(self._in_flight_candidates(s)) < max_conc:
-            if s["inserts"]:
-                user_note = str(s["inserts"].pop(0))
-                spawned.append(self._mint_candidate(ctx, tag="user", user_note=user_note))
-            elif int(s["minted"]) < max_total:
-                s["minted"] = int(s["minted"]) + 1
-                spawned.append(self._mint_candidate(ctx, tag="planned", user_note=None))
-            else:
-                break
+
+        # A user note does not wait for the round: it takes the first free slot.
+        while s["inserts"] and len(self._in_flight_candidates(s)) < max_conc:
+            user_note = str(s["inserts"].pop(0))
+            spawned.append(self._mint_candidate(ctx, tag="user", user_note=user_note))
+
+        # The next round opens only on an idle machine, so all of its members share one anchor.
+        if (
+            not self._round_open(s)
+            and not self._in_flight_candidates(s)
+            and not s["inserts"]
+            and int(s["minted"]) < max_total
+        ):
+            spawned.extend(self._open_round(ctx))
 
         ctx.publish(self._build_panels(ctx))
 
         if not spawned and not self._in_flight_candidates(s) and not s["inserts"] and int(s["minted"]) >= max_total:
             return [Finish("budget_spent", summary=self._build_finish_summary(ctx))]
         return spawned
+
+    def _open_round(self, ctx: ContextProtocol) -> list[Task]:
+        s = ctx.state
+        max_conc = max(1, int(ctx.inputs["max_concurrent_tasks"]))
+        max_total = max(1, int(ctx.inputs["max_total_tasks"]))
+        size = max(0, min(max_conc, max_total - int(s["minted"])))
+        round_no = int(s["round_no"]) + 1
+        anchor = s.get("best_cand_id")
+        s["round_no"] = round_no
+
+        tasks: list[Task] = []
+        for _ in range(size):
+            s["minted"] = int(s["minted"]) + 1
+            tasks.append(
+                self._mint_candidate(
+                    ctx, tag="planned", user_note=None, round_no=round_no, anchor=anchor, round_size=size
+                )
+            )
+        s["round_members"] = [str(task.meta["cand"]) for task in tasks]
+        s["rounds"].append({"no": round_no, "anchor": anchor, "members": list(s["round_members"]), "winner": None})
+        return tasks
 
     # ------------------------------------------------------------------
     # Candidate Minting, Focus Diversification & Task Construction
@@ -456,16 +570,21 @@ class Greedy(Method):
         *,
         tag: str,
         user_note: str | None,
+        round_no: int | None = None,
+        anchor: str | None = None,
+        round_size: int | None = None,
     ) -> Task:
         s = ctx.state
         s["next_cand_seq"] = int(s["next_cand_seq"]) + 1
         cid = f"c{int(s['next_cand_seq']):04d}"
 
-        parent_id = self._resolve_anchor_parent(s, user_note)
+        parent_id = self._resolve_anchor_parent(s, user_note) if tag == "user" else anchor
         parent_cand = s["candidates"].get(parent_id) if parent_id else None
         anchor_score = parent_cand["score"] if parent_cand is not None else None
         gen = (int(parent_cand["gen"]) + 1) if parent_cand is not None else 0
         focus_name = self._assign_diversified_focus(ctx, parent_id=parent_id, tag=tag)
+        # A round's members sit in the round's own column; a user note sits next to what it was aimed at.
+        col = int(round_no) - 1 if tag == "planned" else (int(parent_cand["col"]) + 1 if parent_cand is not None else 0)
 
         sibling_count = sum(
             1
@@ -478,6 +597,9 @@ class Greedy(Method):
             "parent": parent_id,
             "anchor_score": anchor_score,
             "gen": gen,
+            "col": col,
+            "round": int(round_no) if tag == "planned" else None,
+            "round_size": int(round_size) if round_size else None,  # the whole round, known before it is minted
             "order": sibling_count + 1,
             "tag": tag,
             "focus": focus_name,
@@ -537,6 +659,16 @@ class Greedy(Method):
             f"- **Objective Metric**: `{score_key}` — {dir_phrase}",
             f"- **Target Artifact**: `{artifact}` ({'Git worktree in-place edit' if use_wt else 'write to current task directory'})",
         ]
+        if cand.get("round") is not None:
+            # A round's orders are written while its members are minted one by one, so the count cannot be taken
+            # from the candidates that exist; a round minted before this was recorded still falls back to that.
+            size = int(cand.get("round_size") or 0) or sum(
+                1 for c in s["candidates"].values() if c.get("round") == cand["round"]
+            )
+            lines.append(
+                f"- **This Round**: {cand['round']}, {size} mutations of the same anchor proposed at once; "
+                "the best of them, if it beats the anchor, becomes the next anchor."
+            )
 
         if parent_cand is not None:
             anchor_line = (
@@ -590,10 +722,10 @@ class Greedy(Method):
                 f"- **Active Parallel Siblings on Same Anchor**: {sib_desc} — keep your mutation orthogonal."
             )
 
+        # What was tried from the same starting code: on this anchor, and in the round the anchor itself won.
+        base_anchors = {parent_id, parent_cand.get("parent") if parent_cand is not None else None}
         same_anchor_failures = [
-            entry
-            for entry in s["recent_failures_on_anchor"]
-            if entry["anchor"] == parent_id
+            entry for entry in s["recent_failures_on_anchor"] if entry["anchor"] in base_anchors
         ][-_MAX_BRIEF_FAILURES:]
         if same_anchor_failures:
             lines.extend(
@@ -622,7 +754,7 @@ class Greedy(Method):
                     else f"1. Write the complete runnable candidate program to `{artifact}` inside your current task directory."
                 ),
                 "2. Do NOT run or modify protected black-box evaluator files to self-report scores; Grove launches objective evaluation automatically after sign-off.",
-                "3. Call `grove_done` with `status=\"ok\"` and a concise one-line `summary` describing your exact mutation.",
+                "3. Call `grove_done` with `status=\"ok\"` and a one-line `summary` (at most 40 characters) that says what you changed and what it is meant to improve.",
             ]
         )
         return "\n".join(lines)
@@ -683,7 +815,7 @@ class Greedy(Method):
                     if use_wt
                     else f"2. Write the complete repaired file to `{artifact}` inside your current task directory."
                 ),
-                "3. Call `grove_done` with `status=\"ok\"` and a concise one-line `summary` of the root cause and fix.",
+                "3. Call `grove_done` with `status=\"ok\"` and a one-line `summary` of the root cause and the fix.",
             ]
         )
         return "\n".join(lines)
@@ -742,12 +874,59 @@ class Greedy(Method):
         score_key = str(ctx.inputs["score_key"])
         completed = int(s["completed"])
         improvements = int(s["improvements"])
+        rounds = len(s["rounds"])
         if s["best_cand_id"] is not None and s["best_score"] is not None:
             return (
-                f"Greedy hill-climbing finished {completed} candidates ({improvements} accepted improvements): "
+                f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates, {improvements} accepted improvements): "
                 f"best {s['best_cand_id']} with {score_key}={_format_score(s['best_score'])}."
             )
-        return f"Greedy hill-climbing finished {completed} candidates without a valid scored candidate."
+        return f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates) without a valid scored candidate."
+
+    # ------------------------------------------------------------------
+    # What a candidate is called on the panels
+    # ------------------------------------------------------------------
+
+    def _focus_label(self, cand: Mapping[str, Any]) -> str:
+        if cand["tag"] == "user":
+            note = str(cand.get("user_note") or "").strip()
+            return _clip(f"人工指定：{note}", _NAME_CAP) if note else "人工指定"
+        return _FOCUS_LABELS.get(str(cand["focus"]), str(cand["focus"]))
+
+    def _stage_text(self, ctx: ContextProtocol, cand: Mapping[str, Any]) -> str:
+        stage = str(cand.get("stage") or "")
+        if stage == "debug":
+            return f"调试中（第 {int(cand['debug_attempts'])}/{int(ctx.inputs['max_debug_attempts'])} 次）"
+        if stage == "evaluate":
+            return "评测中"
+        if stage == "wait_round":
+            return f"已评分 {_format_score(cand['score'])}，等本轮其他候选评完"
+        return "实现中"
+
+    def _node_summary(self, ctx: ContextProtocol, cand: Mapping[str, Any]) -> str:
+        """What came of the candidate in the agent's own words; its stage while there is nothing yet."""
+        if cand["status"] == "failed":
+            return _clip(cand.get("last_error") or "失败", _SUMMARY_CAP)
+        if cand.get("last_summary"):
+            return _clip(cand["last_summary"], _SUMMARY_CAP)
+        return self._stage_text(ctx, cand)
+
+    def _node_badges(self, cand: Mapping[str, Any]) -> list[str]:
+        badges: list[str] = []
+        if cand.get("round") is not None:
+            badges.append(f"第{int(cand['round'])}轮")
+        score = cand.get("score")
+        if score is not None:
+            badges.append(_format_score(float(score)))
+            anchor_score = cand.get("anchor_score")
+            if anchor_score is not None:
+                badges.append(_format_delta(float(score) - float(anchor_score)))
+        if cand["status"] in ("done", "failed"):
+            badges.append(_OUTCOME_LABELS.get(str(cand.get("outcome")), str(cand.get("outcome"))))
+        elif cand["status"] == "scored":
+            badges.append("等本轮评完")
+        if cand["tag"] == "user":
+            badges.append("user")
+        return badges
 
     # ------------------------------------------------------------------
     # Four Canonical Web Panels (docs/web/panel-contract.md §2–§7)
@@ -766,12 +945,13 @@ class Greedy(Method):
         score_key = str(ctx.inputs["score_key"])
         direction = str(ctx.inputs["direction"])
         max_total = int(ctx.inputs["max_total_tasks"])
+        size = max(1, int(ctx.inputs["max_concurrent_tasks"]))
         completed = int(s["completed"])
         improvements = int(s["improvements"])
         in_flight = len(self._in_flight_candidates(s))
-        failed_cnt = sum(
-            1 for cid in s["cand_order"] if s["candidates"][cid]["outcome"] == "failed"
-        )
+        failed_cnt = sum(1 for cid in s["cand_order"] if s["candidates"][cid]["outcome"] == "failed")
+        round_no = int(s["round_no"])
+        round_open = self._round_open(s)
 
         if s["best_score"] is None:
             best_val: float | str = "—"
@@ -779,9 +959,7 @@ class Greedy(Method):
             rounded_best = round(float(s["best_score"]), 6)
             best_val = str(rounded_best).replace("-", "\u2212") if rounded_best < 0 else rounded_best
         best_cmp = (
-            f"锚点 {s['best_cand_id']} · 方向 {direction}"
-            if s["best_cand_id"] is not None
-            else f"等待首个有效评分 · 方向 {direction}"
+            f"根 {s['best_cand_id']} · 方向 {direction}" if s["best_cand_id"] is not None else f"等待首个有效评分 · 方向 {direction}"
         )
         acc_rate = f"{(100.0 * improvements / completed):.1f}%" if completed > 0 else "—"
 
@@ -804,7 +982,11 @@ class Greedy(Method):
                         "id": "candidate_progress",
                         "value": f"{completed}/{max_total}",
                         "caption": "候选进度",
-                        "compare": f"已铸 {s['minted']} · 在途 {in_flight}",
+                        "compare": (
+                            f"第 {round_no} 轮进行中 · 每轮 {size} 个 · 在途 {in_flight}"
+                            if round_open
+                            else f"已完成 {round_no} 轮 · 每轮 {size} 个"
+                        ),
                         "pin": True,
                     },
                     {
@@ -849,9 +1031,7 @@ class Greedy(Method):
                     ordered_keep[-1] = len(history) - 1
             history = [history[i] for i in ordered_keep]
 
-        attempts: list[list[float | int | None]] = [
-            [int(item["idx"]), item["score"]] for item in history
-        ]
+        attempts: list[list[float | int | None]] = [[int(item["idx"]), item["score"]] for item in history]
 
         best_points: list[list[float | int]] = []
         running_best: float | None = None
@@ -932,6 +1112,7 @@ class Greedy(Method):
         sampled = False
         if len(cand_ids) > _NODE_SAMPLE_CAP:
             sampled = True
+            cap = _NODE_SAMPLE_CAP - 1  # one node of the panel is the start
             spine_chain: list[str] = []
             seen_spine: set[str] = set()
             cursor = best_id
@@ -942,10 +1123,10 @@ class Greedy(Method):
             spine_chain.reverse()
 
             running_list = [cid for cid in cand_ids if cands_map[cid]["status"] == "running"]
-            if len(running_list) >= _NODE_SAMPLE_CAP:
-                kept_set = set(running_list[-_NODE_SAMPLE_CAP:])
+            if len(running_list) >= cap:
+                kept_set = set(running_list[-cap:])
             else:
-                spine_cap = max(1, _NODE_SAMPLE_CAP - len(running_list))
+                spine_cap = max(1, cap - len(running_list))
                 if len(spine_chain) > spine_cap:
                     if spine_cap == 1:
                         sampled_spine = [spine_chain[-1]]
@@ -957,22 +1138,17 @@ class Greedy(Method):
                     sampled_spine = spine_chain
 
                 must_keep = set(sampled_spine) | set(running_list)
-                budget_rem = max(0, _NODE_SAMPLE_CAP - len(must_keep))
+                budget_rem = max(0, cap - len(must_keep))
                 recent_tail = [cid for cid in reversed(cand_ids) if cid not in must_keep][:budget_rem]
                 kept_set = must_keep | set(recent_tail)
             cand_ids = [cid for cid in cand_ids if cid in kept_set]
 
         kept_lookup = set(cand_ids)
-        valid_scores = [
-            float(cands_map[cid]["score"])
-            for cid in cand_ids
-            if cands_map[cid]["score"] is not None
-        ]
+        valid_scores = [float(cands_map[cid]["score"]) for cid in cand_ids if cands_map[cid]["score"] is not None]
         lo_s = min(valid_scores) if valid_scores else 0.0
         hi_s = max(valid_scores) if valid_scores else 1.0
         span_s = hi_s - lo_s
 
-        kept_gen: dict[str, int] = {}
         nodes: list[dict[str, Any]] = []
         for cid in cand_ids:
             c = cands_map[cid]
@@ -981,16 +1157,12 @@ class Greedy(Method):
             while anc is not None and anc not in kept_lookup and anc in cands_map and anc not in visited_anc:
                 visited_anc.add(anc)
                 anc = cands_map[anc]["parent"]
-            parent_ref = anc if (anc is not None and anc in kept_lookup) else None
-            node_gen = (
-                (kept_gen[parent_ref] + 1)
-                if (parent_ref is not None and parent_ref in kept_gen)
-                else (int(c["gen"]) if parent_ref is not None else 0)
-            )
-            kept_gen[cid] = node_gen
+            # The nearest ancestor that is drawn. A candidate that started before any candidate was scored, or
+            # whose ancestors were all left out by sampling, hangs off the start node: the tree keeps one root.
+            parent_ref = anc if (anc is not None and anc in kept_lookup) else _START_ID
 
             st = str(c["status"])
-            node_state = st if st in ("pending", "running", "done", "failed") else "done"
+            node_state = st if st in ("pending", "running", "done", "failed") else "running"
 
             sc = c["score"]
             quality: float | None
@@ -1004,27 +1176,50 @@ class Greedy(Method):
             else:
                 quality = 0.5
 
-            badges: list[str] = []
-            if c["tag"] == "user":
-                badges.append("user")
-
             nodes.append(
                 {
                     "id": cid,
                     "label": cid,
-                    "gen": node_gen,
+                    "name": self._focus_label(c),
+                    "summary": self._node_summary(ctx, c),
+                    "gen": int(c.get("col", c["gen"])) + 1,  # column 0 is the start
                     "lane": "greedy",
                     "parent": parent_ref,
                     "order": int(c["order"]),
                     "quality": quality,
                     "state": node_state,
-                    "badges": badges,
+                    "badges": self._node_badges(c),
                     "insp": [],
                     "ref": {"meta": {"cand": cid}},
                 }
             )
 
-        caption = "贪心主干沿历次全局最优逐代递进（★ 为当前最优），未超越最优或失败的变异作为侧叶终止。"
+        # The root is the code the first round set out from. No task was dispatched for it and it was never
+        # scored, so there is nothing to inspect; the table's parent column names it the same way.
+        start_label = _start_label(ctx.inputs)
+        nodes.insert(
+            0,
+            {
+                "id": _START_ID,
+                "label": start_label,
+                "name": "起点：还没改过的初始代码",
+                "summary": f"{sum(1 for n in nodes if n['parent'] == _START_ID)} 个候选从这里出发 · 未评分",
+                "gen": 0,
+                "lane": "greedy",
+                "parent": None,
+                "order": 0,
+                "quality": None,
+                "state": "done",
+                "badges": [],
+                "insp": [],
+                "clickable": False,
+            },
+        )
+
+        caption = (
+            "最左边是起点（第一轮出发时的代码）；每一列是一轮：从当时的最优同时派生几个不同角度的变异，"
+            "全部评完后最优者成为下一轮的锚点（★），其余留作侧叶。"
+        )
         if sampled:
             caption += "（已抽样）"
 
@@ -1053,7 +1248,6 @@ class Greedy(Method):
         scored = [c for c in all_cands if c["score"] is not None]
         running = [c for c in all_cands if c["score"] is None and c["status"] == "running"]
         unscored_failed = [c for c in all_cands if c["score"] is None and c["status"] != "running"]
-
         scored.sort(
             key=lambda c: (
                 float(c["score"]) if direction == "min" else -float(c["score"]),
@@ -1068,31 +1262,32 @@ class Greedy(Method):
             sampled = True
             ordered = ordered[:_NODE_SAMPLE_CAP]
 
-        default_anchor_label = (
-            Path(str(ctx.inputs["initial_program"])).name
-            if str(ctx.inputs.get("initial_program") or "").strip()
-            else "HEAD"
-        )
-
         rows: list[list[str | int | float | None]] = []
+        parent_of_start = _start_label(ctx.inputs)
         for c in ordered:
-            parent_label = str(c["parent"]) if c["parent"] is not None else default_anchor_label
+            parent_label = str(c["parent"]) if c["parent"] is not None else parent_of_start
             sc = c["score"]
             anc_sc = c["anchor_score"]
             delta_cell: str | None = (
-                _format_delta(float(sc) - float(anc_sc))
-                if (sc is not None and anc_sc is not None)
-                else None
+                _format_delta(float(sc) - float(anc_sc)) if (sc is not None and anc_sc is not None) else None
             )
+            if c["status"] in ("done", "failed"):
+                outcome_cell = _OUTCOME_LABELS.get(str(c["outcome"]), str(c["outcome"]))
+                note_cell = c.get("last_summary") or c.get("last_error") or ""
+            else:
+                outcome_cell = self._stage_text(ctx, c)
+                note_cell = c.get("last_summary") or ""
             rows.append(
                 [
+                    int(c["round"]) if c.get("round") is not None else "人工",
                     str(c["id"]),
+                    self._focus_label(c),
                     parent_label,
                     float(sc) if sc is not None else None,
                     delta_cell,
-                    str(c["focus"]),
                     int(c["attempt"]),
-                    str(c["outcome"]),
+                    outcome_cell,
+                    _clip(note_cell, 60) if note_cell else "—",
                 ]
             )
 
@@ -1102,21 +1297,23 @@ class Greedy(Method):
 
         table_data: dict[str, Any] = {
             "columns": [
+                "轮次",
                 "候选",
+                "目的",
                 "锚点父代",
                 score_key,
                 "相对锚点 Δ",
-                "聚焦角度",
                 "尝试",
                 "结果",
+                "摘要",
             ],
             "rows": rows,
-            "highlight": 2,
-            "direction_col": 2,
+            "highlight": 4,
+            "direction_col": 4,
             "direction": direction,
         }
         if direction == "max":
-            table_data["delta"] = 3
+            table_data["delta"] = 5
 
         return {
             "id": "greedy-table",

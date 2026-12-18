@@ -35,6 +35,47 @@ _EXPANSION_FOCUSES: tuple[str, ...] = (
 )
 
 
+def _clip_text(text: object, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else f"{clean[: limit - 1]}…"
+
+
+def _focus_title(focus: object) -> str:
+    """The short title in front of the colon of an expansion focus."""
+    text = str(focus or "")
+    return text.split("：", 1)[0].strip() if "：" in text else text.strip()
+
+
+def _start_label(inputs: Mapping[str, Any]) -> str:
+    """What the root of the tree holds, as the lineage's root and the table's parent column name it."""
+    initial = str(inputs.get("initial_program") or "").strip().replace("\\", "/")
+    if initial:
+        return initial.rsplit("/", 1)[-1]
+    return "HEAD" if inputs.get("use_worktree") else str(inputs.get("artifact") or "起点")
+
+
+def _node_name(node: Mapping[str, Any]) -> str:
+    """What the node set out to do, as the panels call it."""
+    focus = str(node.get("focus") or "").strip()
+    if node.get("tag") == "user":
+        return _clip_text(f"人工指定：{focus}", 40) if focus else "人工指定"
+    return _focus_title(focus) or "扩展"
+
+
+def _node_summary(node: Mapping[str, Any]) -> str:
+    """What came of the node in the agent's words; its stage while there is nothing yet."""
+    if node.get("state") == "failed":
+        return _clip_text(node.get("last_error") or "失败", 120)
+    if str(node.get("action_summary") or "").strip():
+        return _clip_text(node["action_summary"], 120)
+    stage = str(node.get("stage") or "")
+    if stage == "debug":
+        return f"调试中（第 {int(node.get('attempt', 0))}/{int(node.get('max_debug_attempts', 0))} 次）"
+    if stage == "evaluate":
+        return "评测中"
+    return "实现中"
+
+
 def _extract_valid_score(output_json: Mapping[str, Any], score_key: str) -> float | None:
     raw = output_json.get(score_key)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -799,28 +840,57 @@ class MCTS(Method):
             for idx, nd in enumerate(search_nodes):
                 if nd["id"] in best_ancestors or nd.get("tag") == "user":
                     must_keep_nodes.add(idx)
-        kept_node_indices = _downsample_indices(len(search_nodes), _NODE_SAMPLE_CAP, must_keep_nodes)
+        kept_node_indices = _downsample_indices(len(search_nodes), _NODE_SAMPLE_CAP - 1, must_keep_nodes)  # + the root
         lineage_sampled = len(kept_node_indices) < len(search_nodes)
         kept_nodes = [search_nodes[i] for i in kept_node_indices]
         kept_ids = {str(nd["id"]) for nd in kept_nodes}
 
-        lanes = [
-            {"id": str(b["id"]), "label": f"分支 {b['id']}"}
+        start_label = _start_label(inp)
+        start_name = (
+            "起点：还没改过的初始代码"
+            if (str(inp.get("initial_program") or "").strip() or inp.get("use_worktree"))
+            else "起点：没有起始程序，各分支直接构建实现"
+        )
+        lanes = [{"id": "root", "label": "起点", "role": "dim"}]
+        lanes.extend(
+            {"id": str(b["id"]), "label": f"分支 {b['id']} · {_focus_title(b.get('focus'))}"}
             for b in root_branches
             if str(b["id"]) in kept_ids
+        )
+        # The root is the code (or the empty start) every branch grows out of: no task was dispatched for it and
+        # it was never scored, so there is nothing to inspect.
+        lineage_nodes: list[dict[str, Any]] = [
+            {
+                "id": "root",
+                "label": start_label,
+                "name": start_name,
+                "summary": f"{len(lanes) - 1} 条主分支从这里展开 · 未评分",
+                "gen": 0,
+                "lane": "root",
+                "parent": None,
+                "order": 0,
+                "quality": None,
+                "state": "done",
+                "badges": [],
+                "insp": [],
+                "clickable": False,
+            }
         ]
-        lineage_nodes: list[dict[str, Any]] = []
         for nd in kept_nodes:
             nid = str(nd["id"])
             raw_parent = nd.get("parent")
+            # The nearest drawn ancestor: a node whose parent was left out by sampling hangs off the root
             lin_parent = (
                 str(raw_parent)
                 if (isinstance(raw_parent, str) and raw_parent != "root" and raw_parent in kept_ids)
-                else None
+                else "root"
             )
             n_vis = int(nd["visits"])
             q_badge = f"Q={float(nd['value_sum']) / n_vis:.2f}" if n_vis > 0 else "Q=—"
-            badges = [f"n={n_vis}", q_badge]
+            raw_sc = nd.get("raw_score")
+            badges = [f"深{int(nd['depth'])}", f"n={n_vis}", q_badge]
+            if isinstance(raw_sc, (int, float)) and not isinstance(raw_sc, bool):
+                badges.append(_fmt_score(raw_sc))
             if nd.get("tag") == "user":
                 badges.append("user")
 
@@ -834,7 +904,9 @@ class MCTS(Method):
                 {
                     "id": nid,
                     "label": nid,
-                    "gen": max(0, int(nd["depth"]) - 1),
+                    "name": _node_name(nd),
+                    "summary": _node_summary(nd),
+                    "gen": int(nd["depth"]),  # the root is generation 0
                     "lane": str(nd.get("branch") or nid),
                     "parent": lin_parent,
                     "order": int(nd.get("order", 1)),
@@ -898,7 +970,7 @@ class MCTS(Method):
             table_rows.append(
                 [
                     str(nd["id"]),
-                    str(nd.get("parent") or "root"),
+                    str(nd.get("parent") or _start_label(inp)),
                     str(nd.get("branch") or nd["id"]),
                     int(nd["depth"]),
                     sc_cell,

@@ -1370,6 +1370,26 @@ def _drive_runtime_to_finish(
     raise AssertionError(f"Run {run_id} did not reach terminal status within {max_ticks} ticks")
 
 
+class TestNodeNames:
+    def test_node_name_says_what_the_candidate_was_minted_for(self) -> None:
+        _, pkg = _load_evotrias()
+        name = getattr(pkg, "lineage")._node_name
+        # A user's note, then the meta-guidance being carried out
+        assert name({"id": "c0001", "tag": "user", "direction": "把二次项调大"}) == "人工指定：把二次项调大"
+        assert name({"id": "c0001", "tag": "user"}) == "人工指定"
+        guided = {"id": "c0002", "tag": "planned", "parent": "c0001", "guidance": {"id": "g1", "title": "修复 NaN 并稳定二阶系数"}}
+        assert name(guided) == "修复 NaN 并稳定二阶系数"
+        # A root opens a lineage on a direction; the default one is not worth repeating
+        assert name({"id": "c0001", "tag": "planned", "parent": None, "direction": "自由探索"}) == "起点候选"
+        assert name({"id": "c0001", "tag": "planned", "parent": None, "direction": "先保证稳定再提速"}) == "起点 · 先保证稳定再提速"
+        # A variant of a parent: its own lineage, or borrowing from another one
+        cands = {"c0001": {"lane": "c0001"}, "c0003": {"lane": "c0003"}, "c0004": {"lane": "c0003"}}
+        child = {"id": "c0005", "tag": "planned", "parent": "c0003", "lane": "c0003", "gen": 1, "refs": ["c0004"]}
+        assert name(child, cands) == "谱系内变异 · 第 2 代"
+        assert name({**child, "refs": ["c0001", "c0004"]}, cands) == "跨谱系借鉴 · 第 2 代"
+        assert name({**child, "refs": ["c0009"]}, cands) == "谱系内变异 · 第 2 代"
+
+
 class TestRuntimeEngineEndToEnd:
     def test_single_file_e2e_with_real_number_guessing_evaluator(self, tmp_path: Path) -> None:
         proj = tmp_path / "num_guess_proj"

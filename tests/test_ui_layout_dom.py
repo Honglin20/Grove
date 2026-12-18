@@ -46,6 +46,7 @@ pytest.importorskip("playwright", reason="the Web UI audit needs Playwright (pip
 
 from playwright.sync_api import Browser, Page, sync_playwright  # noqa: E402
 
+from grove.host.transcripts import project_key  # noqa: E402
 from grove.plot.export import WebExporter  # noqa: E402
 from grove.runtime.run import RuntimeEngine  # noqa: E402
 from grove.spec import PANEL_TYPES  # noqa: E402
@@ -122,6 +123,12 @@ CHECK_DOM_GEOMETRY_JS = r"""
   };
   const visible = (el) => {
     if (el.closest("[hidden]")) return false;
+    // The content of a closed fold is laid out but not painted
+    const closed = el.closest("details:not([open])");
+    if (closed) {
+      const sum = el.closest("summary");
+      if (!(sum && sum.parentElement === closed)) return false;
+    }
     let cur = el;
     while (cur && cur !== document.documentElement) {
       const cs = getComputedStyle(cur);
@@ -144,12 +151,16 @@ CHECK_DOM_GEOMETRY_JS = r"""
     return cb.width > 0 && cb.height > 0 && ![...el.querySelectorAll("*")].some(hasText);
   });
   const items = leaves.map((el) => ({el, r: clippedBox(el), t: el.textContent.trim().slice(0, 32)}));
+  const sel = (el) => {
+    const cls = (el.className || "").toString().split(" ").filter(Boolean).slice(0, 2).join(".");
+    return el.tagName.toLowerCase() + (cls ? "." + cls : "");
+  };
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
       const a = items[i], b = items[j];
       if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
       const area = cross(a.r, b.r);
-      if (area) out.overlap.push([a.t, b.t, area]);
+      if (area) out.overlap.push([a.t, b.t, area, sel(a.el), sel(b.el)]);
     }
   }
 
@@ -1094,6 +1105,36 @@ def playwright_browser() -> Iterator[Browser]:
             browser.close()
 
 
+def _give_an_agent_task_its_conversation(root: Path, built: tuple[Path, str]) -> None:
+    """File the conversation of one evotrias agent task the way Claude Code writes it, so the live server
+    finds it through ``CLAUDE_CONFIG_DIR`` (which the fixture points into the sandbox before it starts).
+
+    The dispatches carry no agent id, so the server matches the transcript by the work order named in the
+    subagent's first message — the same path a real session takes when the hook never bound.
+    """
+    from test_host_transcripts import _conversation, _write_lines
+
+    proj, run_id = built
+    conn = open_db_readonly(proj / ".grove" / "runs" / run_id / "grove.db")
+    try:
+        rows = conn.execute(
+            "SELECT task_id FROM tasks WHERE run_id = ? AND kind = 'agent' AND meta_json LIKE '%c0002%'"
+            " ORDER BY created_at DESC LIMIT 1",
+            (run_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows, "expected an agent task of candidate c0002 in the evotrias run"
+    task_id = str(dict(rows[0])["task_id"])
+    _write_lines(
+        root / "claude_home" / "projects" / project_key(proj) / "s-ui-audit" / "subagents" / "agent-evo1.jsonl",
+        _conversation(task_id, run_id=run_id),
+    )
+    # The engine exported the archive the moment the run finished, when no conversation existed yet:
+    # make it again so the offline page carries this conversation too
+    WebExporter().export_run_archive(proj / ".grove" / "runs" / run_id)
+
+
 @pytest.fixture(scope="module")
 def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnvironment]:
     root = tmp_path_factory.mktemp("grove_cp3_ui_audit")
@@ -1104,6 +1145,10 @@ def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnviron
 
     prev_gh = os.environ.get("GROVE_HOME")
     os.environ["GROVE_HOME"] = str(gh)
+    # Where the server looks for hosts' session transcripts: a sandbox, not the real home
+    prev_cfg_dirs = {name: os.environ.get(name) for name in ("CLAUDE_CONFIG_DIR", "CAC_CONFIG_DIR")}
+    os.environ["CLAUDE_CONFIG_DIR"] = str(root / "claude_home")
+    os.environ.pop("CAC_CONFIG_DIR", None)
     srv = None
     try:
         builders = {
@@ -1116,6 +1161,7 @@ def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnviron
             "fallback_strip": _build_fallback_strip_run,
         }
         raw_runs: dict[str, tuple[Path, str]] = {k: fn(work) for k, fn in builders.items()}
+        _give_an_agent_task_its_conversation(root, raw_runs["evotrias"])
 
         srv = create_server(grove_home=gh, host="127.0.0.1", port=0)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -1158,6 +1204,11 @@ def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnviron
             os.environ.pop("GROVE_HOME", None)
         else:
             os.environ["GROVE_HOME"] = prev_gh
+        for name, prev in prev_cfg_dirs.items():
+            if prev is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = prev
 
 
 def _open_ready(page: Page, url: str, theme: str) -> dict[str, Any]:
@@ -1207,6 +1258,76 @@ def test_negative_dom_verifier_self_test(playwright_browser: Browser, tmp_path: 
         assert len(res["overlap"]) > 0, f"Expected overlap > 0 on synthetic overlap, got {res}"
         assert len(res["svg"]) > 0, f"Expected svg > 0 on synthetic marker collision, got {res}"
         assert len(res["trunc"]) > 0, f"Expected trunc > 0 on synthetic untitled clipping, got {res}"
+    finally:
+        page.close()
+
+
+def test_negative_dom_verifier_self_test_closed_folds(playwright_browser: Browser, tmp_path: Path) -> None:
+    """The content of a closed fold is laid out but not painted, so it must not be measured; its summary
+    must be. Three synthetic pages: (i) a closed fold whose hidden content would overlap the following
+    paragraph is clean, (ii) the fold opened turns the same overlap into a reported defect, (iii) the
+    summary of a closed fold that overlaps a neighbour is still reported."""
+    # (i) and (ii) share the markup, differing only in the fold's open state
+    page_body = (
+        """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"></head><body>
+  <div id="app" style="position:relative;padding:20px;font-family:monospace">
+    <details {OPEN}>
+      <summary>Closed fold heading line</summary>
+      <div style="position:absolute;left:24px;top:64px;width:320px">Hidden content laid out but never painted</div>
+    </details>
+    <div style="position:absolute;left:28px;top:68px;width:320px">Paragraph right under the fold content</div>
+  </div>
+</body></html>"""
+    )
+    closed_html = tmp_path / "fold_closed_selftest.html"
+    closed_html.write_text(page_body.replace("{OPEN}", ""), encoding="utf-8")
+    open_html = tmp_path / "fold_open_selftest.html"
+    open_html.write_text(page_body.replace("{OPEN}", "open"), encoding="utf-8")
+    summary_html = tmp_path / "fold_summary_selftest.html"
+    summary_html.write_text(
+        """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"></head><body>
+  <div id="app" style="position:relative;padding:20px;font-family:monospace">
+    <div style="position:absolute;left:30px;top:240px;width:300px">Neighbour line of the summary</div>
+    <details>
+      <summary style="position:absolute;left:24px;top:236px;width:320px">Summary overlapping a neighbour while closed</summary>
+      <div>Hidden body of the same fold</div>
+    </details>
+  </div>
+</body></html>""",
+        encoding="utf-8",
+    )
+
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        # (i) The hidden content of the closed fold would overlap the paragraph; nothing is painted → clean
+        page.goto(closed_html.as_uri())
+        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
+        assert res == {"overlap": [], "svg": [], "trunc": []}, f"closed fold must be clean, got {res}"
+
+        # (ii) The same markup with the fold open: the content really overlaps the paragraph → reported
+        page.goto(open_html.as_uri())
+        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
+        assert len(res["overlap"]) >= 1, f"Expected the open fold's overlap to be reported, got {res}"
+        assert any(
+            (pair[0].startswith("Hidden content") and pair[1].startswith("Paragraph right"))
+            or (pair[0].startswith("Paragraph right") and pair[1].startswith("Hidden content"))
+            for pair in res["overlap"]
+        ), f"Expected the fold content x paragraph pair, got {res['overlap']}"
+
+        # (iii) The summary of a closed fold stays visible: an overlap of its text is still reported
+        page.goto(summary_html.as_uri())
+        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
+        assert len(res["overlap"]) >= 1, f"Expected the closed fold's summary overlap to be reported, got {res}"
+        assert any(
+            (pair[0].startswith("Summary overlapping") and pair[1].startswith("Neighbour line"))
+            or (pair[0].startswith("Neighbour line") and pair[1].startswith("Summary overlapping"))
+            for pair in res["overlap"]
+        ), f"Expected the summary x neighbour pair, got {res['overlap']}"
     finally:
         page.close()
 
@@ -1284,6 +1405,45 @@ def test_all_13_panel_types_covered_and_comparative_svgs_rendered(
                 page.close()
 
 
+def test_inspector_slides_with_canvas(playwright_browser: Browser, audit_env: AuditEnvironment) -> None:
+    evo = audit_env.runs["evotrias"]
+    page = playwright_browser.new_page(reduced_motion="no-preference")
+    try:
+        page.goto(f"{audit_env.base_url}/#/run/{evo.run_id}/process?project={evo.project_id}")
+        node = page.locator('.lineage-node[data-node-id="c0002"]')
+        panel = page.locator("#inspector")
+        # Sample the actual transition at a fixed time, independent of browser/frame speed.
+        slide = """trigger => {
+          const panel = document.querySelector('#inspector');
+          const main = document.querySelector('.main');
+          const left = () => panel.getBoundingClientRect().left;
+          const start = left();
+          trigger.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+          const motion = panel.getAnimations().find(a => a.transitionProperty === 'width');
+          motion.pause();
+          motion.currentTime = motion.effect.getTiming().duration / 2;
+          const middle = left();
+          const gap = middle - main.getBoundingClientRect().right;
+          const visible = getComputedStyle(panel).visibility;
+          panel.getAnimations().forEach(a => a.finish());
+          return [start, middle, left(), gap, visible];
+        }"""
+        right, mid, left, gap, visible = node.evaluate(slide)
+        assert right > mid > left and abs(gap) < 1 and visible == "visible"
+        panel.locator(".insp-sec").first.wait_for()
+        node.evaluate("el => el.dispatchEvent(new MouseEvent('click', {bubbles: true}))")
+        assert panel.evaluate("el => el.getAnimations().length") == 0
+        start, mid, end, gap, visible = panel.locator("[data-close-inspector]").evaluate(slide)
+        assert left == start < mid < end == right and abs(gap) < 1 and visible == "visible"
+        panel.wait_for(state="hidden")
+        page.emulate_media(reduced_motion="reduce")
+        node.click()
+        assert panel.evaluate("el => el.getAnimations().length") == 0
+        assert panel.is_visible()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("theme", ["light", "dark"])
 @pytest.mark.parametrize("viewport", [(1280, 800), (1600, 1000)])
 def test_full_matrix_live_server_views_and_interactions(
@@ -1348,6 +1508,18 @@ def test_full_matrix_live_server_views_and_interactions(
 
                 if tab == "process":
                     assert "现在在哪" in page.locator(".cv-head").inner_text()
+                    if key == "greedy":
+                        # The start node is a label on the code the first round set out from, not a
+                        # candidate: it carries no ref to inspect and shows the default hand
+                        start_node = page.locator('.lineage-node[data-node-id="start"]')
+                        assert start_node.count() == 1
+                        assert start_node.first.get_attribute("data-ref") is None
+                        assert "cursor:default" in (start_node.first.get_attribute("style") or "")
+                    elif key == "mcts":
+                        root_node = page.locator('.lineage-node[data-node-id="root"]')
+                        assert root_node.count() == 1
+                        assert root_node.first.get_attribute("data-ref") is None
+                        assert "cursor:default" in (root_node.first.get_attribute("style") or "")
                     if key in ("evotrias", "greedy", "mcts", "nas_agent"):
                         # Verify `best` node in lineage has strictly largest main ring radius!
                         radii = page.evaluate(
@@ -1376,46 +1548,97 @@ def test_full_matrix_live_server_views_and_interactions(
         evo = audit_env.runs["evotrias"]
         _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/process?project={evo.project_id}", theme)
         # Click repaired candidate c0002 in lineage -> must open Inspector defaulting to its agent code task!
+        # The inspector answers at once and re-renders when the task detail has arrived: wait for that content
         page.locator('.lineage-node[data-node-id="c0002"]').click()
         page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+        page.wait_for_selector('#inspector .doc-entry[data-read-open="order"]')
+
+        # The order is an entry card now: the inspector shows what it is and hands it to the reading view,
+        # it no longer prints the order inline
+        insp_text = page.locator("#inspector").inner_text()
+        order_card = page.locator('#inspector .doc-entry[data-read-open="order"]')
+        assert order_card.count() >= 1, "Expected the work-order entry card in the inspector"
+        assert page.locator("#inspector .insp-sec-t").filter(has_text="工单").count() >= 1
+        assert "pkg/solver.py" in insp_text, "Expected agent worktree changed file in Inspector"
+        # The agent conversation is on file for this candidate's code task: its card is there too
+        transcript_card = page.locator('#inspector .doc-entry[data-read-open="transcript"]')
+        assert transcript_card.count() >= 1, "Expected the agent conversation entry card in the inspector"
+        assert page.locator("#inspector .insp-sec-t").filter(has_text="代理记录").count() >= 1
+        assert page.locator("[data-toggle-agent-record], [data-load-full-log]").count() == 0
+
+        # Clicking the order card opens the reading view with the order set out as a document
+        order_card.first.click()
+        page.wait_for_selector("#read-Overlay:not([hidden])")
+        page.wait_for_selector("#read-pane .doc h1")
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:order:{tag}")
+        page.keyboard.press("Escape")
         page.wait_for_timeout(120)
+        assert page.locator("#read-Overlay").is_hidden()
+        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+
+        # The conversation card opens the transcript: one entry per message, an outline to jump with
+        transcript_card.first.click()
+        page.wait_for_selector("#read-Overlay:not([hidden])")
+        page.wait_for_selector("#read-pane .ag-list .ag-item")
+        assert page.locator(".read-files .read-step").count() >= 1
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:transcript:{tag}")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(120)
+        assert page.locator("#read-Overlay").is_hidden()
+        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+
+        # Geometry gate on the page with the open inspector (runs after the interactions above so a defect
+        # here never hides the behavioural assertions from this section)
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:evotrias:c0002:{tag}")
 
-        insp_text = page.locator("#inspector").inner_text()
-        assert "# 工单" in insp_text, "Expected clicking completed lineage node to display agent order.md directly"
-        assert "pkg/solver.py" in insp_text, "Expected agent worktree changed file in Inspector"
-
-        # Switch to evaluate task chip inside Inspector to verify 40-line log tail + "看全部" expansion
+        # Switch to evaluate task chip inside Inspector to verify 40-line log tail + the reading view's full log
+        # (the switch re-renders after the task detail is fetched, so wait for the log tail, don't sleep)
         eval_chip = page.locator("#inspector [data-open-task]").filter(has_text="evaluate")
         assert eval_chip.count() >= 1
         eval_chip.last.click()
-        page.wait_for_timeout(120)
-        assert "[eval] step=" in page.locator("#inspector").inner_text()
-        if page.locator("[data-load-full-log]").count() > 0:
-            page.locator("[data-load-full-log]").click()
+        page.wait_for_function(
+            "() => (document.querySelector('#inspector')?.innerText || '').includes('[eval] step=')"
+        )
+        full_log_btn = page.locator('#inspector [data-read-open="log"]')
+        if full_log_btn.count() > 0:
+            full_log_btn.click()
+            page.wait_for_selector("#read-Overlay:not([hidden])")
+            page.wait_for_function(
+                "document.querySelector('#read-pane') && document.querySelector('#read-pane').textContent.includes('[eval] step=01')"
+            )
+            _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:fulllog:{tag}")
+            page.locator("[data-close-read]").click()
             page.wait_for_timeout(120)
-            assert "[eval] step=01" in page.locator("#inspector").inner_text()
-            _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:evotrias:fulllog:{tag}")
+            assert page.locator("#read-Overlay").is_hidden()
 
         # Switch back to debug/implement code task and open Unified & Side-by-Side Code Diff + Full File!
         code_chip = page.locator("#inspector [data-open-task]").filter(has_text="debug")
         if code_chip.count() == 0:
             code_chip = page.locator("#inspector [data-open-task]").filter(has_text="implement")
         code_chip.first.click()
-        page.wait_for_timeout(120)
+        # The switch re-renders once the task detail is fetched: wait until the clicked chip is the selected one
+        chip_text = code_chip.first.inner_text()
+        page.wait_for_function(
+            "([t]) => (document.querySelector('#inspector [data-open-task].on')?.textContent || '').includes(t)",
+            arg=chip_text,
+        )
         page.locator("[data-open-diff]").first.click()
         page.wait_for_selector("#diff-Overlay:not([hidden])")
-        page.wait_for_timeout(120)
+        page.wait_for_function(
+            "() => (document.querySelector('#diff-Overlay')?.innerText || '').includes('COEFF_A')"
+        )
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:unified:{tag}")
         assert "COEFF_A" in page.locator("#diff-Overlay").inner_text()
 
         page.locator('[data-diff-mode="split"]').click()
-        page.wait_for_timeout(120)
+        page.wait_for_selector("#diff-Overlay .sbs-row")
         assert page.locator("#diff-Overlay .sbs-row").count() > 0
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:split:{tag}")
 
         page.locator("[data-open-full-file]").first.click()
-        page.wait_for_timeout(120)
+        page.wait_for_function(
+            "() => (document.querySelector('#diff-Overlay')?.innerText || '').includes('def predict')"
+        )
         assert "def predict" in page.locator("#diff-Overlay").inner_text()
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:fullfile:{tag}")
 
@@ -1424,7 +1647,10 @@ def test_full_matrix_live_server_views_and_interactions(
         _open_ready(page, f"{audit_env.base_url}/#/run/{po.run_id}/process?project={po.project_id}", theme)
         page.locator('.step-node[data-step-id="po_propose"]').click()
         page.wait_for_selector("#inspector:not([hidden]) .insp-body")
-        page.wait_for_timeout(120)
+        page.locator("#inspector").evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+        page.wait_for_function(
+            "() => (document.querySelector('#inspector')?.innerText || '').includes('output.json')"
+        )
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:prof_opt:steps:{tag}")
         assert "output.json" in page.locator("#inspector").inner_text()
 
@@ -1451,6 +1677,32 @@ def test_full_matrix_live_server_views_and_interactions(
         page.locator("details.cfg-card summary").click()
         page.wait_for_timeout(80)
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"records:cfg_open:{tag}")
+    finally:
+        ctx.close()
+
+
+def test_a_finished_run_page_stays_put_through_the_auto_refresh_tick(
+    playwright_browser: Browser,
+    audit_env: AuditEnvironment,
+) -> None:
+    """A finished run has nothing new to show: the auto refresh (a tick every 4 s) must leave the page
+    alone, so where the user scrolled and which fold they opened are still there seconds later."""
+    ctx = playwright_browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    try:
+        evo = audit_env.runs["evotrias"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/records?project={evo.project_id}", "light")
+        page.locator("details.cfg-card summary").click()
+        page.wait_for_timeout(80)
+        assert page.locator("details.cfg-card").first.evaluate("el => el.open") is True
+        # A property set from the test survives only while this exact element is on the page: a redraw
+        # replaces the element even when it restores scroll and folds, so the probe tells the two apart
+        page.locator("main.main").evaluate("el => { el.scrollTop = 400; el.__groveStableProbe = 'kept'; }")
+        page.wait_for_timeout(5600)  # more than one refresh tick apart
+        state = page.locator("main.main").evaluate("el => ({ top: el.scrollTop, probe: el.__groveStableProbe || '' })")
+        assert state["probe"] == "kept", "the finished run's page was redrawn although nothing changed"
+        assert state["top"] == 400, "the page moved although nothing changed"
+        assert page.locator("details.cfg-card").first.evaluate("el => el.open") is True
     finally:
         ctx.close()
 
@@ -1485,15 +1737,25 @@ def test_exported_offline_run_page_archives_matrix(
                 _open_ready(page, f"{uri}#/run/{ar.run_id}/process", theme)
                 page.locator('.lineage-node[data-node-id="c0002"]').click()
                 page.wait_for_selector("#inspector:not([hidden]) .insp-body")
-                page.wait_for_timeout(100)
-                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:inspector")
+                page.wait_for_selector('#inspector .doc-entry[data-read-open="order"]')
+                # The archive carries the agent conversation too: its entry card sits next to the order's
+                assert page.locator('#inspector .doc-entry[data-read-open="transcript"]').count() >= 1
                 page.locator("[data-open-diff]").first.click()
                 page.wait_for_selector("#diff-Overlay:not([hidden])")
-                page.wait_for_timeout(100)
+                page.wait_for_function(
+                    "() => (document.querySelector('#diff-Overlay')?.innerText || '').includes('COEFF_A')"
+                )
                 _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:diff_unified")
                 page.locator('[data-diff-mode="split"]').click()
                 page.wait_for_timeout(100)
                 _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:diff_split")
+                # Back from the diff: the inspector is where it was (geometry gate after the interactions,
+                # so a defect here never hides the behavioural ones)
+                page.locator('[data-close-diff="1"]').click()
+                page.wait_for_timeout(100)
+                assert page.locator("#diff-Overlay").is_hidden()
+                page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:inspector")
     finally:
         ctx.close()
 

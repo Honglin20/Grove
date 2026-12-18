@@ -53,6 +53,13 @@ GREEDY_EXAMPLE_DIR = REPO_ROOT / "examples" / "greedy"
 NUMBER_GUESSING_DIR = REPO_ROOT / "examples" / "number-guessing"
 
 
+def _greedy_flow() -> Any:
+    """The method's own ``flow`` module, loaded the way the runtime loads it."""
+    loaded = load_method(REPO_ROOT, "greedy")
+    pkg_name = loaded.method_cls.__module__.rsplit(".", 1)[0]
+    return sys.modules[f"{pkg_name}.flow"]
+
+
 # ---------------------------------------------------------------------------
 # Deterministic In-Memory Test Harness Implementing ContextProtocol
 # ---------------------------------------------------------------------------
@@ -541,7 +548,7 @@ class TestParallelDiversification:
             seed=99,
         )
 
-        # Started spawns 3 parallel candidates with 3 distinct mutation focus angles
+        # Started opens round 1: 3 mutations of the same anchor with 3 distinct focus angles
         started_tasks = h.send(Started())
         assert len(started_tasks) == 3
         initial_foci = [
@@ -551,38 +558,228 @@ class TestParallelDiversification:
         assert len(set(initial_foci)) == 3
         initial_briefs = [task.brief for _, task in started_tasks]
         assert len(set(initial_briefs)) == 3
+        assert all(h.state["candidates"][task.meta["cand"]]["round"] == 1 for _, task in started_tasks)
+        # The last-minted member is told about its two in-flight siblings, by candidate id
+        assert "c0001" in started_tasks[-1][1].brief
+        assert "c0002" in started_tasks[-1][1].brief
 
-        # Finish c0001 with score 0.60 -> becomes best_cand_id == "c0001"
-        t1_id = started_tasks[0][0]
+        t1_id, t2_id, t3_id = (tid for tid, _ in started_tasks)
+
+        # c0001 scores 0.60 first: the round is still open, so it only waits and nothing is minted
         [(e1_id, _)] = h.finish_done(t1_id, summary="established greedy anchor")
-        [(t4_id, impl4)] = h.finish_done(e1_id, output_json={"fitness": 0.60})
-        assert h.state["best_cand_id"] == "c0001"
-        assert h.state["candidates"]["c0004"]["parent"] == "c0001"
+        assert h.finish_done(e1_id, output_json={"fitness": 0.60}) == []
+        assert h.state["best_cand_id"] is None
+        assert h.state["minted"] == 3
+        assert h.state["candidates"]["c0001"]["status"] == "scored"
 
-        # c0004 (anchored on c0001) gets rejected with a specific summary
-        [(e4_id, _)] = h.finish_done(t4_id, summary="tried unrolled cubic LUT")
-        [(t5_id, impl5)] = h.finish_done(e4_id, output_json={"fitness": 0.42})
-        assert h.state["candidates"]["c0004"]["outcome"] == "rejected"
-
-        # c0005 is also anchored on c0001 -> must include c0004's rejected summary so it avoids repeating it!
-        assert h.state["candidates"]["c0005"]["parent"] == "c0001"
-        assert "c0004" in impl5.brief
-        assert "unrolled cubic LUT" in impl5.brief
-
-        # If c0005 fails outright on anchor c0001, c0006 sees BOTH c0004 (rejected) and c0005 (failed)
-        [(e5_id, _)] = h.finish_done(t5_id, summary="recursive divide overflow")
-        [(t6_id, impl6)] = h.finish_failed(
-            e5_id,
+        # c0002 scores 0.42 and c0003 fails for good: the round closes on the last of the three
+        [(e2_id, _)] = h.finish_done(t2_id, summary="tried unrolled cubic LUT")
+        assert h.finish_done(e2_id, output_json={"fitness": 0.42}) == []
+        [(e3_id, _)] = h.finish_done(t3_id, summary="recursive divide overflow")
+        round2 = h.finish_failed(
+            e3_id,
             message="RecursionError: maximum recursion depth exceeded",
             output_json={"fitness": None, "error": "RecursionError"},
         )
-        assert h.state["candidates"]["c0006"]["parent"] == "c0001"
-        assert "c0004" in impl6.brief
-        assert "c0005" in impl6.brief
-        assert "RecursionError" in impl6.brief
-        # Active siblings on c0001 or distinct focus assignment
-        assert h.state["candidates"]["c0006"]["focus"] != h.state["candidates"]["c0005"]["focus"]
-        assert t6_id
+
+        # The best of the three, c0001, becomes the anchor exactly once
+        assert h.state["best_cand_id"] == "c0001"
+        assert h.state["best_score"] == pytest.approx(0.60)
+        assert h.state["improvements"] == 1
+        assert h.state["completed"] == 3
+        assert h.state["candidates"]["c0001"]["outcome"] == "accepted"
+        assert h.state["candidates"]["c0002"]["outcome"] == "rejected"
+        assert h.state["candidates"]["c0003"]["outcome"] == "failed"
+
+        # Round 2 opens at once: 3 mutations, all anchored on c0001, with 3 distinct foci
+        assert h.state["round_no"] == 2
+        assert len(round2) == 3
+        foci2 = [h.state["candidates"][task.meta["cand"]]["focus"] for _, task in round2]
+        assert len(set(foci2)) == 3
+        assert all(h.state["candidates"][task.meta["cand"]]["parent"] == "c0001" for _, task in round2)
+        assert all(h.state["candidates"][task.meta["cand"]]["round"] == 2 for _, task in round2)
+
+        # Every member of round 2 is told what was already rejected or lost on this anchor
+        for _, task in round2:
+            assert "c0002" in task.brief
+            assert "unrolled cubic LUT" in task.brief
+            assert "c0003" in task.brief
+            assert "RecursionError" in task.brief
+
+    def test_every_order_of_a_round_says_how_many_mutations_the_round_proposes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        h = _Harness(
+            tmp_path,
+            raw_inputs={"max_total_tasks": 6, "max_concurrent_tasks": 3, "max_debug_attempts": 0},
+        )
+
+        # Round 1 is written while its members are minted one by one, yet every order already knows the
+        # whole round's size: the three orders of round 1 must all say "1, 3 mutations"
+        opened = h.send(Started())
+        assert len(opened) == 3
+        impls = [task for _, task in opened]
+        for task in impls:
+            assert "- **This Round**: 1, 3 mutations of the same anchor proposed at once;" in task.brief
+
+        # Score round 1 (c0002 wins) and read round 2's three orders
+        evals = [h.finish_done(tid, summary=f"impl {tid}")[0][0] for tid, _ in opened]
+        assert h.finish_done(evals[0], output_json={"fitness": 0.60}) == []
+        assert h.finish_done(evals[1], output_json={"fitness": 0.70}) == []
+        round2 = h.finish_done(evals[2], output_json={"fitness": 0.65})
+        assert h.state["best_cand_id"] == "c0002"
+        assert len(round2) == 3
+        for _, task in round2:
+            assert "- **This Round**: 2, 3 mutations of the same anchor proposed at once;" in task.brief
+
+    def test_round_waits_for_every_member_then_takes_the_best_as_the_next_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        h = _Harness(
+            tmp_path,
+            raw_inputs={"max_total_tasks": 6, "max_concurrent_tasks": 3, "max_debug_attempts": 0},
+        )
+        opened = h.send(Started())
+        assert len(opened) == 3
+        t1, t2, t3 = (tid for tid, _ in opened)
+        [(e1, _)] = h.finish_done(t1, summary="first")
+        [(e2, _)] = h.finish_done(t2, summary="second")
+        [(e3, _)] = h.finish_done(t3, summary="third")
+
+        # Two members are scored, and still nothing is decided or minted: the round waits for the third
+        assert h.finish_done(e3, output_json={"fitness": 0.70}) == []
+        assert h.finish_done(e1, output_json={"fitness": 0.60}) == []
+        assert h.state["best_cand_id"] is None
+        assert h.state["minted"] == 3
+        assert [h.state["candidates"][cid]["status"] for cid in ("c0001", "c0002", "c0003")] == [
+            "scored",
+            "running",
+            "scored",
+        ]
+
+        # The last one is the best of the three: the round closes on it and the best becomes the root
+        round2 = h.finish_done(e2, output_json={"fitness": 0.90})
+        assert h.state["best_cand_id"] == "c0002"
+        assert h.state["best_score"] == pytest.approx(0.90)
+        assert h.state["improvements"] == 1
+        outcomes = [h.state["candidates"][cid]["outcome"] for cid in ("c0001", "c0002", "c0003")]
+        assert outcomes == ["rejected", "accepted", "rejected"]
+        assert h.state["round_no"] == 2
+        assert len(round2) == 3
+        assert {h.state["candidates"][task.meta["cand"]]["parent"] for _, task in round2} == {"c0002"}
+        assert {k: h.state["rounds"][0][k] for k in ("no", "anchor", "members", "winner")} == {
+            "no": 1,
+            "anchor": None,
+            "members": ["c0001", "c0002", "c0003"],
+            "winner": "c0002",
+        }
+
+        # The lineage column is the round (column 0 is the start the first round set out from), the parent is
+        # the anchor, and every node carries a name and a summary
+        lin = next(p for p in h.latest_panels if p["id"] == "greedy-lineage")["data"]
+        nodes = {n["id"]: n for n in lin["nodes"]}
+        assert lin["best"] == "c0002"
+        assert nodes["start"]["gen"] == 0 and nodes["start"]["clickable"] is False and nodes["start"]["parent"] is None
+        assert nodes["c0001"]["gen"] == 1 and nodes["c0003"]["gen"] == 1
+        assert nodes["c0004"]["gen"] == 2 and nodes["c0005"]["gen"] == 2 and nodes["c0006"]["gen"] == 2
+        assert nodes["c0001"]["parent"] == "start" and nodes["c0003"]["parent"] == "start"
+        assert all(nodes[cid]["parent"] == "c0002" for cid in ("c0004", "c0005", "c0006"))
+        assert nodes["c0002"]["name"] and nodes["c0002"]["summary"] == "second"
+        assert nodes["c0002"]["badges"][0] == "第1轮"
+        assert "选中" in nodes["c0002"]["badges"]
+        assert "落选" in nodes["c0001"]["badges"]
+        assert nodes["c0004"]["state"] == "running" and nodes["c0004"]["summary"] == "实现中"
+        assert all(n["name"] for n in nodes.values())
+
+    def test_round_without_improvement_keeps_the_anchor_and_tells_the_next_round(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        h = _Harness(
+            tmp_path,
+            raw_inputs={"max_total_tasks": 4, "max_concurrent_tasks": 2, "max_debug_attempts": 0},
+        )
+        [(t1, _), (t2, _)] = h.send(Started())
+        [(e1, _)] = h.finish_done(t1, summary="baseline a")
+        [(e2, _)] = h.finish_done(t2, summary="baseline b")
+        assert h.finish_done(e1, output_json={"fitness": 0.50}) == []
+        # c0002 ties c0001: only one of them can be accepted
+        [(t3, impl3), (t4, _)] = h.finish_done(e2, output_json={"fitness": 0.50})
+        assert h.state["best_cand_id"] == "c0001"
+        assert h.state["candidates"]["c0002"]["outcome"] == "rejected"
+        assert h.state["candidates"][impl3.meta["cand"]]["parent"] == "c0001"
+        # c0002 started from the same code c0001 did and lost to it, so round 2 is told about it too
+        assert "c0002" in impl3.brief and "baseline b" in impl3.brief
+
+        # Round 2 does not beat the anchor: the anchor stays and the run ends on the spent budget
+        [(e3, _)] = h.finish_done(t3, summary="worse")
+        [(e4, _)] = h.finish_done(t4, summary="also worse")
+        assert h.finish_done(e3, output_json={"fitness": 0.30}) == []
+        [fin] = h.finish_done(e4, output_json={"fitness": 0.40})
+        assert isinstance(fin, Finish)
+        assert fin.reason == "budget_spent"
+        assert h.state["best_cand_id"] == "c0001"
+        assert h.state["improvements"] == 1
+        assert h.state["completed"] == 4
+        assert len(h.state["rounds"]) == 2
+        assert h.state["rounds"][1]["anchor"] == "c0001"
+        assert "2 rounds" in fin.summary
+
+    def test_last_round_is_cut_to_the_remaining_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        h = _Harness(
+            tmp_path,
+            raw_inputs={"max_total_tasks": 5, "max_concurrent_tasks": 3, "max_debug_attempts": 0},
+        )
+        first = h.send(Started())
+        assert len(first) == 3
+        evals = [h.finish_done(tid, summary="round one")[0][0] for tid, _ in first]
+        assert len(evals) == 3
+        assert h.finish_done(evals[0], output_json={"fitness": 0.50}) == []
+        assert h.finish_done(evals[1], output_json={"fitness": 0.60}) == []
+        second = h.finish_done(evals[2], output_json={"fitness": 0.70})
+        assert len(second) == 2
+        assert h.state["minted"] == 5
+        assert all(h.state["candidates"][task.meta["cand"]]["round"] == 2 for _, task in second)
+
+    def test_user_note_takes_a_free_slot_without_waiting_for_the_round(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        h = _Harness(
+            tmp_path,
+            raw_inputs={"max_total_tasks": 4, "max_concurrent_tasks": 2, "max_debug_attempts": 0},
+        )
+        [(t1, _), (t2, _)] = h.send(Started())
+        # Both slots are busy, so the note waits
+        assert h.send(Note("Try a ternary split around c0001")) == []
+        [(e1, _)] = h.finish_done(t1, summary="a")
+        # A scored member frees its slot while it waits for its round: the note takes it at once
+        [(tu, user_task)] = h.finish_done(e1, output_json={"fitness": 0.50})
+        assert user_task.tag == "user"
+        assert "ternary split" in user_task.brief
+        user_cid = str(user_task.meta["cand"])
+        assert h.state["candidates"][user_cid]["parent"] == "c0001"
+        assert h.state["minted"] == 2  # the planned budget is untouched by a note
+        assert h.state["best_cand_id"] is None  # round 1 is still open on c0002
+
+        # The user's candidate is judged on its own and moves the best without waiting for c0002
+        [(eu, _)] = h.finish_done(tu, summary="user leap")
+        assert h.finish_done(eu, output_json={"fitness": 0.80}) == []
+        assert h.state["best_cand_id"] == user_cid
+
+        # Round 1 then closes against the user's 0.80; round 2 grows from the user's candidate
+        [(e2, _)] = h.finish_done(t2, summary="b")
+        round2 = h.finish_done(e2, output_json={"fitness": 0.60})
+        assert h.state["best_cand_id"] == user_cid
+        assert h.state["candidates"]["c0001"]["outcome"] == "rejected"
+        assert h.state["candidates"]["c0002"]["outcome"] == "rejected"
+        assert len(round2) == 2
+        assert all(h.state["candidates"][task.meta["cand"]]["parent"] == user_cid for _, task in round2)
 
 
 # ---------------------------------------------------------------------------
@@ -980,23 +1177,33 @@ class TestPanelsAndSvgRendering:
             html_card = render_panel(p)
             assert html_card
 
-        # Stage 2: Drive mixed outcomes (accepted spine, rejected leaf, failed leaf, user Note, running node)
+        # Stage 2: round 1 (one accepted, one failed), round 2 with a user note that takes the slot a scored
+        # member frees, and round 3 with one member scored and waiting and one still being implemented
         t1, _ = s_tasks[0]
         t2, _ = s_tasks[1]
         [(e1, _)] = h.finish_done(t1, summary="root score")
-        [(t3, _)] = h.finish_done(e1, output_json={"fitness": 0.45})  # c0001 accepted (0.45)
-
         [(e2, _)] = h.finish_done(t2, summary="parallel root")
-        [(t4, _)] = h.finish_failed(e2, output_json={"fitness": None, "error": "ValueError"})  # c0002 failed
+        assert h.finish_failed(  # c0002 fails for good; round 1 is still open on c0001
+            e2, output_json={"fitness": None, "error": "ValueError"}
+        ) == []
+        assert h.state["best_cand_id"] is None
 
-        h.send(Note("User guided leap"))
+        [(t3, _), (t4, _)] = h.finish_done(e1, output_json={"fitness": 0.45})  # c0001 wins round 1, round 2 opens
+        assert h.state["best_cand_id"] == "c0001"
+        assert h.send(Note("User guided leap")) == []  # both slots are busy
 
         [(e3, _)] = h.finish_done(t3, summary="rejected child")
-        [(tu, _)] = h.finish_done(e3, output_json={"fitness": 0.30})  # c0003 rejected on c0001
-
+        [(tu, user_task)] = h.finish_done(e3, output_json={"fitness": 0.30})  # scored member frees its slot
+        assert user_task.tag == "user"
+        assert h.state["minted"] == 4  # a note never spends planned budget
         [(eu, _)] = h.finish_done(tu, summary="user breakthrough")
-        [(t5, _)] = h.finish_done(eu, output_json={"fitness": 0.92})  # user c0005 accepted (0.92)!
-        assert t4 and t5
+        assert h.finish_done(eu, output_json={"fitness": 0.92}) == []  # user c0005 accepted (0.92); round 2 still open
+
+        [(e4, _)] = h.finish_done(t4, summary="other child")
+        [(t6, _), (t7, _)] = h.finish_done(e4, output_json={"fitness": 0.35})  # round 2 is lost: round 3 opens
+        [(e6, _)] = h.finish_done(t6, summary="third round a")
+        assert h.finish_done(e6, output_json={"fitness": 0.20}) == []  # c0006 scored, waits for c0007
+        assert t7
 
         assert h.panel_issues == []
         by_id = {p["id"]: p for p in h.latest_panels}
@@ -1027,14 +1234,37 @@ class TestPanelsAndSvgRendering:
         best_cid = lin_data["best"]
         assert best_cid == h.state["best_cand_id"]
         nodes_by_id = {n["id"]: n for n in lin_data["nodes"]}
+        # The tree has one root, the start the first round set out from: it was never dispatched or scored,
+        # so there is nothing to inspect on it and it is not drawn as a candidate
+        roots = [n for n in lin_data["nodes"] if n["parent"] is None]
+        assert len(roots) == 1 and roots[0]["id"] == "start"
+        assert roots[0]["clickable"] is False and "ref" not in roots[0] and roots[0]["insp"] == []
+        assert (roots[0]["gen"], roots[0]["order"], roots[0]["quality"], roots[0]["state"]) == (0, 0, None, "done")
+        # No initial program and no worktree: the start is named after the artifact
+        assert roots[0]["label"] == "solution.py"
+        assert nodes_by_id["c0001"]["parent"] == "start" and nodes_by_id["c0002"]["parent"] == "start"
         assert nodes_by_id[best_cid]["quality"] == 1.0
         assert nodes_by_id["c0002"]["state"] == "failed"
         assert nodes_by_id["c0002"]["quality"] is None
-        assert nodes_by_id["c0003"]["state"] == "done"
-        assert nodes_by_id["c0003"]["parent"] == "c0001"
+        assert nodes_by_id["c0001"]["state"] == "done"
+        assert nodes_by_id["c0005"]["parent"] == "c0001"
+        assert nodes_by_id["c0006"]["state"] == "running"  # scored, waiting for the rest of its round
+        assert nodes_by_id["c0006"]["summary"] == "third round a"
+        assert "等本轮评完" in nodes_by_id["c0006"]["badges"]
+        assert nodes_by_id["c0007"]["summary"] == "实现中"
+        # One column per round, column 0 being the start; the note sits next to the candidate it grew from
+        assert [nodes_by_id[cid]["gen"] for cid in nodes_by_id] == [0, 1, 1, 2, 2, 2, 3, 3]
+        # Every node is named after what it set out to do and summarises what came of it
+        assert all(isinstance(n["name"], str) and n["name"] for n in nodes_by_id.values())
+        assert all(isinstance(n["summary"], str) and n["summary"] for n in nodes_by_id.values())
+        assert nodes_by_id["c0001"]["summary"] == "root score"
+        assert nodes_by_id["c0005"]["name"] == "人工指定：User guided leap"
+        assert nodes_by_id["c0002"]["summary"] == "ValueError"
         assert any("user" in (n.get("badges") or []) for n in lin_data["nodes"])
         for cid, node in nodes_by_id.items():
             assert node["state"] in ("pending", "running", "done", "failed")
+            if cid == "start":
+                continue  # already asserted above: no ref, nothing to inspect
             assert node["ref"] == {"meta": {"cand": cid}}
         lin_svg, lin_legend = render_panel_svg(by_id["greedy-lineage"])
         assert "<svg" in lin_svg and "★" in lin_svg and "data-ref=" in lin_svg
@@ -1042,13 +1272,35 @@ class TestPanelsAndSvgRendering:
 
         # Verify greedy-table columns, delta vs anchor, and scalar cells
         tbl_data = by_id["greedy-table"]["data"]
-        assert len(tbl_data["rows"]) == len(nodes_by_id)
+        assert len(tbl_data["rows"]) == len(nodes_by_id) - 1  # the start has no row of its own
+        assert tbl_data["columns"] == [
+            "轮次",
+            "候选",
+            "目的",
+            "锚点父代",
+            "fitness",
+            "相对锚点 Δ",
+            "尝试",
+            "结果",
+            "摘要",
+        ]
         # User candidate anchored on c0001 (0.45) scored 0.92 -> positive delta "+0.47"
-        user_row = next(r for r in tbl_data["rows"] if r[0] == best_cid)
-        assert user_row[1] == "c0001"
-        assert user_row[2] == pytest.approx(0.92)
-        assert isinstance(user_row[3], str) and user_row[3].startswith("+")
-        assert user_row[-1] == "accepted"
+        user_row = next(r for r in tbl_data["rows"] if r[1] == best_cid)
+        assert user_row[0] == "人工"
+        assert user_row[2] == "人工指定：User guided leap"
+        assert user_row[3] == "c0001"
+        assert user_row[4] == pytest.approx(0.92)
+        assert isinstance(user_row[5], str) and user_row[5].startswith("+")
+        assert user_row[7] == "选中"
+        assert user_row[8] == "user breakthrough"
+        # A member still waiting for its round reports its stage, not an outcome
+        waiting_row = next(r for r in tbl_data["rows"] if r[1] == "c0006")
+        assert waiting_row[0] == 3 and waiting_row[3] == "c0005"
+        assert "等本轮其他候选" in waiting_row[7]
+        # A candidate without a parent grew straight from the start: the parent column names it the same
+        # way the lineage tree does (not "HEAD", which is only the worktree case)
+        first_round_rows = [r for r in tbl_data["rows"] if r[1] in ("c0001", "c0002")]
+        assert first_round_rows and all(r[3] == "solution.py" for r in first_round_rows)
 
         # Verify on_finish refreshes panels with 0 issues
         ctx = h._make_ctx()
@@ -1132,11 +1384,24 @@ class TestPanelsAndSvgRendering:
         h.loaded.instance.on_finish(ctx, "completed")
         assert h.panel_issues == []
         lin_nodes = next(p for p in h.latest_panels if p["id"] == "greedy-lineage")["data"]["nodes"]
-        assert len(lin_nodes) <= 1800
-        # Sampled spine must stay connected as a single tree rooted at c0001 and ending at c2150!
+        assert len(lin_nodes) <= _greedy_flow()._NODE_SAMPLE_CAP
+        # Sampled spine must stay connected as a single tree rooted at the start and ending at c2150!
         roots = [n for n in lin_nodes if n["parent"] is None]
-        assert len(roots) == 1 and roots[0]["id"] == "c0001"
+        assert len(roots) == 1 and roots[0]["id"] == "start" and roots[0]["clickable"] is False
+        by_id = {n["id"]: n for n in lin_nodes}
+        assert by_id["c0001"]["parent"] == "start"  # its own parent was never a drawn candidate
         assert lin_nodes[-1]["id"] == "c2150"
+
+    def test_the_start_is_named_after_the_code_the_first_round_sets_out_from(self) -> None:
+        """The lineage root and the table's parent column name the start: the initial program's file, else
+        the worktree HEAD, else the artifact."""
+        start_label = _greedy_flow()._start_label
+
+        assert start_label({"initial_program": "bench/initial_program.py", "artifact": "guess.py"}) == "initial_program.py"
+        assert start_label({"initial_program": "", "use_worktree": True, "artifact": "guess.py"}) == "HEAD"
+        assert start_label({"artifact": "guess.py"}) == "guess.py"
+        # Nothing at all to start from (no initial program, no worktree, no artifact): still one root
+        assert start_label({}) == "起点"
 
 
 

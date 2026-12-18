@@ -131,6 +131,15 @@ def render_work_order_markdown(
     else:
         lines.append("- 无额外指定文件（完成后直接调用 `grove_done` 汇报结果）")
 
+    lines.extend(
+        [
+            "",
+            "## 开工前先写明目的",
+            f"动手之前，把你这一步打算做什么、想解决什么写成一句话（不超过 40 字），存到 `{td_disp}plan.md`，文件里只写这一句。"
+            "看板上这个节点的名字就是它，所以要写得让没看过工单的人也看得懂。",
+        ]
+    )
+
     if active_watch_jobs:
         lines.extend(
             [

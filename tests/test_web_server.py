@@ -583,11 +583,22 @@ class TestReadOnlySqliteAndMultiProjectServer:
                     "best": "c1",
                     "nodes": [
                         {
-                            "id": "c1",
-                            "label": "c1",
+                            "id": "start",
+                            "label": "起点",
+                            "name": "起点：还没改过的初始代码",
                             "gen": 0,
                             "lane": "l1",
                             "parent": None,
+                            "quality": None,
+                            "state": "done",
+                            "clickable": False,
+                        },
+                        {
+                            "id": "c1",
+                            "label": "c1",
+                            "gen": 1,
+                            "lane": "l1",
+                            "parent": "start",
                             "quality": 1.0,
                             "state": "done",
                             "ref": {"meta": {"cand": "c1"}},
@@ -595,7 +606,7 @@ class TestReadOnlySqliteAndMultiProjectServer:
                         {
                             "id": "c2",
                             "label": "c2",
-                            "gen": 1,
+                            "gen": 2,
                             "lane": "l1",
                             "parent": "c1",
                             "quality": None,
@@ -638,6 +649,18 @@ class TestReadOnlySqliteAndMultiProjectServer:
             },
         ]
         (run_b_dir / "views.json").write_text(json.dumps(panels, ensure_ascii=False), encoding="utf-8")
+        # A third dispatch whose order file is nowhere on disk: its order text and HTML stay empty
+        extra_conn = sqlite3.connect(str(run_b_dir / "grove.db"))
+        try:
+            extra_conn.execute(
+                "INSERT INTO dispatches (run_id, task_id, dispatch, status, order_path, summary,"
+                " started_at, finished_at, duration_seconds) VALUES (?, ?, ?, 'ok', '', 'no order file',"
+                " 1700000070.0, 1700000080.0, 10.0)",
+                ("r-beta", "t-0001", 3),
+            )
+            extra_conn.commit()
+        finally:
+            extra_conn.close()
         (grove_home / "projects" / "beta.json").write_text(
             json.dumps(
                 {
@@ -693,6 +716,10 @@ class TestReadOnlySqliteAndMultiProjectServer:
             assert len(run_b["dropped_panel_issues"]) == 1
             assert run_b["dropped_panel_issues"][0]["panel_id"] == "b-malformed"
             assert run_b["process_canvas"]["kind"] == "lineage"
+            # The start node is no candidate: it is not counted in the "现在在哪" line and not on the strip
+            canvas = run_b["process_canvas"]
+            assert canvas["now_label"] == "已完成 1 个节点 · 1 个进行中 · 当前最优 c1"
+            assert [item["label"] for item in run_b["process_strip"]] == ["c1", "c2"]
             assert len(run_b["chart_panels"]) == 2  # b-stats + b-prog
             assert len(run_b["table_panels"]) == 1  # b-table
             assert len(run_b["overview_markdown"]) == 1  # b-notes
@@ -703,8 +730,14 @@ class TestReadOnlySqliteAndMultiProjectServer:
 
             # 4. Task Inspector endpoint: dispatch history, order.md, deliverables, last-40-line log tail
             task_detail = _fetch_json(f"{base_url}/api/task?run_id=r-beta&task_id=t-0001")
-            assert len(task_detail["dispatches"]) == 2
+            assert len(task_detail["dispatches"]) == 3
             assert "工单 t-0001" in task_detail["order_md"]
+            # Every dispatch also carries its order set out for reading; a dispatch without an order has none
+            for disp in task_detail["dispatches"][:2]:
+                assert disp["order_html"].startswith('<div class="doc">') and disp["order_html"].endswith("</div>")
+                assert "<h1>派发 #1</h1>" in disp["order_html"] or "<h1>派发 #2</h1>" in disp["order_html"]
+            assert task_detail["dispatches"][2]["order_md"] == ""
+            assert task_detail["dispatches"][2]["order_html"] == ""
             assert any(d["path"] == "result.json" for d in task_detail["deliverables"])
             tail_lines = task_detail["log_tail"].strip().splitlines()
             assert len(tail_lines) == 40

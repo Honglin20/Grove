@@ -1,8 +1,9 @@
 name: greedy
 spec: "3.1"
 description: >-
-  单锚点贪心爬山（Hill-Climbing）演化基线。始终锚定当前唯一全局最优候选派生变异，
-  支持并发正交聚焦多样化、同锚点失败经验防重、定点调试重试与单文件/Git Worktree 双模式。
+  单锚点贪心爬山（Hill-Climbing）演化基线。每一轮从当前唯一全局最优候选同时派生 max_concurrent_tasks 个
+  不同角度的变异，全部评完后取其中最优者作为下一轮的根（严格单调接受）；支持同锚点失败经验防重、
+  定点调试重试与单文件/Git Worktree 双模式。
 
 notes: accept
 
@@ -38,7 +39,7 @@ inputs:
   max_concurrent_tasks:
     type: integer
     default: 2
-    description: 同时在途演化的并发候选上限（大于 1 时自动分配正交变异聚焦方向）
+    description: 每一轮从当前最优同时派生的候选数（批大小）；大于 1 时同一轮自动分配互不相同的变异聚焦方向
   max_debug_attempts:
     type: integer
     default: 2

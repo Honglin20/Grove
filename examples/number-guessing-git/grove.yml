@@ -1,0 +1,23 @@
+method: greedy
+
+# Git worktree mode: every candidate is edited in its own Git worktree and committed to
+# refs/grove/<run_id>/<task_id>, so the dashboard can show what each step changed, file by file.
+run:
+  max_parallel: 3
+  workspace:
+    protected_paths: ["evaluator.py"]
+
+# 方法段：greedy 自己的输入，含义见 methods/greedy/method.yml
+# $ARTIFACT 由 greedy 换成候选程序的路径；$OUTPUT_JSON 由基座换成本次评测任务目录下的 output.json
+inputs:
+  goal: 猜一个 1 到 100000 之间的秘密整数（在 evaluator.py 里）。越接近越好，猜中最好
+  evaluator: ["python3", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
+  artifact: guess.py
+  # 开启后每个候选在独立 Git Worktree 上变异；起点是仓库的 HEAD，所以不需要 initial_program
+  use_worktree: true
+  max_total_tasks: 12
+  max_concurrent_tasks: 3
+  max_debug_attempts: 2
+  direction: max
+  eval_timeout: "2m"
+  score_key: fitness

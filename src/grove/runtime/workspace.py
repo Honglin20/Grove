@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -135,6 +136,22 @@ def _create_mount_link(src: Path, dst: Path) -> None:
             )
 
 
+def _rmdir_when_free(target: Path, *, attempts: int = 6, delay: float = 0.05) -> None:
+    """Remove an emptied directory, waiting briefly for a handle another process still holds on it.
+
+    On Windows a directory can stay unremovable for a moment after the process that used it has exited
+    (an evaluator that ran there, a search indexer); the next attempt normally succeeds.
+    """
+    for attempt in range(attempts):
+        try:
+            target.rmdir()
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
 def _safe_rmtree_non_link(target: Path) -> None:
     """Remove a plain file or directory inside a worktree, detaching any inner links safely first."""
     if _is_link_or_junction(target):
@@ -166,12 +183,12 @@ def _safe_rmtree_non_link(target: Path) -> None:
                     dp.chmod(stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
                 except OSError:
                     pass
-                dp.rmdir()
+                _rmdir_when_free(dp)
     try:
         target.chmod(stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
     except OSError:
         pass
-    target.rmdir()
+    _rmdir_when_free(target)
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:

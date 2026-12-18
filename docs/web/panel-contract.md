@@ -95,7 +95,13 @@
 | 类型 | 一句话 | `data` 的形状 |
 |---|---|---|
 | `stems` | 每次尝试比父代好多少 | `x`、`y`。`rows[]`：`{x, from, to, band, kind, label, role}`，`kind` 取 `root`、`plain`、`good`、`bad`。可选 `zones[]`：`{to, label}`。`root` 表示没有父代；`from` 为空但不是 `root`，表示父代没评分 |
-| `lineage` | 候选从哪来、参考了谁 | `nodes[]`：`{id, label, gen, lane, parent, order, quality, state, badges, insp, ref}`。`gen` 是第几代，`lane` 是所属谱系，`order` 是同一父代下的次序，`quality` 取 0 到 1（1 是当前最优，没评分是空），`state` 用第三节的四个词，`badges` 是短标签的数组，`insp` 是参考过的候选。`lanes[]`：`{id, label, role?}`。`focus`：画谁的参考虚线。`best`：当前最优的节点，圆画最大 |
+| `lineage` | 候选从哪来、参考了谁 | `nodes[]`：`{id, label, name, summary, gen, lane, parent, order, quality, state, badges, insp, ref, clickable}`。`gen` 是第几代，`lane` 是所属谱系，`order` 是同一父代下的次序，`quality` 取 0 到 1（1 是当前最优，没评分是空），`state` 用第三节的四个词，`badges` 是短标签的数组，`insp` 是参考过的候选，`clickable` 为假时这一项没有任务可看、点不开。`lanes[]`：`{id, label, role?}`。`focus`：画谁的参考虚线。`best`：当前最优的节点，圆画最大 |
+
+〔发起人 2026-12-16〕`name` 和 `summary` 是可选的两句话：`name` 说这一步的目的，`summary` 说它的结果，都不是字符串时按没写处理。节点里有 `name` 或 `summary`、且节点不超过 240 个时，渲染器把每个节点画成卡片：名字在最上面，和 `label` 同一行放得下就这么放，放不下就折成两行占满整行宽度，`label` 挪到最后一行徽标的右边；徽标因此放不下时 `label` 让位，只在悬停提示里出现。名字下面依次是 `summary` 和 `badges`，各占一行；放不下的截断，悬停看全文。否则还是圆。`label` 始终是短编号。基座会在读面板时做一件事：节点的 `ref` 指向的任务里，代理开工前写过 `tasks/<任务>/plan.md` 的，用最先写下的那一行替掉 `name`（每个工单都要求写，修复工单也不例外；修复不改变这个候选当初要做的事）。
+
+方法自己给的 `name` 是代理没写目的时的底：`greedy` 给这一轮候选的切入角度（参数校准、局部精修等），`mcts` 给扩展的着眼点，`evotrias` 依次给用户插话的原文、所执行的外部指导的标题、根节点开启谱系的方向（默认方向只写“起点候选”）、子代是谱系内变异还是跨谱系借鉴以及第几代。
+
+〔发起人 2026-12-17〕一棵树只有一个起点时，起点要画出来。`greedy` 原来只画候选，第一轮的候选没有父代，于是每张卡各自成一个根；`mcts` 也把父代是 `root` 的节点一律画成没有父代。现在两个方法都把起点发布为第一个节点：`greedy` 是第一轮出发时的代码（`id` 为 `start`，`label` 是初始程序的名字，工作树模式下是 `HEAD`），第一轮的候选挂在它下面；`mcts` 是搜索树的 `root`，各条主分支挂在它下面。起点没有派发过任务，所以 `clickable` 为假，不计数，也不进总览的流程条；候选的 `gen` 整体加一，第 1 轮在第 1 列。抽样时起点占一个名额，父代被抽掉的候选挂到最近一个还画着的祖先上，一个也没有就挂到起点。`evotrias` 的多个根是多谱系的设计，不变。
 
 〔拟议〕新加的：节点的 `ref`（第六节）、`badges`、`state` 改用四个词。〔事实：12-09 讨论稿里还有 `cursor`、`capsule`、`events[]`，是回放用的，随「不做回放」去掉〕
 

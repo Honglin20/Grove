@@ -155,6 +155,7 @@ inputs:
 > 仓库内提供了开箱即用的完整示例工程：
 > - [`examples/number-guessing/`](examples/number-guessing/)：`evotrias` 快速起步样例
 > - [`examples/greedy/`](examples/greedy/)：`greedy` 单调爬山基线样例
+> - [`examples/number-guessing-git/`](examples/number-guessing-git/)：`greedy` 的 Git 工作树版猜数样例。多文件仓库，每个候选在自己的 worktree 里改；看板上每一步都能点开看改了哪些文件、差异和改完的全文
 > - [`examples/mcts/`](examples/mcts/)：`mcts` 蒙特卡洛树搜索样例
 > - [`examples/nas-agent/`](examples/nas-agent/)：`nas_agent` 纯 Python 可微神经网络（TinyNet）多指标 Pareto 架构搜索微仓库
 > - [`examples/prof-opt/`](examples/prof-opt/)：`prof_opt` 性能剖析驱动的 8 节点异步训练闭环样例
@@ -269,7 +270,7 @@ MCP 和 CLI 共享以下 9 项操作。MCP 新建运行需要显式传入 `confi
 ## Web 实时看板与 ChartKit 可视化
 
 Grove Web 服务严格遵循**只读、极简、高信噪比**规范（详见 [`docs/web/`](docs/web/)）：
-- **三栏骨架**：左侧多项目运行导航栏、中间核心工作区、右侧滑出式任务检视器（Task Inspector，直达 `order.md` 工单、交付物、日志尾部以及 Unified / Side-by-Side / 全文代码 Diff）。
+- **三栏骨架**：左侧多项目运行导航栏、中间核心工作区、右侧滑出式任务检视器（Task Inspector，直达 `order.md` 工单、交付物、日志尾部以及 Unified / Side-by-Side / 全文代码 Diff）。工单、子代理的会话和作业日志点开后进阅读视图，占满中间一列；自动刷新只在数据有变化时重画，并保留滚动位置。
 - **五标签职责分离**：
   - `总览`：两屏以内直接回答研究者最关心的 5 个问题（跑的什么、当前最佳、本轮变化、下一步是什么、有无异常）；
   - `流程`：方法发布的演化谱系图（`lineage`）或有向状态步骤图（`steps`），点击节点直接联动右侧代码检视器；

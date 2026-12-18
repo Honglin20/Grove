@@ -978,10 +978,27 @@ class TestMctsPanelsAndHostCompilation:
         by_id = {p["id"]: p for p in valid_mid}
         lineage_data = by_id["mcts-lineage"]["data"]
         assert lineage_data["best"] is not None
+        # The tree's first node is the root every branch grows out of: no task was dispatched for it and it
+        # was never scored, so there is nothing to inspect on it and it is not drawn as a candidate
+        roots = [n for n in lineage_data["nodes"] if n["parent"] is None]
+        assert len(roots) == 1
+        root = roots[0]
+        assert root["id"] == "root"
+        assert root["clickable"] is False and "ref" not in root and root["insp"] == []
+        assert (root["lane"], root["gen"], root["order"], root["quality"], root["state"]) == ("root", 0, 0, None, "done")
+        # No initial program and no worktree: the root is named after the artifact
+        assert root["label"] == "solution.py"
+        assert lineage_data["lanes"][0] == {"id": "root", "label": "起点", "role": "dim"}
+        depth1 = [n for n in lineage_data["nodes"] if n is not root and n["gen"] == 1]
+        assert depth1 and all(n["parent"] == "root" for n in depth1)
         for node in lineage_data["nodes"]:
+            if node is root:
+                continue
             assert node["ref"] == {"meta": {"node": node["id"]}}
             assert any(str(b).startswith("n=") for b in node["badges"])
             assert any(str(b).startswith("Q=") for b in node["badges"])
+            # A node sits in its own depth's column: the root is generation 0
+            assert node["badges"][0] == f"深{node['gen']}"
 
         # Both SVG panels render valid <svg> markup without exception
         for svg_pid in ("mcts-progress", "mcts-lineage"):

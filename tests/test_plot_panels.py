@@ -12,6 +12,7 @@ from grove.plot.charts import (
     decimals,
     extract_pinned_stats,
     fmt_axis_number,
+    render_document,
     render_markdown,
     render_panel,
     render_panel_svg,
@@ -883,3 +884,61 @@ class TestComparativeRenderersAndPolish:
         x0, x1 = float(g0.group(1)), float(g1.group(1))
         assert x1 - x0 <= 240.0 + 1e-6
         assert abs((x0 + x1) / 2.0 - 440.0) < 1.0
+
+
+# ---------------------------------------------------------------------------
+# 5. render_document: a work order set out for reading (docs/web/pages.md §5)
+# ---------------------------------------------------------------------------
+
+
+class TestRenderDocument:
+    def test_headings_keep_their_level_and_lists_nest_by_indentation(self) -> None:
+        html = render_document(
+            "# 一级标题\n\n"
+            "## 二级标题\n\n"
+            "### 三级标题\n\n"
+            "#### 四级标题\n\n"
+            "##### 五级也只到四级\n"
+        )
+        assert html.startswith('<div class="doc">') and html.endswith("</div>")
+        assert "<h1>一级标题</h1>" in html
+        assert "<h2>二级标题</h2>" in html
+        assert "<h3>三级标题</h3>" in html
+        assert "<h4>四级标题</h4>" in html and "<h4>五级也只到四级</h4>" in html
+        assert "<h5" not in html
+
+        nested = render_document("- 顶层的\n  - 缩进的\n- 又回到顶层\n")
+        assert "<ul><li>顶层的<ul><li>缩进的</li></ul></li><li>又回到顶层</li></ul>" in nested
+
+        ordered = render_document("第一步先用别的方法\n\n1. 先读工单\n2. 再改代码\n")
+        assert "<ol><li>先读工单</li><li>再改代码</li></ol>" in ordered
+        assert "第一步先用别的方法" in ordered
+
+    def test_fenced_blocks_stay_code_and_text_is_escaped_before_any_inline_rule(self) -> None:
+        html = render_document("开工前先看：\n\n```\nprint(\"<value>\")\nprint('<a href=\"x\">')\n```\n")
+        assert "<pre><code>" in html and "</code></pre>" in html
+        assert 'print(&quot;&lt;value&gt;&quot;)' in html
+        assert "<value>" not in html
+
+        raw = render_document("<script>alert(1)</script> 与 <img src=x onerror=alert(1)>\n")
+        assert "<script>" not in raw and "<img" not in raw
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in raw
+
+    def test_three_key_value_lines_become_a_table_and_fewer_stay_paragraphs(self) -> None:
+        table = render_document("## 运行输入\n\ngoal: 把猜测逼近秘密整数\nartifact: guess.py\nseed: 11\n")
+        assert '<table class="kv"><tbody>' in table
+        assert "<th>goal</th><td>把猜测逼近秘密整数</td>" in table
+        assert "<th>artifact</th><td>guess.py</td>" in table
+        assert "<th>seed</th><td>11</td>" in table
+
+        para = render_document("goal: 把猜测逼近秘密整数\nartifact: guess.py\n")
+        assert '<table class="kv">' not in para
+        assert "<p>goal: 把猜测逼近秘密整数<br>artifact: guess.py</p>" in para
+
+    def test_inline_rules_and_the_reading_wrapper(self) -> None:
+        html = render_document("把 `GUESS` **对半收窄**，一次到位。\n")
+        assert "<p>" in html and "<code>GUESS</code>" in html and "<strong>对半收窄</strong>" in html
+        assert html.startswith('<div class="doc">') and html.endswith("</div>")
+
+        empty = render_document("")
+        assert empty == '<div class="doc"></div>'

@@ -169,6 +169,10 @@ svg text.pill{font-family:var(--font-mono);font-size:11px;font-weight:800;fill:v
 svg text.note{font-family:var(--font-mono);font-size:11.5px;fill:var(--dim)}
 svg text.stitle{font-family:var(--font-sans);font-size:13px;font-weight:600;fill:var(--ink)}
 svg text.smeta{font-family:var(--font-mono);font-size:11px;fill:var(--dim-2)}
+svg text.cname{font-family:var(--font-sans);font-size:12.5px}
+svg text.csum{font-family:var(--font-sans);font-size:11.5px}
+svg text.cmeta{font-family:var(--font-mono);font-size:10.5px;font-variant-numeric:tabular-nums}
+svg rect.card{fill:var(--surface)}
 svg line.gl,svg line.gv{stroke:var(--grid)}
 svg line.base{stroke:var(--axis)}
 svg path.ln{fill:none;stroke-linejoin:round;stroke-linecap:round}

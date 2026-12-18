@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from grove import cli as grove_cli
+from grove.host.transcripts import TranscriptLocation, read_transcript
 from grove.plot.tokens import STATIC_DIR, chart_css
 from grove.runtime._atomic import replace_file
 from grove.runtime._proc import interpreter_launch
@@ -121,6 +122,8 @@ class WebExporter:
         tasks_detail: dict[str, Any] = {}
         diffs_by_task: dict[str, Any] = {}
         files_by_task: dict[str, dict[str, str]] = {}
+        # The conversation of every agent dispatch whose transcript can be found, so the archive shows it offline
+        transcripts_by_task: dict[str, dict[str, Any]] = {}
 
         for t in run_payload["all_tasks"]:
             tid = str(t["task_id"])
@@ -129,6 +132,33 @@ class WebExporter:
             if full_log_info["total_lines"] <= 400:
                 detail["full_log"] = full_log_info["log"]
             tasks_detail[tid] = detail
+            if detail.get("kind") == "agent":
+                for disp in detail.get("dispatches") or []:
+                    info = disp.get("transcript") or {}
+                    if not info.get("found"):
+                        continue
+                    entry: dict[str, Any] = {
+                        "found": True,
+                        "host": info.get("host"),
+                        "path": info.get("path"),
+                        "matched_by": info.get("matched_by"),
+                        "size_bytes": int(info.get("size_bytes") or 0),
+                        "messages": [],
+                    }
+                    if entry["size_bytes"] <= 1_500_000:
+                        entry.update(
+                            read_transcript(
+                                TranscriptLocation(
+                                    str(info.get("host") or ""),
+                                    Path(str(info["path"])),
+                                    str(info.get("matched_by") or "order_path"),
+                                ),
+                                max_messages=1500,
+                            )
+                        )
+                    else:
+                        entry["omitted"] = "too_large"
+                    transcripts_by_task.setdefault(tid, {})[str(disp["dispatch"])] = entry
 
             diff_info = read_task_diff(resolved_run_dir, project_dir, run_id, tid)
             diffs_by_task[tid] = diff_info
@@ -136,6 +166,19 @@ class WebExporter:
                 task_files: dict[str, str] = {}
                 for f_entry in diff_info["files"][:16]:
                     rel_p = str(f_entry["path"])
+                    try:
+                        snap = read_task_file(resolved_run_dir, project_dir, run_id, tid, rel_p)
+                        if len(snap["content"]) <= 120_000:
+                            task_files[rel_p] = snap["content"]
+                    except (OSError, ValueError, KeyError):
+                        continue
+                if task_files:
+                    files_by_task[tid] = task_files
+            else:
+                # Without a Git snapshot the task still left files behind (single-file mode); keep them readable offline
+                task_files = {}
+                for d_entry in detail["deliverables"][:16]:
+                    rel_p = str(d_entry["path"])
                     try:
                         snap = read_task_file(resolved_run_dir, project_dir, run_id, tid, rel_p)
                         if len(snap["content"]) <= 120_000:
@@ -247,6 +290,7 @@ class WebExporter:
             "tasks_detail": tasks_detail,
             "diffs": diffs_by_task,
             "files": files_by_task,
+            "transcripts": transcripts_by_task,
         }
         # Escape '</' inside JSON script block so embedded code/markdown can never close <script> prematurely
         safe_json_blob = json.dumps(archive_bundle, ensure_ascii=False).replace("</", "<\\/")

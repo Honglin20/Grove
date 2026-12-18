@@ -415,10 +415,13 @@ table.bt{width:100%;border-collapse:collapse;font-size:13px}
   padding:18px 20px;
   overflow:auto;
   display:flex;
-  justify-content:center;
+  /* `safe`: what fits is centred, what is wider than the body starts at its left edge and scrolls */
+  justify-content:safe center;
   align-items:flex-start;
 }
 .cv-body svg{max-width:100%;height:auto;display:block}
+/* A card canvas keeps its size: shrinking it would make the text on the cards unreadable */
+.cv-body svg.lin-cards{max-width:none;flex:none}
 .cv-foot{
   padding:10px 20px 14px;
   border-top:1px solid var(--line);
@@ -427,16 +430,23 @@ table.bt{width:100%;border-collapse:collapse;font-size:13px}
 
 /* ---- Right Slide-Out Task Inspector (Hidden by Default) ---- */
 .inspector{
+  --panel-width:460px;
   flex:none;
-  width:460px;
+  width:var(--panel-width);
   min-width:0;
   min-height:0;
   display:flex;
   flex-direction:column;
-  border-left:1px solid var(--line-2);
+  overflow:clip;
   background:var(--surface);
 }
-.inspector[hidden]{display:none!important}
+/* Move the whole panel as the canvas gives it room. Keep text at its final width. */
+.inspector > *{width:var(--panel-width);border-left:1px solid var(--line-2)}
+.inspector[hidden]{width:0;visibility:hidden}
+@media (prefers-reduced-motion:no-preference){
+  .inspector{transition:width .26s var(--ease)}
+  .inspector[hidden]{transition:width .2s var(--ease),visibility 0s .2s}
+}
 .insp-head{
   flex:none;
   display:flex;
@@ -451,6 +461,30 @@ table.bt{width:100%;border-collapse:collapse;font-size:13px}
 .insp-sec{padding-top:12px;border-top:1px solid var(--line)}
 .insp-sec:first-child{padding-top:0;border-top:0}
 .insp-sec-t{margin-bottom:7px;font:600 11px/1.2 var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+.insp-node{padding:10px 12px;border-radius:var(--r-inner);background:var(--accent-16)}
+.insp-node-t{font:600 11px/1.2 var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+.insp-node-name{margin-top:3px;font:600 14px/1.35 var(--font-sans);color:var(--ink);overflow-wrap:anywhere}
+.insp-node-sum{margin-top:2px;font-size:12.5px;line-height:1.45;color:var(--ink-2);overflow-wrap:anywhere}
+/* ---- Agent record: the subagent's conversation, shown in the reading view ---- */
+.ag-hint{margin-top:6px;font-size:12.5px;line-height:1.55;color:var(--dim-2)}
+.insp-sec .ag-empty{font-size:13px;color:var(--dim-2)}
+.read-pad .ag-empty{font-size:14px;color:var(--dim-2)}
+.ag-list{display:flex;flex-direction:column;gap:10px}
+.ag-item{border:1px solid var(--line);border-radius:12px;background:var(--surface-2);font-size:13.5px;line-height:1.6;color:var(--ink-2);scroll-margin-top:12px}
+.ag-item>summary{padding:8px 12px;cursor:pointer;color:var(--ink-3);overflow-wrap:anywhere}
+.ag-item>summary b{color:var(--ink);font-weight:600;margin-right:8px}
+.ag-item>summary code{font:12.5px var(--font-mono);color:var(--dim);overflow-wrap:anywhere}
+.ag-pre{margin:0;padding:10px 14px;border-top:1px solid var(--line);font:13px/1.6 var(--font-mono);color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere}
+.ag-assistant,.ag-user{padding:10px 14px}
+.ag-user{background:var(--accent-16);border-color:var(--accent-45)}
+.ag-lab{font:11px/1.4 var(--font-mono);color:var(--faint);margin-bottom:3px}
+.ag-text{font-size:14px;line-height:1.65;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.ag-ts{font:11px var(--font-mono);color:var(--faint);margin-right:6px}
+.ag-result.err>summary{color:var(--bad)}
+.ag-think>summary{color:var(--dim)}
+.ag-item.flash{animation:ag-flash 1.6s var(--ease)}
+@keyframes ag-flash{0%{box-shadow:0 0 0 3px var(--accent-45)}100%{box-shadow:0 0 0 3px transparent}}
+.read-pad .ag-head{font:12px/1.5 var(--font-mono);color:var(--dim-2);margin:0 0 12px}
 .kv-grid{display:grid;grid-template-columns:78px minmax(0,1fr);gap:6px 12px;font-size:12.5px}
 .kv-grid .k{color:var(--dim-2)}
 .kv-grid .v{color:var(--ink);overflow-wrap:anywhere}
@@ -484,6 +518,24 @@ table.bt{width:100%;border-collapse:collapse;font-size:13px}
 .file-row:hover{border-color:var(--accent-45);background:var(--accent-16)}
 .add-num{color:var(--good);font-weight:600}
 .del-num{color:var(--bad);font-weight:600}
+/* An entry to the reading view in the inspector: what the document is, and that it opens in full.
+   The "open" label sits in the flow beside the title, so no text is ever laid over another. */
+.doc-entry{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  gap:2px 10px;
+  padding:10px 12px;
+  border-radius:12px;
+  background:var(--track);
+  border:1px solid var(--line);
+  cursor:pointer;
+}
+.doc-entry:hover{border-color:var(--accent-45);background:var(--accent-16)}
+.doc-entry .de-t{flex:1 1 150px;min-width:0;font:600 13.5px/1.35 var(--font-sans);color:var(--ink);overflow-wrap:anywhere}
+.doc-entry .de-s{flex:1 0 100%;margin-top:2px;font:12px/1.5 var(--font-mono);color:var(--dim-2);overflow-wrap:anywhere}
+.doc-entry .de-p{flex:1 0 100%;margin:8px 0 0;font:11.5px/1.5 var(--font-mono);color:var(--ink-3);white-space:pre-wrap;overflow-wrap:anywhere;max-height:4.6em;overflow:hidden}
+.doc-entry .de-go{flex:none;margin-left:auto;font-size:12px;font-weight:600;color:var(--accent)}
 
 /* ---- Full-Center Code Diff View (Unified & Side-by-Side + Full File) ---- */
 .diff-view{
@@ -558,6 +610,104 @@ table.bt{width:100%;border-collapse:collapse;font-size:13px}
 .sbs-row{display:grid;grid-template-columns:44px minmax(0,1fr) 44px minmax(0,1fr);border-bottom:1px solid var(--line)}
 .sbs-ln{padding:0 6px;text-align:right;color:var(--faint);background:var(--surface-2);user-select:none}
 .sbs-cell{padding:0 10px;white-space:pre;overflow-x:auto}
+
+/* ---- Full-Center Reading View (a work order, the agent's conversation, a job log) ---- */
+.read-view{
+  flex:1;
+  min-width:0;
+  min-height:0;
+  display:flex;
+  flex-direction:column;
+  background:var(--surface);
+}
+.read-view[hidden]{display:none!important}
+.read-top{
+  flex:none;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  flex-wrap:wrap;
+  padding:10px 20px;
+  border-bottom:1px solid var(--line);
+}
+.read-crumb{display:flex;align-items:center;gap:10px;min-width:0;font-size:13px;color:var(--dim-2)}
+.read-crumb b{font-size:13.5px;color:var(--ink)}
+.read-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 14px/1.3 var(--font-disp);color:var(--ink)}
+.read-ctl{display:flex;align-items:center;gap:10px}
+.read-body{flex:1;min-height:0;display:flex;overflow:hidden}
+.read-files{flex:none;width:288px;overflow-y:auto;border-right:1px solid var(--line);padding:12px 10px}
+.read-item{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  width:100%;
+  padding:8px 10px;
+  border:0;
+  border-radius:8px;
+  background:transparent;
+  color:var(--ink-2);
+  font:13px var(--font-sans);
+  text-align:left;
+  cursor:pointer;
+}
+.read-item:hover{background:var(--track)}
+.read-item.on{background:var(--accent-16);color:var(--ink);font-weight:600}
+.read-item .ri-no{font:500 12px var(--font-mono);color:var(--dim)}
+.read-item .ri-note{margin-left:auto;font:11.5px var(--font-mono);color:var(--faint)}
+.read-steps{margin:2px 0 10px 14px;padding-left:8px;border-left:1px solid var(--line)}
+.read-step{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  width:100%;
+  padding:4px 8px;
+  border:0;
+  border-radius:6px;
+  background:transparent;
+  color:var(--ink-3);
+  font:12px/1.4 var(--font-sans);
+  text-align:left;
+  cursor:pointer;
+}
+.read-step:hover{background:var(--track);color:var(--ink)}
+.read-step i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--dim-2)}
+.read-step.k-tool i{border-radius:2px;background:var(--accent)}
+.read-step.k-tool span{font:11.5px var(--font-mono)}
+.read-step.k-result i{background:transparent;border:1.4px solid var(--good)}
+.read-step.k-result.err i{border-color:var(--bad)}
+.read-step.k-think i{background:transparent;border:1.4px solid var(--dim-2)}
+.read-step.k-say i{background:var(--ink)}
+.read-step.k-ask i{background:var(--amber)}
+.read-step span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.read-more{padding:4px 8px;font-size:11.5px;color:var(--faint)}
+.read-pane{flex:1;min-width:0;overflow:auto;font-size:14px}
+.read-pad{max-width:940px;padding:22px 34px 56px}
+.doc-raw{
+  max-width:940px;
+  margin:0;
+  padding:22px 34px 56px;
+  font:13px/1.7 var(--font-mono);
+  color:var(--ink-2);
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+/* A work order set out as a document: headings by level, lists, code, the run inputs as a table */
+.doc{font:14px/1.75 var(--font-sans);color:var(--ink-2)}
+.doc h1{margin:0 0 8px;font:700 21px/1.3 var(--font-disp);letter-spacing:-.01em;color:var(--ink)}
+.doc h2{margin:28px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--line);font:600 16.5px/1.35 var(--font-disp);color:var(--ink)}
+.doc h3{margin:18px 0 8px;font:600 14.5px/1.4 var(--font-sans);color:var(--ink)}
+.doc h4{margin:14px 0 6px;font:600 14px/1.4 var(--font-sans);color:var(--ink)}
+.doc p{margin:8px 0}
+.doc ul,.doc ol{margin:8px 0;padding-left:26px}
+.doc li{margin:5px 0}
+.doc li::marker{color:var(--dim)}
+.doc code{font:12.5px var(--font-mono);background:var(--track);border:1px solid var(--line);border-radius:5px;padding:1px 5px;overflow-wrap:anywhere}
+.doc pre{margin:10px 0;padding:12px 14px;border-radius:12px;background:var(--track);border:1px solid var(--line);overflow:auto}
+.doc pre code{font:12.5px/1.65 var(--font-mono);background:none;border:0;padding:0}
+.doc table.kv{margin:10px 0 14px;border-collapse:collapse;width:100%;font-size:13px}
+.doc table.kv th{width:190px;padding:6px 16px 6px 0;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);font:600 12px/1.6 var(--font-mono);color:var(--dim-2);overflow-wrap:anywhere}
+.doc table.kv td{padding:6px 0;vertical-align:top;border-bottom:1px solid var(--line);font:12.5px/1.65 var(--font-mono);color:var(--ink-2);overflow-wrap:anywhere}
 
 details.cfg-card summary{
   cursor:pointer;

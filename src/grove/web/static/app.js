@@ -40,8 +40,17 @@
     inspectorTasks: [],
     selectedTaskId: null,
     selectedDispatch: null,
+    inspectorNode: null, // { id, name, summary } of the tree node the inspector was opened from
     taskDetailCache: {},
+    agentRecords: {}, // transcript of a dispatch, keyed `<task_id>#<dispatch>`
     diffState: null, // { taskId, data, selectedFile, mode: "unified" | "split", fullFileContent: null }
+    readState: null, // the reading view: { kind: "order" | "transcript" | "log", taskId, dispatch, raw, expandAll }
+    behind: null, // scroll positions of the page while the diff or the reading view covers it
+    runsSig: "", // the run list as last drawn
+    runSig: "", // the run payload as last drawn
+    taskRowSig: "", // the open task's row in the run payload as last drawn
+    pointerHeld: false, // a button is down: a scrollbar drag or a text selection is under way
+    renderPending: false, // a refresh found something new while the pointer was held
     autoRefresh: !ARCHIVE,
     sidebarCollapsed: false,
     refreshTimer: null,
@@ -71,6 +80,21 @@
     if (Number.isNaN(d.getTime())) return "—";
     const pad = (n) => String(n).padStart(2, "0");
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtClock(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    if (v >= 1024) return `${(v / 1024).toFixed(1)} KB`;
+    return `${v} B`;
   }
 
   function initTheme() {
@@ -148,6 +172,13 @@
       return { view: "run" };
     }
     return { view: "home" };
+  }
+
+  // The query every run-scoped endpoint takes
+  function runQuery(extra) {
+    const q = new URLSearchParams({ run_id: state.currentRunId, ...extra });
+    if (state.currentProject) q.set("project", state.currentProject);
+    return q.toString();
   }
 
   function resolveActiveRunKey() {
@@ -391,7 +422,7 @@
       .slice(0, 10)
       .map(
         (st) =>
-          `<span class="pstep-pill ${esc(st.status)}" data-switch-tab="process"><span class="dot ${esc(st.status)}"></span>${esc(st.label)}</span>`
+          `<span class="pstep-pill ${esc(st.status)}" data-switch-tab="process" title="${esc(st.title || st.label)}"><span class="dot ${esc(st.status)}"></span>${esc(st.label)}</span>`
       )
       .join("");
 
@@ -657,7 +688,9 @@
         (f) => `
         <button type="button" class="diff-file-btn ${curFile && f.path === curFile.path ? "on" : ""}" data-select-diff-file="${esc(f.path)}" title="${esc(f.path)}">
           <span class="fname" title="${esc(f.path)}">${esc(f.path)}</span>
-          <span><span class="add-num">+${f.additions}</span> <span class="del-num">−${f.deletions}</span></span>
+          ${ds.fileOnly
+            ? ""
+            : `<span><span class="add-num">+${f.additions}</span> <span class="del-num">−${f.deletions}</span></span>`}
         </button>`
       )
       .join("");
@@ -666,8 +699,10 @@
     if (ds.fullFileContent !== null && curFile) {
       paneInner = `
         <div class="diff-pane-h">
-          <span>${esc(curFile.path)}（完整快照文件）</span>
-          <button type="button" class="btn-ctl" data-close-full-file="1">返回差异视图</button>
+          <span>${esc(curFile.path)}（${ds.fileOnly ? "交付文件全文" : "完整快照文件"}）</span>
+          ${ds.fileOnly
+            ? ""
+            : '<button type="button" class="btn-ctl" data-close-full-file="1">返回差异视图</button>'}
         </div>
         <pre class="code-box expanded" style="margin:12px 16px">${esc(ds.fullFileContent)}</pre>`;
     } else if (curFile) {
@@ -716,7 +751,9 @@
         <div class="diff-top">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <b class="mono">${esc(ds.taskId)}</b>
-            <span style="color:var(--dim-2);font-size:12px">代码改动差异 · 共 ${files.length} 个文件</span>
+            <span style="color:var(--dim-2);font-size:12px">${
+              ds.fileOnly ? "交付文件全文（单文件模式没有 Git 差异）" : `代码改动差异 · 共 ${files.length} 个文件`
+            }</span>
           </div>
           <div style="display:flex;align-items:center;gap:10px">
             <span class="seg">
@@ -733,13 +770,213 @@
       </div>`;
   }
 
-  function renderInspector() {
-    if (!state.selectedTaskId) {
-      return '<aside id="inspector" class="inspector" hidden></aside>';
+  // ---- The reading view: a work order, the subagent's conversation or a job log, at the width of the page ----
+
+  const AGENT_HINT =
+    "Grove 只读宿主自己的会话目录：Claude Code 在 ~/.claude/projects/，CAC 在 ~/.cac/projects/（CLAUDE_CONFIG_DIR / CAC_CONFIG_DIR 可以改位置），按工单路径对上号。由脚本扮演代理的任务没有会话。";
+
+  // What can be read in full for a task, in the order the left column lists it
+  function readItems(detail) {
+    const items = [];
+    const dispatches = detail.dispatches || [];
+    for (const d of dispatches) {
+      items.push({ kind: "order", dispatch: d.dispatch, note: `${(d.order_md || "").split("\n").length} 行` });
     }
+    if (detail.kind === "agent") {
+      for (const d of dispatches) {
+        if (d.transcript && d.transcript.found) items.push({ kind: "transcript", dispatch: d.dispatch, note: "" });
+      }
+    } else if (detail.log_total_lines > 0) {
+      items.push({ kind: "log", dispatch: null, note: `${detail.log_total_lines} 行` });
+    }
+    if (items.length === 0 && detail.order_md) items.push({ kind: "order", dispatch: null, note: "" });
+    return items;
+  }
+
+  // A tool call's input as a person reads it: JSON becomes `key: value` lines, a long string keeps its lines
+  function formatToolInput(raw) {
+    const text = String(raw || "");
+    let obj = null;
+    try {
+      obj = JSON.parse(text);
+    } catch (_) {}
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return text;
+    return Object.entries(obj)
+      .map(([k, v]) => {
+        if (typeof v !== "string") return `${k}: ${JSON.stringify(v)}`;
+        const lines = v.replace(/\r/g, "").split("\n");
+        return lines.length > 1 || v.length > 80 ? `${k}:\n${lines.map((ln) => `  ${ln}`).join("\n")}` : `${k}: ${v}`;
+      })
+      .join("\n");
+  }
+
+  // The conversation itself: the agent's words in the open, tool calls, their results and the thinking folded.
+  // ``expandAll`` is undefined to keep each item's default, true to open every fold, false to close them.
+  function renderTranscriptDoc(tr, expandAll) {
+    const msgs = (tr && tr.messages) || [];
+    const fold = (byDefault) => (expandAll === undefined ? byDefault : expandAll);
+    const items = msgs
+      .map((m, i) => {
+        const ts = fmtClock(m.at);
+        const tsHtml = ts ? `<span class="ag-ts">${esc(ts)}</span>` : "";
+        const id = ` id="ag-${i}"`;
+        if (m.kind === "tool_use") {
+          return `<details class="ag-item ag-tool"${id}${fold(false) ? " open" : ""}><summary>${tsHtml}<b>${esc(m.tool || "工具")}</b><code>${esc(m.brief || "")}</code></summary><pre class="ag-pre">${esc(formatToolInput(m.input))}</pre></details>`;
+        }
+        if (m.kind === "tool_result") {
+          const len = (m.text || "").length;
+          return `<details class="ag-item ag-result${m.is_error ? " err" : ""}"${id}${fold(len <= 300) ? " open" : ""}><summary>${tsHtml}结果${m.is_error ? "（出错）" : ""} · ${len} 字</summary><pre class="ag-pre">${esc(m.text || "")}</pre></details>`;
+        }
+        if (m.kind === "thinking") {
+          return `<details class="ag-item ag-think"${id}${fold(false) ? " open" : ""}><summary>${tsHtml}思考</summary><pre class="ag-pre">${esc(m.text || "")}</pre></details>`;
+        }
+        if (m.role === "assistant") {
+          return `<div class="ag-item ag-assistant"${id}><div class="ag-lab">${tsHtml}代理</div><div class="ag-text">${esc(m.text || "")}</div></div>`;
+        }
+        return `<div class="ag-item ag-user"${id}><div class="ag-lab">${tsHtml}下达的指令</div><div class="ag-text">${esc(m.text || "")}</div></div>`;
+      })
+      .join("");
+    return `<div class="ag-list">${items || '<div class="ag-empty">会话记录是空的</div>'}</div>`;
+  }
+
+  // One line per step of the conversation; a click brings the reading pane to that step
+  function renderTranscriptOutline(tr) {
+    const msgs = (tr && tr.messages) || [];
+    const shown = msgs.slice(0, 800);
+    const steps = shown
+      .map((m, i) => {
+        let kind = "ask";
+        let text = m.text || "";
+        if (m.kind === "tool_use") {
+          kind = "tool";
+          text = `${m.tool || "工具"} ${m.brief || ""}`;
+        } else if (m.kind === "tool_result") {
+          kind = "result";
+          text = `结果 · ${(m.text || "").length} 字`;
+        } else if (m.kind === "thinking") {
+          kind = "think";
+          text = "思考";
+        } else if (m.role === "assistant") {
+          kind = "say";
+        }
+        // The tooltip sits on the line that is clipped, where the pointer rests
+        return `<button type="button" class="read-step k-${kind}${m.is_error ? " err" : ""}" data-read-jump="${i}"><i></i><span title="${esc(text)}">${esc(text.replace(/\s+/g, " ").slice(0, 70))}</span></button>`;
+      })
+      .join("");
+    const more = msgs.length > shown.length ? `<div class="read-more">之后的 ${msgs.length - shown.length} 步不在目录里</div>` : "";
+    return `<div class="read-steps">${steps}${more}</div>`;
+  }
+
+  function renderReadOverlay() {
+    const rs = state.readState;
+    if (!rs) return '<div id="read-Overlay" class="read-view" hidden></div>';
+    const detail = state.taskDetailCache[rs.taskId] || null;
+    const items = detail ? readItems(detail) : [];
+    const listHtml = items
+      .map((it) => {
+        const on = it.kind === rs.kind && it.dispatch === rs.dispatch;
+        const name = it.kind === "order" ? "工单" : it.kind === "transcript" ? "代理会话" : "日志";
+        const outline =
+          on && it.kind === "transcript" ? renderTranscriptOutline(state.agentRecords[`${rs.taskId}#${it.dispatch}`]) : "";
+        return `<button type="button" class="read-item${on ? " on" : ""}" data-read-open="${it.kind}" data-read-dispatch="${it.dispatch === null ? "" : it.dispatch}"><span class="ri-name">${name}</span>${it.dispatch !== null ? `<span class="ri-no">#${it.dispatch}</span>` : ""}${it.note ? `<span class="ri-note">${esc(it.note)}</span>` : ""}</button>${outline}`;
+      })
+      .join("");
+
+    let title = "";
+    let controls = "";
+    let pane = '<div class="read-pad"><div class="empty">没有可读的内容</div></div>';
+    if (!detail) {
+      pane = '<div class="read-pad"><div class="empty">正在读取…</div></div>';
+    } else if (rs.kind === "order") {
+      const d = (detail.dispatches || []).find((x) => x.dispatch === rs.dispatch) || null;
+      const md = (d ? d.order_md : "") || detail.order_md || "";
+      title = `工单${d ? ` · 派发 #${d.dispatch}` : ""} · ${(md.split("\n").find((ln) => ln.trim()) || "").replace(/^#+\s*/, "")}`;
+      const setOut = Boolean(d && d.order_html);
+      controls = setOut
+        ? `<span class="seg"><button type="button" class="${rs.raw ? "" : "on"}" data-read-raw="0">排版</button><button type="button" class="${rs.raw ? "on" : ""}" data-read-raw="1">原文</button></span>`
+        : "";
+      pane = !setOut || rs.raw ? `<pre class="doc-raw">${esc(md || "（无工单文本）")}</pre>` : d.order_html;
+    } else if (rs.kind === "transcript") {
+      title = `代理会话 · 派发 #${rs.dispatch}`;
+      const tr = state.agentRecords[`${rs.taskId}#${rs.dispatch}`];
+      if (!tr) {
+        pane = '<div class="read-pad"><div class="empty">读取中…</div></div>';
+      } else if (!tr.found) {
+        pane = `<div class="read-pad"><div class="ag-empty">没有找到这次派发的代理会话。</div><div class="ag-hint">${AGENT_HINT}</div></div>`;
+      } else if (tr.omitted) {
+        pane = '<div class="read-pad"><div class="ag-empty">这份会话记录太大，离线归档没有带上它。</div></div>';
+      } else {
+        const span = tr.started_at ? `${fmtClock(tr.started_at)} → ${fmtClock(tr.ended_at)}` : "";
+        const meta = `${tr.model || tr.host || ""} · ${tr.messages.length} 条${span ? ` · ${span}` : ""}${tr.truncated ? " · 已截断" : ""} · ${tr.host || ""} · ${
+          tr.matched_by === "agent_id" ? "按代理 id" : "按工单路径"
+        } 对上`;
+        controls = `<button type="button" class="btn-ctl" data-read-expand="${rs.expandAll === true ? 0 : 1}">${
+          rs.expandAll === true ? "全部折叠" : "全部展开"
+        }</button>`;
+        pane = `<div class="read-pad"><div class="ag-head">${esc(meta)}</div>${renderTranscriptDoc(tr, rs.expandAll)}</div>`;
+      }
+    } else if (rs.kind === "log") {
+      title = `日志 · ${detail.log_total_lines} 行`;
+      const full = Boolean(detail.full_log_loaded && detail.full_log);
+      controls = full ? "" : '<span style="font-size:12px;color:var(--dim-2)">归档只带最后 40 行</span>';
+      pane = `<pre class="doc-raw">${esc((full ? detail.full_log : detail.log_tail) || "（暂无输出）")}</pre>`;
+    }
+
+    return `
+      <div id="read-Overlay" class="read-view">
+        <div class="read-top">
+          <div class="read-crumb"><b class="mono">${esc(rs.taskId)}</b>${detail ? ` · ${esc(detail.name)}` : ""}<span class="read-title" title="${esc(title)}">${esc(title)}</span></div>
+          <div class="read-ctl">${controls}<button type="button" class="btn-ctl" data-close-read="1">收起</button></div>
+        </div>
+        <div class="read-body">
+          <aside class="read-files">${listHtml || '<div class="empty">没有可读的内容</div>'}</aside>
+          <div class="read-pane" id="read-pane">${pane}</div>
+        </div>
+      </div>`;
+  }
+
+  // The inspector's pointer to the conversation of the subagent behind a dispatch; the reading view shows it
+  function renderAgentRecord(detail, disp) {
+    const info = (disp && disp.transcript) || {};
+    const dispatchNo = disp ? disp.dispatch : null;
+    if (!info.found) {
+      return `<section class="insp-sec">
+      <div class="insp-sec-t">代理记录（派发 #${esc(dispatchNo)}）</div>
+      <div class="ag-empty">没有找到这次派发的代理会话。</div>
+      <div class="ag-hint">${AGENT_HINT}</div>
+    </section>`;
+    }
+    const meta = `${info.host} · ${info.matched_by === "agent_id" ? "按代理 id" : "按工单路径"} 对上 · ${fmtBytes(info.size_bytes)}`;
+    return `<section class="insp-sec">
+      <div class="insp-sec-t">代理记录（派发 #${esc(dispatchNo)}）</div>
+      <div class="doc-entry" data-read-open="transcript" data-read-dispatch="${esc(dispatchNo)}" title="在阅读视图中打开">
+        <div class="de-t">代理会话</div>
+        <div class="de-s">${esc(meta)}</div>
+        <div class="de-go">打开 ›</div>
+      </div>
+    </section>`;
+  }
+
+  function renderInspector() {
+    return `<aside id="inspector" class="inspector"${state.selectedTaskId ? "" : " hidden inert"}>
+      ${state.selectedTaskId ? inspectorContent() : ""}
+    </aside>`;
+  }
+
+  function inspectorContent() {
     const detail = state.taskDetailCache[state.selectedTaskId];
     if (!detail) {
-      return '<aside id="inspector" class="inspector"><div class="insp-head"><span class="insp-title">加载中…</span></div></aside>';
+      // Which task it is, is known from the run payload at once; its detail takes a moment
+      const row = ((state.runData && state.runData.all_tasks) || []).find((t) => t.task_id === state.selectedTaskId);
+      const title = row
+        ? `${esc(row.task_id)} · ${esc(row.name)} <span class="chip ${esc(row.status)}">${esc(STATUS_LABEL[row.status] || row.status)}</span>`
+        : "加载中…";
+      return `
+        <div class="insp-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="insp-title">${title}</span></div>
+          <button type="button" class="btn-ic" data-close-inspector="1" title="关闭检查器">✕</button>
+        </div>
+        <div class="insp-body"><div class="empty">加载中…</div></div>`;
     }
 
     const multiTaskStrip =
@@ -757,6 +994,15 @@
            </div>`
         : "";
 
+    const openedFromNode = state.inspectorNode;
+    const nodeHtml = openedFromNode
+      ? `<section class="insp-node">
+          <div class="insp-node-t">节点</div>
+          <div class="insp-node-name">${esc(openedFromNode.name || openedFromNode.id)}</div>
+          ${openedFromNode.summary ? `<div class="insp-node-sum">${esc(openedFromNode.summary)}</div>` : ""}
+        </section>`
+      : "";
+
     const dispatches = detail.dispatches || [];
     const activeDisp = dispatches.find((d) => d.dispatch === state.selectedDispatch) || dispatches[dispatches.length - 1] || null;
     const dispStrip =
@@ -771,12 +1017,29 @@
            </div>`
         : "";
 
-    const orderText = (activeDisp && activeDisp.order_md) || detail.order_md || "（无工单文本）";
+    // The order stays in the reading view; the inspector shows what it is and where to open it
+    const orderText = (activeDisp && activeDisp.order_md) || detail.order_md || "";
+    const orderLines = orderText.split("\n");
+    const orderEntry = orderText
+      ? `<div class="doc-entry" data-read-open="order" data-read-dispatch="${activeDisp ? esc(activeDisp.dispatch) : ""}" title="在阅读视图中打开">
+           <div class="de-t">${esc((orderLines.find((ln) => ln.trim()) || "").replace(/^#+\s*/, ""))}</div>
+           <div class="de-s">${orderLines.length} 行${activeDisp ? ` · 派发 #${activeDisp.dispatch} · ${esc(STATUS_LABEL[activeDisp.status] || activeDisp.status)}` : ""}</div>
+           <pre class="de-p">${esc(orderLines.slice(1).filter((ln) => ln.trim()).slice(0, 4).join("\n"))}</pre>
+           <div class="de-go">打开全文 ›</div>
+         </div>`
+      : '<div class="ag-empty">（无工单文本）</div>';
     const delivs = detail.deliverables || [];
     const delivHtml =
       delivs.length > 0
         ? `<div class="file-pill-list">${delivs
-            .map((d) => `<div class="file-row" style="cursor:default"><span>${esc(d.path)}</span><span style="color:var(--dim-2)">${d.exists ? `${d.size_bytes} B` : "缺失"}</span></div>`)
+            .map(
+              (d) =>
+                `<div class="file-row" ${
+                  d.exists
+                    ? `data-open-file="${esc(d.path)}" style="cursor:pointer" title="查看全文"`
+                    : 'style="cursor:default"'
+                }><span>${esc(d.path)}</span><span style="color:var(--dim-2)">${d.exists ? `${d.size_bytes} B · 查看全文` : "缺失"}</span></div>`
+            )
             .join("")}</div>`
         : '<div style="color:var(--dim-2);font-size:12.5px">无独立文件交付项</div>';
 
@@ -792,16 +1055,18 @@
               </div>`
             )
             .join("")}</div>`
-        : '<div style="color:var(--dim-2);font-size:12.5px">无工作树代码变更</div>';
+        : `<div style="color:var(--dim-2);font-size:12.5px">${
+            detail.kind === "agent" && delivs.some((d) => d.exists)
+              ? "单文件模式不产生 Git 差异：这一步的改动就是上面这些交付文件，点开可以看全文"
+              : "没有记录到代码改动"
+          }</div>`;
 
-    const logText = detail.full_log_loaded ? detail.full_log : detail.log_tail || "";
-    const moreLogBtn =
-      detail.has_more_log && !detail.full_log_loaded
-        ? `<button type="button" class="btn-ctl" style="margin-top:8px" data-load-full-log="${esc(detail.task_id)}">看全部（共 ${detail.log_total_lines} 行）</button>`
-        : "";
+    const logText = detail.log_tail || "";
+    const moreLogBtn = detail.has_more_log
+      ? `<button type="button" class="btn-ctl" style="margin-top:8px" data-read-open="log" data-read-dispatch="">看全部（共 ${detail.log_total_lines} 行）</button>`
+      : "";
 
     return `
-      <aside id="inspector" class="inspector">
         <div class="insp-head">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="insp-title">${esc(detail.task_id)} · ${esc(detail.name)}</span>
@@ -810,6 +1075,7 @@
           <button type="button" class="btn-ic" data-close-inspector="1" title="关闭检查器">✕</button>
         </div>
         <div class="insp-body">
+          ${nodeHtml}
           ${multiTaskStrip}
           <section class="insp-sec">
             <div class="kv-grid">
@@ -825,9 +1091,9 @@
             ${detail.matched_line ? `<pre class="code-box" style="margin-top:6px">${esc(detail.matched_line)}</pre>` : ""}
           </section>
           <section class="insp-sec">
-            <div class="insp-sec-t">工单全文（order.md）</div>
+            <div class="insp-sec-t">工单</div>
             ${dispStrip}
-            <pre class="code-box">${esc(orderText)}</pre>
+            ${orderEntry}
           </section>
           <section class="insp-sec">
             <div class="insp-sec-t">交付文件清单</div>
@@ -837,13 +1103,14 @@
             <div class="insp-sec-t">改动文件与代码差异</div>
             ${changedHtml}
           </section>
-          <section class="insp-sec">
-            <div class="insp-sec-t">日志输出（${detail.full_log_loaded ? "全部" : "最后 40 行"}）</div>
-            <pre class="code-box ${detail.full_log_loaded ? "expanded" : ""}">${esc(logText || "（暂无日志输出）")}</pre>
-            ${moreLogBtn}
-          </section>
-        </div>
-      </aside>`;
+          ${detail.kind === "script"
+            ? `<section class="insp-sec">
+                <div class="insp-sec-t">日志输出（最后 40 行）</div>
+                <pre class="code-box">${esc(logText || "（暂无输出）")}</pre>
+                ${moreLogBtn}
+              </section>`
+            : renderAgentRecord(detail, activeDisp)}
+        </div>`;
   }
 
   function renderRunView() {
@@ -865,9 +1132,10 @@
     else if (state.currentTab === "tables") tabBody = renderTablesTab(run);
     else tabBody = renderRecordsTab(run);
 
-    const centerContent = state.diffState
-      ? renderDiffOverlay()
-      : `<main class="main">${tabBody}</main>${renderInspector()}`;
+    let centerContent;
+    if (state.diffState) centerContent = renderDiffOverlay();
+    else if (state.readState) centerContent = renderReadOverlay();
+    else centerContent = `<main class="main">${tabBody}</main>${renderInspector()}`;
 
     return `
       <div class="col">
@@ -889,11 +1157,150 @@
       </div>`;
   }
 
-  function renderChrome() {
+  // ---- What the user did to the page outlives a re-render ----
+  // The page is drawn as one string. An element is found again after a redraw by its path from #app: its tag
+  // and its position among its like-tagged siblings, which stays the same while the layout stays the same.
+  function indexView(root) {
+    const keys = new Map();
+    const walk = (el, prefix) => {
+      const seen = new Map();
+      for (const child of el.children) {
+        const n = seen.get(child.tagName) || 0;
+        seen.set(child.tagName, n + 1);
+        const key = `${prefix}/${child.tagName}:${n}`;
+        keys.set(child, key);
+        walk(child, key);
+      }
+    };
+    walk(root, "");
+    return keys;
+  }
+
+  // Where every scrolled element stands and whether every fold is open
+  function captureView() {
+    const root = document.getElementById("app");
+    const view = { scrolls: [], opens: [] };
+    if (!root) return view;
+    const keys = indexView(root);
+    for (const el of root.querySelectorAll("*")) {
+      const key = keys.get(el);
+      if (el.scrollTop || el.scrollLeft) view.scrolls.push([key, el.scrollTop, el.scrollLeft]);
+      if (el.tagName === "DETAILS") view.opens.push([key, el.open]);
+    }
+    return view;
+  }
+
+  function restoreView(saved, only) {
+    const root = document.getElementById("app");
+    if (!root || !saved) return;
+    const byKey = new Map();
+    indexView(root).forEach((key, el) => byKey.set(key, el));
+    for (const [key, top, left] of saved.scrolls) {
+      if (only && !only.has(key)) continue;
+      const el = byKey.get(key);
+      if (el) {
+        el.scrollTop = top;
+        el.scrollLeft = left;
+      }
+    }
+    for (const [key, open] of saved.opens) {
+      if (only && !only.has(key)) continue;
+      const el = byKey.get(key);
+      if (el && el.tagName === "DETAILS") el.open = open;
+    }
+  }
+
+  function taskRowSignature() {
+    const row = ((state.runData && state.runData.all_tasks) || []).find((t) => t.task_id === state.selectedTaskId);
+    return row ? JSON.stringify(row) : "";
+  }
+
+  // ``keep``: the same page again with new data, scroll positions and folds carried over. ``reset``: another
+  // page, drawn from the top. ``return``: the diff or the reading view was closed; the page that was behind it
+  // (``state.behind``) comes back where it was, while what stayed on screen, the sidebar, keeps where it is now.
+  function renderChrome(mode = "keep", { folds = true } = {}) {
     const route = parseRoute();
     const root = document.getElementById("app");
     if (!root) return;
+    const saved = mode === "reset" ? null : captureView();
+    const behind = mode === "return" ? state.behind : null;
+    state.behind = mode === "return" ? null : state.behind;
+    if (behind) {
+      // Only what the overlay had covered comes back from ``behind``: keys that are not on screen right now
+      const onScreen = new Set(indexView(root).values());
+      for (const list of [behind.scrolls, behind.opens]) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (onScreen.has(list[i][0])) list.splice(i, 1);
+        }
+      }
+    }
     root.innerHTML = renderSidebar(route.view) + (route.view === "run" ? renderRunView() : renderHomeView());
+    restoreView(saved && folds ? saved : { scrolls: saved ? saved.scrolls : [], opens: [] });
+    restoreView(behind);
+    // Remember what is drawn, so a refresh can tell whether anything changed since
+    state.runsSig = JSON.stringify(state.runs);
+    state.runSig = route.view === "run" ? JSON.stringify(state.runData) : "";
+    state.taskRowSig = route.view === "run" && state.selectedTaskId ? taskRowSignature() : "";
+  }
+
+  // The diff and the reading view cover the page; remember where that page was scrolled when the first opens
+  function overlayOpening() {
+    if (!state.diffState && !state.readState) state.behind = captureView();
+  }
+
+  // Leaving the page an overlay was opened on: nothing to come back to
+  function forgetOverlays() {
+    state.diffState = null;
+    state.readState = null;
+    state.behind = null;
+  }
+
+  // What is on screen that can still change while the run's own numbers do not: a task that has not finished
+  // (the inspector shows its detail), the conversation or the job log open in the reading view
+  function liveTargets() {
+    const rs = state.readState;
+    const row = ((state.runData && state.runData.all_tasks) || []).find((t) => t.task_id === state.selectedTaskId);
+    const detail = rs ? state.taskDetailCache[rs.taskId] : null;
+    return {
+      task: Boolean(row) && !["done", "failed", "cancelled"].includes(row.status),
+      transcript:
+        rs && rs.kind === "transcript" && !ARCHIVE && state.agentRecords[`${rs.taskId}#${rs.dispatch}`]
+          ? `${rs.taskId}#${rs.dispatch}`
+          : "",
+      log: Boolean(rs && rs.kind === "log" && !ARCHIVE && detail && detail.full_log_loaded),
+    };
+  }
+
+  // Each of the three reads its source again and tells whether what it shows changed
+  async function refreshOpenTask() {
+    const tid = state.selectedTaskId;
+    const old = state.taskDetailCache[tid];
+    const fresh = await fetchTaskDetail(tid);
+    if (!fresh) return false;
+    if (old && old.full_log_loaded && !ARCHIVE) {
+      const payload = await apiGet(`/api/job-log?${runQuery({ task_id: tid })}`);
+      fresh.full_log = payload.log || "";
+      fresh.full_log_loaded = true;
+    }
+    const rows = (state.runData && state.runData.all_tasks) || [];
+    state.inspectorTasks = state.inspectorTasks.map((t) => rows.find((r) => r.task_id === t.task_id) || t);
+    return JSON.stringify(old) !== JSON.stringify(fresh);
+  }
+
+  async function refreshOpenTranscript(key) {
+    const [tid, dispatch] = key.split("#");
+    const old = state.agentRecords[key];
+    const fresh = await apiGet(`/api/agent-transcript?${runQuery({ task_id: tid, dispatch })}`);
+    state.agentRecords[key] = fresh;
+    return JSON.stringify(old) !== JSON.stringify(fresh);
+  }
+
+  async function refreshOpenLog() {
+    const detail = state.taskDetailCache[state.readState.taskId];
+    const payload = await apiGet(`/api/job-log?${runQuery({ task_id: state.readState.taskId })}`);
+    if ((payload.log || "") === (detail.full_log || "")) return false;
+    detail.full_log = payload.log || "";
+    return true;
   }
 
   function matchTasksByRef(refObj) {
@@ -933,7 +1340,28 @@
     return statusMatched.length > 0 ? statusMatched[statusMatched.length - 1] : tasks[tasks.length - 1];
   }
 
-  async function openInspectorForTasks(rawTasks, preferredStatus) {
+  // Keep the canvas and the sliding aside mounted while the task's detail loads.
+  function updateInspector() {
+    const panel = document.getElementById("inspector");
+    if (!panel) return;
+    panel.hidden = panel.inert = !state.selectedTaskId;
+    if (state.selectedTaskId) panel.innerHTML = inspectorContent();
+    state.taskRowSig = state.selectedTaskId ? taskRowSignature() : "";
+  }
+
+  async function showInspectorTask(tid, node) {
+    state.selectedTaskId = tid;
+    state.selectedDispatch = null;
+    state.inspectorNode = node;
+    forgetOverlays();
+    updateInspector();
+    if (state.taskDetailCache[tid]) return;
+    const detail = await fetchTaskDetail(tid);
+    if (ARCHIVE && detail) state.taskDetailCache[tid] = detail;
+    if (detail && state.selectedTaskId === tid) updateInspector();
+  }
+
+  async function openInspectorForTasks(rawTasks, preferredStatus, node = null) {
     if (!rawTasks || rawTasks.length === 0) return;
     const tasks = rawTasks.slice().sort((a, b) => {
       const ka = taskChronoKey(a);
@@ -942,14 +1370,7 @@
     });
     state.inspectorTasks = tasks;
     const chosen = chooseInspectorTask(tasks, preferredStatus);
-    state.selectedTaskId = chosen.task_id;
-    state.selectedDispatch = null;
-    state.diffState = null;
-    if (!state.taskDetailCache[chosen.task_id]) {
-      const d = await fetchTaskDetail(chosen.task_id);
-      if (d) state.taskDetailCache[chosen.task_id] = d;
-    }
-    renderChrome();
+    await showInspectorTask(chosen.task_id, node);
   }
 
   document.addEventListener("click", async (ev) => {
@@ -997,7 +1418,11 @@
           refNode.getAttribute("data-step-status") || refNode.getAttribute("data-node-state") || null;
         const matched = matchTasksByRef(refObj);
         if (matched.length > 0) {
-          await openInspectorForTasks(matched, statusHint);
+          await openInspectorForTasks(matched, statusHint, {
+            id: refNode.getAttribute("data-node-id") || "",
+            name: refNode.getAttribute("data-node-name") || "",
+            summary: refNode.getAttribute("data-node-summary") || "",
+          });
         }
       } catch (_) {}
       return;
@@ -1012,13 +1437,7 @@
           const found = ((state.runData && state.runData.all_tasks) || []).filter((x) => x.task_id === tid);
           state.inspectorTasks = found;
         }
-        state.selectedTaskId = tid;
-        state.selectedDispatch = null;
-        if (!state.taskDetailCache[tid]) {
-          const d = await fetchTaskDetail(tid);
-          if (d) state.taskDetailCache[tid] = d;
-        }
-        renderChrome();
+        await showInspectorTask(tid, null);
       }
       return;
     }
@@ -1026,7 +1445,8 @@
     if (t.closest("[data-close-inspector]")) {
       state.selectedTaskId = null;
       state.inspectorTasks = [];
-      renderChrome();
+      state.inspectorNode = null;
+      updateInspector();
       return;
     }
 
@@ -1037,22 +1457,106 @@
       return;
     }
 
-    // 5. Load full job log ("看全部")
-    const fullLogBtn = t.closest("[data-load-full-log]");
-    if (fullLogBtn) {
-      const tid = fullLogBtn.getAttribute("data-load-full-log");
-      const detail = tid ? state.taskDetailCache[tid] : null;
-      if (tid && detail) {
-        if (ARCHIVE) {
-          detail.full_log = detail.full_log || detail.log_tail;
-          detail.full_log_loaded = true;
-        } else {
-          const q = new URLSearchParams({ run_id: state.currentRunId, task_id: tid });
-          if (state.currentProject) q.set("project", state.currentProject);
-          const payload = await apiGet(`/api/job-log?${q.toString()}`);
-          detail.full_log = payload.log || "";
-          detail.full_log_loaded = true;
+    // 5. Open something of the open task in the reading view: a work order, the agent's conversation, the job log
+    const readTrigger = t.closest("[data-read-open]");
+    if (readTrigger) {
+      const kind = readTrigger.getAttribute("data-read-open");
+      const rawNo = readTrigger.getAttribute("data-read-dispatch");
+      const dispatch = rawNo ? Number(rawNo) : null;
+      const tid = state.selectedTaskId;
+      const cur = state.readState;
+      if (
+        kind &&
+        tid &&
+        !(cur && cur.kind === kind && cur.dispatch === dispatch && cur.taskId === tid && t.closest(".read-files"))
+      ) {
+        overlayOpening();
+        state.readState = { kind, taskId: tid, dispatch, raw: false, expandAll: undefined };
+        if (kind === "transcript" && !state.agentRecords[`${tid}#${dispatch}`]) {
+          if (ARCHIVE) {
+            const byTask = (ARCHIVE.transcripts && ARCHIVE.transcripts[tid]) || {};
+            state.agentRecords[`${tid}#${dispatch}`] = byTask[String(dispatch)] || { found: false, messages: [] };
+          } else {
+            state.agentRecords[`${tid}#${dispatch}`] = await apiGet(
+              `/api/agent-transcript?${runQuery({ task_id: tid, dispatch: String(dispatch) })}`
+            );
+          }
         }
+        if (kind === "log") {
+          const detail = state.taskDetailCache[tid];
+          if (detail && !detail.full_log_loaded) {
+            if (ARCHIVE) {
+              detail.full_log_loaded = Boolean(detail.full_log);
+            } else {
+              const payload = await apiGet(`/api/job-log?${runQuery({ task_id: tid })}`);
+              detail.full_log = payload.log || "";
+              detail.full_log_loaded = true;
+            }
+          }
+        }
+        renderChrome(); // another document: its pane starts at the top, the rest of the page stays where it is
+        const pane = document.getElementById("read-pane");
+        if (pane) pane.scrollTop = 0;
+      }
+      return;
+    }
+
+    if (t.closest("[data-close-read]")) {
+      state.readState = null;
+      renderChrome("return");
+      return;
+    }
+
+    const rawBtn = t.closest("[data-read-raw]");
+    if (rawBtn && state.readState) {
+      state.readState.raw = rawBtn.getAttribute("data-read-raw") === "1";
+      renderChrome();
+      return;
+    }
+
+    const expandBtn = t.closest("[data-read-expand]");
+    if (expandBtn && state.readState) {
+      state.readState.expandAll = expandBtn.getAttribute("data-read-expand") === "1";
+      renderChrome("keep", { folds: false });
+      return;
+    }
+
+    const jumpBtn = t.closest("[data-read-jump]");
+    if (jumpBtn) {
+      const target = document.getElementById(`ag-${jumpBtn.getAttribute("data-read-jump")}`);
+      if (target) {
+        if (target.tagName === "DETAILS") target.open = true;
+        target.scrollIntoView({ block: "start" });
+        target.classList.remove("flash");
+        void target.offsetWidth; // start the highlight again
+        target.classList.add("flash");
+      }
+      return;
+    }
+
+    // 5b. Open one delivered file in full (a task without a Git diff)
+    const fileTrigger = t.closest("[data-open-file]");
+    if (fileTrigger) {
+      const relPath = fileTrigger.getAttribute("data-open-file");
+      const tid = state.selectedTaskId;
+      if (relPath && tid) {
+        let content = "";
+        if (ARCHIVE) {
+          const byTask = (ARCHIVE.files && ARCHIVE.files[tid]) || {};
+          content = byTask[relPath] || "（离线归档中未包含该文件）";
+        } else {
+          const res = await apiGet(`/api/file?${runQuery({ task_id: tid, path: relPath })}`);
+          content = res.content || "";
+        }
+        overlayOpening();
+        state.diffState = {
+          taskId: tid,
+          data: { files: [{ path: relPath, additions: 0, deletions: 0, hunks: [] }] },
+          selectedFile: relPath,
+          mode: "unified",
+          fullFileContent: content,
+          fileOnly: true,
+        };
         renderChrome();
       }
       return;
@@ -1066,6 +1570,7 @@
       if (tid) {
         const diffData = await fetchTaskDiff(tid);
         const firstPath = fileHint || (diffData.files && diffData.files[0] && diffData.files[0].path) || null;
+        overlayOpening();
         state.diffState = {
           taskId: tid,
           data: diffData,
@@ -1124,7 +1629,7 @@
 
     if (t.closest("[data-close-diff]")) {
       state.diffState = null;
-      renderChrome();
+      renderChrome("return");
       return;
     }
 
@@ -1147,7 +1652,7 @@
     const homeFilterBtn = t.closest("[data-home-filter]");
     if (homeFilterBtn) {
       state.homeFilter = homeFilterBtn.getAttribute("data-home-filter") || "all";
-      state.diffState = null;
+      forgetOverlays();
       location.hash = "#/home";
       renderChrome();
       return;
@@ -1161,7 +1666,7 @@
         state.currentRunId = rid;
         state.currentProject = pid || null;
         state.selectedTaskId = null;
-        state.diffState = null;
+        forgetOverlays();
         const q = pid && !ARCHIVE ? `?project=${encodeURIComponent(pid)}` : "";
         location.hash = `#/run/${encodeURIComponent(rid)}/overview${q}`;
       }
@@ -1172,7 +1677,7 @@
     if (switchTabEl && state.currentRunId) {
       ev.preventDefault();
       const tab = switchTabEl.getAttribute("data-switch-tab") || "overview";
-      state.diffState = null;
+      forgetOverlays();
       const q = state.currentProject && !ARCHIVE ? `?project=${encodeURIComponent(state.currentProject)}` : "";
       location.hash = `#/run/${encodeURIComponent(state.currentRunId)}/${tab}${q}`;
       return;
@@ -1197,12 +1702,43 @@
     if (route.view === "run") {
       await loadCurrentRun();
     }
-    renderChrome();
+    renderChrome("reset"); // another page or tab: it starts at the top
   }
 
   window.addEventListener("hashchange", () => {
-    state.diffState = null;
+    forgetOverlays();
     syncRouteAndRender();
+  });
+
+  // A held pointer button is a scrollbar drag or a text selection. A refresh that has something new waits for it
+  // to be released instead of replacing the page under the user's hand.
+  const pointerReleased = () => {
+    state.pointerHeld = false;
+    if (!state.renderPending) return;
+    state.renderPending = false;
+    renderChrome();
+  };
+  document.addEventListener("pointerdown", () => {
+    state.pointerHeld = true;
+  }, true);
+  document.addEventListener("pointerup", pointerReleased, true);
+  document.addEventListener("pointercancel", pointerReleased, true);
+  window.addEventListener("blur", pointerReleased);
+  // A release that happened outside the window is seen at the next movement over the page
+  document.addEventListener("pointermove", (ev) => {
+    if (state.pointerHeld && ev.buttons === 0) pointerReleased();
+  }, true);
+
+  // Esc closes the reading view or the diff and brings back the page behind it
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    if (state.readState) {
+      state.readState = null;
+      renderChrome("return");
+    } else if (state.diffState) {
+      state.diffState = null;
+      renderChrome("return");
+    }
   });
 
   async function boot() {
@@ -1214,10 +1750,26 @@
         if (!state.autoRefresh || state.diffState) return;
         try {
           await loadProjects();
-          if (parseRoute().view === "run") {
+          const route = parseRoute();
+          if (route.view === "run") {
             await loadCurrentRun();
           }
-          renderChrome();
+          // Nothing new since the page was drawn, and nothing on screen that can still change: leave it alone,
+          // scroll positions and folds included
+          const runsChanged = JSON.stringify(state.runs) !== state.runsSig;
+          const runChanged = route.view === "run" && JSON.stringify(state.runData) !== state.runSig;
+          const taskChanged = route.view === "run" && state.selectedTaskId && taskRowSignature() !== state.taskRowSig;
+          const live = route.view === "run" ? liveTargets() : { task: false, transcript: "", log: false };
+          if (!runsChanged && !runChanged && !taskChanged && !live.task && !live.transcript && !live.log) return;
+          if (state.pointerHeld) {
+            state.renderPending = true;
+            return;
+          }
+          let changed = runsChanged || runChanged || taskChanged;
+          if (taskChanged || live.task) changed = (await refreshOpenTask()) || changed;
+          if (live.transcript) changed = (await refreshOpenTranscript(live.transcript)) || changed;
+          if (live.log) changed = (await refreshOpenLog()) || changed;
+          if (changed) renderChrome();
         } catch (_) {}
       }, 4000);
     }
