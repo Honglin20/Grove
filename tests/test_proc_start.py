@@ -31,7 +31,9 @@ class Venv:
         scripts = root / "venv" / "Scripts"
         scripts.mkdir(parents=True)
         for name in ("python.exe", "pythonw.exe", "pip.exe"):
-            (scripts / name).write_bytes(b"")
+            exe = scripts / name
+            exe.write_bytes(b"")
+            exe.chmod(0o755)
         self.scripts = str(scripts)
         self.launcher = str(scripts / "python.exe")
         self.base = str(root / "Python312" / "python.exe")
@@ -41,8 +43,13 @@ class Venv:
 @pytest.fixture()
 def venv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Venv:
     """Pretend this process runs under a venv whose hand-over works, and forget what was found."""
+    import shutil
+
     fake = Venv(tmp_path)
     monkeypatch.setattr(sys, "platform", "win32")
+    if getattr(shutil, "_winapi", None) is None:
+        monkeypatch.setattr(shutil, "_win_path_needs_curdir", lambda cmd, mode: False)
+        monkeypatch.setenv("PATHEXT", os.pathsep.join([".exe", ".EXE", ".com", ".COM", ".bat", ".BAT", ".cmd", ".CMD"]))
     monkeypatch.setattr(sys, "executable", fake.launcher)
     monkeypatch.setattr(sys, "_base_executable", fake.base, raising=False)
     monkeypatch.setattr(_proc, "_launch", None)

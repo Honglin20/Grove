@@ -203,7 +203,7 @@ def test_user_scope_refuses_to_replace_an_unreadable_claude_json(tmp_path: Path,
     assert rc == 1
     assert "not readable JSON" in payload["error"]
     assert (home / ".claude.json").read_text(encoding="utf-8") == truncated
-    assert [p.name for p in home.iterdir()] == [".claude", ".claude.json"]
+    assert sorted(p.name for p in home.iterdir()) == [".claude", ".claude.json"]
 
 
 def test_user_scope_retires_the_project_level_hooks_of_the_project_it_runs_in(

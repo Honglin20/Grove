@@ -712,6 +712,8 @@ def test_replace_file_retries_only_transient_sharing_violations(
     incoming.write_text('{"n": 1}', encoding="utf-8")
     real_replace = os.replace
     busy = PermissionError(13, "denied", None, 5)  # ERROR_ACCESS_DENIED as raised by os.replace on Windows
+    if getattr(busy, "winerror", None) != 5:
+        busy.winerror = 5  # type: ignore[attr-defined]
     calls: list[BaseException | None] = []
 
     def replace(src: Any, dst: Any) -> None:

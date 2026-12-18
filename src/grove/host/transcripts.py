@@ -134,7 +134,7 @@ def _transcript_files(projects: Path, project_dir: Path | str) -> list[Path]:
         own = sorted(key_dir.glob("*/subagents/agent-*.jsonl"))
         if own:
             return own
-    return sorted(projects.glob("*/subagents/agent-*.jsonl"))
+    return sorted(projects.glob("*/*/subagents/agent-*.jsonl"))
 
 
 def find_transcript(
