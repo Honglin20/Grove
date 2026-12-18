@@ -7,6 +7,7 @@ against the frozen protocols in ``grove.runtime._contracts`` and ``grove.api``.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import random
@@ -63,6 +64,7 @@ from grove.runtime.loader import (
     LoadedMethod,
     MissingInputError,
     ProjectConfig,
+    discover_available_methods,
     load_method,
     load_project_config,
     parse_method_manifest,
@@ -415,6 +417,12 @@ def _is_git_repo(project_dir: Path) -> bool:
         return False
 
 
+def _format_apply_command(run_id: str, task_id: str | None) -> str | None:
+    if not task_id or not str(task_id).strip():
+        return None
+    return f"grove apply {run_id} {str(task_id).strip()} --in-place"
+
+
 class RuntimeEngine:
     """Canonical 3-phase ``Reconcile -> Deliver -> Launch`` coordinator (``master-plan.md`` §4.1)."""
 
@@ -644,7 +652,7 @@ class RuntimeEngine:
             cfg = json.loads(run.config_json or "{}")
             pool_configs = (cfg.get("run") or {}).get("resources") or {}
             resource_pool = self._make_resource_pool(store, pool_configs)
-            loaded = load_method(self.project_dir, run.method_dir or run.method_name)
+            loaded = self._load_run_method(run)
 
             # Check stall backoff wakeup before Reconcile
             now = time.time()
@@ -723,7 +731,13 @@ class RuntimeEngine:
         with cond:
             cond.notify_all()
 
-    def _refresh_declared_pools(self, run_cfg: dict[str, Any], *, method_dir: str) -> bool:
+    def _load_run_method(self, run: RunRow) -> LoadedMethod:
+        """Load the run's method, falling back to ``method_name`` if a relocated venv moved ``method_dir``."""
+        if run.method_dir and (Path(run.method_dir) / "method.yml").is_file():
+            return load_method(self.project_dir, run.method_dir)
+        return load_method(self.project_dir, run.method_name or run.method_dir)
+
+    def _refresh_declared_pools(self, run_cfg: dict[str, Any], *, method_dir: str, method_name: str = "") -> bool:
         """On resume, resource-pool declarations follow the current ``grove.yml`` of the same method.
 
         Lets the user declare a pool the run asked for, then resume, without recreating the run.
@@ -734,7 +748,16 @@ class RuntimeEngine:
             current_dir = resolve_method_dir(self.project_dir, proj_cfg.method_ref)
         except Exception:
             return False
-        if os.path.normcase(str(current_dir)) != os.path.normcase(str(Path(method_dir).resolve())):
+        same_dir = bool(method_dir) and os.path.normcase(str(current_dir)) == os.path.normcase(
+            str(Path(method_dir).resolve())
+        )
+        same_name = False
+        if not same_dir and method_name:
+            try:
+                same_name = parse_method_manifest(current_dir)["name"] == method_name
+            except Exception:
+                same_name = False
+        if not same_dir and not same_name:
             return False
         run_cfg["resources"] = dict(proj_cfg.resources or {})
         return True
@@ -1044,8 +1067,29 @@ class RuntimeEngine:
                         budget_config=budget_cfg,
                     )
                     if pre_exceeded is not None:
+                        selected_tid: str | None = None
+                        summary_override = f"Budget {pre_exceeded} exceeded"
+                        if ev_row.kind in (EventKind.TASK_DONE, EventKind.TASK_FAILED):
+                            sdk_event = self._build_sdk_event(
+                                store, run_id, rdir, ev_row.kind, ev_row.task_id, payload
+                            )
+                            try:
+                                raw_actions = loaded.instance.on_event(ctx, sdk_event)
+                                if isinstance(raw_actions, Sequence) and not isinstance(raw_actions, (str, bytes)):
+                                    for act in raw_actions:
+                                        if isinstance(act, Finish):
+                                            selected_tid = act.task_id
+                                            if act.summary:
+                                                summary_override = f"{act.summary} (budget {pre_exceeded} exceeded)"
+                                            break
+                            except BaseException as exc:
+                                raise _MethodExecutionFailure(exc) from exc
                         actions: list[Action] = [
-                            Finish(reason=f"budget_exceeded:{pre_exceeded}", summary=f"Budget {pre_exceeded} exceeded")
+                            Finish(
+                                reason=f"budget_exceeded:{pre_exceeded}",
+                                summary=summary_override,
+                                task_id=selected_tid,
+                            )
                         ]
                     else:
                         sdk_event = self._build_sdk_event(store, run_id, rdir, ev_row.kind, ev_row.task_id, payload)
@@ -1090,6 +1134,7 @@ class RuntimeEngine:
                     # 3. Persist newly scheduled TaskRows
                     finish_action: Finish | None = None
                     attention_action: Attention | None = None
+                    jobs_to_terminate: list[JobRow] = []
                     for act in actions:
                         if isinstance(act, Task):
                             reset_stall = True
@@ -1159,7 +1204,31 @@ class RuntimeEngine:
                         except BaseException as fin_exc:
                             ctx.log(f"[on_finish_error] {type(fin_exc).__name__}: {fin_exc}")
 
-                        for leftover in store.list_tasks(run_id, statuses=(TaskStatus.READY,)):
+                        for active_job in store.list_jobs(run_id, active_only=True):
+                            jobs_to_terminate.append(active_job)
+                            store.update_job(
+                                replace(
+                                    active_job,
+                                    status=JobStatus.KILLED,
+                                    term_reason=FailReason.KILLED,
+                                    finished_at=now,
+                                )
+                            )
+                            resource_pool.release_for_holder(run_id=run_id, holder_id=active_job.job_id)
+                            store.release_leases_for_holder(run_id, active_job.job_id, released_at=now)
+
+                        for disp in store.list_dispatches(run_id):
+                            if disp.status is DispatchStatus.RUNNING:
+                                store.update_dispatch(
+                                    replace(
+                                        disp,
+                                        status=DispatchStatus.CANCELLED,
+                                        finished_at=now,
+                                        duration_seconds=max(0.0, now - disp.started_at),
+                                    )
+                                )
+
+                        for leftover in store.list_tasks(run_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING)):
                             store.update_task(
                                 replace(leftover, status=TaskStatus.CANCELLED, finished_at=now)
                             )
@@ -1167,6 +1236,7 @@ class RuntimeEngine:
                         run.status = RunStatus.FINISHED
                         run.finish_reason = finish_action.reason
                         run.finish_summary = finish_action.summary
+                        run.finish_task_id = finish_action.task_id
                         run.finished_at = now
                         run.waiter_lease_until = None
                         export_on_commit = True
@@ -1215,6 +1285,8 @@ class RuntimeEngine:
                 break
 
             # Flush views.json, logs, stall reset, and archive export outside SQLite write lock
+            for job_row in jobs_to_terminate:
+                self.supervisor.terminate_job(job_row)
             if reset_stall:
                 self._write_stall_state(rdir, retries=0, wake_at=None, delay=0.0)
             if pending_views is not None:
@@ -1231,6 +1303,7 @@ class RuntimeEngine:
             if pending_logs:
                 self._append_run_logs(rdir, ev_row.seq, pending_logs)
             if export_on_commit:
+                self._drop_hook_bindings(run_id=run_id)
                 self.exporter.export_run_archive(rdir)
                 break
 
@@ -1396,7 +1469,9 @@ class RuntimeEngine:
             raw_argv: list[str] = json.loads(task.argv_json or "[]")
             out_str = str(output_json_path)
             resolved_argv = [
-                arg.replace("$GROVE_OUTPUT_JSON", out_str).replace("$OUTPUT_JSON", out_str)
+                arg.replace("$GROVE_OUTPUT_JSON", out_str)
+                .replace("$OUTPUT_JSON", out_str)
+                .replace("$GROVE_PYTHON", sys.executable)
                 for arg in raw_argv
             ]
             watch_spec = (
@@ -1570,25 +1645,171 @@ class RuntimeEngine:
         active = self._list_resumable_runs()
         if active:
             raise ActiveRunExistsError(active[0].run_id, str(active[0].status))
+        if not self.runs_root.is_dir():
+            return
+        now = time.time()
+        for child in sorted(self.runs_root.iterdir(), reverse=True):
+            db_file = child / "grove.db"
+            if not db_file.is_file():
+                continue
+            try:
+                with SQLiteStore(db_file) as st:
+                    row = st.get_run(child.name)
+                    if row is None or row.status not in TERMINAL_RUN_STATUSES:
+                        continue
+                    live_jobs = st.list_jobs(row.run_id, active_only=True)
+                    if not live_jobs:
+                        continue
+                    cfg = json.loads(row.config_json or "{}")
+                    res_pool = self._make_resource_pool(st, (cfg.get("run") or {}).get("resources") or {})
+                    still_alive = False
+                    reconciled_any = False
+                    for job_row in live_jobs:
+                        inspected = self.supervisor.inspect_job(job_row)
+                        if inspected != job_row:
+                            st.update_job(inspected)
+                        if inspected.status in ACTIVE_JOB_STATUSES:
+                            still_alive = True
+                        else:
+                            reconciled_any = True
+                            res_pool.release_for_holder(run_id=row.run_id, holder_id=inspected.job_id)
+                            st.release_leases_for_holder(
+                                row.run_id,
+                                inspected.job_id,
+                                released_at=inspected.finished_at or now,
+                            )
+                            t_row = st.get_task(row.run_id, inspected.task_id)
+                            if t_row is not None and t_row.status is TaskStatus.RUNNING:
+                                st.update_task(
+                                    replace(
+                                        t_row,
+                                        status=TaskStatus.CANCELLED,
+                                        finished_at=inspected.finished_at or now,
+                                    )
+                                )
+                    if reconciled_any and not still_alive:
+                        self._prune_worktrees_safely(st, row.run_id)
+                    if still_alive:
+                        raise ActiveRunExistsError(row.run_id, "stopping")
+            except sqlite3.Error:
+                continue
 
-    def prepare(self, method: str) -> dict[str, Any]:
-        """Compile native roles and describe the proposed method without importing its flow or starting it."""
+    def list_methods(self) -> dict[str, Any]:
+        """Read-only catalog of all visible built-in and project-local methods."""
+        from grove.runtime.loader import _builtin_methods_root
+
+        proj_methods_root = (self.project_dir / "methods").resolve()
+        builtin_root = _builtin_methods_root().resolve()
+        items: list[dict[str, Any]] = []
+        for mdir in discover_available_methods(self.project_dir):
+            resolved_mdir = mdir.resolve()
+            source = (
+                "builtin"
+                if resolved_mdir.is_relative_to(builtin_root)
+                else ("project" if resolved_mdir.is_relative_to(proj_methods_root) else "builtin")
+            )
+            try:
+                manifest = parse_method_manifest(mdir)
+            except Exception as exc:
+                items.append(
+                    {
+                        "name": mdir.name,
+                        "source": source,
+                        "description": f"[invalid manifest: {exc}]",
+                        "when_to_use": [],
+                        "constraints": [],
+                        "recommended_max_parallel": "",
+                        "notes_policy": "reject",
+                        "required_inputs": [],
+                        "agents_count": 0,
+                    }
+                )
+                continue
+            req_inputs = [
+                k
+                for k, spec in manifest["inputs_schema"].items()
+                if "ask" in spec and "default" not in spec
+            ]
+            items.append(
+                {
+                    "name": manifest["name"],
+                    "source": source,
+                    "description": manifest["description"],
+                    "when_to_use": list(manifest.get("when_to_use") or ()),
+                    "constraints": list(manifest.get("constraints") or ()),
+                    "recommended_max_parallel": manifest.get("recommended_max_parallel") or "",
+                    "notes_policy": str(manifest["notes"]),
+                    "required_inputs": req_inputs,
+                    "agents_count": len(manifest["agent_files"]),
+                }
+            )
+        active = self._list_resumable_runs()
+        active_info = (
+            {
+                "run_id": active[0].run_id,
+                "method": active[0].method_name,
+                "status": str(active[0].status),
+            }
+            if active
+            else None
+        )
+        return {"methods": items, "active_run": active_info}
+
+    def prepare(self, method: str | None = None) -> dict[str, Any]:
+        """List available methods when ``method`` is omitted, or compile native roles and describe ``method``."""
+        if method is None or not str(method).strip():
+            return self.list_methods()
+
         with project_lock(self.project_dir):
             self._require_idle_project()
             manifest = parse_method_manifest(resolve_method_dir(self.project_dir, method))
-            existing = None
+            existing: dict[str, Any] | None = None
+            existing_error: str | None = None
             if (self.project_dir / "grove.yml").is_file():
-                existing = load_project_config(self.project_dir).to_dict()
-                existing.pop("project_dir")
+                try:
+                    existing = load_project_config(self.project_dir).to_dict()
+                    existing.pop("project_dir", None)
+                except Exception as exc:
+                    existing_error = str(exc)
             refresh = self._refresh_agents(manifest["name"], manifest["agent_files"])
-            return {
+
+            concurrency_hint = ""
+            cur_max_parallel = int(((existing or {}).get("run") or {}).get("max_parallel", 1))
+            existing_inputs = ((existing or {}).get("inputs") or {}) if isinstance(existing, Mapping) else {}
+            for param_name, spec in manifest["inputs_schema"].items():
+                raw_cfg_val = existing_inputs.get(param_name) if isinstance(existing_inputs, Mapping) else None
+                eff_val = raw_cfg_val if isinstance(raw_cfg_val, int) and not isinstance(raw_cfg_val, bool) else spec.get("default")
+                if (
+                    any(tok in param_name for tok in ("concurrent", "concurrency", "parallel", "batch"))
+                    and isinstance(eff_val, int)
+                    and not isinstance(eff_val, bool)
+                    and eff_val > cur_max_parallel
+                ):
+                    concurrency_hint = (
+                        f"Input {param_name!r} is {eff_val} while run.max_parallel is "
+                        f"{cur_max_parallel}; consider setting run.max_parallel: {eff_val} in grove.yml "
+                        f"to dispatch worker agents concurrently."
+                    )
+                    break
+
+            payload: dict[str, Any] = {
                 "method": manifest["name"],
+                "description": manifest["description"],
+                "when_to_use": list(manifest.get("when_to_use") or ()),
+                "constraints": list(manifest.get("constraints") or ()),
+                "recommended_max_parallel": manifest.get("recommended_max_parallel") or "",
+                "notes_policy": str(manifest["notes"]),
                 "inputs_schema": {k: dict(v) for k, v in manifest["inputs_schema"].items()},
                 "existing_config": existing,
                 "agents": list(refresh.agents),
                 "agents_refreshed": refresh.changed,
                 "confirmation_required": True,
             }
+            if existing_error is not None:
+                payload["existing_config_error"] = existing_error
+            if concurrency_hint:
+                payload["concurrency_hint"] = concurrency_hint
+            return payload
 
     def start_or_resume(self, run_id: str | None = None) -> dict[str, Any]:
         """``grove_start``: start a new run from ``grove.yml`` or resume an existing non-terminal ``run_id``.
@@ -1728,7 +1949,7 @@ class RuntimeEngine:
 
             cfg = json.loads(run.config_json or "{}")
             run_cfg = cfg.get("run") or {}
-            if self._refresh_declared_pools(run_cfg, method_dir=run.method_dir):
+            if self._refresh_declared_pools(run_cfg, method_dir=run.method_dir, method_name=run.method_name):
                 run.config_json = json.dumps(cfg, ensure_ascii=False)
 
             self._write_stall_state(rdir, retries=0, wake_at=None, delay=0.0)
@@ -1774,7 +1995,10 @@ class RuntimeEngine:
         # the roles on disk follow the method as it is now (they may have been edited since).
         with project_lock(self.project_dir):
             self._drop_hook_bindings(run_id=run_id)
-            refresh = self._refresh_agents(run.method_name, self._method_agent_files(run.method_dir))
+            refresh = self._refresh_agents(
+                run.method_name,
+                self._method_agent_files(run.method_dir, run.method_name),
+            )
 
         self._set_guard_sentinel(True, run_id)
         updated = self.advance(run_id)
@@ -1789,13 +2013,23 @@ class RuntimeEngine:
 
         clear_hook_bindings(self.project_dir, **scope)
 
-    @staticmethod
-    def _method_agent_files(method_dir: str) -> list[Path]:
-        """Role files of the method stored under ``method_dir``, or ``[]`` when the directory is gone."""
-        try:
-            return [Path(agent_src) for agent_src in parse_method_manifest(Path(method_dir))["agent_files"]]
-        except Exception:
-            return []
+    def _method_agent_files(self, method_dir: str, method_name: str = "") -> list[Path]:
+        """Role files of ``method_dir`` (falling back to ``method_name`` when a relocated venv moved it)."""
+        candidates: list[Path] = []
+        if method_dir:
+            candidates.append(Path(method_dir))
+        if method_name:
+            try:
+                candidates.append(resolve_method_dir(self.project_dir, method_name))
+            except Exception:
+                pass
+        for cand in candidates:
+            try:
+                if (cand / "method.yml").is_file():
+                    return [Path(agent_src) for agent_src in parse_method_manifest(cand)["agent_files"]]
+            except Exception:
+                continue
+        return []
 
     def _refresh_agents(self, method_name: str, agent_files: Sequence[Path]) -> AgentRefreshResult:
         """Compile the method's roles into the project; a role file that does not compile stops the start."""
@@ -1903,13 +2137,17 @@ class RuntimeEngine:
             if latest_run.status is RunStatus.ATTENTION and latest_run.attention_message:
                 result["attention"] = latest_run.attention_message
             if latest_run.status in TERMINAL_RUN_STATUSES:
-                result["finished"] = {
+                fin_payload: dict[str, Any] = {
                     "status": str(latest_run.status),
                     "reason": latest_run.finish_reason or str(latest_run.status),
                     "summary": latest_run.finish_summary or "",
                     "summary_md": str(rdir / "summary.md"),
                     "archive_html": str(rdir / "run-page.html"),
                 }
+                if latest_run.finish_task_id:
+                    fin_payload["task_id"] = latest_run.finish_task_id
+                    fin_payload["apply_command"] = _format_apply_command(target_id, latest_run.finish_task_id)
+                result["finished"] = fin_payload
             return result
 
     def complete_task(
@@ -2155,6 +2393,14 @@ class RuntimeEngine:
             if job_id is None:
                 if not argv:
                     raise ValueError("grove_watch requires either 'argv' (to spawn) or 'job_id' (to continue/kill)")
+                if run.status in TERMINAL_RUN_STATUSES:
+                    raise ValueError(
+                        f"Cannot spawn watched child process: run {run_id!r} is in terminal state {str(run.status)!r}"
+                    )
+                if task.status is not TaskStatus.RUNNING:
+                    raise ValueError(
+                        f"Cannot spawn watched child process: task {task_id!r} is {str(task.status)!r} (expected 'running')"
+                    )
                 new_jid = store.next_job_id(run_id, task_id)
                 if cwd:
                     raw_c = Path(cwd)
@@ -2172,6 +2418,14 @@ class RuntimeEngine:
                 hb_p = jobs_dir / f"{new_jid}.hb"
                 exit_p = jobs_dir / f"{new_jid}.exit.json"
                 out_p = jobs_dir / f"{new_jid}.output.json"
+                out_str = str(out_p)
+                resolved_argv = [
+                    str(a)
+                    .replace("$GROVE_OUTPUT_JSON", out_str)
+                    .replace("$OUTPUT_JSON", out_str)
+                    .replace("$GROVE_PYTHON", sys.executable)
+                    for a in argv
+                ]
 
                 # Reserve the job row BEFORE spawning (grove-v3.md §5.2) and lease its tokens in the
                 # same transaction, so a crash in between reconciles as `lost` instead of orphaning a process.
@@ -2193,48 +2447,91 @@ class RuntimeEngine:
                             run_id=run_id,
                             task_id=task_id,
                             status=JobStatus.STARTING,
-                            argv_json=json.dumps([str(a) for a in argv], ensure_ascii=False),
+                            argv_json=json.dumps(resolved_argv, ensure_ascii=False),
                             cwd=str(exec_cwd),
                             origin=SUBAGENT_WATCH_ORIGIN,
                             resources_json=json.dumps(dict(resources or {}), ensure_ascii=False),
                             log_path=str(log_p),
                             hb_path=str(hb_p),
                             exit_path=str(exit_p),
-                            output_json_path=str(out_p),
+                            output_json_path=out_str,
                             started_at=time.time(),
                         )
                     )
 
+                ws_cfg = run_cfg.get("workspace") or {}
+                ws_env_templates = ws_cfg.get("env") or {}
+                editable_redir = bool(ws_cfg.get("python_editable_redirect", False))
+                inputs = cfg.get("inputs") or {}
+                work_dir = rdir / "work"
+                method_dir_path = Path(run.method_dir) if run.method_dir else self.project_dir
+                try:
+                    loaded_method = self._load_run_method(run)
+                    method_dir_path = loaded_method.method_dir
+                    method_env = loaded_method.resolve_env(
+                        inputs=inputs,
+                        project_dir=self.project_dir,
+                        run_dir=rdir,
+                        work_dir=work_dir,
+                        task_workdir=exec_cwd,
+                    )
+                except Exception:
+                    method_env = dict(cfg.get("env") or {})
+                ws_rendered_env = render_env_templates(
+                    ws_env_templates,
+                    inputs=inputs,
+                    project_dir=self.project_dir,
+                    method_dir=method_dir_path,
+                    run_dir=rdir,
+                    work_dir=work_dir,
+                    task_workdir=exec_cwd,
+                )
+
                 child_env: dict[str, str] = {
                     **os.environ,
-                    **(cfg.get("env") or {}),
+                    **method_env,
+                    **ws_rendered_env,
                     **resource_env,
                     **dict(env or {}),
                     "GROVE_RUN_ID": run_id,
                     "GROVE_TASK_ID": task_id,
+                    "GROVE_DISPATCH": str(max(1, task.dispatch_count)),
                     "GROVE_TASK_DIR": str(task_dir),
                     "GROVE_RUN_DIR": str(rdir),
-                    "GROVE_WORK_DIR": str(rdir / "work"),
+                    "GROVE_WORK_DIR": str(work_dir),
+                    "GROVE_METHOD_DIR": str(method_dir_path),
                     "GROVE_PROJECT_DIR": str(self.project_dir),
                     "GROVE_PYTHON": sys.executable,
-                    "GROVE_OUTPUT_JSON": str(out_p),
+                    "GROVE_OUTPUT_JSON": out_str,
+                    "OUTPUT_JSON": out_str,
                 }
                 if task.worktree_path:
                     child_env["GROVE_WORK_TREE"] = task.worktree_path
+                    if editable_redir:
+                        from grove.runtime.workspace import build_worktree_pythonpath
 
+                        child_env["PYTHONPATH"] = build_worktree_pythonpath(
+                            Path(task.worktree_path),
+                            existing_pythonpath=child_env.get("PYTHONPATH", ""),
+                            python_editable_redirect=True,
+                        )
+
+                # Strip transient until_regex from persisted job.watch_json so continuation calls without
+                # until_regex wait for exit instead of latching onto the spawn call's early-return pattern.
+                spawn_watch = replace(watch_spec, until_regex=()) if watch_spec is not None else None
                 try:
                     spawned = self.supervisor.spawn_job(
                         job_id=new_jid,
                         run_id=run_id,
                         task_id=task_id,
-                        argv=list(argv),
+                        argv=resolved_argv,
                         cwd=exec_cwd,
                         env=child_env,
                         log_path=log_p,
                         hb_path=hb_p,
                         exit_path=exit_p,
                         output_json_path=out_p,
-                        watch=watch_spec,
+                        watch=spawn_watch,
                         timeout_seconds=None,
                     )
                 except BaseException:
@@ -2300,7 +2597,7 @@ class RuntimeEngine:
             run = store.get_run(run_id)
             if run is None:
                 raise ValueError(f"Run {run_id!r} not found")
-            loaded = load_method(self.project_dir, run.method_dir or run.method_name)
+            loaded = self._load_run_method(run)
             with store.transaction():
                 ev_row = enqueue_user_note(
                     store,
@@ -2355,6 +2652,7 @@ class RuntimeEngine:
             )
             all_tasks = store.list_tasks(target_id)
             counts: dict[str, int] = {s.value: 0 for s in TaskStatus}
+            counts["total"] = len(all_tasks)
             active_tasks_payload: list[dict[str, Any]] = []
             for t in all_tasks:
                 counts[str(t.status)] = counts.get(str(t.status), 0) + 1
@@ -2370,15 +2668,29 @@ class RuntimeEngine:
                         }
                     )
 
+            notes_policy = "accept"
+            try:
+                mdir = (
+                    Path(run.method_dir)
+                    if run.method_dir and (Path(run.method_dir) / "method.yml").is_file()
+                    else resolve_method_dir(self.project_dir, run.method_name)
+                )
+                notes_policy = str(parse_method_manifest(mdir)["notes"])
+            except Exception:
+                pass
+
             return {
                 "run_id": run.run_id,
                 "method": run.method_name,
+                "notes_policy": notes_policy,
                 "status": str(run.status),
                 "headline": run.headline,
                 "dashboard_url": run.dashboard_url,
                 "event_cursor": run.event_cursor,
                 "finish_reason": run.finish_reason,
                 "finish_summary": run.finish_summary,
+                "finish_task_id": run.finish_task_id,
+                "apply_command": _format_apply_command(run.run_id, run.finish_task_id),
                 "attention_message": run.attention_message,
                 "metrics": metrics.to_dict(),
                 "task_counts": counts,
@@ -2391,7 +2703,7 @@ class RuntimeEngine:
         run_id: str,
         *,
         action: str = "stop",
-        jobs: str = "wait",
+        jobs: str = "kill",
     ) -> dict[str, Any]:
         """``grove_control``: explicitly stop an active run (terminal, non-resumable)."""
         if action != "stop":
@@ -2418,12 +2730,30 @@ class RuntimeEngine:
             run = store.get_run(run_id)
             if run is None:
                 raise ValueError(f"Run {run_id!r} not found")
-            if run.status in TERMINAL_RUN_STATUSES:
-                return {"run_id": run_id, "status": str(run.status), "jobs_policy": jobs}
-
             cfg = json.loads(run.config_json or "{}")
             pool_cfgs = (cfg.get("run") or {}).get("resources") or {}
             res_pool = self._make_resource_pool(store, pool_cfgs)
+
+            if run.status in TERMINAL_RUN_STATUSES:
+                if run.status is RunStatus.STOPPED and jobs == "kill":
+                    leftover_jobs = store.list_jobs(run_id, active_only=True)
+                    if leftover_jobs:
+                        for active_job in leftover_jobs:
+                            self.supervisor.terminate_job(active_job)
+                            store.update_job(
+                                replace(
+                                    active_job,
+                                    status=JobStatus.KILLED,
+                                    term_reason=FailReason.KILLED,
+                                    finished_at=now,
+                                )
+                            )
+                            res_pool.release_for_holder(run_id=run_id, holder_id=active_job.job_id)
+                            store.release_leases_for_holder(run_id, active_job.job_id, released_at=now)
+                        for task in store.list_tasks(run_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING)):
+                            store.update_task(replace(task, status=TaskStatus.CANCELLED, finished_at=now))
+                        self._prune_worktrees_safely(store, run_id)
+                return {"run_id": run_id, "status": str(run.status), "jobs_policy": jobs}
 
             if jobs == "kill":
                 for active_job in store.list_jobs(run_id, active_only=True):
@@ -2459,7 +2789,7 @@ class RuntimeEngine:
                     )
 
                 try:
-                    loaded = load_method(self.project_dir, run.method_dir or run.method_name)
+                    loaded = self._load_run_method(run)
                     state_dict = json.loads(run.state_json or "{}")
                     ctx = _DeliveryContext(
                         state=state_dict,
@@ -2499,6 +2829,8 @@ class RuntimeEngine:
                 cursor_seq = run.event_cursor
                 store.update_run(run)
 
+            if jobs == "kill":
+                self._prune_worktrees_safely(store, run_id)
             self._sync_registry(run, cfg)
 
         if pending_views is not None:
@@ -2526,27 +2858,267 @@ class RuntimeEngine:
 
     def apply_task_snapshot(
         self,
-        run_id: str,
-        task_id: str,
+        run_id: str | None = None,
+        task_id: str | None = None,
         *,
         branch: str | None = None,
         patch_out: Path | None = None,
+        in_place: bool = False,
+        force: bool = False,
+        checkout: bool = False,
     ) -> dict[str, Any]:
-        """``grove apply``: export unified diff patch or check out a git branch from ``refs/grove/<run_id>/<task_id>``."""
-        res = self.workspace.apply_snapshot(
-            project_dir=self.project_dir,
-            run_id=run_id,
-            task_id=task_id,
-            branch=branch,
+        """``grove apply``: export unified diff, create/checkout a Git branch, or write outputs in-place.
+
+        Supports both Git worktree snapshots (``refs/grove/<run_id>/<task_id>``) and single-file /
+        task-directory deliverable outputs, omitted ``run_id`` / ``task_id`` defaults (using ``finish_task_id``
+        when recorded), and task metadata identifier aliases (e.g. candidate IDs).
+        """
+        raw_run = run_id.strip() if isinstance(run_id, str) and run_id.strip() else None
+        raw_task = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
+
+        # Single positional argument shorthand: `grove apply t-0002` or `grove apply c0001`
+        if (
+            raw_run is not None
+            and raw_task is None
+            and not (self.run_dir(raw_run) / "grove.db").is_file()
+            and self.runs_root.is_dir()
+            and any((p / "grove.db").is_file() for p in self.runs_root.iterdir() if p.is_dir())
+        ):
+            raw_task = raw_run
+            raw_run = None
+
+        resolved_run_id = raw_run or self._resolve_target_run_id(None, allow_terminal=True)
+        rdir = self.run_dir(resolved_run_id)
+        db_file = rdir / "grove.db"
+
+        run_row: RunRow | None = None
+        task_row: TaskRow | None = None
+        resolved_task_id: str
+
+        if db_file.is_file():
+            with SQLiteStore(db_file) as store:
+                run_row = store.get_run(resolved_run_id)
+                if raw_task is None:
+                    if run_row is not None and run_row.finish_task_id:
+                        raw_task = run_row.finish_task_id
+                    else:
+                        done_agents = [
+                            t
+                            for t in store.list_tasks(
+                                resolved_run_id,
+                                kind=TaskKind.AGENT,
+                                statuses=(TaskStatus.DONE,),
+                            )
+                            if t.head_commit or (t.deliverables_json and t.deliverables_json != "[]")
+                        ]
+                        if not done_agents:
+                            raise ValueError(
+                                f"Run {resolved_run_id!r} has no recorded finish_task_id or completed deliverable task; "
+                                f"specify task_id explicitly"
+                            )
+                        raw_task = done_agents[-1].task_id
+
+                lookup_tid = raw_task[len("task:") :].strip() if raw_task.startswith("task:") else raw_task
+                task_row = store.get_task(resolved_run_id, lookup_tid)
+                if task_row is None:
+                    # Resolve metadata identifier alias (prefer worktree snapshot tasks over post-mortem tasks)
+                    candidates_wt: list[TaskRow] = []
+                    candidates_deliv: list[TaskRow] = []
+                    for cand_t in reversed(store.list_tasks(resolved_run_id)):
+                        if cand_t.status is not TaskStatus.DONE:
+                            continue
+                        try:
+                            meta_map = json.loads(cand_t.meta_json or "{}")
+                        except json.JSONDecodeError:
+                            meta_map = {}
+                        meta_vals = {str(v) for v in meta_map.values() if isinstance(v, (str, int))}
+                        if lookup_tid not in meta_vals:
+                            continue
+                        if cand_t.head_commit:
+                            candidates_wt.append(cand_t)
+                        elif cand_t.kind is TaskKind.AGENT:
+                            candidates_deliv.append(cand_t)
+                    matched = (candidates_wt or candidates_deliv or [None])[0]
+                    if matched is not None:
+                        task_row = matched
+                        resolved_task_id = matched.task_id
+                    else:
+                        resolved_task_id = lookup_tid
+                else:
+                    resolved_task_id = task_row.task_id
+        else:
+            if raw_task is None:
+                raise FileNotFoundError(f"Run {resolved_run_id!r} not found at {db_file}")
+            resolved_task_id = raw_task[len("task:") :].strip() if raw_task.startswith("task:") else raw_task
+
+        if task_row is None or bool(task_row.head_commit):
+            extra_kw: dict[str, Any] = {}
+            if in_place or force or checkout:
+                extra_kw = {"in_place": in_place, "force": force, "checkout": checkout}
+            res = self.workspace.apply_snapshot(
+                project_dir=self.project_dir,
+                run_id=resolved_run_id,
+                task_id=resolved_task_id,
+                branch=branch,
+                patch_out=patch_out,
+                **extra_kw,
+            )
+            return {
+                "run_id": resolved_run_id,
+                "task_id": resolved_task_id,
+                "mode": "worktree",
+                "branch": branch,
+                "checkout": checkout,
+                "in_place": in_place,
+                "patch_out": str(patch_out) if patch_out is not None else None,
+                "result": str(res),
+            }
+
+        # Deliverable-backed task (executed without Git worktree mode)
+        if branch is not None or checkout:
+            raise ValueError(
+                f"Task {resolved_task_id!r} was executed without Git worktree mode; "
+                f"use --in-place or --patch-out instead of --branch/--checkout"
+            )
+        res_deliv = self._apply_deliverable_task(
+            run_row=run_row,
+            task_row=task_row,
+            rdir=rdir,
             patch_out=patch_out,
+            in_place=in_place,
+            force=force,
         )
         return {
-            "run_id": run_id,
-            "task_id": task_id,
-            "branch": branch,
+            "run_id": resolved_run_id,
+            "task_id": resolved_task_id,
+            "mode": "deliverables",
+            "branch": None,
+            "checkout": False,
+            "in_place": in_place,
             "patch_out": str(patch_out) if patch_out is not None else None,
-            "result": str(res),
+            "result": str(res_deliv),
         }
+
+    def _apply_deliverable_task(
+        self,
+        *,
+        run_row: RunRow | None,
+        task_row: TaskRow,
+        rdir: Path,
+        patch_out: Path | None,
+        in_place: bool,
+        force: bool,
+    ) -> Path | str:
+        from grove.runtime._atomic import replace_file
+
+        task_dir = rdir / "tasks" / task_row.task_id
+        declared = [str(x) for x in json.loads(task_row.deliverables_json or "[]") if str(x).strip()]
+        rel_files: list[str] = []
+        for rel in declared:
+            src_cand = (task_dir / rel).resolve()
+            if src_cand.is_relative_to(task_dir.resolve()) and src_cand.is_file():
+                rel_files.append(rel.replace("\\", "/"))
+        if len(rel_files) > 1:
+            filtered = [r for r in rel_files if not (r == "plan.json" and not (self.project_dir / r).exists())]
+            if filtered:
+                rel_files = filtered
+
+        if not rel_files and task_dir.is_dir():
+            reserved = {"order.md", "plan.md", "plan.json", "patch.diff", "output.json"}
+            for fpath in sorted(task_dir.rglob("*")):
+                if fpath.is_file():
+                    rel_norm = fpath.relative_to(task_dir).as_posix()
+                    if rel_norm not in reserved:
+                        rel_files.append(rel_norm)
+
+        if not rel_files:
+            raise FileNotFoundError(
+                f"Task {task_row.task_id!r} has neither a Git worktree snapshot nor deliverable files in {task_dir}"
+            )
+
+        pairs: list[tuple[str, Path, Path]] = []
+        for rel in rel_files:
+            src_p = (task_dir / rel).resolve()
+            dst_p = (self.project_dir / rel).resolve()
+            if not dst_p.is_relative_to(self.project_dir):
+                raise ValueError(f"Deliverable path escapes project directory: {rel!r}")
+            rel_parts = Path(rel).parts
+            if rel_parts and rel_parts[0] in (".git", ".grove"):
+                raise ValueError(f"Refusing to apply into reserved directory: {rel!r}")
+            pairs.append((rel, src_p, dst_p))
+
+        diff_chunks: list[str] = []
+        for rel, src_p, dst_p in pairs:
+            old_text = dst_p.read_text(encoding="utf-8", errors="replace") if dst_p.is_file() else ""
+            new_text = src_p.read_text(encoding="utf-8", errors="replace")
+            old_lines = old_text.splitlines(keepends=True)
+            new_lines = new_text.splitlines(keepends=True)
+            from_hdr = f"a/{rel}" if dst_p.is_file() else "/dev/null"
+            diff_chunks.extend(
+                difflib.unified_diff(old_lines, new_lines, fromfile=from_hdr, tofile=f"b/{rel}")
+            )
+        diff_text = "".join(diff_chunks)
+
+        if in_place:
+            if not force:
+                for rel, src_p, dst_p in pairs:
+                    if not dst_p.exists():
+                        continue
+                    if dst_p.is_file() and dst_p.read_bytes() == src_p.read_bytes():
+                        continue
+                    if run_row is not None and run_row.root_commit:
+                        import subprocess
+
+                        show_proc = subprocess.run(
+                            ["git", "show", f"{run_row.root_commit}:{rel}"],
+                            creationflags=NO_WINDOW,
+                            cwd=self.project_dir,
+                            capture_output=True,
+                            check=False,
+                        )
+                        if show_proc.returncode == 0 and (not dst_p.is_file() or dst_p.read_bytes() != show_proc.stdout):
+                            raise RuntimeError(
+                                f"Refusing to overwrite locally modified file {rel!r}; pass --force to overwrite"
+                            )
+                    elif run_row is not None:
+                        guard_ts = float(run_row.finished_at or run_row.updated_at or 0.0)
+                        if guard_ts > 0.0 and dst_p.stat().st_mtime > guard_ts + 1.0:
+                            raise RuntimeError(
+                                f"Refusing to overwrite file {rel!r} modified after the run completed; "
+                                f"pass --force to overwrite"
+                            )
+
+            import tempfile
+
+            applied: list[str] = []
+            for rel, src_p, dst_p in pairs:
+                raw_bytes = src_p.read_bytes()
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_p.name}.", suffix=".tmp", dir=str(dst_p.parent))
+                tmp_p = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(raw_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    replace_file(tmp_p, dst_p)
+                except BaseException:
+                    tmp_p.unlink(missing_ok=True)
+                    raise
+                applied.append(rel)
+
+            if patch_out is None:
+                return (
+                    f"Applied {len(applied)} file(s) in-place from {task_row.run_id}/{task_row.task_id}: "
+                    f"{', '.join(applied)}"
+                )
+
+        if patch_out is not None:
+            out_p = Path(patch_out).resolve()
+            write_text_atomic(out_p, diff_text)
+            return out_p
+
+        return diff_text
 
 
 __all__ = ["DEFAULT_GIT_EXCLUDES", "RuntimeEngine", "STALL_BACKOFF_SCHEDULE"]

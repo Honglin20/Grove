@@ -152,12 +152,13 @@ class ProcessSupervisor:
         wrapper_env = dict(os.environ)
         wrapper_env.update(clean_env)
         wrapper_env.setdefault("PYTHONUNBUFFERED", "1")
-        # The wrapper runs the Grove that spawned it. A job environment may name its own PYTHONPATH (an
-        # editable install redirected to a worktree); put this package's root first so that the wrapper
-        # does not end up importing a different Grove that happens to be installed.
-        wrapper_env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (str(Path(__file__).resolve().parents[2]), wrapper_env.get("PYTHONPATH", "")) if part
-        )
+        pkg_root = Path(__file__).resolve().parents[2]
+        orig_py = wrapper_env.get("PYTHONPATH", "")
+        wrapper_env["_GROVE_ORIG_PYTHONPATH"] = orig_py
+        if pkg_root.name not in ("site-packages", "dist-packages"):
+            wrapper_env["PYTHONPATH"] = os.pathsep.join(
+                part for part in (str(pkg_root), orig_py) if part
+            )
         wrapper_env.update(launch.env)
 
         started_at = time.time()

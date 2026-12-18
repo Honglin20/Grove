@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS runs (
     pending_headline TEXT,
     finish_reason TEXT,
     finish_summary TEXT,
+    finish_task_id TEXT,
     attention_message TEXT,
     root_commit TEXT,
     dashboard_url TEXT,
@@ -291,6 +292,7 @@ def _row_to_run(row: sqlite3.Row) -> RunRow:
         pending_headline=row["pending_headline"],
         finish_reason=row["finish_reason"],
         finish_summary=row["finish_summary"],
+        finish_task_id=row["finish_task_id"] if "finish_task_id" in row.keys() else None,
         attention_message=row["attention_message"],
         root_commit=row["root_commit"],
         dashboard_url=row["dashboard_url"],
@@ -457,6 +459,9 @@ class SQLiteStore:
         self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA_DDL)
+        cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "finish_task_id" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN finish_task_id TEXT")
 
     def close(self) -> None:
         """Close the SQLite connection."""
@@ -506,13 +511,13 @@ class SQLiteStore:
                 INSERT INTO runs (
                     run_id, method_name, method_dir, project_dir, status, seed,
                     config_json, state_json, event_cursor, headline, pending_headline,
-                    finish_reason, finish_summary, attention_message, root_commit,
+                    finish_reason, finish_summary, finish_task_id, attention_message, root_commit,
                     dashboard_url, waiter_lease_until, wall_seconds, active_seconds,
                     agent_seconds, resource_seconds_json, created_at, updated_at, finished_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?
                 )
@@ -531,6 +536,7 @@ class SQLiteStore:
                     run.pending_headline,
                     run.finish_reason,
                     run.finish_summary,
+                    run.finish_task_id,
                     run.attention_message,
                     run.root_commit,
                     run.dashboard_url,
@@ -552,7 +558,7 @@ class SQLiteStore:
                 UPDATE runs SET
                     method_name = ?, method_dir = ?, project_dir = ?, status = ?, seed = ?,
                     config_json = ?, state_json = ?, event_cursor = ?, headline = ?,
-                    pending_headline = ?, finish_reason = ?, finish_summary = ?,
+                    pending_headline = ?, finish_reason = ?, finish_summary = ?, finish_task_id = ?,
                     attention_message = ?, root_commit = ?, dashboard_url = ?,
                     waiter_lease_until = ?, wall_seconds = ?, active_seconds = ?,
                     agent_seconds = ?, resource_seconds_json = ?, updated_at = ?, finished_at = ?
@@ -571,6 +577,7 @@ class SQLiteStore:
                     run.pending_headline,
                     run.finish_reason,
                     run.finish_summary,
+                    run.finish_task_id,
                     run.attention_message,
                     run.root_commit,
                     run.dashboard_url,

@@ -115,6 +115,7 @@ class RunRow:
     pending_headline: str | None = None
     finish_reason: str | None = None
     finish_summary: str | None = None
+    finish_task_id: str | None = None
     attention_message: str | None = None
     root_commit: str | None = None
     dashboard_url: str | None = None
@@ -900,8 +901,11 @@ class WorkspaceManagerProtocol(Protocol):
         task_id: str,
         branch: str | None = None,
         patch_out: Path | None = None,
+        in_place: bool = False,
+        force: bool = False,
+        checkout: bool = False,
     ) -> Path | str:
-        """Export unified patch to ``patch_out`` and/or create ``branch`` from ``refs/grove/<run_id>/<task_id>``."""
+        """Export unified patch to ``patch_out``, create/checkout ``branch``, or apply files in-place from ``refs/grove/<run_id>/<task_id>``."""
         ...
 
 

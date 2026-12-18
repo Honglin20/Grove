@@ -34,7 +34,19 @@ _METHOD_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 
 _ALLOWED_METHOD_KEYS: frozenset[str] = frozenset(
-    {"name", "spec", "description", "entry", "notes", "agents", "inputs", "env"}
+    {
+        "name",
+        "spec",
+        "description",
+        "entry",
+        "notes",
+        "agents",
+        "inputs",
+        "env",
+        "when_to_use",
+        "constraints",
+        "recommended_max_parallel",
+    }
 )
 _ALLOWED_INPUT_TYPES: frozenset[str] = frozenset(
     {"string", "integer", "number", "boolean", "array", "object"}
@@ -332,6 +344,9 @@ class LoadedMethod:
     method_dir: Path
     method_cls: type[Method]
     instance: Method
+    when_to_use: tuple[str, ...] = ()
+    constraints: tuple[str, ...] = ()
+    recommended_max_parallel: str = ""
 
     def validate_inputs(self, raw_inputs: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Validate ``raw_inputs`` against ``method.yml`` ``inputs`` schema and populate defaults."""
@@ -430,7 +445,9 @@ def resolve_method_dir(project_dir: Path, method_ref: str) -> Path:
             return cand
 
     searched = ", ".join(str(c) for c in candidates)
-    raise FileNotFoundError(f"Could not locate method {method_ref!r} (searched: {searched})")
+    available = [p.name for p in discover_available_methods(resolved_proj)]
+    avail_tail = f"; available methods: {', '.join(available)}" if available else ""
+    raise FileNotFoundError(f"Could not locate method {method_ref!r} (searched: {searched}){avail_tail}")
 
 
 def discover_available_methods(project_dir: Path) -> list[Path]:
@@ -616,6 +633,33 @@ def parse_method_manifest(method_dir: Path) -> dict[str, Any]:
             raise ValueError(f"Environment template for {env_k!r} in method.yml must be a string")
         cleaned_env[env_k.strip()] = env_v
 
+    def _norm_string_tuple(field_name: str) -> tuple[str, ...]:
+        val = raw.get(field_name)
+        if val is None:
+            return ()
+        if isinstance(val, str):
+            s = val.strip()
+            return (s,) if s else ()
+        if isinstance(val, list) and all(isinstance(x, str) and x.strip() for x in val):
+            return tuple(x.strip() for x in val)
+        raise ValueError(f"method.yml {field_name!r} must be a non-empty string or list of non-empty strings")
+
+    when_to_use = _norm_string_tuple("when_to_use")
+    constraints = _norm_string_tuple("constraints")
+    raw_rec_par = raw.get("recommended_max_parallel", "")
+    if raw_rec_par is None:
+        rec_par = ""
+    elif isinstance(raw_rec_par, bool):
+        raise ValueError("method.yml 'recommended_max_parallel' must be a string or positive integer")
+    elif isinstance(raw_rec_par, int):
+        if raw_rec_par < 1:
+            raise ValueError("method.yml 'recommended_max_parallel' integer must be >= 1")
+        rec_par = str(raw_rec_par)
+    elif isinstance(raw_rec_par, str):
+        rec_par = raw_rec_par.strip()
+    else:
+        raise ValueError("method.yml 'recommended_max_parallel' must be a string or positive integer")
+
     return {
         "name": name,
         "spec": spec_ver,
@@ -627,6 +671,9 @@ def parse_method_manifest(method_dir: Path) -> dict[str, Any]:
         "inputs_schema": MappingProxyType(cleaned_inputs_schema),
         "env_templates": MappingProxyType(cleaned_env),
         "method_dir": resolved_dir,
+        "when_to_use": when_to_use,
+        "constraints": constraints,
+        "recommended_max_parallel": rec_par,
     }
 
 
@@ -653,6 +700,9 @@ def load_method(project_dir: Path, method_ref: str) -> LoadedMethod:
         method_dir=method_dir,
         method_cls=method_cls,
         instance=instance,
+        when_to_use=manifest["when_to_use"],
+        constraints=manifest["constraints"],
+        recommended_max_parallel=manifest["recommended_max_parallel"],
     )
 
 

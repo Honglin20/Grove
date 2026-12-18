@@ -11,15 +11,15 @@ run:
     mounts: ["data"]
     protected_paths: ["scripts/probe.py", "scripts/train.py"]
     env:
-      PYTHONPATH: "{{ task.workdir }}/src:{{ task.workdir }}"
+      PYTHONPATH: "{{ task.workdir }}/src"
 
 inputs:
   goal: >-
     Discover compact, high-accuracy TinyNet neural architectures in src/tinynet/{blocks.py,model.py}
     for the 8-feature 4-class nonlinear spiral+ring manifold dataset, advancing the 2D Pareto frontier
     of validation accuracy (max) versus trainable parameter count (min) under strict hardware limits.
-  probe_cmd: ["python3", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
-  train_cmd: ["python3", "scripts/train.py", "--epochs", "35", "--out", "$OUTPUT_JSON"]
+  probe_cmd: ["$GROVE_PYTHON", "scripts/probe.py", "--out", "$OUTPUT_JSON"]
+  train_cmd: ["$GROVE_PYTHON", "scripts/train.py", "--epochs", "35", "--out", "$OUTPUT_JSON"]
   max_architectures: 8
   max_concurrent: 2
   max_coder_retries: 2

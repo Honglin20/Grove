@@ -74,7 +74,7 @@ class TestWheelCarriesTheMethods:
         builtin_package = _setup_constant("BUILTIN_PACKAGE")
         assert builtin_package == "grove.builtin_methods"
         on_disk = sorted(p.name for p in (REPO_ROOT / "methods").iterdir() if p.is_dir() and (p / "method.yml").is_file())
-        assert on_disk == ["evotrias", "greedy", "mcts", "nas_agent", "prof_opt"]
+        assert on_disk == ["evotrias", "greedy", "mcts", "nas_agent"]
         # find_packages() only picks up directories with __init__.py, so each method must be a package.
         for name in on_disk:
             assert (REPO_ROOT / "methods" / name / "__init__.py").is_file(), name

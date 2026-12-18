@@ -364,10 +364,12 @@ class MCTS(Method):
             if int(s["minted"]) >= max_total:
                 break
 
-            root_children = tr["nodes"]["root"]["children"]
+            planned_root_children = [
+                cid for cid in tr["nodes"]["root"]["children"] if tr["nodes"][cid].get("tag") != "user"
+            ]
             root_target = min(max_children, max_total)
-            if len(root_children) >= root_target and any(
-                bool(tr["nodes"][cid].get("inflight")) for cid in root_children
+            if len(planned_root_children) >= root_target and any(
+                bool(tr["nodes"][cid].get("inflight")) for cid in planned_root_children
             ):
                 break
 
@@ -398,7 +400,13 @@ class MCTS(Method):
         self._publish_panels(ctx)
 
         if not out and tree.in_flight_count(tr) == 0 and s.get("reevaluate") is None:
-            return [Finish("completed", summary=self._build_finish_summary(ctx))]
+            return [
+                Finish(
+                    "completed",
+                    summary=self._build_finish_summary(ctx),
+                    task_id=self._best_code_task_id(s),
+                )
+            ]
         return out
 
     def _resolve_note_parent(self, ctx: ContextProtocol, note_text: str) -> str:
@@ -637,6 +645,18 @@ class MCTS(Method):
         )
         return "\n".join(lines)
 
+    @staticmethod
+    def _best_code_task_id(state: Mapping[str, Any]) -> str | None:
+        best_nid = state.get("best_node_id")
+        nodes = state.get("tree", {}).get("nodes", {})
+        if not isinstance(best_nid, str) or not isinstance(nodes, Mapping):
+            return None
+        best_node = nodes.get(best_nid)
+        if not isinstance(best_node, Mapping):
+            return None
+        tid = best_node.get("code_task_id")
+        return str(tid) if isinstance(tid, str) and tid.strip() else None
+
     def _build_finish_summary(self, ctx: ContextProtocol) -> str:
         s = ctx.state
         inp = ctx.inputs
@@ -645,9 +665,11 @@ class MCTS(Method):
         max_depth = max((int(n["depth"]) for n in non_root), default=0)
         done_cnt = sum(1 for n in non_root if n.get("state") == "done")
         fail_cnt = sum(1 for n in non_root if n.get("state") == "failed")
+        best_tid = self._best_code_task_id(s)
+        tid_suffix = f", task={best_tid}" if best_tid else ""
         return (
             f"MCTS 搜索完成：共评估 {s['completed']} 个节点（成功 {done_cnt}，失败 {fail_cnt}，最大树深 {max_depth}），"
-            f"最优 {inp['score_key']}={_fmt_score(s['best_score'])}（节点 {s['best_node_id'] or '无'}）。"
+            f"最优 {inp['score_key']}={_fmt_score(s['best_score'])}（节点 {s['best_node_id'] or '无'}{tid_suffix}）。"
         )
 
     # ------------------------------------------------------------------

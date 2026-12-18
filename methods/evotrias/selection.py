@@ -369,7 +369,9 @@ def brief(
                 + (f"，指标 `{pc.get('metrics')}`" if pc.get("metrics") else "")
                 + "）"
             )
-            if pc.get("file"):
+            if use_wt and pc.get("last_code_task"):
+                lines.append(f"  - 父代永久变更补丁：`.grove/runs/$GROVE_RUN_ID/tasks/{pc['last_code_task']}/patch.diff`")
+            elif pc.get("file"):
                 lines.append(f"  - 父代代码路径：`{pc['file']}`")
             if pc.get("last_summary"):
                 lines.append(f"  - 父代改动摘要：{pc['last_summary']}")
@@ -381,10 +383,14 @@ def brief(
             if r_str in cands_map:
                 rc = cands_map[r_str]
                 cross = "跨谱系精英迁移" if rc.get("lane") != cand.get("lane") else "同谱系参考"
+                if use_wt and rc.get("last_code_task"):
+                    ref_loc = f"，变更补丁：`.grove/runs/$GROVE_RUN_ID/tasks/{rc['last_code_task']}/patch.diff`"
+                elif rc.get("file"):
+                    ref_loc = f"，代码路径：`{rc.get('file')}`"
+                else:
+                    ref_loc = ""
                 lines.append(
-                    f"- **参考候选 #{r_idx} `{r_str}`**（{cross}，评分 `{rc.get('fitness')}`"
-                    + (f"，代码路径：`{rc.get('file')}`" if rc.get("file") else "")
-                    + "）"
+                    f"- **参考候选 #{r_idx} `{r_str}`**（{cross}，评分 `{rc.get('fitness')}`{ref_loc}）"
                 )
             else:
                 lines.append(f"- **起始参考程序**：`{r_str}`（可在宿主项目目录只读查阅）")

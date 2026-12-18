@@ -334,9 +334,8 @@ def read_task_plan(run_dir: Path, task_id: str, *, limit: int = 80) -> str:
 def name_nodes_after_their_plans(process_panel: dict[str, Any], run_dir: Path, tasks: Sequence[Mapping[str, Any]]) -> int:
     """Rename tree nodes whose agent stated a purpose in ``plan.md``: the agent's own words outrank the method's label.
 
-    A node's ``ref`` names its tasks. The first purpose stated for it gives the name: every order asks for one, a
-    repair's included, and a repair does not change what the candidate set out to do. Returns how many nodes were
-    renamed.
+    A node's ``ref`` names its tasks. Primary code/artifact tasks are tried before JSON-only auxiliary tasks, and an
+    existing explicit node name is never overwritten by a JSON-only auxiliary task's ``plan.md``.
     """
     if process_panel.get("type") != PanelType.LINEAGE:
         return 0
@@ -353,7 +352,11 @@ def name_nodes_after_their_plans(process_panel: dict[str, Any], run_dir: Path, t
         if not isinstance(node, dict):
             continue
         matched = match_tasks_by_ref(agent_tasks, node.get("ref"))
-        for task in matched:
+        primary = [t for t in matched if t.get("has_artifact", True)]
+        auxiliary = [t for t in matched if not t.get("has_artifact", True)]
+        existing_name = str(node.get("name") or "").strip()
+        search_order = primary if existing_name else [*primary, *auxiliary]
+        for task in search_order:
             plan = read_task_plan(run_dir, str(task.get("task_id") or ""))
             if plan:
                 node["name"] = plan
@@ -609,9 +612,22 @@ def read_full_task_log(run_dir: Path, task_id: str, *, job_id: str | None = None
     return {"task_id": task_id, "log": text, "total_lines": len(lines)}
 
 
-def transcript_summary(project_dir: Path, run_id: str, task_id: str, *, agent_id: str | None = None) -> dict[str, Any]:
+def transcript_summary(
+    project_dir: Path,
+    run_id: str,
+    task_id: str,
+    *,
+    agent_id: str | None = None,
+    exclude_agent_ids: Sequence[str] = (),
+) -> dict[str, Any]:
     """Where the conversation of the subagent behind one dispatch is, without reading it."""
-    location = find_transcript(project_dir, run_id, task_id, agent_id=agent_id)
+    location = find_transcript(
+        project_dir,
+        run_id,
+        task_id,
+        agent_id=agent_id,
+        exclude_agent_ids=exclude_agent_ids,
+    )
     if location is None:
         return {"found": False}
     try:
@@ -632,16 +648,28 @@ def read_agent_transcript(run_dir: Path, project_dir: Path, run_id: str, task_id
     db_path = run_dir / "grove.db"
     conn = open_db_readonly(db_path)
     try:
-        row = conn.execute(
-            "SELECT agent_session_id FROM dispatches WHERE run_id = ? AND task_id = ? AND dispatch = ?",
-            (run_id, task_id, int(dispatch)),
-        ).fetchone()
+        rows = conn.execute(
+            "SELECT dispatch, agent_session_id FROM dispatches WHERE run_id = ? AND task_id = ?",
+            (run_id, task_id),
+        ).fetchall()
     finally:
         conn.close()
-    if row is None:
+    target_row = next((dict(r) for r in rows if int(r["dispatch"]) == int(dispatch)), None)
+    if target_row is None:
         raise KeyError(f"No dispatch {dispatch} for task {task_id!r} in run {run_id!r}")
+    sibling_agent_ids = [
+        str(r["agent_session_id"])
+        for r in rows
+        if int(r["dispatch"]) != int(dispatch) and r["agent_session_id"]
+    ]
 
-    location = find_transcript(project_dir, run_id, task_id, agent_id=dict(row).get("agent_session_id"))
+    location = find_transcript(
+        project_dir,
+        run_id,
+        task_id,
+        agent_id=target_row.get("agent_session_id"),
+        exclude_agent_ids=sibling_agent_ids,
+    )
     payload: dict[str, Any] = {"task_id": task_id, "dispatch": int(dispatch), "found": False, "messages": []}
     if location is not None:
         payload = {**read_transcript(location), "task_id": task_id, "dispatch": int(dispatch)}
@@ -671,9 +699,9 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
         latest_order_path.read_text(encoding="utf-8", errors="replace") if latest_order_path.is_file() else ""
     )
 
+    disp_dicts = [dict(dr) for dr in disp_rows]
     dispatches: list[dict[str, Any]] = []
-    for dr in disp_rows:
-        dd = dict(dr)
+    for dd in disp_dicts:
         d_num = int(dd["dispatch"])
         op = Path(dd["order_path"]) if dd.get("order_path") else (task_dir / "orders" / f"dispatch-{d_num}.md")
         arch_op = task_dir / "orders" / f"dispatch-{d_num}.md"
@@ -697,8 +725,17 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
             "order_html": render_document(order_txt) if order_txt else "",
         }
         if str(td.get("kind")) == "agent":
+            sib_ids = [
+                str(other["agent_session_id"])
+                for other in disp_dicts
+                if int(other["dispatch"]) != d_num and other.get("agent_session_id")
+            ]
             dispatch_info["transcript"] = transcript_summary(
-                project_dir, run_id, task_id, agent_id=dd.get("agent_session_id")
+                project_dir,
+                run_id,
+                task_id,
+                agent_id=dd.get("agent_session_id"),
+                exclude_agent_ids=sib_ids,
             )
         dispatches.append(dispatch_info)
 
@@ -748,6 +785,12 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
         else None
     )
 
+    has_apply_target = str(td.get("kind")) == "agent" and str(td.get("status")) == "done" and (
+        bool(td.get("head_commit"))
+        or bool(changed_files)
+        or any(d["exists"] and not str(d["path"]).lower().endswith(".json") for d in deliverables)
+    )
+
     return {
         "task_id": td["task_id"],
         "name": td["name"],
@@ -768,6 +811,7 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
         "deliverables": deliverables,
         "changed_files": changed_files,
         "diff_stat": td.get("diff_stat") or "",
+        "apply_command": f"grove apply {run_id} {task_id} --in-place" if has_apply_target else None,
         "log_tail": log_tail,
         "log_total_lines": log_total,
         "has_more_log": log_total > 40,
@@ -816,6 +860,10 @@ def build_run_payload(
             if (isinstance(started_at, (int, float)) and isinstance(finished_at, (int, float)))
             else None
         )
+        t_delivs = _safe_json_loads(t.get("deliverables_json"), [])
+        has_artifact = bool(t.get("head_commit")) or any(
+            isinstance(x, str) and not x.lower().endswith(".json") for x in (t_delivs if isinstance(t_delivs, list) else ())
+        )
         all_tasks.append(
             {
                 "task_id": t["task_id"],
@@ -832,6 +880,7 @@ def build_run_payload(
                 "started_at": started_at,
                 "finished_at": finished_at,
                 "duration": dur,
+                "has_artifact": has_artifact,
                 "meta": _safe_json_loads(t.get("meta_json"), {}),
             }
         )
@@ -1065,6 +1114,12 @@ def build_run_payload(
         "finished_at": rd.get("finished_at"),
         "finish_reason": rd.get("finish_reason"),
         "finish_summary": rd.get("finish_summary"),
+        "finish_task_id": rd.get("finish_task_id"),
+        "apply_command": (
+            f"grove apply {run_id} {str(rd['finish_task_id']).strip()} --in-place"
+            if rd.get("finish_task_id") and str(rd.get("finish_task_id")).strip()
+            else None
+        ),
         "metrics": {
             "wall_seconds": wall_s,
             "active_seconds": active_s,
@@ -1423,8 +1478,23 @@ def run_server(
     grove_home: Path | None = None,
 ) -> int:
     """Run the blocking read-only Grove Web server until SIGINT/SIGTERM."""
-    srv = create_server(project_dir=project_dir, host=host, port=port, grove_home=grove_home)
-    write_web_metadata(srv, grove_home=grove_home)
+    from grove.plot.export import _probe_live_server
+
+    resolved_gh = Path(grove_home).resolve() if grove_home is not None else resolve_grove_home()
+    live = _probe_live_server(resolved_gh)
+    if live is not None and (port == 0 or live[1] == port):
+        print(f"Grove Web Dashboard already running at http://{live[0]}:{live[1]}/", flush=True)
+        return 0
+
+    srv = create_server(project_dir=project_dir, host=host, port=port, grove_home=resolved_gh)
+    wrote_meta = False
+    meta_path = resolved_gh / "web.json"
+    if live is None:
+        meta_path = write_web_metadata(srv, grove_home=resolved_gh)
+        wrote_meta = True
+    bound_host, bound_port = srv.server_address[0], int(srv.server_address[1])
+    display_host = "127.0.0.1" if bound_host in ("0.0.0.0", "::", "") else bound_host
+    print(f"Grove Web Dashboard listening on http://{display_host}:{bound_port}/", flush=True)
 
     def _handle_stop(signum: int, frame: Any) -> None:  # noqa: ARG001
         raise KeyboardInterrupt
@@ -1436,6 +1506,13 @@ def run_server(
         pass
     finally:
         srv.server_close()
+        if wrote_meta and meta_path.is_file():
+            try:
+                cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(cur, dict) and cur.get("pid") == os.getpid():
+                    meta_path.unlink()
+            except (OSError, ValueError):
+                pass
     return 0
 
 

@@ -73,12 +73,21 @@ class CommandRegistry:
         return self._entries[name]
 
 
+def _default_cli_project_dir() -> Path:
+    cwd = Path.cwd()
+    parts = cwd.parts
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".grove" and parts[idx + 1] == "wt" and idx > 0:
+            return Path(*parts[:idx])
+    return cwd
+
+
 def _add_common_project_args(parser: argparse.ArgumentParser, *, with_json: bool = True) -> None:
     parser.add_argument(
         "--project-dir",
         type=Path,
-        default=Path.cwd(),
-        help="Target project directory containing grove.yml (default: current working directory)",
+        default=None,
+        help="Target project directory containing grove.yml (default: current project directory)",
     )
     if with_json:
         parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
@@ -120,7 +129,12 @@ def _cfg_install(p: argparse.ArgumentParser) -> None:
 
 def _cfg_prepare(p: argparse.ArgumentParser) -> None:
     _add_common_project_args(p)
-    p.add_argument("method", help="Method name or path to prepare")
+    p.add_argument(
+        "method",
+        nargs="?",
+        default=None,
+        help="Method name or path to prepare (omit to list all available methods and recommended scenarios)",
+    )
 
 
 def _cfg_start(p: argparse.ArgumentParser) -> None:
@@ -312,8 +326,8 @@ def _cfg_control(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--jobs",
         choices=["wait", "kill"],
-        default="wait",
-        help="How to handle active background jobs when stopping",
+        default="kill",
+        help="How to handle active background jobs when stopping (default: kill)",
     )
 
 
@@ -326,9 +340,25 @@ def _cfg_serve(p: argparse.ArgumentParser) -> None:
 
 def _cfg_apply(p: argparse.ArgumentParser) -> None:
     _add_common_project_args(p)
-    p.add_argument("run_id", help="Run identifier")
-    p.add_argument("task_id", help="Task identifier whose worktree snapshot should be exported")
+    p.add_argument("run_id", nargs="?", default=None, help="Run identifier (default: latest run)")
+    p.add_argument(
+        "task_id",
+        nargs="?",
+        default=None,
+        help="Task identifier or metadata alias (default: run's selected output task)",
+    )
+    p.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Apply the task's output files directly into the project working tree",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow --in-place overwrite when target files have uncommitted local changes",
+    )
     p.add_argument("--branch", default=None, help="Optional git branch name to create from the snapshot")
+    p.add_argument("--checkout", action="store_true", help="Switch working tree to --branch after creating it")
     p.add_argument("--patch-out", type=Path, default=None, help="Optional file path to write unified diff patch")
 
 
@@ -442,12 +472,56 @@ def _handle_install(args: argparse.Namespace) -> int:
     return _run_guarded(args, "install", _do)
 
 
+def _format_prepare_human(d: dict[str, Any]) -> str:
+    if "methods" in d and isinstance(d["methods"], list):
+        lines: list[str] = ["Available Grove methods:"]
+        for item in d["methods"]:
+            src = item.get("source", "builtin")
+            lines.append(f"\n  {item['name']} [{src}]")
+            lines.append(f"    {item.get('description', '')}")
+            for use in item.get("when_to_use") or ():
+                lines.append(f"    + {use}")
+            for cons in item.get("constraints") or ():
+                lines.append(f"    ! {cons}")
+            if item.get("recommended_max_parallel"):
+                lines.append(f"    * {item['recommended_max_parallel']}")
+        if d.get("active_run"):
+            ar = d["active_run"]
+            lines.append(f"\nActive run: {ar['run_id']} (method={ar['method']}, status={ar['status']})")
+        return "\n".join(lines)
+
+    lines = [
+        f"Method: {d['method']} (notes={d.get('notes_policy', 'accept')})",
+    ]
+    if d.get("description"):
+        lines.append(f"  {d['description']}")
+    for use in d.get("when_to_use") or ():
+        lines.append(f"  + {use}")
+    for cons in d.get("constraints") or ():
+        lines.append(f"  ! {cons}")
+    if d.get("recommended_max_parallel"):
+        lines.append(f"  * {d['recommended_max_parallel']}")
+    if d.get("concurrency_hint"):
+        lines.append(f"  Warning: {d['concurrency_hint']}")
+    if d.get("existing_config_error"):
+        lines.append(f"  Existing grove.yml error: {d['existing_config_error']}")
+    lines.append(f"Agents ({'refreshed' if d.get('agents_refreshed') else 'up-to-date'}): {', '.join(d.get('agents') or ()) or 'none'}")
+    schema = d.get("inputs_schema") or {}
+    if schema:
+        lines.append("Inputs:")
+        for k, spec in schema.items():
+            req = f"required ({spec['ask']})" if "ask" in spec and "default" not in spec else f"default={spec.get('default')!r}"
+            desc = spec.get("description") or spec.get("ask") or ""
+            lines.append(f"  - {k} ({spec.get('type', 'string')}, {req}){': ' + desc if desc else ''}")
+    return "\n".join(lines)
+
+
 def _handle_prepare(args: argparse.Namespace) -> int:
     def _do() -> int:
         from grove.runtime.run import RuntimeEngine
 
         res = RuntimeEngine(args.project_dir).prepare(args.method)
-        return _emit_result(args, res, lambda d: json.dumps(d, ensure_ascii=False, indent=2))
+        return _emit_result(args, res, _format_prepare_human)
 
     return _run_guarded(args, "prepare", _do)
 
@@ -457,14 +531,16 @@ def _handle_start(args: argparse.Namespace) -> int:
         from grove.runtime.run import RuntimeEngine
 
         res = RuntimeEngine(args.project_dir).start_or_resume(args.run_id)
-        return _emit_result(
-            args,
-            res,
-            lambda d: (
+
+        def _fmt(d: dict[str, Any]) -> str:
+            head = (
                 f"run_id={d['run_id']} method={d['method']} status={d['status']}"
                 + (f" dashboard={d['dashboard_url']}" if d.get("dashboard_url") else "")
-            ),
-        )
+            )
+            extra = [f"note: {n}" for n in (d.get("notes") or ())]
+            return "\n".join([head, *extra])
+
+        return _emit_result(args, res, _fmt)
 
     return _run_guarded(args, "start", _do)
 
@@ -583,11 +659,21 @@ def _handle_status(args: argparse.Namespace) -> int:
 
         def _fmt(d: dict[str, Any]) -> str:
             m = d.get("metrics") or {}
-            return (
+            counts = d.get("task_counts") or {}
+            lines = [
                 f"run_id={d['run_id']} method={d['method']} status={d['status']} "
                 f"wall={m.get('wall_seconds', 0.0):.2f}s active={m.get('active_seconds', 0.0):.2f}s "
                 f"agent={m.get('agent_seconds', 0.0):.2f}s"
-            )
+                + (f" tasks={counts.get('done', 0)}/{counts.get('total', 0)}" if counts else "")
+                + (f" dashboard={d['dashboard_url']}" if d.get("dashboard_url") else "")
+            ]
+            if d.get("headline"):
+                lines.append(f"headline: {d['headline']}")
+            if d.get("attention_message"):
+                lines.append(f"attention: {d['attention_message']}")
+            if d.get("finish_task_id"):
+                lines.append(f"selected_task={d['finish_task_id']} ({d.get('apply_command', '')})")
+            return "\n".join(lines)
 
         return _emit_result(args, res, _fmt)
 
@@ -636,6 +722,9 @@ def _handle_apply(args: argparse.Namespace) -> int:
             args.task_id,
             branch=args.branch,
             patch_out=args.patch_out,
+            in_place=bool(getattr(args, "in_place", False)),
+            force=bool(getattr(args, "force", False)),
+            checkout=bool(getattr(args, "checkout", False)),
         )
         return _emit_result(
             args,
@@ -819,6 +908,9 @@ def main(argv: Sequence[str] | None = None, *, registry: CommandRegistry | None 
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command not in ("hook", "mcp") and getattr(args, "project_dir", None) is None:
+        args.project_dir = _default_cli_project_dir()
 
     entry = active_registry.get(args.command)
     if entry.handler is None:

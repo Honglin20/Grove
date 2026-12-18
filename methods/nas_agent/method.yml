@@ -1,9 +1,18 @@
 name: nas_agent
 spec: "3.1"
 description: >-
-  反思驱动的多智能体 Git Worktree 神经架构搜索（NAS）：结合架构假设生成（architect）、
-  隔离工作树代码综合与异常调试（coder）、带 OOM/NaN 流式守卫的快速代理与硬件约束门控（probe）、
-  异步资源令牌完整训练（train）及基于提交差异的结构归因蒸馏（reflector），追踪二维 Pareto 前沿。
+  反思驱动的多智能体架构搜索与双目标 Pareto 权衡：由架构师提案、编码员在独立 Git Worktree 实现、
+  快速代理验证与硬件约束门控（probe）、后台异步占卡完整训练（train）及结构归因反思（reflector）组成闭环。
+
+when_to_use:
+  - "神经网络架构搜索（NAS）或系统结构设计：需要同时权衡主性能指标（如精度/吞吐）与成本指标（如参数量/延迟）的二维 Pareto 前沿"
+  - "评测分两阶段（低成本快速 probe 筛除无效/超限方案 + 高成本 GPU 异步 train 不阻塞下一轮提案）的多文件工程"
+
+constraints:
+  - "强制要求目标项目为已初始化且至少有一次提交的 Git 仓库（全程在独立 Git Worktree 中修改多文件代码）"
+  - '若配置了 train_resources（默认 {"gpu": 1}）且 train_cmd 非空，需在 grove.yml 的 run.resources 中声明对应资源池'
+
+recommended_max_parallel: "建议 run.max_parallel 设为 max_concurrent + 1（默认 3，兼顾并行提案编码与归因反思）"
 
 notes: accept
 entry: flow.py:NasAgent

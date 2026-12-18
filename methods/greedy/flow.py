@@ -487,7 +487,13 @@ class Greedy(Method):
         ctx.publish(self._build_panels(ctx))
 
         if not spawned and not self._in_flight_candidates(s) and not s["inserts"] and int(s["minted"]) >= max_total:
-            return [Finish("budget_spent", summary=self._build_finish_summary(ctx))]
+            return [
+                Finish(
+                    "budget_spent",
+                    summary=self._build_finish_summary(ctx),
+                    task_id=self._best_code_task_id(s),
+                )
+            ]
         return spawned
 
     def _open_round(self, ctx: ContextProtocol) -> list[Task]:
@@ -583,8 +589,9 @@ class Greedy(Method):
         anchor_score = parent_cand["score"] if parent_cand is not None else None
         gen = (int(parent_cand["gen"]) + 1) if parent_cand is not None else 0
         focus_name = self._assign_diversified_focus(ctx, parent_id=parent_id, tag=tag)
-        # A round's members sit in the round's own column; a user note sits next to what it was aimed at.
-        col = int(round_no) - 1 if tag == "planned" else (int(parent_cand["col"]) + 1 if parent_cand is not None else 0)
+        # A round's members sit in the round's own column (never left of their anchor); a user note sits next to what it was aimed at.
+        min_col = (int(parent_cand["col"]) + 1) if parent_cand is not None else 0
+        col = max(int(round_no) - 1, min_col) if tag == "planned" else min_col
 
         sibling_count = sum(
             1
@@ -869,6 +876,18 @@ class Greedy(Method):
             meta={"cand": cand["id"], "attempt": cand["attempt"]},
         )
 
+    @staticmethod
+    def _best_code_task_id(state: Mapping[str, Any]) -> str | None:
+        best_cid = state.get("best_cand_id")
+        cands = state.get("candidates", {})
+        if not isinstance(best_cid, str) or not isinstance(cands, Mapping):
+            return None
+        best_cand = cands.get(best_cid)
+        if not isinstance(best_cand, Mapping):
+            return None
+        tid = best_cand.get("last_code_task")
+        return str(tid) if isinstance(tid, str) and tid.strip() else None
+
     def _build_finish_summary(self, ctx: ContextProtocol) -> str:
         s = ctx.state
         score_key = str(ctx.inputs["score_key"])
@@ -876,9 +895,11 @@ class Greedy(Method):
         improvements = int(s["improvements"])
         rounds = len(s["rounds"])
         if s["best_cand_id"] is not None and s["best_score"] is not None:
+            best_tid = self._best_code_task_id(s)
+            tid_note = f" (task={best_tid})" if best_tid else ""
             return (
                 f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates, {improvements} accepted improvements): "
-                f"best {s['best_cand_id']} with {score_key}={_format_score(s['best_score'])}."
+                f"best {s['best_cand_id']}{tid_note} with {score_key}={_format_score(s['best_score'])}."
             )
         return f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates) without a valid scored candidate."
 

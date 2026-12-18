@@ -95,25 +95,35 @@ class ClaudeHostAdapter(HostAdapter):
     shared_config_files: tuple[str, ...] = (".claude/settings.json", ".mcp.json")
 
     def hook_command(self) -> str:
-        """PreToolUse hook as Claude Code runs it (``sh -c``, Git Bash on Windows).
+        """PreToolUse hook as Claude Code / CAC runs it (``sh -c``, Git Bash on Windows).
 
         The first test exits before Python starts whenever the project has no unfinished run, which is
         the common case for every tool call of every session on the machine.
         """
-        src_root = str(Path(__file__).resolve().parents[2])
+        src_root_path = Path(__file__).resolve().parents[2]
+        py_export = (
+            f"export PYTHONPATH={shlex.quote(str(src_root_path))}; "
+            if src_root_path.name not in ("site-packages", "dist-packages")
+            else ""
+        )
         return (
             f'[ -e "${{CLAUDE_PROJECT_DIR}}/.grove/{GUARD_SENTINEL_NAME}" ] || exit 0; '
-            f"export PYTHONPATH={shlex.quote(src_root)}; "
+            f"{py_export}"
             f"exec {shlex.quote(sys.executable)} -m grove hook {self.host_name} PreToolUse"
         )
 
     def mcp_server_entry(self, *, project_dir: Path | None) -> dict[str, Any]:
         """``mcpServers.grove``: without ``project_dir`` the server takes its project from ``CLAUDE_PROJECT_DIR``."""
-        repo_src = str(Path(__file__).resolve().parents[2])
+        repo_src_path = Path(__file__).resolve().parents[2]
         args = ["-m", "grove", "mcp"]
         if project_dir is not None:
             args += ["--project-dir", str(project_dir)]
-        return {"command": sys.executable, "args": args, "env": {"PYTHONPATH": repo_src}}
+        env_dict = (
+            {"PYTHONPATH": str(repo_src_path)}
+            if repo_src_path.name not in ("site-packages", "dist-packages")
+            else {}
+        )
+        return {"command": sys.executable, "args": args, "env": env_dict}
 
     def compile_agent_markdown(self, method_name: str, parsed: ParsedAgentTemplate) -> str:
         compiled_tools: list[str] = []
@@ -229,6 +239,8 @@ class ClaudeHostAdapter(HostAdapter):
         Called by the user-scope installation for the project it is run from: the user-level hook
         covers that project too, so its project-level twins would only run a second time.
         """
+        from grove.host.base import ensure_project_git_excludes
+
         settings_path = Path(project_dir) / self.config_dirname / "settings.json"
         existing = _load_json_object(settings_path, strict=False)
         hooks_root = existing.get("hooks")
@@ -260,7 +272,11 @@ class ClaudeHostAdapter(HostAdapter):
         if not changed:
             return False
 
-        backup_before_modify(settings_path, project_dir, backups)
+        proj_backups: list[str] = []
+        backup_before_modify(settings_path, project_dir, proj_backups)
+        backups.extend(proj_backups)
+        if proj_backups:
+            ensure_project_git_excludes(project_dir, [f"/{rel.lstrip('/')}" for rel in proj_backups])
         write_json_object(settings_path, existing)
         return True
 

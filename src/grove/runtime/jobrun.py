@@ -373,6 +373,12 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
     config.output_json_path.parent.mkdir(parents=True, exist_ok=True)
 
     merged_env = dict(os.environ)
+    orig_py = merged_env.pop("_GROVE_ORIG_PYTHONPATH", None)
+    if orig_py is not None and "PYTHONPATH" not in config.env:
+        if orig_py:
+            merged_env["PYTHONPATH"] = orig_py
+        else:
+            merged_env.pop("PYTHONPATH", None)
     merged_env.update(config.env)
     merged_env["GROVE_OUTPUT_JSON"] = str(config.output_json_path)
     merged_env.setdefault("PYTHONUNBUFFERED", "1")

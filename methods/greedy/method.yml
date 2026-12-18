@@ -1,9 +1,19 @@
 name: greedy
 spec: "3.1"
 description: >-
-  单锚点贪心爬山（Hill-Climbing）演化基线。每一轮从当前唯一全局最优候选同时派生 max_concurrent_tasks 个
-  不同角度的变异，全部评完后取其中最优者作为下一轮的根（严格单调接受）；支持同锚点失败经验防重、
-  定点调试重试与单文件/Git Worktree 双模式。
+  单锚点 Best-of-k 贪心爬山（Hill-Climbing）基线：每一轮围绕当前全局最优方案并发派生多个不同切入角度的改进候选，
+  整批评测完成后仅接受严格更优者作为下一轮起点。
+
+when_to_use:
+  - "快速局部调优、参数/算子/启发式微调（10～30 次低预算即可快速收敛）"
+  - "首次接入新项目时验证评测脚本闭环，或作为对照实验的标准基线（Baseline）"
+
+constraints:
+  - "支持任意指标键名（score_key）与最大化/最小化（direction: max | min）"
+  - "支持单文件模式（默认）与多文件 Git Worktree 模式（use_worktree: true，需 Git 仓库）"
+  - "单锚点贪心推进，若搜索空间高度非凸、容易卡在局部最优，建议改用 mcts 或 evotrias"
+
+recommended_max_parallel: "建议 run.max_parallel 与 max_concurrent_tasks 一致（默认 2）"
 
 notes: accept
 

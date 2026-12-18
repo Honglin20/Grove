@@ -76,20 +76,25 @@ class OpenCodeHostAdapter(HostAdapter):
         self.install_constant_files(project_dir, written)
         self.write_method_agents(project_dir, manifests, written=written)
 
-        # 2. OpenCode PreToolUse bridge plugin
+        # 2. OpenCode PreToolUse bridge plugin (fast-paths when .grove/guard.on is absent)
         plugin_path = plugins_dir / "grove-guard.js"
         plugin_code = (
-            "// Grove v3.1 OpenCode tool-boundary bridge invoking `grove hook opencode PreToolUse`\n"
+            "// Grove v3.2 OpenCode tool-boundary bridge invoking `grove hook opencode PreToolUse`\n"
             "import { spawnSync } from 'node:child_process';\n"
+            "import { existsSync } from 'node:fs';\n"
+            "import { join } from 'node:path';\n"
             "export const GroveGuardPlugin = async ({ project }) => ({\n"
             "  'tool.execute.before': async (input, output) => {\n"
+            "    const root = project?.worktree || process.cwd();\n"
+            "    if (!existsSync(join(root, '.grove', 'guard.on'))) return;\n"
             "    const payload = JSON.stringify({\n"
             "      session_id: input.sessionID || 'opencode',\n"
+            "      agent_id: input.agentID || input.subagentID || input.callID || input.sessionID || 'opencode',\n"
             "      tool_name: input.tool,\n"
             "      tool_input: output.args || {},\n"
-            "      cwd: project?.worktree || process.cwd(),\n"
+            "      cwd: root,\n"
             "    });\n"
-            f"    const res = spawnSync({json.dumps(sys.executable)}, ['-m', 'grove', 'hook', 'opencode', 'PreToolUse'], {{ input: payload, encoding: 'utf-8' }});\n"
+            f"    const res = spawnSync({json.dumps(sys.executable)}, ['-m', 'grove', 'hook', 'opencode', 'PreToolUse', '--project-dir', root], {{ input: payload, encoding: 'utf-8' }});\n"
             "    if (res.status === 2) {\n"
             "      throw new Error(res.stderr || 'Blocked by Grove workspace guard');\n"
             "    }\n"
@@ -116,15 +121,15 @@ class OpenCodeHostAdapter(HostAdapter):
             mcp_block = {}
             existing["mcp"] = mcp_block
 
-        repo_src = str(Path(__file__).resolve().parents[2])
+        repo_src_path = Path(__file__).resolve().parents[2]
+        mcp_env: dict[str, str] = {"OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS": "true"}
+        if repo_src_path.name not in ("site-packages", "dist-packages"):
+            mcp_env["PYTHONPATH"] = str(repo_src_path)
         mcp_block["grove"] = {
             "type": "local",
             "command": [sys.executable, "-m", "grove", "mcp", "--project-dir", str(project_dir)],
             "enabled": True,
-            "environment": {
-                "PYTHONPATH": repo_src,
-                "OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS": "true",
-            },
+            "environment": mcp_env,
         }
         env_block = existing.get("env")
         if not isinstance(env_block, dict):

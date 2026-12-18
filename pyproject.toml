@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "grove"
 version = "0.3.1"
-description = "First-principles research and deep-learning auto-optimization platform (Spec v3.1)"
+description = "First-principles research and deep-learning auto-optimization platform (Spec v3.2)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

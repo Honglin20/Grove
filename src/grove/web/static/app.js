@@ -126,6 +126,15 @@
     return await resp.json();
   }
 
+  function syncRunCacheScope(projectId, runId) {
+    const nextScope = `${projectId || ""}::${runId || ""}`;
+    if (state.cacheRunScope && state.cacheRunScope !== nextScope) {
+      state.taskDetailCache = {};
+      state.agentRecords = {};
+    }
+    state.cacheRunScope = nextScope;
+  }
+
   function parseRoute() {
     const raw = (location.hash || "").replace(/^#/, "").trim();
     if (ARCHIVE) {
@@ -146,6 +155,7 @@
       if (!state.currentRunId && state.runs.length > 0) {
         state.currentRunId = state.runs[0].run_id;
         state.currentProject = state.runs[0].project_id;
+        syncRunCacheScope(state.currentProject, state.currentRunId);
       }
       return state.currentRunId ? { view: "run" } : { view: "home" };
     }
@@ -160,14 +170,22 @@
       const params = new URLSearchParams(queryStr);
       const newRunId = decodeURIComponent(parts[1]);
       const explicitProject = params.get("project");
+      let nextProject = state.currentProject;
       if (explicitProject) {
-        state.currentProject = explicitProject;
+        nextProject = explicitProject;
       } else if (newRunId !== state.currentRunId) {
         // Navigated to another run without ?project=: never carry over a stale project filter
         const hit = state.runs.find((r) => r.run_id === newRunId);
-        state.currentProject = hit ? hit.project_id || null : null;
+        nextProject = hit ? hit.project_id || null : null;
       }
+      if (newRunId !== state.currentRunId || nextProject !== state.currentProject) {
+        state.selectedTaskId = null;
+        state.inspectorTasks = [];
+        state.inspectorNode = null;
+      }
+      state.currentProject = nextProject;
       state.currentRunId = newRunId;
+      syncRunCacheScope(state.currentProject, state.currentRunId);
       state.currentTab = TABS.some(([k]) => k === lastSeg) ? lastSeg : "overview";
       return { view: "run" };
     }
@@ -215,6 +233,7 @@
     if (state.runData && state.runData.project_id) {
       state.currentProject = state.runData.project_id;
     }
+    syncRunCacheScope(state.currentProject, state.currentRunId);
   }
 
   async function fetchTaskDetail(taskId) {
@@ -462,6 +481,22 @@
           </div>
           ${showHeadline(run) ? `<span class="status-headline">${esc(run.headline)}</span>` : ""}
         </section>
+        ${
+          run.apply_command
+            ? `<section class="scard" style="padding:12px 16px;margin-bottom:14px">
+                 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+                   <div style="font-size:13px;color:var(--ink-2);overflow-wrap:anywhere">
+                     <b>优选结果落地</b>（任务 <code class="mono">${esc(run.finish_task_id || "")}</code>）：<code class="mono">${esc(run.apply_command)}</code>
+                   </div>
+                   ${
+                     run.finish_task_id
+                       ? `<button type="button" class="btn-ctl" data-open-task="${esc(run.finish_task_id)}">查看产物 ›</button>`
+                       : ""
+                   }
+                 </div>
+               </section>`
+            : ""
+        }
         ${errHtml}
         <section class="base-kpis">
           <div class="bkpi"><div class="bkpi-k">预算</div>${budgetInner}</div>
@@ -756,10 +791,14 @@
             }</span>
           </div>
           <div style="display:flex;align-items:center;gap:10px">
-            <span class="seg">
-              <button type="button" class="${ds.mode === "unified" ? "on" : ""}" data-diff-mode="unified">统一</button>
-              <button type="button" class="${ds.mode === "split" ? "on" : ""}" data-diff-mode="split">并排</button>
-            </span>
+            ${
+              ds.fileOnly
+                ? ""
+                : `<span class="seg">
+                     <button type="button" class="${ds.mode === "unified" ? "on" : ""}" data-diff-mode="unified">统一</button>
+                     <button type="button" class="${ds.mode === "split" ? "on" : ""}" data-diff-mode="split">并排</button>
+                   </span>`
+            }
             <button type="button" class="btn-ctl" data-close-diff="1">收起</button>
           </div>
         </div>
@@ -1102,6 +1141,11 @@
           <section class="insp-sec">
             <div class="insp-sec-t">改动文件与代码差异</div>
             ${changedHtml}
+            ${
+              detail.apply_command
+                ? `<div style="margin-top:8px;font-size:12px;color:var(--ink-2);overflow-wrap:anywhere">落地命令：<code class="mono">${esc(detail.apply_command)}</code></div>`
+                : ""
+            }
           </section>
           ${detail.kind === "script"
             ? `<section class="insp-sec">
@@ -1355,7 +1399,16 @@
     state.inspectorNode = node;
     forgetOverlays();
     updateInspector();
-    if (state.taskDetailCache[tid]) return;
+    const row = ((state.runData && state.runData.all_tasks) || []).find((t) => t.task_id === tid);
+    const cached = state.taskDetailCache[tid];
+    if (
+      cached &&
+      (ARCHIVE ||
+        !row ||
+        (cached.status === row.status && Number(cached.dispatch_count || 0) === Number(row.dispatch_count || 0)))
+    ) {
+      return;
+    }
     const detail = await fetchTaskDetail(tid);
     if (ARCHIVE && detail) state.taskDetailCache[tid] = detail;
     if (detail && state.selectedTaskId === tid) updateInspector();
@@ -1585,16 +1638,31 @@
 
     const selDiffFile = t.closest("[data-select-diff-file]");
     if (selDiffFile && state.diffState) {
-      state.diffState.selectedFile = selDiffFile.getAttribute("data-select-diff-file");
-      state.diffState.fullFileContent = null;
+      const nextFile = selDiffFile.getAttribute("data-select-diff-file");
+      state.diffState.selectedFile = nextFile;
+      if (state.diffState.fileOnly) {
+        if (nextFile) {
+          if (ARCHIVE) {
+            const byTask = (ARCHIVE.files && ARCHIVE.files[state.diffState.taskId]) || {};
+            state.diffState.fullFileContent = byTask[nextFile] || "（离线归档中未包含该文件）";
+          } else {
+            const res = await apiGet(`/api/file?${runQuery({ task_id: state.diffState.taskId, path: nextFile })}`);
+            state.diffState.fullFileContent = res.content || "";
+          }
+        }
+      } else {
+        state.diffState.fullFileContent = null;
+      }
       renderChrome();
       return;
     }
 
     const diffModeBtn = t.closest("[data-diff-mode]");
     if (diffModeBtn && state.diffState) {
-      state.diffState.mode = diffModeBtn.getAttribute("data-diff-mode") || "unified";
-      state.diffState.fullFileContent = null;
+      if (!state.diffState.fileOnly) {
+        state.diffState.mode = diffModeBtn.getAttribute("data-diff-mode") || "unified";
+        state.diffState.fullFileContent = null;
+      }
       renderChrome();
       return;
     }
@@ -1666,6 +1734,7 @@
         state.currentRunId = rid;
         state.currentProject = pid || null;
         state.selectedTaskId = null;
+        syncRunCacheScope(state.currentProject, state.currentRunId);
         forgetOverlays();
         const q = pid && !ARCHIVE ? `?project=${encodeURIComponent(pid)}` : "";
         location.hash = `#/run/${encodeURIComponent(rid)}/overview${q}`;

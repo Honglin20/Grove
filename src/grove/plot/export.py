@@ -129,7 +129,7 @@ class WebExporter:
             tid = str(t["task_id"])
             detail = build_task_detail(resolved_run_dir, project_dir, run_id, tid)
             full_log_info = read_full_task_log(resolved_run_dir, tid)
-            if full_log_info["total_lines"] <= 400:
+            if len(full_log_info["log"].encode("utf-8", errors="replace")) <= 256_000:
                 detail["full_log"] = full_log_info["log"]
             tasks_detail[tid] = detail
             if detail.get("kind") == "agent":
@@ -162,31 +162,27 @@ class WebExporter:
 
             diff_info = read_task_diff(resolved_run_dir, project_dir, run_id, tid)
             diffs_by_task[tid] = diff_info
-            if diff_info["files"]:
-                task_files: dict[str, str] = {}
-                for f_entry in diff_info["files"][:16]:
-                    rel_p = str(f_entry["path"])
-                    try:
-                        snap = read_task_file(resolved_run_dir, project_dir, run_id, tid, rel_p)
-                        if len(snap["content"]) <= 120_000:
-                            task_files[rel_p] = snap["content"]
-                    except (OSError, ValueError, KeyError):
-                        continue
-                if task_files:
-                    files_by_task[tid] = task_files
-            else:
-                # Without a Git snapshot the task still left files behind (single-file mode); keep them readable offline
-                task_files = {}
-                for d_entry in detail["deliverables"][:16]:
-                    rel_p = str(d_entry["path"])
-                    try:
-                        snap = read_task_file(resolved_run_dir, project_dir, run_id, tid, rel_p)
-                        if len(snap["content"]) <= 120_000:
-                            task_files[rel_p] = snap["content"]
-                    except (OSError, ValueError, KeyError):
-                        continue
-                if task_files:
-                    files_by_task[tid] = task_files
+            task_files: dict[str, str] = {}
+            for f_entry in diff_info["files"][:16]:
+                rel_p = str(f_entry["path"])
+                try:
+                    snap = read_task_file(resolved_run_dir, project_dir, run_id, tid, rel_p)
+                    if len(snap["content"]) <= 120_000:
+                        task_files[rel_p] = snap["content"]
+                except (OSError, ValueError, KeyError):
+                    continue
+            for d_entry in detail["deliverables"][:16]:
+                rel_p = str(d_entry["path"])
+                if rel_p in task_files:
+                    continue
+                try:
+                    snap = read_task_file(resolved_run_dir, project_dir, run_id, tid, rel_p)
+                    if len(snap["content"]) <= 120_000:
+                        task_files[rel_p] = snap["content"]
+                except (OSError, ValueError, KeyError):
+                    continue
+            if task_files:
+                files_by_task[tid] = task_files
 
         # 1. Write summary.json
         summary_data = {
@@ -199,6 +195,8 @@ class WebExporter:
             "status_sentence": run_payload["status_sentence"],
             "finish_reason": run_payload["finish_reason"],
             "finish_summary": run_payload["finish_summary"],
+            "finish_task_id": run_payload.get("finish_task_id"),
+            "apply_command": run_payload.get("apply_command"),
             "headline": run_payload["headline"],
             "created_at": run_payload["created_at"],
             "updated_at": run_payload["updated_at"],
@@ -237,6 +235,12 @@ class WebExporter:
         ]
         if run_payload["goal"]:
             md_lines.append(f"- **目标**：{run_payload['goal']}")
+        if run_payload.get("finish_summary"):
+            md_lines.append(f"- **完成结论**：{run_payload['finish_summary']}")
+        if run_payload.get("finish_task_id"):
+            md_lines.append(f"- **优选任务**：`{run_payload['finish_task_id']}`")
+        if run_payload.get("apply_command"):
+            md_lines.append(f"- **一键落地命令**：`{run_payload['apply_command']}`")
         md_lines.extend(
             [
                 "",

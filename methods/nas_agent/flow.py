@@ -1003,10 +1003,20 @@ def _publish_panels(ctx: ContextProtocol, state: Mapping[str, Any]) -> None:
         if insp_list:
             focus_id = aid
 
+        card_name = str(a.get("arch_name") or "").strip() or f"架构 {aid}"
+        raw_card_summary = (
+            str(a.get("impl_summary") or "").strip()
+            or str(a.get("hypothesis") or "").strip()
+            or "; ".join(str(r) for r in (a.get("rejection_reasons") or ()) if str(r).strip())
+            or str(a.get("failure_detail") or "").strip()
+        )
+
         lineage_nodes.append(
             {
                 "id": aid,
                 "label": aid,
+                "name": card_name[:48],
+                "summary": raw_card_summary[:120],
                 "gen": int(a.get("gen") or 0),
                 "lane": lane_id,
                 "parent": parent_id,
@@ -1124,6 +1134,21 @@ def _publish_panels(ctx: ContextProtocol, state: Mapping[str, Any]) -> None:
     ctx.publish(panels)
 
 
+def _best_coder_task_id(ctx: ContextProtocol, state: Mapping[str, Any]) -> str | None:
+    inp = ctx.inputs
+    archs = [a for a in state.get("architectures", []) if isinstance(a, dict)]
+    ranked = pareto.rank_pareto_front(
+        archs,
+        x_direction=str(inp["secondary_direction"]),
+        y_direction=str(inp["primary_direction"]),
+        require_feasible=True,
+    )
+    if not ranked:
+        return None
+    tid = ranked[0].get("coder_task_id")
+    return str(tid) if isinstance(tid, str) and tid.strip() else None
+
+
 def _format_finish_summary(ctx: ContextProtocol, state: Mapping[str, Any]) -> str:
     inp = ctx.inputs
     p_metric = str(inp["primary_metric"])
@@ -1142,12 +1167,14 @@ def _format_finish_summary(ctx: ContextProtocol, state: Mapping[str, Any]) -> st
         return f"nas_agent finished exploring {len(archs)} architectures (0 feasible evaluations completed)."
 
     best = ranked[0]
+    coder_tid = best.get("coder_task_id")
+    tid_note = f", task={coder_tid}" if coder_tid else ""
     front_summary = ", ".join(
         f"{r['id']}({p_metric}={float(r['primary_val']):.4g}, {s_metric}={float(r['secondary_val']):.4g})"
         for r in ranked[:4]
     )
     return (
-        f"nas_agent completed {len(archs)} architectures: best {best['id']} ({best.get('arch_name')}) "
+        f"nas_agent completed {len(archs)} architectures: best {best['id']} ({best.get('arch_name')}{tid_note}) "
         f"{p_metric}={float(best['primary_val']):.4g}, {s_metric}={float(best['secondary_val']):.4g}; "
         f"2D Pareto frontier ({len(ranked)}): [{front_summary}]"
     )
@@ -1187,7 +1214,7 @@ class NasAgent(Method):
             if not actions and _is_fully_drained(ctx, state):
                 summary = _format_finish_summary(ctx, state)
                 ctx.headline(f"[nas_agent] {summary}", notify=True)
-                return [Finish("completed", summary=summary)]
+                return [Finish("completed", summary=summary, task_id=_best_coder_task_id(ctx, state))]
             return actions
 
         if isinstance(event, (TaskDone, TaskFailed)):
@@ -1218,7 +1245,7 @@ class NasAgent(Method):
             if not actions and _is_fully_drained(ctx, state):
                 summary = _format_finish_summary(ctx, state)
                 ctx.headline(f"[nas_agent] {summary}", notify=True)
-                return [Finish("completed", summary=summary)]
+                return [Finish("completed", summary=summary, task_id=_best_coder_task_id(ctx, state))]
             return actions
 
         _publish_panels(ctx, state)

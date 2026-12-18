@@ -72,10 +72,23 @@ async def _run_start(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     def _guarded() -> dict[str, Any]:
         try:
             return fn()
+        except ToolError:
+            raise
         except (MissingInputError, ActiveRunExistsError) as exc:
             payload = start_error_payload(exc)
             assert payload is not None
             return {"ok": False, **payload}
+        except (
+            GroveDoneValidationError,
+            NoteRejectedError,
+            FileNotFoundError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            LookupError,
+            OSError,
+        ) as exc:
+            raise ToolError(str(exc)) from exc
 
     return await asyncio.to_thread(_guarded)
 
@@ -99,13 +112,15 @@ def create_mcp_server(
     @server.tool(
         name="grove_prepare",
         description=(
-            "Prepare native agents for a method name or path before asking for input. Returns inputs_schema, "
-            "existing_config (possibly for another method), agents and agents_refreshed. Does not write "
-            "grove.yml or start a run. Always show the proposal and wait for explicit confirmation, even "
-            "when all inputs are known. Refuses with active_run_exists if the project is busy."
+            "Omit method (or pass empty string) for a read-only catalog of all available built-in and "
+            "project-local methods with their description, when_to_use scenarios, constraints, and "
+            "recommended_max_parallel. Pass a method name or path to compile its native roles into this "
+            "project and return inputs_schema, description, when_to_use, constraints, recommended_max_parallel, "
+            "notes_policy, existing_config, agents, and agents_refreshed without writing grove.yml or "
+            "starting a run. Always show the proposal and wait for explicit confirmation before grove_start."
         ),
     )
-    async def grove_prepare(method: str) -> dict[str, Any]:
+    async def grove_prepare(method: str | None = None) -> dict[str, Any]:
         return await _run_start(lambda: active_engine.prepare(method))
 
     @server.tool(
@@ -265,13 +280,14 @@ def create_mcp_server(
         name="grove_control",
         description=(
             "Explicitly stop an active run (terminal transition; stopped runs cannot be resumed). "
-            "Pass jobs='kill' to terminate active background processes immediately or jobs='wait' to leave them running."
+            "Defaults to jobs='kill' to terminate active background processes cleanly and release leased resources; "
+            "pass jobs='wait' only if active background processes should finish on their own (new runs remain blocked until they exit)."
         ),
     )
     async def grove_control(
         run_id: str,
         action: str = "stop",
-        jobs: str = "wait",
+        jobs: str = "kill",
     ) -> dict[str, Any]:
         return await _run_engine_call(
             lambda: active_engine.control_run(run_id, action=action, jobs=jobs)

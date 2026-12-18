@@ -446,6 +446,22 @@ def note_requests(s: dict[str, Any], cand: dict[str, Any]) -> list[dict[str, Any
     return reqs
 
 
+def best_task_id(s: Mapping[str, Any]) -> str | None:
+    """Return ``last_code_task`` of the highest-scoring candidate, or ``None`` if none succeeded."""
+    lin = s.get("lineage", {})
+    if not isinstance(lin, Mapping):
+        return None
+    best_id = lin.get("best_id")
+    cands = lin.get("cands", {})
+    if not isinstance(best_id, str) or not isinstance(cands, Mapping):
+        return None
+    best_cand = cands.get(best_id)
+    if not isinstance(best_cand, Mapping):
+        return None
+    tid = best_cand.get("last_code_task")
+    return str(tid) if isinstance(tid, str) and tid.strip() else None
+
+
 def summary(s: dict[str, Any]) -> str:
     """Produce deterministic one-line run completion summary."""
     lin = s.get("lineage", {})
@@ -455,7 +471,9 @@ def summary(s: dict[str, Any]) -> str:
     failed = sum(1 for c in cands if isinstance(c, Mapping) and c.get("outcome") == "all_failed")
     best_id = lin.get("best_id") if isinstance(lin, Mapping) else None
     best_fit = s.get("best_fitness")
-    best_str = f"{float(best_fit):.6g} ({best_id})" if isinstance(best_fit, (int, float)) else "无有效候选"
+    best_tid = best_task_id(s)
+    tid_suffix = f", task={best_tid}" if best_tid else ""
+    best_str = f"{float(best_fit):.6g} ({best_id}{tid_suffix})" if isinstance(best_fit, (int, float)) else "无有效候选"
     notes_cnt = len(s.get("notes", {}).get("items", []))
     meta_cnt = len(s.get("meta", {}).get("items", []))
     return (

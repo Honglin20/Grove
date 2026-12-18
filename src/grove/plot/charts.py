@@ -1542,6 +1542,7 @@ def _render_lineage_cards(
     def assign(node: dict[str, Any], lane_id: str, block: list[str]) -> None:
         nonlocal counter
         nid = str(node["id"])
+        block.append(nid)
         children = [c for c in kids.get(nid, ()) if str(c.get("lane")) == lane_id]
         if not children:
             rows[nid] = counter
@@ -1586,6 +1587,25 @@ def _render_lineage_cards(
         rows[str(n["id"])] = counter
         counter += 1.0
 
+    # Center a single-origin tree root vertically across its cross-lane children instead of leaving it at the bottom.
+    for n in nodes:
+        nid = str(n["id"])
+        if n.get("parent") is not None:
+            continue
+        same_lane_kids = [c for c in kids.get(nid, ()) if str(c.get("lane")) == str(n.get("lane"))]
+        all_kids = [c for c in kids.get(nid, ()) if str(c["id"]) in rows]
+        if not same_lane_kids and all_kids:
+            g_col = int(n.get("gen") or 0)
+            col_peers = [m for m in nodes if str(m["id"]) != nid and int(m.get("gen") or 0) == g_col]
+            if not col_peers:
+                child_rows = [rows[str(c["id"])] for c in all_kids]
+                rows[nid] = (min(child_rows) + max(child_rows)) / 2.0
+
+    min_row = min(rows.values())
+    if min_row > 0.0:
+        for k in list(rows.keys()):
+            rows[k] -= min_row
+
     max_gen = max(int(n.get("gen") or 0) for n in nodes)
     top = 14.0
     col_x = lambda gen: _CARD_MARGIN + gen * (_CARD_W + _CARD_COL_GAP)  # noqa: E731
@@ -1600,6 +1620,22 @@ def _render_lineage_cards(
 
     def card_box(n: dict[str, Any]) -> tuple[float, float]:
         return col_x(int(n.get("gen") or 0)), row_y(rows[str(n["id"])]) + _CARD_ROW / 2.0
+
+    has_insp = False
+    for n in nodes:
+        parent_id_str = str(n.get("parent") or "")
+        for src_id in (n.get("insp") or ()):
+            src = by_id.get(str(src_id))
+            if src is None or str(src_id) == parent_id_str:
+                continue
+            has_insp = True
+            sx, sy = card_box(src)
+            cx, cy = card_box(n)
+            start_x = sx + _CARD_W if sx <= cx else sx
+            mx = (start_x + cx) / 2.0
+            my = (sy + cy) / 2.0 - 18.0
+            d_ref = f"M{start_x:.1f},{sy:.1f} Q{mx:.1f},{my:.1f} {cx:.1f},{cy:.1f}"
+            out.append(_svg_path(d_ref, "ref", role="dim", dash="4 4", sw=1.3, op=0.55))
 
     for n in nodes:
         parent = by_id.get(str(n.get("parent") or ""))
@@ -1710,6 +1746,8 @@ def _render_lineage_cards(
         lg_items.append(("ring", "primary", "进行中（虚线边框）", None))
     if any(n.get("state") == "failed" for n in nodes):
         lg_items.append(("dot", "bad", "失败", None))
+    if has_insp:
+        lg_items.append(("dash", "dim", "跨分支参考", None))
     if any("user" in (n.get("badges") or ()) for n in nodes):
         lg_items.append(("dot", "amber", "人工插入", None))
     return "".join(out), render_legend(lg_items)

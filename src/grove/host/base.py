@@ -81,7 +81,10 @@ def split_agent_frontmatter(source_text: str, *, fallback_name: str) -> ParsedAg
 
     import yaml
 
-    fm_raw = yaml.safe_load(match.group(1)) or {}
+    try:
+        fm_raw = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML frontmatter in role {fallback_name!r}: {exc}") from exc
     if not isinstance(fm_raw, Mapping):
         raise ValueError(f"Agent frontmatter for {fallback_name!r} must be a YAML mapping")
     body = source_text[match.end() :]
@@ -699,7 +702,14 @@ def execute_hook_event(
                 active_tid = cand_tid
 
     # 1. Automatic race-free agent_id -> task_id binding ONLY when not already bound to an active running task
-    raw_file = tool_input.get("file_path") or tool_input.get("path")
+    raw_file = (
+        tool_input.get("file_path")
+        or tool_input.get("filePath")
+        or tool_input.get("path")
+        or tool_input.get("filepath")
+        or tool_input.get("target_file")
+        or tool_input.get("targetFile")
+    )
     if (
         active_task_row is None
         and norm_tool in _HOOK_READ_TOOLS

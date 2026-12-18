@@ -225,7 +225,15 @@ class Evotrias(Method):
         s, inp = ctx.state, ctx.inputs
         out: list[Action] = []
 
-        if inp.get("meta_evolve_enabled", True) and plateau.should_request(s):
+        max_conc = int(inp["max_concurrent_tasks"])
+        max_total = int(inp["max_total_tasks"])
+        root_num = int(inp["lineage_root_number"])
+
+        if (
+            inp.get("meta_evolve_enabled", True)
+            and (int(s.get("minted", 0)) < max_total or bool(s.get("inserts")))
+            and plateau.should_request(s)
+        ):
             meta.request(s)
 
         for mod, role in AUX:
@@ -233,10 +241,6 @@ class Evotrias(Method):
             if mod.KIND not in s["aux"] and pending_brief:
                 s["aux"][mod.KIND] = True
                 out.append(self.agent(mod.KIND, role, pending_brief, [f"{mod.KIND}.json"]))
-
-        max_conc = int(inp["max_concurrent_tasks"])
-        max_total = int(inp["max_total_tasks"])
-        root_num = int(inp["lineage_root_number"])
 
         while lineage.in_flight(s) < max_conc and not meta.pending(s):
             if s["inserts"]:
@@ -250,7 +254,13 @@ class Evotrias(Method):
 
         ctx.publish(lineage.panels(s))
         if not out and lineage.in_flight(s) == 0 and not s["aux"]:
-            return [Finish("budget_spent", summary=lineage.summary(s))]
+            return [
+                Finish(
+                    "budget_spent",
+                    summary=lineage.summary(s),
+                    task_id=lineage.best_task_id(s),
+                )
+            ]
         return out
 
     def open(

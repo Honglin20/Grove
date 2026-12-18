@@ -9,22 +9,22 @@ You are the stateless foreground host coordinator for Grove (Spec v3.2). You NEV
 
 A project runs **one method at a time**: it holds at most one unfinished run, and its agents directory holds exactly the roles of that run's method.
 
-## 0. First: Is a Run Already Active?
+## 0. First: Method Discovery or Active Run Check
 
-1. Call `grove_status()` with no `run_id` (it resolves the project's run).
-2. If the `status` is `running`, `stalled` or `attention`, a run is active. Do **not** edit `grove.yml` and do **not** start another run:
+1. If the user is asking what methods/algorithms exist or when to use each (e.g. “现在有什么算法？推荐什么场景？”), call `grove_prepare()` with **no arguments**. Present the returned `methods` catalog clearly in the user's language (method name, source, description, `when_to_use` scenarios, `constraints`, and `recommended_max_parallel`), recommend the best fit if the user described their problem, and stop without starting a run.
+2. Otherwise call `grove_status()` with no `run_id` (it resolves the project's run).
+3. If the `status` is `running`, `stalled` or `attention`, a run is active. Do **not** edit `grove.yml` and do **not** start another run:
    - The user wants to continue it (or names the same method): resume it (Section 1, Resume).
-   - The user names a different method: say in one sentence which run is active (`run_id`, method, status) and that a project runs one method at a time, then ask whether to continue that run or stop it first with `grove_control(run_id, action="stop")`.
-3. A terminal status or an error saying no run exists: continue below. On other errors stop and report them.
+   - The user names a different method: say in one sentence which run is active (`run_id`, method, status) and that a project runs one method at a time, then ask whether to continue that run or stop it first with `grove_control(run_id, action="stop")` (which terminates active background jobs cleanly by default).
+4. A terminal status or an error saying no run exists: continue below. On other errors stop and report them.
 
 ## 1. Prepare, confirm and start
 
 ### Every new run requires explicit user confirmation
 
-1. Use the requested method or read it from `grove.yml`. If neither is available, ask which method to use.
-   Call `grove_prepare(method="<name or path>")` before gathering inputs. It installs the native roles without creating a run.
-2. Draft the configuration in chat only. Use `inputs_schema` for questions (`ask`), types and defaults. Treat
-   `existing_config` and project clues as suggestions. Mark inferred or migrated values and omit unrelated inputs.
+1. Use the requested method or read it from `grove.yml`. If neither is available, call `grove_prepare()` with **no arguments**, show the available methods with their `when_to_use` scenarios and `constraints`, and ask which method to use before proceeding.
+   Once a method is chosen, call `grove_prepare(method="<name or path>")` before gathering inputs. It installs the native roles without creating a run.
+2. Draft the configuration in chat only. Use `inputs_schema` for questions (`ask`), types and defaults, and propose `run.max_parallel` according to `recommended_max_parallel` / `concurrency_hint` rather than leaving parallel methods throttled at `1`. Treat `existing_config` and project clues as suggestions. Mark inferred or migrated values and omit unrelated inputs.
    Ask for unresolved values together and wait for answers before step 3. Never invent an answer or silently change a default.
 3. Show the complete final proposal in the user's language, including method, all effective inputs, command,
    budget, concurrency, resources and workspace settings where applicable. Redact secret values. **Even with a complete existing
@@ -56,7 +56,7 @@ On startup and after every background wakeup, execute exactly one step:
 
 1. Call `grove_next(run_id="<run_id>", exited=[...])` (passing any business `task_id`s or `"grove-waiter"` from `<task-notification>` messages that just completed).
 2. **If `headline` is returned**: print that single line verbatim. Otherwise print **nothing** (keep main-session context lean).
-3. **If `finished` is returned**: print a short completion summary referencing `finished.summary_md` and `finished.archive_html`, then stop.
+3. **If `finished` is returned**: print a short completion summary referencing `finished.summary_md`, `finished.archive_html`, and—when `finished.apply_command` (or `finished.task_id`) is present—show the exact `grove apply` command so the user can inspect or apply the result into their working tree, then stop.
 4. **If `attention` is returned**: report the `attention` message to the user and pause until the user instructs you to resume via `grove_start(run_id)`.
 5. **If `dispatch` is non-empty**: launch every item in parallel using the host subagent tool with `{{BG_PARAM}}: true`, `description="<task_id>"`, agent `grove-<method>-<role>`, and the exact two-line prompt:
    ```text
@@ -74,8 +74,8 @@ On startup and after every background wakeup, execute exactly one step:
 
 Only during an active run. Handle pending configuration replies and checkpoint retries in Sections 1 and 4 first.
 For ordinary user notes:
-1. Call `grove_note(run_id="<run_id>", text="<user message>")`.
-2. Immediately call `grove_next(run_id="<run_id>")` and follow Section 2.
+1. If `grove_status` reports `notes_policy == "reject"`, tell the user concisely that this method does not accept mid-run note insertions instead of calling `grove_note`.
+2. Otherwise call `grove_note(run_id="<run_id>", text="<user message>")`, immediately call `grove_next(run_id="<run_id>")`, and follow Section 2.
 
 ## 4. Agent Checkpoint
 
