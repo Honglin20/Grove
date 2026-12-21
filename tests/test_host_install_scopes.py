@@ -21,15 +21,9 @@ from typing import Any
 import pytest
 
 from grove import cli
-from grove.host.base import (
-    clear_hook_bindings,
-    execute_hook_event,
-    hook_binding_path,
-    load_hook_binding,
-    load_skill_template,
-    load_waiter_template,
-)
 from grove.host.claude import ClaudeHostAdapter
+from grove.host.hooks import clear_hook_bindings, execute_hook_event, hook_binding_path, load_hook_binding
+from grove.host.templates import load_skill_template, load_waiter_template
 from grove.runtime.run import RuntimeEngine
 from grove.spec import GUARD_SENTINEL_NAME, guard_is_on, resolve_grove_home
 
@@ -113,7 +107,9 @@ def _bind(proj: Path, dispatch: dict[str, Any], agent_id: str) -> tuple[int, str
     )
 
 
-def _install(proj: Path, capsys: pytest.CaptureFixture[str], *extra: str, host: str = "claude") -> tuple[int, dict[str, Any]]:
+def _install(
+    proj: Path, capsys: pytest.CaptureFixture[str], *extra: str, host: str = "claude"
+) -> tuple[int, dict[str, Any]]:
     rc = cli.main(["install", "--project-dir", str(proj), "--host", host, "--json", *extra])
     return rc, json.loads(capsys.readouterr().out)
 
@@ -141,7 +137,9 @@ def _seed_home(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_cli_install_defaults_to_user_scope_and_names_no_project(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_install_defaults_to_user_scope_and_names_no_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
     home = _seed_home(tmp_path)
@@ -171,7 +169,9 @@ def test_cli_install_defaults_to_user_scope_and_names_no_project(tmp_path: Path,
     assert sorted(p.name for p in proj.iterdir()) == []  # nothing was written into the project
 
 
-def test_user_scope_install_is_idempotent_and_keeps_the_first_backup(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_user_scope_install_is_idempotent_and_keeps_the_first_backup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
     home = _seed_home(tmp_path)
@@ -191,7 +191,9 @@ def test_user_scope_install_is_idempotent_and_keeps_the_first_backup(tmp_path: P
     assert json.loads((home / ".claude.json").read_text(encoding="utf-8"))["numStartups"] == 8
 
 
-def test_user_scope_refuses_to_replace_an_unreadable_claude_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_user_scope_refuses_to_replace_an_unreadable_claude_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
     home = Path.home()
@@ -212,7 +214,9 @@ def test_user_scope_retires_the_project_level_hooks_of_the_project_it_runs_in(
     proj = _make_project(tmp_path / "proj")
     old_settings = {
         "hooks": {
-            "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "py -m grove hook claude SessionStart"}]}],
+            "SessionStart": [
+                {"matcher": "", "hooks": [{"type": "command", "command": "py -m grove hook claude SessionStart"}]}
+            ],
             "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "echo user_stop"}]}],
             "PreToolUse": [
                 {
@@ -266,7 +270,9 @@ def test_the_method_option_belongs_to_the_project_scope(tmp_path: Path, capsys: 
     assert not (Path.home() / ".claude").exists()
 
 
-def test_project_scope_installs_the_roles_of_one_method_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_project_scope_installs_the_roles_of_one_method_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     proj = _make_project(tmp_path / "proj")
     agents_dir = proj / ".claude" / "agents"
     assert _install(proj, capsys, "--scope", "project")[0] == 0
@@ -318,7 +324,9 @@ def test_switching_methods_removes_the_previous_roles_and_keeps_user_agents(tmp_
     (beta / "agents").mkdir(parents=True)
     (beta / "flow.py").write_text(_FLOW, encoding="utf-8")
     (beta / "method.yml").write_text('name: beta\nspec: "3.1"\ndescription: b\nentry: flow.py:Flow\n', encoding="utf-8")
-    (beta / "agents" / "builder.md").write_text("---\nname: builder\ndescription: b\ntools: [read]\n---\nBuild.\n", encoding="utf-8")
+    (beta / "agents" / "builder.md").write_text(
+        "---\nname: builder\ndescription: b\ntools: [read]\n---\nBuild.\n", encoding="utf-8"
+    )
     agents_dir = proj / ".claude" / "agents"
     agents_dir.mkdir(parents=True)
     (agents_dir / "my-own-agent.md").write_text("---\nname: my-own-agent\n---\nmine\n", encoding="utf-8")
@@ -357,7 +365,9 @@ def test_resume_refreshes_role_files_edited_in_the_meantime(tmp_path: Path) -> N
 
 def test_a_broken_role_file_stops_the_start_before_any_run_exists(tmp_path: Path) -> None:
     proj = _make_project(tmp_path / "proj")
-    (proj / "methods" / "alpha" / "agents" / "worker.md").write_text("---\nname: [unclosed\n---\nbody\n", encoding="utf-8")
+    (proj / "methods" / "alpha" / "agents" / "worker.md").write_text(
+        "---\nname: [unclosed\n---\nbody\n", encoding="utf-8"
+    )
 
     with pytest.raises(ValueError, match="Cannot compile the role files of method 'alpha'"):
         _engine(proj).start_or_resume()
@@ -462,7 +472,9 @@ def test_a_bound_subagent_cannot_edit_the_grove_control_files(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_prepare_without_config_compiles_roles_without_executing_flow(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_prepare_without_config_compiles_roles_without_executing_flow(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     proj = _make_project(tmp_path / "proj", ask=True)
     config = proj / "grove.yml"
     config.unlink()
@@ -571,7 +583,9 @@ def test_mcp_server_takes_its_project_from_the_host_variable(tmp_path: Path, mon
         asyncio.run(server.call_tool("grove_status", {"run_id": "r-no-such-run"}))
 
 
-def test_doctor_covers_the_user_installation_and_the_project_roles(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_doctor_covers_the_user_installation_and_the_project_roles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     from grove.doctor import run_doctor
 
     proj = _make_project(tmp_path / "proj")

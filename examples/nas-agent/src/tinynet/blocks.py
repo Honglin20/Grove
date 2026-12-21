@@ -7,10 +7,10 @@ Architecture Search.
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 import math
 import random
-from typing import Sequence
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
 
 BatchMatrix = list[list[float]]
 ParamPair = tuple[list[float], list[float]]
@@ -147,7 +147,7 @@ class Linear(Module):
         x = self._last_x
 
         dx: BatchMatrix = []
-        for row_x, row_g in zip(x, grad_out):
+        for row_x, row_g in zip(x, grad_out, strict=False):
             if has_b:
                 for j in range(out_f):
                     gb[j] += row_g[j]
@@ -244,7 +244,7 @@ class LayerNorm(Module):
         gbeta = self.grad_beta
 
         dx: BatchMatrix = []
-        for xh, istd, gy in zip(self._x_hat, self._inv_std, grad_out):
+        for xh, istd, gy in zip(self._x_hat, self._inv_std, grad_out, strict=False):
             dxhat = [0.0] * d
             for j in range(d):
                 gj = gy[j]
@@ -272,8 +272,8 @@ class ReLU(Module):
 
     def backward(self, grad_out: BatchMatrix) -> BatchMatrix:
         return [
-            [g if v > 0.0 else 0.0 for v, g in zip(rx, rg)]
-            for rx, rg in zip(self._last_x, grad_out)
+            [g if v > 0.0 else 0.0 for v, g in zip(rx, rg, strict=False)]
+            for rx, rg in zip(self._last_x, grad_out, strict=False)
         ]
 
 
@@ -289,8 +289,8 @@ class SiLU(Module):
 
     def backward(self, grad_out: BatchMatrix) -> BatchMatrix:
         return [
-            [g * _silu_grad(v) for v, g in zip(rx, rg)]
-            for rx, rg in zip(self._last_x, grad_out)
+            [g * _silu_grad(v) for v, g in zip(rx, rg, strict=False)]
+            for rx, rg in zip(self._last_x, grad_out, strict=False)
         ]
 
 
@@ -306,9 +306,9 @@ class GELU(Module):
 
     def backward(self, grad_out: BatchMatrix) -> BatchMatrix:
         dx: BatchMatrix = []
-        for rx, rg in zip(self._last_x, grad_out):
+        for rx, rg in zip(self._last_x, grad_out, strict=False):
             row_dx: list[float] = []
-            for v, g in zip(rx, rg):
+            for v, g in zip(rx, rg, strict=False):
                 cdf = 0.5 * (1.0 + math.erf(v * _INV_SQRT2))
                 pdf = _INV_SQRT2PI * math.exp(-0.5 * min(v * v, 120.0))
                 row_dx.append(g * (cdf + v * pdf))
@@ -328,11 +328,11 @@ class ResidualMLPBlock(Module):
 
     def forward(self, x: BatchMatrix) -> BatchMatrix:
         delta = self.fc2.forward(self.act.forward(self.fc1.forward(self.norm.forward(x))))
-        return [[xv + dv for xv, dv in zip(rx, rd)] for rx, rd in zip(x, delta)]
+        return [[xv + dv for xv, dv in zip(rx, rd, strict=False)] for rx, rd in zip(x, delta, strict=False)]
 
     def backward(self, grad_out: BatchMatrix) -> BatchMatrix:
         g_branch = self.norm.backward(self.fc1.backward(self.act.backward(self.fc2.backward(grad_out))))
-        return [[go + gb for go, gb in zip(r0, r1)] for r0, r1 in zip(grad_out, g_branch)]
+        return [[go + gb for go, gb in zip(r0, r1, strict=False)] for r0, r1 in zip(grad_out, g_branch, strict=False)]
 
     def parameters(self) -> list[ParamPair]:
         return (
@@ -384,19 +384,21 @@ class GatedBottleneckBlock(Module):
         self._su = su_batch
         self._gv = gv_batch
         delta = self.up.forward(gated_batch)
-        return [[xv + dv for xv, dv in zip(rx, rd)] for rx, rd in zip(x, delta)]
+        return [[xv + dv for xv, dv in zip(rx, rd, strict=False)] for rx, rd in zip(x, delta, strict=False)]
 
     def backward(self, grad_out: BatchMatrix) -> BatchMatrix:
         k = self.inner_dim
         grad_gated = self.up.backward(grad_out)
         grad_uv: BatchMatrix = []
-        for gg, u, su, gv in zip(grad_gated, self._u, self._su, self._gv):
+        for gg, u, su, gv in zip(grad_gated, self._u, self._su, self._gv, strict=False):
             du = [gg[j] * gv[j] * _silu_grad(u[j]) for j in range(k)]
             dv = [gg[j] * su[j] * gv[j] * (1.0 - gv[j]) for j in range(k)]
             grad_uv.append(du + dv)
 
         grad_branch = self.norm.backward(self.down.backward(grad_uv))
-        return [[go + gb for go, gb in zip(r0, r1)] for r0, r1 in zip(grad_out, grad_branch)]
+        return [
+            [go + gb for go, gb in zip(r0, r1, strict=False)] for r0, r1 in zip(grad_out, grad_branch, strict=False)
+        ]
 
     def parameters(self) -> list[ParamPair]:
         return self.norm.parameters() + self.down.parameters() + self.up.parameters()
@@ -421,25 +423,25 @@ class SqueezeExciteGate(Module):
         gates = [[_sigmoid(v) for v in row] for row in logits]
         self._last_x = x
         self._last_gate = gates
-        return [[xv * gv for xv, gv in zip(rx, rg)] for rx, rg in zip(x, gates)]
+        return [[xv * gv for xv, gv in zip(rx, rg, strict=False)] for rx, rg in zip(x, gates, strict=False)]
 
     def backward(self, grad_out: BatchMatrix) -> BatchMatrix:
         d_logits: BatchMatrix = []
         dx_direct: BatchMatrix = []
-        for rx, rgate, go in zip(self._last_x, self._last_gate, grad_out):
-            dx_direct.append([g * gt for g, gt in zip(go, rgate)])
-            d_logits.append([g * xv * gt * (1.0 - gt) for g, xv, gt in zip(go, rx, rgate)])
+        for rx, rgate, go in zip(self._last_x, self._last_gate, grad_out, strict=False):
+            dx_direct.append([g * gt for g, gt in zip(go, rgate, strict=False)])
+            d_logits.append([g * xv * gt * (1.0 - gt) for g, xv, gt in zip(go, rx, rgate, strict=False)])
 
         dx_gate = self.fc1.backward(self.act.backward(self.fc2.backward(d_logits)))
-        return [[d0 + d1 for d0, d1 in zip(r0, r1)] for r0, r1 in zip(dx_direct, dx_gate)]
+        return [[d0 + d1 for d0, d1 in zip(r0, r1, strict=False)] for r0, r1 in zip(dx_direct, dx_gate, strict=False)]
 
     def parameters(self) -> list[ParamPair]:
         return self.fc1.parameters() + self.fc2.parameters()
 
 
 __all__ = [
-    "BatchMatrix",
     "GELU",
+    "BatchMatrix",
     "GatedBottleneckBlock",
     "LayerNorm",
     "Linear",

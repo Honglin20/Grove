@@ -6,13 +6,14 @@ Contains zero domain-specific or method-specific vocabulary.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
-import sys
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from grove.runtime import jobs_posix, jobs_windows
 from grove.runtime import watch as watch_engine
@@ -114,10 +115,8 @@ class ProcessSupervisor:
 
         # Clear any stale artifacts if re-spawning with same path
         for stale in (hb_p, exit_p):
-            try:
+            with contextlib.suppress(OSError):
                 stale.unlink(missing_ok=True)
-            except OSError:
-                pass
 
         effective_watch = watch or WatchSpec()
         if timeout_seconds is not None and effective_watch.timeout_seconds is None:
@@ -367,7 +366,13 @@ class ProcessSupervisor:
         else:
             extra_groups: list[int] = []
             if child_pgid is not None and child_pgid > 1:
-                if child_pid is None or child_ctime is None or jobs_posix.is_process_alive(child_pid, child_ctime) or jobs_posix.is_process_group_alive(child_pgid):
+                keep_group = (
+                    child_pid is None
+                    or child_ctime is None
+                    or jobs_posix.is_process_alive(child_pid, child_ctime)
+                    or jobs_posix.is_process_group_alive(child_pgid)
+                )
+                if keep_group:
                     extra_groups.append(child_pgid)
 
             effective_pgid = pgid if (pgid is not None and pgid > 1) else (pid or 0)
@@ -395,10 +400,8 @@ class ProcessSupervisor:
                 output_json={},
                 final_offset=final_offset,
             )
-            try:
+            with contextlib.suppress(OSError):
                 atomic_write_json(Path(job.exit_path), receipt.to_dict(), fsync=False)
-            except OSError:
-                pass
 
     def watch_job(
         self,

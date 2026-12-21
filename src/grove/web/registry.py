@@ -1,0 +1,175 @@
+"""The projects and runs the dashboard knows (``docs/web/pages.md`` §2.1): ``<GROVE_HOME>/projects/*.json``
+and every run directory under them, read only."""
+
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from grove.spec import resolve_grove_home
+from grove.web.files import file_stamp
+from grove.web.payload import build_run_summary
+from grove.web.status import ACTIVE_STATUS_ORDER, TERMINAL_RUN_STATUSES
+
+
+class ProjectRegistryReader:
+    """Read-only multi-project discovery over ``<GROVE_HOME>/projects/*.json``."""
+
+    def __init__(self, *, grove_home: Path | None = None, default_project_dir: Path | None = None) -> None:
+        self._explicit_home = Path(grove_home).resolve() if grove_home is not None else None
+        self._default_project_dir = Path(default_project_dir).resolve() if default_project_dir is not None else None
+        self._lock = threading.Lock()
+        # Per run dir: ``(count, newest mtime, total size)`` of its tasks' ``plan.md`` files
+        self._plan_stamps: dict[str, tuple[int, int, int]] = {}
+        # Run dirs that ended: nothing under them changes any more, so their stamps are not looked up again
+        self._settled: set[str] = set()
+
+    @property
+    def grove_home(self) -> Path:
+        return self._explicit_home if self._explicit_home is not None else resolve_grove_home()
+
+    def discover_projects(self) -> list[dict[str, Any]]:
+        projects_by_dir: dict[str, dict[str, Any]] = {}
+        reg_dir = self.grove_home / "projects"
+        if reg_dir.is_dir():
+            for jf in sorted(reg_dir.glob("*.json")):
+                try:
+                    data = json.loads(jf.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(data, Mapping):
+                    continue
+                raw_pdir = data.get("project_dir") or data.get("dir") or data.get("path")
+                if not isinstance(raw_pdir, str) or not raw_pdir.strip():
+                    continue
+                pdir = Path(raw_pdir).resolve()
+                key = str(pdir)
+                pid = jf.stem
+                projects_by_dir[key] = {
+                    "project_id": pid,
+                    "project_name": str(data.get("project_name") or data.get("name") or pdir.name),
+                    "project_dir": key,
+                    "updated_at": float(data.get("updated_at") or 0.0),
+                    "latest_run_id": data.get("latest_run_id"),
+                }
+
+        if self._default_project_dir is not None:
+            key = str(self._default_project_dir)
+            if key not in projects_by_dir and (self._default_project_dir / ".grove" / "runs").is_dir():
+                pid = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+                projects_by_dir[key] = {
+                    "project_id": pid,
+                    "project_name": self._default_project_dir.name,
+                    "project_dir": key,
+                    "updated_at": 0.0,
+                    "latest_run_id": None,
+                }
+
+        return list(projects_by_dir.values())
+
+    def _run_dirs(self, project_filter: str | None = None) -> list[tuple[dict[str, Any], Path]]:
+        """``(project, run dir)`` for every run that has a database, in a stable order."""
+        out: list[tuple[dict[str, Any], Path]] = []
+        for proj in self.discover_projects():
+            if project_filter and project_filter not in (proj["project_id"], proj["project_dir"], proj["project_name"]):
+                continue
+            runs_root = Path(proj["project_dir"]) / ".grove" / "runs"
+            if not runs_root.is_dir():
+                continue
+            out.extend(
+                (proj, rdir) for rdir in sorted(runs_root.iterdir()) if rdir.is_dir() and (rdir / "grove.db").is_file()
+            )
+        return out
+
+    def note_status(self, run_dir: Path, status: str) -> None:
+        """Remember that a run ended, so its file stamps are not looked up again on every request."""
+        if status in TERMINAL_RUN_STATUSES:
+            with self._lock:
+                self._settled.add(str(run_dir))
+
+    def run_stamp(self, run_dir: Path) -> tuple[Any, ...]:
+        """What a run's payload is read from, as file stamps: the database and its write-ahead log, the panels,
+        and the ``plan.md`` files that name tree nodes. When none changed, the payload is the one sent before."""
+        base = (
+            file_stamp(run_dir / "grove.db"),
+            file_stamp(run_dir / "grove.db-wal"),
+            file_stamp(run_dir / "views.json"),
+        )
+        key = str(run_dir)
+        plans = self._plan_stamps.get(key)
+        if plans is None or key not in self._settled:
+            count, newest, total = 0, 0, 0
+            try:
+                for path in (run_dir / "tasks").glob("*/plan.md"):
+                    mtime, size = file_stamp(path)
+                    count += 1
+                    newest = max(newest, mtime)
+                    total += size
+            except OSError:
+                pass
+            plans = (count, newest, total)
+            with self._lock:
+                self._plan_stamps[key] = plans
+        return base, plans
+
+    def task_stamp(self, run_dir: Path, task_id: str) -> tuple[Any, ...]:
+        """What one task's detail and log are read from, as file stamps."""
+        task_dir = run_dir / "tasks" / task_id
+        files = tuple(file_stamp(task_dir / name) for name in ("plan.md", "order.md", "result.json", "job.log"))
+        return self.run_stamp(run_dir), files, file_stamp(task_dir / "orders"), file_stamp(task_dir)
+
+    def list_stamp(self, project_filter: str | None = None) -> list[Any]:
+        """What the home table is read from, as file stamps: the registry files and every run's stamp."""
+        out: list[Any] = []
+        reg_dir = self.grove_home / "projects"
+        if reg_dir.is_dir():
+            out.extend(("registry", jf.name, file_stamp(jf)) for jf in sorted(reg_dir.glob("*.json")))
+        for proj, rdir in self._run_dirs(project_filter):
+            out.append((proj["project_id"], rdir.name, self.run_stamp(rdir)))
+        return out
+
+    def list_runs(self, *, project_filter: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Every project, and one row per run for the home table, runs still going first."""
+        projects = self.discover_projects()
+        runs_summary: list[dict[str, Any]] = []
+        for proj, rdir in self._run_dirs(project_filter):
+            try:
+                snap = build_run_summary(
+                    rdir,
+                    project_name=proj["project_name"],
+                    project_id=proj["project_id"],
+                )
+            except (sqlite3.Error, KeyError, OSError):
+                continue
+            self.note_status(rdir, str(snap.get("status") or ""))
+            runs_summary.append(snap)
+
+        # Sort active/running runs FIRST, then by updated_at descending (`docs/web/pages.md` §2.1)
+        runs_summary.sort(
+            key=lambda r: (ACTIVE_STATUS_ORDER.get(str(r["status"]), 9), -float(r.get("updated_at") or 0.0))
+        )
+        return projects, runs_summary
+
+    def locate_run_dir(self, run_id: str, *, project_filter: str | None = None) -> tuple[Path, Path, str, str]:
+        """Return ``(run_dir, project_dir, project_name, project_id)`` for ``run_id``."""
+        if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+            raise KeyError(f"Invalid run_id {run_id!r}")
+        for proj in self.discover_projects():
+            if project_filter and project_filter not in (proj["project_id"], proj["project_dir"], proj["project_name"]):
+                continue
+            pdir = Path(proj["project_dir"])
+            candidate = pdir / ".grove" / "runs" / run_id
+            if (candidate / "grove.db").is_file():
+                return candidate, pdir, proj["project_name"], proj["project_id"]
+        raise KeyError(f"Run {run_id!r} not found")
+
+
+__all__ = [
+    "ProjectRegistryReader",
+]

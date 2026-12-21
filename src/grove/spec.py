@@ -10,14 +10,14 @@ import json
 import math
 import os
 import re
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final, Mapping
+from typing import Any, Final
 
 PACKAGE_VERSION: Final[str] = "0.3.1"
 SPEC_VERSION: Final[str] = "3.2"
 SPEC_MAJOR_VERSION: Final[int] = 3
-COMPATIBLE_SPEC_VERSIONS: Final[frozenset[str]] = frozenset({"3.0", "3.1", "3.2"})
 GROVE_HOME_ENV: Final[str] = "GROVE_HOME"
 # Created in <project>/.grove while the project has an unfinished run; the host hook exits before
 # starting Python when it is absent, and again before importing the rest of Grove.
@@ -59,12 +59,6 @@ class TaskStatus(StrEnum):
     DONE = "done"
     FAILED = "failed"
     CANCELLED = "cancelled"
-
-
-ACTIVE_TASK_STATUSES: Final[frozenset[TaskStatus]] = frozenset({TaskStatus.READY, TaskStatus.RUNNING})
-TERMINAL_TASK_STATUSES: Final[frozenset[TaskStatus]] = frozenset(
-    {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
-)
 
 
 class RunStatus(StrEnum):
@@ -391,45 +385,42 @@ def resolve_hook_project_dir(explicit: Path | None, payload: Mapping[str, Any]) 
 
 __all__ = [
     "ACTIVE_JOB_STATUSES",
-    "ACTIVE_TASK_STATUSES",
     "COLOR_ROLES",
     "COMPARISON_SERIES_PALETTE",
-    "COMPATIBLE_SPEC_VERSIONS",
-    "ColorRole",
     "DEFAULT_WAIT_SECONDS",
     "DEFAULT_WATCH_TIMEOUT_SECONDS",
-    "DispatchStatus",
-    "EventKind",
     "FORBIDDEN_DELIVERABLE_PREFIXES",
-    "FailReason",
     "GROVE_HOME_ENV",
     "GUARD_SENTINEL_NAME",
-    "HostName",
     "INSTALL_SCOPE_PROJECT",
     "INSTALL_SCOPE_USER",
-    "JobStatus",
     "MAX_PANEL_POINTS",
     "MAX_WAIT_SECONDS",
     "MCP_TOOL_NAMES",
-    "NodeState",
-    "NotesPolicy",
     "PACKAGE_VERSION",
     "PANEL_ENVELOPE_KEYS",
     "PANEL_TYPES",
     "PROJECT_DIR_ENV",
-    "PanelType",
     "RESUMABLE_RUN_STATUSES",
-    "RunStatus",
     "SPARSE_STATE_CHECKPOINT_INTERVAL",
     "SPEC_MAJOR_VERSION",
     "SPEC_VERSION",
     "TERMINAL_RUN_STATUSES",
-    "TERMINAL_TASK_STATUSES",
-    "TaskKind",
-    "TaskStatus",
     "VALID_AXIS_DIRECTIONS",
     "VALID_NODE_STATES",
     "VALID_STEP_EDGE_KINDS",
+    "ColorRole",
+    "DispatchStatus",
+    "EventKind",
+    "FailReason",
+    "HostName",
+    "JobStatus",
+    "NodeState",
+    "NotesPolicy",
+    "PanelType",
+    "RunStatus",
+    "TaskKind",
+    "TaskStatus",
     "WatchEventKind",
     "guard_is_on",
     "is_compatible_spec_version",

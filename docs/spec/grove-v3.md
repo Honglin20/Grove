@@ -49,7 +49,7 @@
 
 ```text
 grove/
-├── pyproject.toml              # 包名 grove，CLI 入口 grove；核心第三方依赖仅 mcp 与 PyYAML；Python >= 3.11
+├── pyproject.toml              # 包名 grove，CLI 入口 grove；核心第三方依赖为 mcp、PyYAML 与 markdown-it-py；Python >= 3.11
 ├── setup.py                    # setuptools 的包配置写在这里；把 methods/ 装成 grove.builtin_methods.<name>
 ├── README.md
 ├── docs/

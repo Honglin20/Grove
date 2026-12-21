@@ -1,41 +1,34 @@
 """Red-Green-Refactor TDD suite for Grove core-engine runtime modules.
 
 Covers:
-- grove.runtime.store.SQLiteStore (WAL, BEGIN IMMEDIATE, 6 canonical tables, single-copy state_json + sparse checkpoints, atomic views/config/registry)
-- grove.runtime.loader (LoadedMethod, load_method via spec_from_file_location with relative imports, schema/input validation, env templates)
-- grove.runtime.orders, grove.runtime.notes, grove.runtime.schedule (Spec 3.4 order.md + dispatch archive + active watch recovery hint, max_parallel, waiter singleton lease, 0s abnormal-exit reclaim up to 2 retries, grove_done deliverable & active-watch validation)
-- grove.runtime.run.RuntimeEngine (3-phase Reconcile -> Deliver -> Launch, TaskRow flipped before on_event, deterministic ctx.rng, BaseException/SystemExit rollback -> attention, stalled exponential backoff, Layer-2 guard violation, resource contention queueing, all 9 high-level operations)
+- grove.runtime.store.SQLiteStore (WAL, BEGIN IMMEDIATE, 6 canonical tables, single-copy state_json +
+  sparse checkpoints, atomic views/config/registry)
+- grove.runtime.loader (LoadedMethod, load_method via spec_from_file_location with relative imports,
+  schema/input validation, env templates)
+- grove.runtime.orders, grove.runtime.notes, grove.runtime.schedule (Spec 3.4 order.md + dispatch archive +
+  active watch recovery hint, max_parallel, waiter singleton lease, 0s abnormal-exit reclaim up to 2 retries,
+  grove_done deliverable & active-watch validation)
+- grove.runtime.run.RuntimeEngine (3-phase Reconcile -> Deliver -> Launch, TaskRow flipped before on_event,
+  deterministic ctx.rng, BaseException/SystemExit rollback -> attention, stalled exponential backoff,
+  Layer-2 guard violation, resource contention queueing, all 9 high-level operations)
 """
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import pytest
 
-from grove.api import (
-    Attention,
-    CommitInfo,
-    Finish,
-    Method,
-    Note,
-    Resumed,
-    Started,
-    Task,
-    TaskDone,
-    TaskFailed,
-)
 from grove.runtime._contracts import (
     BudgetTrackerProtocol,
     CommitSnapshot,
     DispatchRow,
-    EventRow,
     FourDimMetrics,
     GuardProtocol,
     JobRow,
@@ -43,7 +36,6 @@ from grove.runtime._contracts import (
     PanelValidationIssue,
     PanelValidatorProtocol,
     ProcessSupervisorProtocol,
-    ResourcePoolProtocol,
     RunRow,
     TaskRow,
     WatchOutcome,
@@ -234,7 +226,9 @@ class FakeProcessSupervisor(ProcessSupervisorProtocol):
                 )
             return outcome
         cur = self.jobs.get(job.job_id, job)
-        log_text = Path(cur.log_path).read_text(encoding="utf-8") if cur.log_path and Path(cur.log_path).exists() else ""
+        log_text = (
+            Path(cur.log_path).read_text(encoding="utf-8") if cur.log_path and Path(cur.log_path).exists() else ""
+        )
         encoded = log_text.encode("utf-8")
         tail = encoded[from_offset:].decode("utf-8", errors="replace")
         if cur.status not in ACTIVE_JOB_STATUSES:
@@ -304,15 +298,24 @@ class FakeBudgetTracker(BudgetTrackerProtocol):
         total_tasks: int,
         budget_config: Mapping[str, Any],
     ) -> str | None:
-        if "tasks" in budget_config and budget_config["tasks"] is not None:
-            if total_tasks > int(budget_config["tasks"]):
-                return "tasks"
-        if "walltime" in budget_config and budget_config["walltime"] is not None:
-            if metrics.wall_seconds >= parse_duration_seconds(budget_config["walltime"]):
-                return "walltime"
-        if "active_time" in budget_config and budget_config["active_time"] is not None:
-            if metrics.active_seconds >= parse_duration_seconds(budget_config["active_time"]):
-                return "active_time"
+        if (
+            "tasks" in budget_config
+            and budget_config["tasks"] is not None
+            and total_tasks > int(budget_config["tasks"])
+        ):
+            return "tasks"
+        if (
+            "walltime" in budget_config
+            and budget_config["walltime"] is not None
+            and metrics.wall_seconds >= parse_duration_seconds(budget_config["walltime"])
+        ):
+            return "walltime"
+        if (
+            "active_time" in budget_config
+            and budget_config["active_time"] is not None
+            and metrics.active_seconds >= parse_duration_seconds(budget_config["active_time"])
+        ):
+            return "active_time"
         return None
 
 
@@ -400,9 +403,9 @@ class FakeWorkspaceManager(WorkspaceManagerProtocol):
         wt_root = project_dir / ".grove" / "wt" / run_id
         removed: list[str] = []
         if wt_root.is_dir():
-            for child in list(wt_root.iterdir()):
-                if child.name not in referenced_task_ids:
-                    removed.append(child.name)
+            removed.extend(
+                child.name for child in list(wt_root.iterdir()) if child.name not in referenced_task_ids
+            )
         return removed
 
     def apply_snapshot(
@@ -560,7 +563,8 @@ def _write_test_method(
     if helper_code is not None:
         (mdir / "helper_util.py").write_text(helper_code, encoding="utf-8")
     (mdir / "agents" / "worker.md").write_text(
-        "---\nname: worker\ndescription: Executes unit work orders\ntools: [read, write, edit, bash, glob, grep]\n---\nFollow the order carefully and invoke grove_done.\n",
+        "---\nname: worker\ndescription: Executes unit work orders\ntools: [read, write, edit, bash, glob, grep]\n"
+        "---\nFollow the order carefully and invoke grove_done.\n",
         encoding="utf-8",
     )
     return mdir
@@ -732,10 +736,9 @@ class TestSQLiteStore:
                         seed=1,
                     )
                 )
-                with pytest.raises(RuntimeError, match="inner boom"):
-                    with store.transaction():
-                        store.enqueue_event("r-tx", EventKind.NOTE, payload={"bad": 1})
-                        raise RuntimeError("inner boom")
+                with pytest.raises(RuntimeError, match="inner boom"), store.transaction():
+                    store.enqueue_event("r-tx", EventKind.NOTE, payload={"bad": 1})
+                    raise RuntimeError("inner boom")
             # Outer run committed, inner event rolled back!
             assert store.get_run("r-tx") is not None
             assert store.list_undelivered_events("r-tx") == []
@@ -828,7 +831,7 @@ class TestMethodLoader:
             m1.validate_inputs({"target": "ok", "limit": True})
         with pytest.raises(ValueError, match="mode"):
             m1.validate_inputs({"target": "ok", "mode": "unknown"})
-        with pytest.raises(ValueError, match="(?i)unknown"):
+        with pytest.raises(ValueError, match=r"(?i)unknown"):
             m1.validate_inputs({"target": "ok", "undeclared_param": 1})
 
         resolved_inputs = m1.validate_inputs({"target": "minimize_latency"})
@@ -908,7 +911,8 @@ class TestRuntimeEngineLifecycle:
                 "            ctx.state['rng_first'] = ctx.rng.randint(1, 1000000)\n"
                 "            ctx.headline('Started pipeline', notify=True)\n"
                 "            issues = ctx.publish([\n"
-                "                {'id': 's1', 'type': 'stats', 'data': {'items': [{'id': 'k', 'value': 1, 'pin': True}]}},\n"
+                "                {'id': 's1', 'type': 'stats', 'data': {'items': "
+                "[{'id': 'k', 'value': 1, 'pin': True}]}},\n"
                 "                {'bad_panel_without_id': True},\n"
                 "            ])\n"
                 "            ctx.state['dropped_count'] = len(issues)\n"
@@ -956,7 +960,7 @@ class TestRuntimeEngineLifecycle:
             encoding="utf-8",
         )
 
-        engine, sup, ws, guard, exp = _make_engine(proj)
+        engine, sup, _ws, _guard, exp = _make_engine(proj)
         started = engine.start_or_resume()
         run_id = started["run_id"]
         assert started["status"] == "running"
@@ -986,18 +990,21 @@ class TestRuntimeEngineLifecycle:
         archive_file = run_dir / "tasks" / task_id / "orders" / "dispatch-1.md"
         assert order_file.exists() and archive_file.exists()
         order_text = order_file.read_text(encoding="utf-8")
-        assert f"run_id: {run_id} | task_id: {task_id} | dispatch: 1 | task_name: synthesize | role: worker" in order_text
+        assert (
+            f"run_id: {run_id} | task_id: {task_id} | dispatch: 1 | task_name: synthesize | role: worker"
+            in order_text
+        )
         assert "candidate.json" in order_text
         assert "grove_done" in order_text
 
         # Calling grove_done BEFORE writing deliverable fails without aborting task!
-        with pytest.raises(ValueError, match="candidate.json"):
+        with pytest.raises(ValueError, match=r"candidate.json"):
             engine.complete_task(run_id, task_id, 1, status="ok", summary="forgot file")
 
         # Empty 0-byte deliverable is also rejected!
         deliv_path = run_dir / "tasks" / task_id / "candidate.json"
         deliv_path.write_text("", encoding="utf-8")
-        with pytest.raises(ValueError, match="candidate.json"):
+        with pytest.raises(ValueError, match=r"candidate.json"):
             engine.complete_task(run_id, task_id, 1, status="ok", summary="empty file")
 
         # Write valid deliverable, plus inject a user Note
@@ -1032,7 +1039,7 @@ class TestRuntimeEngineLifecycle:
         assert "grove_wait" in wait_timeout["instruction"]
 
         # Complete script job and verify grove_wait returns immediately with changed=True, terminal=True
-        script_job_id = list(sup.jobs.keys())[0]
+        script_job_id = next(iter(sup.jobs.keys()))
         sup.complete_script_job(script_job_id, exit_code=0, output={"score": 95})
         wait_done = engine.wait_for_change(run_id, seconds=5)
         assert wait_done == {"changed": True, "terminal": True, "must_continue": False}
@@ -1049,7 +1056,7 @@ class TestRuntimeEngineLifecycle:
         assert status_info["state"]["notes"] == ["try extra cache"]
         assert status_info["state"]["commit_head"] is not None
 
-        with pytest.raises(ValueError, match="(?i)terminal|cannot.*resume"):
+        with pytest.raises(ValueError, match=r"(?i)terminal|cannot.*resume"):
             engine.start_or_resume(run_id)
 
     def test_abnormal_exit_requeue_watch_reattach_and_dangling_watch_gate(self, tmp_path: Path) -> None:
@@ -1112,7 +1119,8 @@ class TestRuntimeEngineLifecycle:
         assert w_cont["next_offset"] == len(b"line1\nline2\n")
 
         # Simulate subagent crash/turn-limit exit WITHOUT calling grove_done!
-        # 1st abnormal exit -> re-queued (retry_count=1 -> dispatch=2), and order.md includes watch_job_id & last_offset!
+        # 1st abnormal exit -> re-queued (retry_count=1 -> dispatch=2),
+        # and order.md includes watch_job_id & last_offset!
         s_re1 = engine.next_step(run_id, exited=[t1])
         assert len(s_re1["dispatch"]) == 1
         assert s_re1["dispatch"][0]["task_id"] == t1
@@ -1129,7 +1137,8 @@ class TestRuntimeEngineLifecycle:
         assert s_re2["dispatch"][0]["task_id"] == t1
         assert s_re2["dispatch"][0]["dispatch"] == 3
 
-        # 3rd abnormal exit -> retry budget (2) exhausted! Terminates leftover watch job and delivers TaskFailed(AGENT_ABORTED)!
+        # 3rd abnormal exit -> retry budget (2) exhausted!
+        # Terminates leftover watch job and delivers TaskFailed(AGENT_ABORTED)!
         s_re3 = engine.next_step(run_id, exited=[t1])
         assert watch_job_id in sup.terminated_ids
         status_after = engine.get_status(run_id)
@@ -1216,7 +1225,8 @@ class TestRuntimeEngineLifecycle:
                 "                Task(kind='script', name='job_b', argv=['python', 'b.py'], resources={'slot': 1}),\n"
                 "            ]\n"
                 "        if isinstance(event, TaskDone) and event.task.name == 'edit_code':\n"
-                "            return [Task(kind='script', name='check_code', argv=['python', 'judge.py'], cwd=f'task:{event.task.id}')]\n"
+                "            return [Task(kind='script', name='check_code', argv=['python', 'judge.py'], "
+                "cwd=f'task:{event.task.id}')]\n"
                 "        if isinstance(event, TaskFailed) and event.task.name == 'check_code':\n"
                 "            ctx.state['guard_caught'] = str(event.error.reason)\n"
                 "        return []\n"
@@ -1235,7 +1245,7 @@ class TestRuntimeEngineLifecycle:
             encoding="utf-8",
         )
 
-        engine, sup, ws, guard, _ = _make_engine(proj)
+        engine, sup, _ws, guard, _ = _make_engine(proj)
         run_id = engine.start_or_resume()["run_id"]
 
         # Only 1 token in 'slot' pool -> job_a launches, job_b stays queued in READY without deadlock!
@@ -1255,7 +1265,7 @@ class TestRuntimeEngineLifecycle:
         assert len(sup.spawn_calls) == 1
 
         # When job_a finishes, its slot lease is released and job_b automatically launches!
-        job_a_id = list(sup.jobs.keys())[0]
+        job_a_id = next(iter(sup.jobs.keys()))
         sup.complete_script_job(job_a_id, exit_code=0, output={})
         engine.advance(run_id)
         assert len(sup.spawn_calls) == 2
@@ -1301,7 +1311,8 @@ class TestRuntimeEngineLifecycle:
         run_id = started["run_id"]
         assert started["status"] == "stalled"
 
-        # Fast-forward stall wakeup timer and advance -> delivers Resumed, creates 3 tasks > budget.tasks(2) -> finishes!
+        # Fast-forward stall wakeup timer and advance
+        # -> delivers Resumed, creates 3 tasks > budget.tasks(2) -> finishes!
         engine._force_stall_wakeup_for_test(run_id)
         engine.advance(run_id)
         st = engine.get_status(run_id)
@@ -1359,7 +1370,8 @@ class TestRuntimeEngineLifecycle:
         )
         jid = watch_res["job_id"]
 
-        # Simulate deterministic 10.0s job window [base+5, base+15] with lease released late at base+30 (15s offline gap)
+        # Simulate deterministic 10.0s job window [base+5, base+15]
+        # with lease released late at base+30 (15s offline gap)
         db_path = proj / ".grove" / "runs" / run_id / "grove.db"
         with SQLiteStore(db_path) as store:
             run_row = store.get_run(run_id)
@@ -1397,7 +1409,8 @@ class TestRuntimeEngineLifecycle:
                 "        ctx.headline(f'Halted: {reason}', notify=True)\n"
                 "        ctx.log('on_finish stop hook flushed')\n"
                 "        ctx.publish([\n"
-                "            {'id': 'stop-stats', 'type': 'stats', 'data': {'items': [{'id': 's', 'caption': 'Stop', 'value': reason, 'pin': True}]}}\n"
+                "            {'id': 'stop-stats', 'type': 'stats', 'data': {'items': "
+                "[{'id': 's', 'caption': 'Stop', 'value': reason, 'pin': True}]}}\n"
                 "        ])\n"
             ),
         )

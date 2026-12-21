@@ -24,6 +24,7 @@ Lifecycle invariants (grove-v3.md §3.3, §5.3):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -32,14 +33,14 @@ import re
 import selectors
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 import traceback
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Mapping, Sequence
+from typing import Any, BinaryIO
 
 from grove.runtime import jobs_posix, jobs_windows
 from grove.runtime._atomic import replace_file
@@ -127,10 +128,8 @@ def atomic_write_json(target: Path, payload: Mapping[str, Any], *, fsync: bool =
                 os.fsync(handle.fileno())
         replace_file(tmp_path, target)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
 
@@ -419,7 +418,7 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
                     child_pgid = proc.pid
                     child_ctime = jobs_posix.read_process_create_time(proc.pid)
             except FileNotFoundError as exc:
-                msg = f"grove.jobrun: executable not found: {config.argv[0]!r} ({exc})\n".encode("utf-8")
+                msg = f"grove.jobrun: executable not found: {config.argv[0]!r} ({exc})\n".encode()
                 log_file.write(msg)
                 log_file.flush()
                 raw_returncode = 127
@@ -428,7 +427,7 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
                 child_pgid = None
                 child_ctime = None
             except OSError as exc:
-                msg = f"grove.jobrun: failed to launch {config.argv[0]!r}: {exc}\n".encode("utf-8")
+                msg = f"grove.jobrun: failed to launch {config.argv[0]!r}: {exc}\n".encode()
                 log_file.write(msg)
                 log_file.flush()
                 raw_returncode = 126
@@ -502,10 +501,8 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
                 raw_returncode = proc.poll()
                 if raw_returncode is None:
                     raw_returncode = proc.wait(timeout=1.0)
-                try:
+                with contextlib.suppress(OSError):
                     proc.stdout.close()
-                except OSError:
-                    pass
 
             log_file.flush()
     finally:
@@ -806,7 +803,7 @@ def _record_wrapper_crash(config: JobRunConfig, exc: BaseException) -> int:
     try:
         config.log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(config.log_path, "ab") as log_file:
-            log_file.write(f"\n{detail}\n{traceback.format_exc()}\n".encode("utf-8"))
+            log_file.write(f"\n{detail}\n{traceback.format_exc()}\n".encode())
     except OSError:
         pass
 
@@ -820,10 +817,8 @@ def _record_wrapper_crash(config: JobRunConfig, exc: BaseException) -> int:
         output_json={},
         final_offset=final_offset,
     )
-    try:
+    with contextlib.suppress(OSError):
         atomic_write_json(config.exit_path, receipt.to_dict(), fsync=True)
-    except OSError:
-        pass
     return 1
 
 

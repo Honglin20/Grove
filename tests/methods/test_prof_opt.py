@@ -33,8 +33,9 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
@@ -182,16 +183,10 @@ class _FakeTaskStore(TaskQueryProtocol):
     ) -> list[TaskView]:
         status_set: set[str] | None = None
         if status is not None:
-            if isinstance(status, (str, TaskStatus)):
-                status_set = {str(status)}
-            else:
-                status_set = {str(s) for s in status}
+            status_set = {str(status)} if isinstance(status, (str, TaskStatus)) else {str(s) for s in status}
         name_set: set[str] | None = None
         if name is not None:
-            if isinstance(name, str):
-                name_set = {name}
-            else:
-                name_set = {str(n) for n in name}
+            name_set = {name} if isinstance(name, str) else {str(n) for n in name}
 
         out: list[TaskView] = []
         for v in self.views.values():
@@ -376,9 +371,9 @@ class TestProfOptArchitectureAndManifest:
                             "exists",
                         }, f"{py_file}:{node.lineno} performs filesystem I/O .{node.func.attr}()"
                         if isinstance(node.func.value, ast.Name) and node.func.value.id == "time":
-                            assert False, f"{py_file}:{node.lineno} must not call wall-clock time.{node.func.attr}()"
+                            pytest.fail(f"{py_file}:{node.lineno} must not call wall-clock time.{node.func.attr}()")
                         if isinstance(node.func.value, ast.Name) and node.func.value.id == "random":
-                            assert False, f"{py_file}:{node.lineno} must use ctx.rng, not random.{node.func.attr}()"
+                            pytest.fail(f"{py_file}:{node.lineno} must use ctx.rng, not random.{node.func.attr}()")
 
     def test_load_method_discovers_prof_opt_manifest_inputs_env_and_agents(self, tmp_path: Path) -> None:
         loaded = load_method(tmp_path, "prof_opt")
@@ -837,7 +832,9 @@ class TestGateNodeScript:
         ws.mkdir(parents=True, exist_ok=True)
         out_json = tmp_path / "gate_out.json"
 
-        def run_gate(max_rounds: int = 3, idle_cap: int = 2, extra_env: Mapping[str, str] | None = None) -> dict[str, Any]:
+        def run_gate(
+            max_rounds: int = 3, idle_cap: int = 2, extra_env: Mapping[str, str] | None = None
+        ) -> dict[str, Any]:
             if out_json.exists():
                 out_json.unlink()
             env = {
@@ -1354,7 +1351,8 @@ class TestProfOptRuntimeEngineE2E:
         summary_json = json.loads((rdir / "summary.json").read_text(encoding="utf-8"))
         assert summary_json["dropped_panel_issues"] == []
         report_tasks = [t for t in summary_json["tasks"] if t["name"] == "po_report"]
-        # Exactly 1 initial po_report + 1 resumed retry after explicit failure = 2 total (never double-dispatched by drain)
+        # Exactly 1 initial po_report + 1 resumed retry after explicit failure
+        # = 2 total (never double-dispatched by drain)
         assert len(report_tasks) == 2
         assert (rdir / "run-page.html").is_file()
         assert (rdir / "summary.md").is_file()

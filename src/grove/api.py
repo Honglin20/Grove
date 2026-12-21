@@ -1,33 +1,29 @@
 """Public Grove SDK for Method authors (Spec v3.2).
 
 Method packages under ``methods/<name>/`` may ONLY import from the Python
-standard library and ``grove.api``.
-"""
+standard library and ``grove.api``."""
 
 from __future__ import annotations
 
 import json
 import math
 import random
-import re
 from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import (
-    Any,
-    ClassVar,
-    Iterable,
-    Iterator,
-    Mapping,
-    Protocol,
-    Sequence,
-    TypeAlias,
-    runtime_checkable,
-)
+from typing import Any, ClassVar, Protocol, TypeAlias, runtime_checkable
 
+from grove._api_checks import (
+    validate_deliverable_path,
+    validate_env_mapping,
+    validate_resources_mapping,
+    validate_watch_mapping,
+    validate_workdir_mapping,
+    validated_argv,
+)
 from grove.spec import (
-    FORBIDDEN_DELIVERABLE_PREFIXES,
     EventKind,
     FailReason,
     TaskKind,
@@ -35,16 +31,8 @@ from grove.spec import (
     parse_duration_seconds,
 )
 
-_WORKDIR_ALLOWED_KEYS: frozenset[str] = frozenset({"from", "parents"})
-_WATCH_ALLOWED_KEYS: frozenset[str] = frozenset({"abort_regex", "idle_timeout", "output_regex"})
 
-
-# ---------------------------------------------------------------------------
-# Internal Deep-Freeze & Validation Helpers
-# ---------------------------------------------------------------------------
-
-
-def _freeze_json_value(value: Any, *, path: str = "meta") -> Any:
+def freeze_json_value(value: Any, *, path: str = "meta") -> Any:
     """Validate JSON serializability (rejecting NaN/Infinity) and deeply freeze containers."""
     if value is None or isinstance(value, (bool, int, str)):
         return value
@@ -57,178 +45,22 @@ def _freeze_json_value(value: Any, *, path: str = "meta") -> Any:
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"{path} keys must be strings, got {type(k).__name__}")
-            frozen_dict[k] = _freeze_json_value(v, path=f"{path}.{k}")
+            frozen_dict[k] = freeze_json_value(v, path=f"{path}.{k}")
         return MappingProxyType(frozen_dict)
     if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json_value(item, path=f"{path}[{idx}]") for idx, item in enumerate(value))
+        return tuple(freeze_json_value(item, path=f"{path}[{idx}]") for idx, item in enumerate(value))
     raise TypeError(f"{path} contains non-JSON-serializable value of type {type(value).__name__}")
 
 
-def _thaw_json_value(value: Any) -> Any:
+def thaw_json_value(value: Any) -> Any:
     """Convert frozen ``MappingProxyType`` / ``tuple`` trees back into plain JSON dicts/lists."""
     if isinstance(value, Mapping):
-        return {str(k): _thaw_json_value(v) for k, v in value.items()}
+        return {str(k): thaw_json_value(v) for k, v in value.items()}
     if isinstance(value, tuple):
-        return [_thaw_json_value(v) for v in value]
+        return [thaw_json_value(v) for v in value]
     if isinstance(value, list):
-        return [_thaw_json_value(v) for v in value]
+        return [thaw_json_value(v) for v in value]
     return value
-
-
-def _validate_deliverable_path(raw: str) -> str:
-    """Validate a relative deliverable file path and enforce case-insensitive prefix rules."""
-    if not isinstance(raw, str):
-        raise TypeError(f"Deliverable path must be str, got {type(raw).__name__}")
-    if not raw or not raw.strip():
-        raise ValueError("Deliverable path cannot be empty")
-    if raw != raw.strip():
-        raise ValueError(f"Deliverable path cannot have leading or trailing whitespace: {raw!r}")
-    if raw.endswith(("/", "\\")):
-        raise ValueError(f"Deliverable path must name a file, not a directory: {raw!r}")
-
-    norm = raw.replace("\\", "/")
-    if norm.startswith("/") or Path(raw).is_absolute() or (len(norm) >= 2 and norm[1] == ":"):
-        raise ValueError(f"Deliverable path must be relative to the task directory: {raw!r}")
-
-    parts = norm.split("/")
-    for part in parts:
-        if part in ("", ".", "..") or part != part.strip() or any(ord(ch) < 32 for ch in part):
-            raise ValueError(f"Unsafe relative deliverable path: {raw!r}")
-
-    basename = parts[-1]
-    lowered = basename.lower()
-    for prefix in FORBIDDEN_DELIVERABLE_PREFIXES:
-        if lowered.startswith(prefix):
-            raise ValueError(
-                f"Forbidden deliverable filename {basename!r} (in {raw!r}): "
-                f"deliverables must not start with {FORBIDDEN_DELIVERABLE_PREFIXES} (case-insensitive)"
-            )
-    return norm
-
-
-def _validate_workdir_mapping(workdir: Mapping[str, Any]) -> Mapping[str, Any]:
-    if not isinstance(workdir, Mapping):
-        raise TypeError(f"workdir must be a mapping, got {type(workdir).__name__}")
-    unknown = set(workdir.keys()) - _WORKDIR_ALLOWED_KEYS
-    if unknown:
-        raise ValueError(f"Unknown keys in workdir: {sorted(unknown)}; allowed: {sorted(_WORKDIR_ALLOWED_KEYS)}")
-
-    from_raw = workdir.get("from", "HEAD")
-    if not isinstance(from_raw, str) or not from_raw.strip():
-        raise ValueError("workdir['from'] must be a non-empty string")
-    from_ref = from_raw.strip()
-    if from_ref.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in from_ref):
-        raise ValueError(f"Invalid git ref in workdir['from']: {from_raw!r}")
-    if from_ref.startswith("task:") and not from_ref[len("task:") :].strip():
-        raise ValueError("workdir['from'] with 'task:' prefix must specify a non-empty task_id")
-
-    parents_raw = workdir.get("parents", ())
-    if parents_raw is None:
-        parents_raw = ()
-    if isinstance(parents_raw, (str, bytes)) or not isinstance(parents_raw, Sequence):
-        raise ValueError("workdir['parents'] must be a sequence of task ID strings")
-
-    parents_list: list[str] = []
-    for item in parents_raw:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError("Each entry in workdir['parents'] must be a non-empty string")
-        pid = item.strip()
-        if pid.startswith("task:"):
-            pid = pid[len("task:") :].strip()
-            if not pid:
-                raise ValueError(f"Invalid parent task reference in workdir['parents']: {item!r}")
-        if pid.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in pid):
-            raise ValueError(f"Invalid parent task reference in workdir['parents']: {item!r}")
-        if pid not in parents_list:
-            parents_list.append(pid)
-
-    return MappingProxyType({"from": from_ref, "parents": tuple(parents_list)})
-
-
-def _compile_regex_list(raw: Any, *, field_name: str, require_named_group: bool = False) -> tuple[str, ...]:
-    if isinstance(raw, str):
-        items: Sequence[Any] = (raw,)
-    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
-        items = raw
-    else:
-        raise ValueError(f"{field_name} must be a regex string or sequence of regex strings")
-
-    if not items:
-        raise ValueError(f"{field_name} cannot be empty when specified")
-
-    compiled_patterns: list[str] = []
-    for pat in items:
-        if not isinstance(pat, str) or not pat:
-            raise ValueError(f"{field_name} entries must be non-empty regex strings")
-        try:
-            compiled = re.compile(pat)
-        except re.error as exc:
-            raise ValueError(f"Invalid regex in {field_name}: {pat!r}: {exc}") from exc
-        if require_named_group and not compiled.groupindex:
-            raise ValueError(
-                f"{field_name} pattern {pat!r} must define at least one named capture group (?P<name>...)"
-            )
-        compiled_patterns.append(pat)
-    return tuple(compiled_patterns)
-
-
-def _validate_watch_mapping(watch: Mapping[str, Any]) -> Mapping[str, Any]:
-    if not isinstance(watch, Mapping):
-        raise TypeError(f"watch must be a mapping, got {type(watch).__name__}")
-    unknown = set(watch.keys()) - _WATCH_ALLOWED_KEYS
-    if unknown:
-        raise ValueError(f"Unknown keys in watch: {sorted(unknown)}; allowed: {sorted(_WATCH_ALLOWED_KEYS)}")
-
-    normalized: dict[str, Any] = {}
-    if watch.get("abort_regex") is not None:
-        normalized["abort_regex"] = _compile_regex_list(
-            watch["abort_regex"], field_name="watch.abort_regex", require_named_group=False
-        )
-
-    if watch.get("idle_timeout") is not None:
-        raw_idle = watch["idle_timeout"]
-        parse_duration_seconds(raw_idle)
-        normalized["idle_timeout"] = raw_idle.strip() if isinstance(raw_idle, str) else raw_idle
-
-    if watch.get("output_regex") is not None:
-        raw_out = watch["output_regex"]
-        checked = _compile_regex_list(raw_out, field_name="watch.output_regex", require_named_group=True)
-        normalized["output_regex"] = checked[0] if isinstance(raw_out, str) else checked
-
-    return MappingProxyType(normalized)
-
-
-def _validate_resources_mapping(resources: Mapping[str, int]) -> Mapping[str, int]:
-    if not isinstance(resources, Mapping):
-        raise TypeError(f"resources must be a mapping of pool_name -> positive int, got {type(resources).__name__}")
-    normalized: dict[str, int] = {}
-    for pool, count in resources.items():
-        if not isinstance(pool, str) or not pool.strip():
-            raise ValueError("Resource pool name must be a non-empty string")
-        if isinstance(count, bool) or not isinstance(count, int):
-            raise TypeError(f"Resource count for {pool!r} must be an integer, got {type(count).__name__}")
-        if count < 1:
-            raise ValueError(f"Resource count for {pool!r} must be >= 1, got {count}")
-        normalized[pool.strip()] = count
-    return MappingProxyType(normalized)
-
-
-def _validate_env_mapping(env: Mapping[str, str]) -> Mapping[str, str]:
-    if not isinstance(env, Mapping):
-        raise TypeError(f"env must be a mapping of str -> str, got {type(env).__name__}")
-    normalized: dict[str, str] = {}
-    for key, val in env.items():
-        if not isinstance(key, str) or not key.strip() or "=" in key or "\x00" in key:
-            raise ValueError(f"Invalid environment variable name: {key!r}")
-        if not isinstance(val, str) or "\x00" in val:
-            raise ValueError(f"Invalid environment variable value for {key!r}")
-        normalized[key.strip()] = val
-    return MappingProxyType(normalized)
-
-
-# ---------------------------------------------------------------------------
-# Tasks & Terminal/Pause Signals Returned by Method.on_event
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,80 +105,74 @@ class Task:
 
         # Workdir is valid for BOTH agent and script tasks (grove-v3.md §3.3)
         if self.workdir is not None:
-            object.__setattr__(self, "workdir", _validate_workdir_mapping(self.workdir))
+            object.__setattr__(self, "workdir", validate_workdir_mapping(self.workdir))
 
         if self.env is not None:
-            object.__setattr__(self, "env", _validate_env_mapping(self.env))
+            object.__setattr__(self, "env", validate_env_mapping(self.env))
 
         if not isinstance(self.meta, Mapping):
             raise TypeError(f"Task.meta must be a mapping, got {type(self.meta).__name__}")
-        object.__setattr__(self, "meta", _freeze_json_value(self.meta, path="Task.meta"))
+        object.__setattr__(self, "meta", freeze_json_value(self.meta, path="Task.meta"))
 
         if parsed_kind is TaskKind.AGENT:
-            if not isinstance(self.role, str) or not self.role.strip():
-                raise ValueError("Agent Task requires a non-empty 'role'")
-            object.__setattr__(self, "role", self.role.strip())
-
-            if not isinstance(self.brief, str):
-                raise TypeError("Agent Task 'brief' must be a string")
-
-            if self.argv is not None:
-                raise ValueError("Task.argv is only valid for script tasks")
-            if self.cwd is not None:
-                raise ValueError("Task.cwd is only valid for script tasks")
-            if self.watch is not None:
-                raise ValueError("Task.watch is only valid for script tasks")
-            if self.resources is not None:
-                raise ValueError("Task.resources is only valid for script tasks")
-
-            if isinstance(self.deliverables, (str, bytes)) or not isinstance(self.deliverables, Sequence):
-                raise TypeError("Task.deliverables must be a sequence of relative file path strings")
-            validated_deliv = tuple(_validate_deliverable_path(d) for d in self.deliverables)
-            object.__setattr__(self, "deliverables", validated_deliv)
-
+            self._validate_agent_task()
         else:
-            # parsed_kind is TaskKind.SCRIPT
-            if self.role is not None:
-                raise ValueError("Task.role is only valid for agent tasks")
-            if not isinstance(self.brief, str):
-                raise TypeError("Task.brief must be empty string for script tasks")
-            if self.brief:
-                raise ValueError("Task.brief is only valid for agent tasks")
-            if isinstance(self.deliverables, (str, bytes)) or not isinstance(self.deliverables, Sequence):
-                raise ValueError("Task.deliverables is only valid for agent tasks")
-            if len(self.deliverables) > 0:
-                raise ValueError("Task.deliverables is only valid for agent tasks")
-            object.__setattr__(self, "deliverables", ())
+            self._validate_script_task()
 
-            if (
-                self.argv is None
-                or isinstance(self.argv, (str, bytes))
-                or not isinstance(self.argv, Sequence)
-                or len(self.argv) == 0
-            ):
-                raise ValueError("Script Task requires a non-empty 'argv' sequence of strings")
-            for idx, arg in enumerate(self.argv):
-                if not isinstance(arg, str):
-                    raise TypeError(f"Task.argv[{idx}] must be str, got {type(arg).__name__}")
-            if not self.argv[0].strip():
-                raise ValueError("Task.argv[0] (executable) cannot be empty")
-            object.__setattr__(self, "argv", tuple(self.argv))
+    def _validate_agent_task(self) -> None:
+        """An agent task is told what to do (``role``, ``brief``, ``deliverables``); nothing of a script's is set."""
+        if not isinstance(self.role, str) or not self.role.strip():
+            raise ValueError("Agent Task requires a non-empty 'role'")
+        object.__setattr__(self, "role", self.role.strip())
 
-            if self.cwd is not None:
-                if not isinstance(self.cwd, str) or not self.cwd.strip():
-                    raise ValueError("Task.cwd must be a non-empty string when provided")
-                cleaned_cwd = self.cwd.strip()
-                if cleaned_cwd.startswith("task:") and not cleaned_cwd[len("task:") :].strip():
-                    raise ValueError("Task.cwd with 'task:' prefix must specify a non-empty task_id")
-                if self.workdir is not None:
-                    raise ValueError("Script Task cannot specify both 'workdir' and 'cwd'")
-                object.__setattr__(self, "cwd", cleaned_cwd)
+        if not isinstance(self.brief, str):
+            raise TypeError("Agent Task 'brief' must be a string")
 
-            if self.resources is not None:
-                object.__setattr__(self, "resources", _validate_resources_mapping(self.resources))
+        if self.argv is not None:
+            raise ValueError("Task.argv is only valid for script tasks")
+        if self.cwd is not None:
+            raise ValueError("Task.cwd is only valid for script tasks")
+        if self.watch is not None:
+            raise ValueError("Task.watch is only valid for script tasks")
+        if self.resources is not None:
+            raise ValueError("Task.resources is only valid for script tasks")
 
-            if self.watch is not None:
-                object.__setattr__(self, "watch", _validate_watch_mapping(self.watch))
+        if isinstance(self.deliverables, (str, bytes)) or not isinstance(self.deliverables, Sequence):
+            raise TypeError("Task.deliverables must be a sequence of relative file path strings")
+        validated_deliv = tuple(validate_deliverable_path(d) for d in self.deliverables)
+        object.__setattr__(self, "deliverables", validated_deliv)
+
+    def _validate_script_task(self) -> None:
+        """A script task is a command line; what only an agent has must be left out."""
+        if self.role is not None:
+            raise ValueError("Task.role is only valid for agent tasks")
+        if not isinstance(self.brief, str):
+            raise TypeError("Task.brief must be empty string for script tasks")
+        if self.brief:
+            raise ValueError("Task.brief is only valid for agent tasks")
+        if isinstance(self.deliverables, (str, bytes)) or not isinstance(self.deliverables, Sequence):
+            raise ValueError("Task.deliverables is only valid for agent tasks")
+        if len(self.deliverables) > 0:
+            raise ValueError("Task.deliverables is only valid for agent tasks")
+        object.__setattr__(self, "deliverables", ())
+
+        object.__setattr__(self, "argv", validated_argv(self.argv))
+
+        if self.cwd is not None:
+            if not isinstance(self.cwd, str) or not self.cwd.strip():
+                raise ValueError("Task.cwd must be a non-empty string when provided")
+            cleaned_cwd = self.cwd.strip()
+            if cleaned_cwd.startswith("task:") and not cleaned_cwd[len("task:") :].strip():
+                raise ValueError("Task.cwd with 'task:' prefix must specify a non-empty task_id")
+            if self.workdir is not None:
+                raise ValueError("Script Task cannot specify both 'workdir' and 'cwd'")
+            object.__setattr__(self, "cwd", cleaned_cwd)
+
+        if self.resources is not None:
+            object.__setattr__(self, "resources", validate_resources_mapping(self.resources))
+
+        if self.watch is not None:
+            object.__setattr__(self, "watch", validate_watch_mapping(self.watch))
 
     @property
     def timeout_seconds(self) -> float | None:
@@ -365,12 +191,12 @@ class Task:
             "deliverables": list(self.deliverables),
             "argv": list(self.argv) if self.argv is not None else None,
             "cwd": self.cwd,
-            "workdir": _thaw_json_value(self.workdir) if self.workdir is not None else None,
+            "workdir": thaw_json_value(self.workdir) if self.workdir is not None else None,
             "resources": dict(self.resources) if self.resources is not None else None,
             "timeout": self.timeout,
-            "watch": _thaw_json_value(self.watch) if self.watch is not None else None,
+            "watch": thaw_json_value(self.watch) if self.watch is not None else None,
             "env": dict(self.env) if self.env is not None else None,
-            "meta": _thaw_json_value(self.meta),
+            "meta": thaw_json_value(self.meta),
             "tag": self.tag,
         }
 
@@ -406,11 +232,6 @@ class Attention:
 
     def to_dict(self) -> dict[str, str]:
         return {"message": self.message}
-
-
-# ---------------------------------------------------------------------------
-# Read-Only Views & Git Snapshot Metadata
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,7 +339,7 @@ class TaskView:
         object.__setattr__(self, "kind", parsed_kind)
         object.__setattr__(self, "status", parsed_status)
         object.__setattr__(self, "dir", Path(self.dir))
-        object.__setattr__(self, "meta", _freeze_json_value(self.meta, path="TaskView.meta"))
+        object.__setattr__(self, "meta", freeze_json_value(self.meta, path="TaskView.meta"))
         object.__setattr__(self, "ref_task_ids", tuple(str(x) for x in self.ref_task_ids))
 
     @property
@@ -535,7 +356,7 @@ class TaskView:
             "dir": str(self.dir),
             "role": self.role,
             "tag": self.tag,
-            "meta": _thaw_json_value(self.meta),
+            "meta": thaw_json_value(self.meta),
             "dispatch": self.dispatch,
             "parent_task_id": self.parent_task_id,
             "ref_task_ids": list(self.ref_task_ids),
@@ -544,11 +365,6 @@ class TaskView:
             "finished_at": self.finished_at,
             "duration": self.duration,
         }
-
-
-# ---------------------------------------------------------------------------
-# Five Atomic Events Delivered to Method.on_event (grove-v3.md §3.2)
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,7 +403,7 @@ class TaskDone:
         object.__setattr__(self, "duration", dur)
         if not isinstance(self.output_json, Mapping):
             raise TypeError("TaskDone.output_json must be a mapping")
-        object.__setattr__(self, "output_json", _freeze_json_value(self.output_json, path="TaskDone.output_json"))
+        object.__setattr__(self, "output_json", freeze_json_value(self.output_json, path="TaskDone.output_json"))
         if self.log_path is not None:
             object.__setattr__(self, "log_path", Path(self.log_path))
         if self.commit is not None and not isinstance(self.commit, CommitInfo):
@@ -645,7 +461,7 @@ class TaskError:
         if not isinstance(self.message, str):
             raise TypeError("TaskError.message must be a string")
         if self.detail is not None:
-            object.__setattr__(self, "detail", _freeze_json_value(self.detail, path="TaskError.detail"))
+            object.__setattr__(self, "detail", freeze_json_value(self.detail, path="TaskError.detail"))
 
     def __str__(self) -> str:
         parts = [str(self.reason)]
@@ -660,7 +476,7 @@ class TaskError:
             "reason": str(self.reason),
             "message": self.message,
             "matched_line": self.matched_line,
-            "detail": _thaw_json_value(self.detail) if self.detail is not None else None,
+            "detail": thaw_json_value(self.detail) if self.detail is not None else None,
         }
 
 
@@ -693,7 +509,7 @@ class TaskFailed:
         object.__setattr__(self, "duration", dur)
         if not isinstance(self.output_json, Mapping):
             raise TypeError("TaskFailed.output_json must be a mapping")
-        object.__setattr__(self, "output_json", _freeze_json_value(self.output_json, path="TaskFailed.output_json"))
+        object.__setattr__(self, "output_json", freeze_json_value(self.output_json, path="TaskFailed.output_json"))
         if self.log_path is not None:
             object.__setattr__(self, "log_path", Path(self.log_path))
         if self.commit is not None and not isinstance(self.commit, CommitInfo):
@@ -731,12 +547,9 @@ class Resumed:
 
 
 Event: TypeAlias = Started | TaskDone | TaskFailed | Note | Resumed
+
+
 Action: TypeAlias = Task | Finish | Attention
-
-
-# ---------------------------------------------------------------------------
-# Context Query Protocols & Method Base Class (grove-v3.md §3.2)
-# ---------------------------------------------------------------------------
 
 
 @runtime_checkable
@@ -800,7 +613,7 @@ class Method(ABC):
 
     def on_finish(self, ctx: ContextProtocol, reason: str) -> None:
         """Optional hook invoked right before a run enters a terminal state via any path."""
-        return None
+        return
 
 
 __all__ = [

@@ -17,9 +17,10 @@ import socket
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 from grove.runtime._contracts import LeaseRow
 
@@ -204,7 +205,8 @@ class ResourcePool:
                                 yield from self._run_in_tx_or_savepoint(entered)
                                 return
                 raise TypeError(
-                    f"ResourcePool requires a sqlite3.Connection, DB Path, or SQLiteStore, got {type(self._target).__name__}"
+                    f"ResourcePool requires a sqlite3.Connection, DB Path, or SQLiteStore, "
+                    f"got {type(self._target).__name__}"
                 )
 
         try:

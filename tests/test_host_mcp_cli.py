@@ -8,8 +8,10 @@ Covers:
   Codex config.toml & executable .grove/bin/grove CLI shim.
 - grove hook <host> <event>: order.md Read -> agent_id binding + PreToolUse GuardProtocol enforcement.
 - grove.doctor: Python/SQLite/Git/host/MCP diagnostics + orphan job & orphan worktree detection.
-- grove.mcp: MCPServer("grove") from mcp.server.mcpserver (canonical tools, anti-drop descriptions, ToolError propagation).
-- grove.cli: bound subcommand handlers (install, prepare, start, next, done, wait, watch, note, status, control, apply, doctor, hook).
+- grove.mcp: MCPServer("grove") from mcp.server.mcpserver (canonical tools, anti-drop descriptions,
+  ToolError propagation).
+- grove.cli: bound subcommand handlers (install, prepare, start, next, done, wait, watch, note, status,
+  control, apply, doctor, hook).
 """
 
 from __future__ import annotations
@@ -78,7 +80,8 @@ def _init_git_project_with_method(root: Path, method_name: str = "demo_method") 
         "class DemoFlow(Method):\n"
         "    def on_event(self, ctx, event):\n"
         "        if isinstance(event, Started):\n"
-        "            return [Task(kind='agent', name='draft', role='author', brief='Write draft.json', deliverables=['draft.json'])]\n"
+        "            return [Task(kind='agent', name='draft', role='author', brief='Write draft.json', "
+        "deliverables=['draft.json'])]\n"
         "        if isinstance(event, Note):\n"
         "            ctx.state.setdefault('notes', []).append(event.text)\n"
         "            return []\n"
@@ -163,11 +166,13 @@ class TestHostAdapters:
         # merges into are the project's own configuration and stay visible so a team can commit them.
         assert not (proj / ".gitignore").exists()
         untracked = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"], cwd=proj, capture_output=True, text=True, check=True
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=proj, capture_output=True, text=True, check=True,
         ).stdout.split()
         assert untracked == ["??", f"{cfg_dir}/settings.json", "??", ".mcp.json"]
         excluded = subprocess.run(
-            ["git", "status", "--porcelain", "--ignored", "--untracked-files=all"], cwd=proj, capture_output=True, text=True, check=True
+            ["git", "status", "--porcelain", "--ignored", "--untracked-files=all"],
+            cwd=proj, capture_output=True, text=True, check=True,
         ).stdout.split()
         for grove_owned in (
             f"{cfg_dir}/skills/grove/SKILL.md",
@@ -258,7 +263,7 @@ class TestHostAdapters:
         assert oc_body == verbatim_body
 
         # 2. Codex CLI
-        proj_cx, verbatim_cx = _init_git_project_with_method(tmp_path / "proj_codex")
+        proj_cx, _verbatim_cx = _init_git_project_with_method(tmp_path / "proj_codex")
         (proj_cx / ".codex").mkdir(parents=True, exist_ok=True)
         (proj_cx / ".codex" / "config.toml").write_text('model = "codex-1"\n', encoding="utf-8")
         rec_cx = install_host(proj_cx, host=HostName.CODEX, method_ref="demo_method")
@@ -409,7 +414,7 @@ class TestMcpServerAndCliParity:
             task_id = disp["task_id"]
 
             # 3. grove_done BEFORE writing deliverable raises actionable ToolError preserving filename!
-            with pytest.raises(ToolError, match="draft.json"):
+            with pytest.raises(ToolError, match=r"draft.json"):
                 await server.call_tool(
                     "grove_done",
                     {"run_id": run_id, "task_id": task_id, "dispatch": 1, "status": "ok", "summary": "missing"},
@@ -510,7 +515,9 @@ class TestMcpServerAndCliParity:
         orphan_wt.mkdir(parents=True)
         stale_hb = proj / ".grove" / "runs" / run_id / "jobs" / "j-orphan-dead.hb"
         stale_hb.write_text(
-            json.dumps({"job_id": "j-orphan-dead", "pid": 999999, "pgid": 999999, "create_time": 1.0, "updated_at": 1.0}),
+            json.dumps(
+                {"job_id": "j-orphan-dead", "pid": 999999, "pgid": 999999, "create_time": 1.0, "updated_at": 1.0}
+            ),
             encoding="utf-8",
         )
         report_with_orphan = run_doctor(proj)
@@ -583,7 +590,8 @@ class TestMcpServerAndCliParity:
             "class WtFlow(Method):\n"
             "    def on_event(self, ctx, event):\n"
             "        if isinstance(event, Started):\n"
-            "            return [Task(kind='agent', name='edit_code', role='coder', brief='Set VALUE=7', workdir={'from': 'HEAD'})]\n"
+            "            return [Task(kind='agent', name='edit_code', role='coder', brief='Set VALUE=7', "
+            "workdir={'from': 'HEAD'})]\n"
             "        if isinstance(event, TaskDone) and event.task.name == 'edit_code':\n"
             "            ctx.state['code_tid'] = event.task.id\n"
             "            return [\n"
@@ -599,7 +607,8 @@ class TestMcpServerAndCliParity:
             "        if isinstance(event, TaskDone) and event.task.name == 'score_code':\n"
             "            sc = event.output_json.get('score')\n"
             "            ctx.publish([\n"
-            "                {'id': 'main-stats', 'type': 'stats', 'data': {'items': [{'id': 'best', 'caption': '最优得分', 'value': sc, 'pin': True}]}},\n"
+            "                {'id': 'main-stats', 'type': 'stats', 'data': {'items': "
+            "[{'id': 'best', 'caption': '最优得分', 'value': sc, 'pin': True}]}},\n"
             "                {'id': 'bad-panel', 'type': 'progress', 'data': {'y': {'direction': 'invalid'}}},\n"
             "            ])\n"
             "            return [Finish('completed', summary=f'score={sc}')]\n"
@@ -647,26 +656,27 @@ class TestMcpServerAndCliParity:
             # The Windows stdio client hands the server's stderr handle to the OS, which needs a real
             # file: pytest's captured sys.stderr has none.
             with open(tmp_path / "mcp_server.errlog", "w", encoding="utf-8") as errlog:
-                async with stdio_client(params, errlog=errlog) as (read_stream, write_stream):
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        listed = await session.list_tools()
-                        names = {t.name for t in listed.tools}
-                        assert names == set(MCP_TOOL_NAMES)
-                        original = (proj / "grove.yml").read_bytes()
-                        prepared = await session.call_tool("grove_prepare", {"method": "greedy"})
-                        proposal = json.loads(prepared.content[0].text)
-                        assert proposal["existing_config"]["method"] == "wt_flow"
-                        assert proposal["agents"] == ["grove-greedy-mutator"]
-                        assert proposal["inputs_schema"]["evaluator"]["ask"]
-                        assert proposal["inputs_schema"]["max_total_tasks"]["default"] == 30
-                        refused = await session.call_tool("grove_start", {})
-                        assert json.loads(refused.content[0].text)["error"] == "confirmation_required"
-                        assert (proj / "grove.yml").read_bytes() == original
-                        assert not (proj / ".grove" / "runs").exists()
-                        # The server resolved the session's project: it knows this project's run directory.
-                        status = await session.call_tool("grove_status", {"run_id": "r-no-such-run"})
-                        assert proj.name in json.dumps(status.model_dump())
+                async with stdio_client(params, errlog=errlog) as (read_stream, write_stream), ClientSession(
+                    read_stream, write_stream
+                ) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    names = {t.name for t in listed.tools}
+                    assert names == set(MCP_TOOL_NAMES)
+                    original = (proj / "grove.yml").read_bytes()
+                    prepared = await session.call_tool("grove_prepare", {"method": "greedy"})
+                    proposal = json.loads(prepared.content[0].text)
+                    assert proposal["existing_config"]["method"] == "wt_flow"
+                    assert proposal["agents"] == ["grove-greedy-mutator"]
+                    assert proposal["inputs_schema"]["evaluator"]["ask"]
+                    assert proposal["inputs_schema"]["max_total_tasks"]["default"] == 30
+                    refused = await session.call_tool("grove_start", {})
+                    assert json.loads(refused.content[0].text)["error"] == "confirmation_required"
+                    assert (proj / "grove.yml").read_bytes() == original
+                    assert not (proj / ".grove" / "runs").exists()
+                    # The server resolved the session's project: it knows this project's run directory.
+                    status = await session.call_tool("grove_status", {"run_id": "r-no-such-run"})
+                    assert proj.name in json.dumps(status.model_dump())
 
         asyncio.run(_verify_real_stdio_mcp_subprocess())
 
@@ -826,7 +836,7 @@ class TestMcpServerAndCliParity:
     def test_forged_order_md_and_order_overwrite_cannot_escape_pretooluse_sandbox(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from grove.host.base import load_hook_binding
+        from grove.host.hooks import load_hook_binding
 
         proj, _ = _init_git_project_with_method(tmp_path / "proj_forged_order")
         # Update flow to spawn 2 parallel tasks so we also test cross-task re-binding rejection
@@ -877,7 +887,10 @@ class TestMcpServerAndCliParity:
             assert (
                 _invoke_hook(
                     "Write",
-                    {"file_path": str(protected_order_target), "content": "run_id: r-ghost | task_id: t-1 | dispatch: 1 | task_name: x | role: y\n"},
+                    {
+                        "file_path": str(protected_order_target),
+                        "content": "run_id: r-ghost | task_id: t-1 | dispatch: 1 | task_name: x | role: y\n",
+                    },
                 )
                 == 2
             )

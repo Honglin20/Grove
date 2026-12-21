@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from grove.api import (
     Action,
@@ -110,7 +111,7 @@ def _downsample_indices(total: int, cap: int, must_keep: set[int]) -> list[int]:
     if remaining > 0:
         step = (total - 1) / float(remaining + 1)
         for k in range(1, remaining + 1):
-            cand = min(total - 1, max(0, int(round(k * step))))
+            cand = min(total - 1, max(0, round(k * step)))
             chosen.add(cand)
         if len(chosen) < cap:
             for idx in range(total):
@@ -407,9 +408,12 @@ class MCTS(Method):
         for raw_match in _NODE_ID_RE.findall(note_text):
             nid = raw_match.lower()
             cand = nodes.get(nid)
-            if cand is not None and nid != "root":
-                if cand.get("code_task_id") is not None or cand.get("state") == "done":
-                    return nid
+            if (
+                cand is not None
+                and nid != "root"
+                and (cand.get("code_task_id") is not None or cand.get("state") == "done")
+            ):
+                return nid
         best_id = s.get("best_node_id")
         if isinstance(best_id, str) and best_id in nodes and best_id != "root":
             return best_id
@@ -533,7 +537,8 @@ class MCTS(Method):
             init_prog = str(inp.get("initial_program") or "").strip()
             if init_prog:
                 lines.append(
-                    f"- 起始基准程序：请先阅读 `{ctx.paths.project_dir}/{init_prog}`（相对项目路径 `{init_prog}`）理解接口与基线逻辑"
+                    f"- 起始基准程序：请先阅读 `{ctx.paths.project_dir}/{init_prog}`"
+                    f"（相对项目路径 `{init_prog}`）理解接口与基线逻辑"
                 )
             else:
                 lines.append("- 起始状态：顶层根节点扩展（无预设起始程序，直接按目标构建完整实现）")
@@ -546,11 +551,13 @@ class MCTS(Method):
             )
             if use_wt:
                 lines.append(
-                    f"- 代码工作树继承：当前独立 Git Worktree 已直接从父节点 `{parent_id}` 的提交快照检出，主入口为 `{artifact}`"
+                    f"- 代码工作树继承：当前独立 Git Worktree 已直接从父节点 `{parent_id}` 的提交快照检出，"
+                    f"主入口为 `{artifact}`"
                 )
             elif parent.get("artifact_path"):
                 lines.append(
-                    f"- 父节点代码文件：请先读取 `{parent['artifact_path']}`，在其基础上演进并将新实现写入本任务目录下的 `{artifact}`"
+                    f"- 父节点代码文件：请先读取 `{parent['artifact_path']}`，"
+                    f"在其基础上演进并将新实现写入本任务目录下的 `{artifact}`"
                 )
 
         if not use_wt:
@@ -566,7 +573,8 @@ class MCTS(Method):
             for anc in tree.trajectory_from_root(tr, parent_id):
                 anc_summary = str(anc.get("action_summary") or anc.get("focus") or "基线候选")
                 lines.append(
-                    f"- `{anc['id']}` (depth={anc['depth']}, {score_key}={_fmt_score(anc.get('raw_score'))}): {anc_summary}"
+                    f"- `{anc['id']}` (depth={anc['depth']}, "
+                    f"{score_key}={_fmt_score(anc.get('raw_score'))}): {anc_summary}"
                 )
 
         # Existing completed & in-flight siblings under the same parent
@@ -579,11 +587,13 @@ class MCTS(Method):
                 sib_summary = str(sib.get("action_summary") or "").strip()
                 if sib_summary:
                     lines.append(
-                        f"- `{sib['id']}` (状态={sib['state']}, {score_key}={_fmt_score(sib.get('raw_score'))}): {sib_summary}"
+                        f"- `{sib['id']}` (状态={sib['state']}, "
+                        f"{score_key}={_fmt_score(sib.get('raw_score'))}): {sib_summary}"
                     )
                 else:
                     lines.append(
-                        f"- `{sib['id']}` (状态={sib['state']} 并行在途, 分配方向): {sib.get('focus') or '并行差异化探索'}"
+                        f"- `{sib['id']}` (状态={sib['state']} 并行在途, 分配方向): "
+                        f"{sib.get('focus') or '并行差异化探索'}"
                     )
 
         lines.append("\n### 本节点扩展方向与差异化要求")
@@ -592,7 +602,8 @@ class MCTS(Method):
         else:
             lines.append(f"- 分配探索视角：{node.get('focus')}")
         lines.append(
-            "- 请务必提出与上述所有同父兄弟分支有实质区分度的改进方案，并在完工调用 `grove_done` 时用精炼的一句话总结核心策略。"
+            "- 请务必提出与上述所有同父兄弟分支有实质区分度的改进方案，"
+            "并在完工调用 `grove_done` 时用精炼的一句话总结核心策略。"
         )
 
         if node.get("last_error"):
@@ -632,7 +643,8 @@ class MCTS(Method):
                 "\n### 评测报错与失败详情",
                 error_msg,
                 "\n### 修复要求",
-                "- 精准修复导致报错或无效指标的缺陷，保留本分支的核心算法策略，完成后调用 `grove_done` 简要说明修复根因。",
+                "- 精准修复导致报错或无效指标的缺陷，保留本分支的核心算法策略，",
+                "完成后调用 `grove_done` 简要说明修复根因。",
             ]
         )
         return "\n".join(lines)

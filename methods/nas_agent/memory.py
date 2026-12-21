@@ -7,7 +7,8 @@ failure root causes distilled by ``reflector``, with deterministic fallback synt
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from .pareto import finite_float
 
@@ -63,7 +64,10 @@ def _synthesize_fallback_attribution(
         attr = f"{arch_name} ({change_summary}){files_txt}{diff_txt} violated gate constraints: {reason_str}."
         rule = f"Avoid parameter/latency inflation from {change_summary}; tighten bottleneck or channel width."
     elif fail_detail:
-        attr = f"{arch_name} ({change_summary}){files_txt}{diff_txt} failed during verification/training: {fail_detail}."
+        attr = (
+            f"{arch_name} ({change_summary}){files_txt}{diff_txt} "
+            f"failed during verification/training: {fail_detail}."
+        )
         rule = f"Do not repeat unstable motif ({change_summary}) without shape/norm safeguards."
     elif outcome in _POSITIVE_OUTCOMES:
         delta_txt = f" (delta {p_delta:+.4g})" if p_delta is not None else ""
@@ -207,7 +211,8 @@ def format_memory_for_architect(mem: Mapping[str, Any], *, max_lessons: int = 8)
             files = ", ".join(item.get("changed_files") or [])
             file_note = f" [files: {files}]" if files else ""
             sections.append(
-                f"- **{item.get('arch_id')} ({item.get('arch_name')})** [{item.get('outcome')}; motifs: {tags}]{file_note}: "
+                f"- **{item.get('arch_id')} ({item.get('arch_name')})** "
+                f"[{item.get('outcome')}; motifs: {tags}]{file_note}: "
                 f"{item.get('structural_attribution')} -> *Rule*: {item.get('actionable_rule')}"
             )
 

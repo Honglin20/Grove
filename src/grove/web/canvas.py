@@ -1,0 +1,300 @@
+"""The process canvas of a run page (``docs/web/pages.md`` §5): where the panels a method pushed are shown,
+the drawing and the plain data of each kind of canvas (a procedure's steps, the lineage, a strip of tasks),
+and the widths drawings are laid out for."""
+
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple
+
+from grove.plot.charts import render_panel, render_panel_svg, render_task_strip
+from grove.spec import PanelType
+from grove.web.files import clip, is_number, one_line
+from grove.web.status import COUNTED_STATUSES
+
+# A full-width chart is laid out in this many units when the page does not say how wide its column is
+# (``docs/web/chart-style.md``: one unit is 12/11 px, so 1000 units are 1091 px)
+DEFAULT_CHART_UNITS: int = 1000
+
+_HALF_GAP_UNITS: int = 16
+
+# Half of the content column is never laid out narrower than this; the canvas is this much narrower than the column
+_HALF_MIN_UNITS: int = 320
+
+CANVAS_MIN_UNITS: int = 560
+
+CANVAS_SIDE_UNITS: int = 70
+
+_VIEWBOX_RE: re.Pattern[str] = re.compile(r'viewBox="0 0 ([0-9]+) ([0-9]+)"')
+
+
+def _canvas(
+    kind: str, title: str, now_label: str, drawing: tuple[str, str], nodes: list[dict[str, Any]], **more: Any
+) -> dict[str, Any]:
+    """The process canvas: a drawing that is laid out already, and the same content as data for the page."""
+    svg_html, legend_html = drawing
+    return {
+        "kind": kind,
+        "title": title,
+        "now_label": now_label,
+        "svg_html": svg_html,
+        "legend_html": legend_html,
+        "nodes": nodes,
+        "size": _svg_units(svg_html),
+        **more,
+    }
+
+
+def _canvas_node(node: Mapping[str, Any]) -> dict[str, Any]:
+    """A lineage node of the canvas as plain data for the page.
+
+    The page draws nothing from this: the drawing is ``svg_html``. It uses this to say what is under the pointer,
+    to list a node's parent and children, and to open the tasks a node points at.
+    """
+    nid = str(node.get("id") or "")
+    clickable = node.get("clickable") is not False
+    ref = node.get("ref") if isinstance(node.get("ref"), Mapping) else {"meta": {"cand": nid}}
+    quality = node.get("quality")
+    return {
+        "id": nid,
+        "label": str(node.get("label") or nid),
+        "name": one_line(node.get("name")),
+        "summary": one_line(node.get("summary")),
+        "gen": int(node.get("gen") or 0),
+        "lane": str(node.get("lane") or ""),
+        "parent": str(node.get("parent") or ""),
+        "state": str(node.get("state") or "done"),
+        "quality": float(quality) if is_number(quality) else None,
+        "badges": [str(b) for b in (node.get("badges") or ()) if str(b).strip()],
+        "outcome": str(node.get("outcome") or ""),
+        "clickable": clickable,
+        "ref": dict(ref) if clickable else None,
+    }
+
+
+def _step_node(step: Mapping[str, Any]) -> dict[str, Any]:
+    """A step of a procedure as plain data for the page (``_canvas_node`` is the lineage one)."""
+    sid = str(step.get("id") or "")
+    title = str(step.get("title") or sid)
+    ref = step.get("ref") if isinstance(step.get("ref"), Mapping) else {"name": sid}
+    return {
+        "id": sid,
+        "label": title,
+        "name": title,
+        "state": str(step.get("status") or "pending"),
+        "ref": ref,
+        "clickable": True,
+    }
+
+
+def _steps_now_label(running: Sequence[str], failed: Sequence[str], *, status: str, otherwise: str) -> str:
+    """What a procedure says about now: the step being run, else the one that failed, else how the run stands."""
+    if running:
+        return f"正在执行 {', '.join(running)}"
+    if failed:
+        return f"出错于 {', '.join(failed)}"
+    return "全部完成" if status == "finished" else otherwise
+
+
+def _steps_canvas(
+    panel: Mapping[str, Any], width: int, *, status: str, status_sentence: str
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """The canvas and the overview strip for a ``steps`` panel: where the run is in its procedure."""
+    steps = panel["data"].get("steps") or []
+    entries = [(str(s.get("title") or s["id"]), str(s.get("status") or "pending")) for s in steps]
+    canvas = _canvas(
+        "steps",
+        str(panel.get("title") or "步骤流程"),
+        _steps_now_label(
+            [title for title, state in entries if state == "running"],
+            [title for title, state in entries if state == "failed"],
+            status=status,
+            otherwise=status_sentence,
+        ),
+        render_panel_svg(panel, width=width),
+        [_step_node(s) for s in steps],
+    )
+    strip = [
+        {"label": f"{number}. {title}", "title": title, "status": state}
+        for number, (title, state) in enumerate(entries, 1)
+    ]
+    return canvas, strip
+
+
+# How much of the best candidate's name the canvas heading carries
+_BEST_NAME_CHARS: int = 60
+
+# How late in a run the overview strip stops listing candidates
+_STRIP_CANDIDATES: int = 60
+
+
+def _svg_units(svg_html: str) -> list[int]:
+    """``[width, height]`` of a drawing in layout units, read from its ``viewBox``; ``[0, 0]`` when there is none."""
+    found = _VIEWBOX_RE.search(svg_html or "")
+    return [int(found.group(1)), int(found.group(2))] if found else [0, 0]
+
+
+def _lineage_now_label(candidates: Sequence[Mapping[str, Any]], best: Any, nodes: Sequence[Mapping[str, Any]]) -> str:
+    """``已完成 N 个节点 · M 个进行中 · 当前最优 <name>``: the best candidate by its name, where it has one."""
+    parts = [f"已完成 {sum(1 for n in candidates if n.get('state') == 'done')} 个节点"]
+    running = sum(1 for n in candidates if n.get("state") == "running")
+    if running > 0:
+        parts.append(f"{running} 个进行中")
+    if best:
+        named = next((n for n in nodes if str(n.get("id")) == str(best)), None)
+        parts.append(f"当前最优 {clip(one_line(named.get('name')) if named else '', _BEST_NAME_CHARS) or best}")
+    return " · ".join(parts)
+
+
+def _lineage_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """The canvas and the overview strip for a ``lineage`` panel: the candidates tried so far."""
+    data = panel["data"]
+    nodes = data.get("nodes") or []
+    # A node a method marks ``clickable: false`` is no candidate (the start node of a tree): not counted
+    candidates = [n for n in nodes if n.get("clickable") is not False]
+    best = data.get("best")
+    canvas = _canvas(
+        "lineage",
+        str(panel.get("title") or "候选树"),
+        _lineage_now_label(candidates, best, nodes),
+        render_panel_svg(panel, width=width),
+        [_canvas_node(n) for n in nodes],
+        best=best,
+    )
+    # A node's name says what it set out to do; the bare id is only the fallback
+    strip = [
+        {
+            "label": str(n.get("name") or n.get("label") or n["id"]),
+            "status": str(n.get("state") or "done"),
+            "id": str(n["id"]),
+        }
+        for n in candidates[-_STRIP_CANDIDATES:]
+    ]
+    return canvas, strip
+
+
+def _group_state(group: Mapping[str, Any]) -> str:
+    """``running`` while a task of the group is in hand or queued, ``failed`` when nothing succeeded, else ``done``."""
+    if group["running"] + group["ready"] > 0:
+        return "running"
+    return "failed" if group["failed"] > 0 and group["done"] == 0 else "done"
+
+
+def _group_node(group: Mapping[str, Any]) -> dict[str, Any]:
+    """A group of tasks as one item of the canvas, for a run that pushed no procedure."""
+    return {
+        "id": str(group["name"]),
+        "label": str(group["name"]),
+        "name": str(group["name"]),
+        "state": _group_state(group),
+        "ref": {"name": str(group["name"])},
+        "clickable": True,
+        "counts": {key: int(group[key]) for key in COUNTED_STATUSES},
+    }
+
+
+def _new_group(name: str) -> dict[str, Any]:
+    """The counts of a group of tasks that share a name, all at zero."""
+    return {"name": name, "done": 0, "running": 0, "ready": 0, "failed": 0, "cancelled": 0}
+
+
+def _task_strip_canvas(
+    tasks: Sequence[Mapping[str, Any]], width: int, *, status_sentence: str
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """The canvas and the overview strip for a run that pushed no procedure: its tasks by name."""
+    groups: dict[str, dict[str, Any]] = {}
+    for task in tasks:
+        group = groups.setdefault(task["name"], _new_group(task["name"]))
+        if task["status"] in group:
+            group[task["status"]] += 1
+    strip = []
+    for group in groups.values():
+        total = sum(group[key] for key in COUNTED_STATUSES)
+        strip.append(
+            {
+                "label": f"{group['name']} ({group['done']}/{total})",
+                "title": group["name"],
+                "status": _group_state(group),
+            }
+        )
+    canvas = _canvas(
+        "task_strip",
+        "任务分组",
+        status_sentence,
+        render_task_strip(list(groups.values()), width=width),
+        [_group_node(g) for g in groups.values()],
+    )
+    return canvas, strip
+
+
+class _PlacedPanels(NamedTuple):
+    """The panels of a run, each where the page shows it (`docs/web/pages.md` §3)."""
+
+    prose: list[str]  # markdown panels, rendered
+    tables: list[str]  # table panels, rendered
+    charts: list[str]  # chart panels, rendered for the width they are shown at
+    chart_meta: list[dict[str, Any]]  # what each drawing in ``charts`` is, for a page that lays them out by type
+    process: dict[str, Any] | None  # the steps or lineage panel, drawn as the canvas
+
+
+def place_panels(panels: Sequence[Mapping[str, Any]], full_units: int, half_units: int) -> _PlacedPanels:
+    """Sort the panels a method pushed into the places the page has for them."""
+    placed = _PlacedPanels([], [], [], [], None)
+    for panel in panels:
+        kind = panel["type"]
+        if kind == PanelType.MARKDOWN:
+            placed.prose.append(render_panel(panel))
+        elif kind == PanelType.TABLE:
+            placed.tables.append(render_panel(panel))
+        elif kind in (PanelType.STEPS, PanelType.LINEAGE):
+            if placed.process is None:
+                placed = placed._replace(process=panel)
+        else:
+            span = int(panel.get("span") or 1)
+            placed.charts.append(render_panel(panel, width=full_units if span >= 2 else half_units))
+            placed.chart_meta.append({"id": str(panel.get("id") or ""), "type": str(kind), "span": span})
+    return placed
+
+
+def half_chart_width(full_units: int) -> int:
+    """The width of half of the content column, inside a card: what a drawing in a half-width card is laid out for."""
+    return max(_HALF_MIN_UNITS, (full_units - _HALF_GAP_UNITS) // 2)
+
+
+def chart_widths(raw_w: str | None, raw_hw: str | None) -> tuple[int, int]:
+    """The widths the page asked for (layout units, ``w`` and ``hw``), kept inside what a drawing is laid out for."""
+
+    def clamp(raw: str | None, low: int, high: int, default: int) -> int:
+        try:
+            val = int(str(raw or "").strip())
+        except ValueError:
+            return default
+        return min(high, max(low, val)) if val > 0 else default
+
+    full = clamp(raw_w, 480, 2600, DEFAULT_CHART_UNITS)
+    return full, clamp(raw_hw, 240, 1300, half_chart_width(full))
+
+
+def canvas_of_run(
+    placed: _PlacedPanels, tasks: Sequence[Mapping[str, Any]], *, width: int, status: str, status_sentence: str
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """The canvas of a run and the strip the overview shows under it, by the kind of panel the method pushed."""
+    panel = placed.process
+    if panel is not None and panel["type"] == PanelType.STEPS:
+        return _steps_canvas(panel, width, status=status, status_sentence=status_sentence)
+    if panel is not None and panel["type"] == PanelType.LINEAGE:
+        return _lineage_canvas(panel, width)
+    return _task_strip_canvas(tasks, width, status_sentence=status_sentence)
+
+
+__all__ = [
+    "CANVAS_MIN_UNITS",
+    "CANVAS_SIDE_UNITS",
+    "DEFAULT_CHART_UNITS",
+    "canvas_of_run",
+    "chart_widths",
+    "half_chart_width",
+    "place_panels",
+]

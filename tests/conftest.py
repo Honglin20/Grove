@@ -19,8 +19,9 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
 
@@ -131,8 +132,8 @@ def _stop_web_daemon(grove_home: Path) -> bool:
 @pytest.fixture(scope="session")
 def _web_daemon_homes() -> Iterator[set[Path]]:
     """Every ``GROVE_HOME`` in which a test had a dashboard daemon spawned."""
-    from grove.plot.export import WebExporter
     from grove.spec import resolve_grove_home
+    from grove.web.export import WebExporter
 
     homes: set[Path] = set()
     spawn = WebExporter.ensure_server

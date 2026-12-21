@@ -20,13 +20,13 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Mapping
+from importlib import import_module
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Final
 
 from grove.host import detect_host
-from grove.runtime import jobs_posix, jobs_windows
-from grove.runtime._contracts import WorkdirSpec
-from grove.runtime._proc import NO_WINDOW
+from grove.runtime import NO_WINDOW, WorkdirSpec, jobs_posix, jobs_windows
 from grove.runtime.store import SQLiteStore
 from grove.spec import (
     ACTIVE_JOB_STATUSES,
@@ -48,37 +48,28 @@ def _is_pid_alive(pid: int | None, expected_create_time: float | None = None) ->
     return jobs_posix.is_process_alive(pid, expected_create_time)
 
 
+# What the package needs besides the standard library, each by the name it is imported under
+REQUIRED_PACKAGES: Final = (("PyYAML", "yaml"), ("markdown-it-py", "markdown_it"))
+
+
 def _check_python() -> dict[str, Any]:
     ver = sys.version_info
     ver_str = f"{ver.major}.{ver.minor}.{ver.micro}"
     if (ver.major, ver.minor) < (3, 11):
-        return {
-            "name": "python",
-            "status": "error",
-            "ok": False,
-            "detail": f"Python >= 3.11 required, found {ver_str} ({sys.executable})",
-        }
-    try:
-        import yaml  # noqa: F401
-    except ImportError as exc:
-        return {
-            "name": "python",
-            "status": "error",
-            "ok": False,
-            "detail": f"PyYAML dependency missing in {sys.executable}: {exc}",
-        }
-    return {
-        "name": "python",
-        "status": "ok",
-        "ok": True,
-        "detail": f"Python {ver_str} ({sys.executable})",
-    }
+        return _result("python", "error", f"Python >= 3.11 required, found {ver_str} ({sys.executable})")
+    for package, module in REQUIRED_PACKAGES:
+        try:
+            import_module(module)
+        except ImportError as exc:
+            return _result("python", "error", f"{package} dependency missing in {sys.executable}: {exc}")
+    return _result("python", "ok", f"Python {ver_str} ({sys.executable})")
 
 
 def _check_sqlite(project_dir: Path) -> dict[str, Any]:
     probe_parent = project_dir / ".grove" if (project_dir / ".grove").is_dir() else None
     try:
-        with tempfile.TemporaryDirectory(prefix="grove-doc-sql-", dir=str(probe_parent) if probe_parent else None) as td:
+        probe_dir = str(probe_parent) if probe_parent else None
+        with tempfile.TemporaryDirectory(prefix="grove-doc-sql-", dir=probe_dir) as td:
             probe_db = Path(td) / "wal_probe.db"
             conn = sqlite3.connect(str(probe_db), isolation_level=None, timeout=5.0)
             try:
@@ -91,37 +82,19 @@ def _check_sqlite(project_dir: Path) -> dict[str, Any]:
             finally:
                 conn.close()
     except sqlite3.Error as exc:
-        return {
-            "name": "sqlite",
-            "status": "error",
-            "ok": False,
-            "detail": f"SQLite {sqlite3.sqlite_version} WAL/transaction probe failed: {exc}",
-        }
+        return _result("sqlite", "error", f"SQLite {sqlite3.sqlite_version} WAL/transaction probe failed: {exc}")
 
     if journal_mode != "wal":
-        return {
-            "name": "sqlite",
-            "status": "warn",
-            "ok": True,
-            "detail": f"SQLite {sqlite3.sqlite_version} opened journal_mode={journal_mode!r} instead of 'wal'",
-        }
-    return {
-        "name": "sqlite",
-        "status": "ok",
-        "ok": True,
-        "detail": f"SQLite {sqlite3.sqlite_version} (WAL + BEGIN IMMEDIATE verified)",
-    }
+        return _result(
+            "sqlite", "warn", f"SQLite {sqlite3.sqlite_version} opened journal_mode={journal_mode!r} instead of 'wal'"
+        )
+    return _result("sqlite", "ok", f"SQLite {sqlite3.sqlite_version} (WAL + BEGIN IMMEDIATE verified)")
 
 
 def _check_git(project_dir: Path) -> dict[str, Any]:
     git_bin = shutil.which("git")
     if git_bin is None:
-        return {
-            "name": "git",
-            "status": "error",
-            "ok": False,
-            "detail": "git executable not found on PATH",
-        }
+        return _result("git", "error", "git executable not found on PATH")
 
     ver_proc = subprocess.run(
         ["git", "--version"],
@@ -131,12 +104,7 @@ def _check_git(project_dir: Path) -> dict[str, Any]:
         check=False,
     )
     if ver_proc.returncode != 0:
-        return {
-            "name": "git",
-            "status": "error",
-            "ok": False,
-            "detail": f"git --version failed: {(ver_proc.stderr or ver_proc.stdout).strip()}",
-        }
+        return _result("git", "error", f"git --version failed: {(ver_proc.stderr or ver_proc.stdout).strip()}")
     git_ver = ver_proc.stdout.strip()
 
     repo_proc = subprocess.run(
@@ -148,22 +116,14 @@ def _check_git(project_dir: Path) -> dict[str, Any]:
         check=False,
     )
     if repo_proc.returncode != 0:
-        return {
-            "name": "git",
-            "status": "warn",
-            "ok": True,
-            "detail": f"{git_ver}; {project_dir} is not inside a Git repository (worktree features disabled)",
-        }
+        return _result(
+            "git", "warn", f"{git_ver}; {project_dir} is not inside a Git repository (worktree features disabled)"
+        )
 
     raw_common = Path(repo_proc.stdout.strip())
     git_common = raw_common if raw_common.is_absolute() else (project_dir / raw_common).resolve()
     exclude_path = git_common / "info" / "exclude"
-    return {
-        "name": "git",
-        "status": "ok",
-        "ok": True,
-        "detail": f"{git_ver} (repository healthy; exclude={exclude_path})",
-    }
+    return _result("git", "ok", f"{git_ver} (repository healthy; exclude={exclude_path})")
 
 
 def _result(name: str, status: str, detail: str) -> dict[str, Any]:
@@ -179,11 +139,11 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
 
 
 def _missing_written_files(root: Path, receipt: Mapping[str, Any]) -> list[str]:
-    missing: list[str] = []
-    for rel_str in receipt.get("written_files") or ():
-        if isinstance(rel_str, str) and rel_str.strip() and not (root / rel_str).is_file():
-            missing.append(rel_str)
-    return missing
+    return [
+        rel_str
+        for rel_str in receipt.get("written_files") or ()
+        if isinstance(rel_str, str) and rel_str.strip() and not (root / rel_str).is_file()
+    ]
 
 
 def _parse_receipt_host(receipt: Mapping[str, Any]) -> HostName | None:
@@ -197,9 +157,10 @@ def _has_grove_pretooluse_hook(settings_file: Path, host: HostName) -> bool:
     hooks = _read_json_dict(settings_file).get("hooks") or {}
     marker = f"grove hook {host} PreToolUse"
     for entry in hooks.get("PreToolUse") or []:
-        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-            if any(isinstance(item, dict) and marker in str(item.get("command", "")) for item in entry["hooks"]):
-                return True
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list) and any(
+            isinstance(item, dict) and marker in str(item.get("command", "")) for item in entry["hooks"]
+        ):
+            return True
     return False
 
 
@@ -255,7 +216,7 @@ def _check_project_host(project_dir: Path) -> tuple[dict[str, Any] | None, HostN
 
     host_enum = _parse_receipt_host(receipt)
     if host_enum is None:
-        return (_result("host", "error", f"Corrupt .grove/install.json: unknown or missing 'host'"), None)
+        return (_result("host", "error", "Corrupt .grove/install.json: unknown or missing 'host'"), None)
 
     missing_files = _missing_written_files(project_dir, receipt)
     shim_path = project_dir / ".grove" / "bin" / "grove"
@@ -298,7 +259,7 @@ def _check_project_host(project_dir: Path) -> tuple[dict[str, Any] | None, HostN
 
 def _expected_role_files(project_dir: Path) -> list[str]:
     """File names of the role files the project's ``grove.yml`` method compiles to (``[]`` when unknown)."""
-    from grove.host.base import split_agent_frontmatter
+    from grove.host.templates import split_agent_frontmatter
     from grove.runtime.loader import load_project_config, parse_method_manifest, resolve_method_dir
 
     try:
@@ -358,10 +319,54 @@ def _check_host(project_dir: Path) -> tuple[list[dict[str, Any]], HostName | Non
             )
         elif expected:
             checks.append(
-                _result("role_files", "ok", f"{len(expected)} role file(s) of the project's method present in {cfg_dirname}/agents")
+                _result(
+                    "role_files",
+                    "ok",
+                    f"{len(expected)} role file(s) of the project's method present in {cfg_dirname}/agents",
+                )
             )
 
     return (checks, host, user_root)
+
+
+def _mcp_entry_problem(entry: Any) -> str | None:
+    """Describe why a ``grove`` server entry cannot be started, or ``None`` when it can."""
+    if not isinstance(entry, Mapping) or not isinstance(entry.get("command"), str) or not entry["command"].strip():
+        return "does not define a command"
+    if not Path(entry["command"]).is_file():
+        return f"points at a missing interpreter {entry['command']!r}; run 'grove install' again"
+    return None
+
+
+# Where a host keeps the MCP servers of a project: the file, the table inside it, and how a message names
+# the ``grove`` entry. A host not listed here needs no file.
+_HOST_MCP_FILES: dict[HostName, tuple[str, str, str]] = {
+    HostName.CLAUDE: (".mcp.json", "mcpServers", "mcpServers.grove"),
+    HostName.CAC: (".mcp.json", "mcpServers", "mcpServers.grove"),
+    HostName.OPENCODE: ("opencode.json", "mcp", "mcp.grove"),
+    HostName.CODEX: (".codex/config.toml", "mcp_servers", "[mcp_servers.grove]"),
+}
+
+
+def _host_mcp_problem(project_dir: Path, host: HostName | None) -> str | None:
+    """Why the ``grove`` server entry of the host's MCP file cannot be started, or ``None`` when all is well."""
+    if host is None or host not in _HOST_MCP_FILES:
+        return None
+    rel, table, entry_name = _HOST_MCP_FILES[host]
+    path = project_dir / rel
+    if not path.is_file():
+        return f"{rel} missing for installed host '{host}'"
+    try:
+        text = path.read_text(encoding="utf-8")
+        parsed = tomllib.loads(text) if rel.endswith(".toml") else json.loads(text)
+    except (OSError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
+        return f"Invalid {rel}: {exc}"
+    # A file that parses but is not an object with the table in it defines no server, as far as the host is concerned
+    servers = parsed.get(table) if isinstance(parsed, Mapping) else None
+    entry = servers.get("grove") if isinstance(servers, Mapping) else None
+    if not isinstance(entry, Mapping) or not entry.get("command"):
+        return f"{rel} does not define {entry_name} command"
+    return None
 
 
 def _check_mcp(
@@ -379,225 +384,135 @@ def _check_mcp(
     if not isinstance(srv, MCPServer):
         return _result("mcp", "error", f"Expected MCPServer instance, got {type(srv).__name__}")
 
-    def _entry_problem(entry: Any) -> str | None:
-        """Describe why a ``grove`` server entry cannot be started, or ``None`` when it can."""
-        if not isinstance(entry, Mapping) or not isinstance(entry.get("command"), str) or not entry["command"].strip():
-            return "does not define a command"
-        if not Path(entry["command"]).is_file():
-            return f"points at a missing interpreter {entry['command']!r}; run 'grove install' again"
-        return None
-
     ready = f"MCPServer('grove') ready with {len(MCP_TOOL_NAMES)} canonical tools"
 
     if user_root is not None and installed_host in (None, HostName.CLAUDE, HostName.CAC):
-        # One user-level entry serves every project, so it must not name one.
-        entry = (_read_json_dict(user_root / ".claude.json").get("mcpServers") or {}).get("grove")
-        if not isinstance(entry, Mapping):
-            return _result(
-                "mcp", "error", f"{user_root / '.claude.json'} has no mcpServers.grove entry; run 'grove install' again"
-            )
-        problem = _entry_problem(entry)
-        if problem:
-            return _result("mcp", "error", f"User-level mcpServers.grove {problem}")
-        if "--project-dir" in (entry.get("args") or []):
-            return _result(
-                "mcp",
-                "warn",
-                "User-level mcpServers.grove names one project; run 'grove install' again so it serves every project",
-            )
-        return _result("mcp", "ok", f"{ready} (user-level entry in {user_root / '.claude.json'})")
+        return _user_level_mcp_result(user_root, ready)
 
     if not project_scope:
         return _result("mcp", "ok", f"{ready} (no installation recorded)")
 
-    if installed_host in (HostName.CLAUDE, HostName.CAC):
-        mcp_json = project_dir / ".mcp.json"
-        if not mcp_json.is_file():
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": f".mcp.json missing for installed host '{installed_host}'",
-            }
-        try:
-            parsed = json.loads(mcp_json.read_text(encoding="utf-8"))
-            grove_srv = (parsed.get("mcpServers") or {}).get("grove")
-        except (OSError, json.JSONDecodeError) as exc:
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": f"Invalid .mcp.json: {exc}",
-            }
-        if not isinstance(grove_srv, Mapping) or not grove_srv.get("command"):
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": ".mcp.json does not define mcpServers.grove command",
-            }
-    elif installed_host is HostName.OPENCODE:
-        oc_json = project_dir / "opencode.json"
-        if not oc_json.is_file():
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": "opencode.json missing for installed host 'opencode'",
-            }
-        try:
-            parsed_oc = json.loads(oc_json.read_text(encoding="utf-8"))
-            grove_oc = (parsed_oc.get("mcp") or {}).get("grove")
-        except (OSError, json.JSONDecodeError) as exc:
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": f"Invalid opencode.json: {exc}",
-            }
-        if not isinstance(grove_oc, Mapping) or not grove_oc.get("command"):
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": "opencode.json does not define mcp.grove command",
-            }
-    elif installed_host is HostName.CODEX:
-        toml_file = project_dir / ".codex" / "config.toml"
-        if not toml_file.is_file():
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": ".codex/config.toml missing for installed host 'codex'",
-            }
-        try:
-            parsed_toml = tomllib.loads(toml_file.read_text(encoding="utf-8"))
-            grove_cx = (parsed_toml.get("mcp_servers") or {}).get("grove")
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": f"Invalid .codex/config.toml: {exc}",
-            }
-        if not isinstance(grove_cx, Mapping) or not grove_cx.get("command"):
-            return {
-                "name": "mcp",
-                "status": "error",
-                "ok": False,
-                "detail": ".codex/config.toml does not define [mcp_servers.grove] command",
-            }
+    problem = _host_mcp_problem(project_dir, installed_host)
+    if problem:
+        return _result("mcp", "error", problem)
+    return _result("mcp", "ok", ready)
 
-    return {
-        "name": "mcp",
-        "status": "ok",
-        "ok": True,
-        "detail": f"MCPServer('grove') ready with {len(MCP_TOOL_NAMES)} canonical tools",
-    }
+
+def _user_level_mcp_result(user_root: Path, ready: str) -> dict[str, Any]:
+    """The ``grove`` entry of the user-level MCP configuration: present, startable, and for every project."""
+    # One user-level entry serves every project, so it must not name one.
+    settings = user_root / ".claude.json"
+    entry = (_read_json_dict(settings).get("mcpServers") or {}).get("grove")
+    if not isinstance(entry, Mapping):
+        return _result("mcp", "error", f"{settings} has no mcpServers.grove entry; run 'grove install' again")
+    problem = _mcp_entry_problem(entry)
+    if problem:
+        return _result("mcp", "error", f"User-level mcpServers.grove {problem}")
+    if "--project-dir" in (entry.get("args") or []):
+        return _result(
+            "mcp",
+            "warn",
+            "User-level mcpServers.grove names one project; run 'grove install' again so it serves every project",
+        )
+    return _result("mcp", "ok", f"{ready} (user-level entry in {settings})")
+
+
+def _orphan_reason(job: Any, run_terminal: bool) -> str | None:
+    """Why a job the database knows was left behind, or ``None`` when it was not."""
+    exit_exists = bool(job.exit_path and Path(job.exit_path).is_file())
+    alive = _is_pid_alive(job.pid, job.proc_create_time)
+    if run_terminal and alive:
+        return "process_still_alive_on_terminal_run"
+    if job.status in ACTIVE_JOB_STATUSES and not exit_exists and not alive:
+        return "active_job_process_dead_without_exit_receipt"
+    return None
+
+
+def _jobs_of_run(run_dir: Path, run_id: str) -> tuple[list[dict[str, Any]], set[str]]:
+    """The jobs of one run that were left behind, and the ids of all the jobs its database knows."""
+    orphans: list[dict[str, Any]] = []
+    seen_job_ids: set[str] = set()
+    db_file = run_dir / "grove.db"
+    if not db_file.is_file():
+        return (orphans, seen_job_ids)
+    try:
+        with SQLiteStore(db_file) as store:
+            run_row = store.get_run(run_id)
+            run_terminal = run_row is not None and run_row.status in TERMINAL_RUN_STATUSES
+            for job in store.list_jobs(run_id):
+                seen_job_ids.add(job.job_id)
+                reason = _orphan_reason(job, run_terminal)
+                if reason is not None:
+                    orphans.append(
+                        {
+                            "run_id": run_id,
+                            "job_id": job.job_id,
+                            "task_id": job.task_id,
+                            "pid": job.pid,
+                            "alive": reason == "process_still_alive_on_terminal_run",
+                            "reason": reason,
+                        }
+                    )
+    except sqlite3.Error:
+        pass
+    return (orphans, seen_job_ids)
+
+
+def _heartbeat_identity(hb_file: Path) -> tuple[int | None, float | None]:
+    """The process a heartbeat file names: its pid and when it was created, as far as the file says."""
+    pid: int | None = None
+    create_time: float | None = None
+    try:
+        hb_data = json.loads(hb_file.read_text(encoding="utf-8"))
+        if isinstance(hb_data, Mapping):
+            pid = int(hb_data["pid"]) if hb_data.get("pid") is not None else None
+            create_time = float(hb_data["create_time"]) if hb_data.get("create_time") is not None else None
+    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+    return (pid, create_time)
+
+
+def _untracked_heartbeats(jobs_dir: Path, seen_job_ids: set[str], run_id: str) -> list[dict[str, Any]]:
+    """Heartbeat files of jobs the database does not know and that left no exit receipt."""
+    untracked: list[dict[str, Any]] = []
+    if not jobs_dir.is_dir():
+        return untracked
+    for hb_file in sorted(jobs_dir.glob("*.hb")):
+        jid = hb_file.stem
+        if jid in seen_job_ids or (jobs_dir / f"{jid}.exit.json").is_file():
+            continue
+        pid, create_time = _heartbeat_identity(hb_file)
+        untracked.append(
+            {
+                "run_id": run_id,
+                "job_id": jid,
+                "task_id": None,
+                "pid": pid,
+                "alive": _is_pid_alive(pid, create_time),
+                "reason": "untracked_heartbeat_without_exit_receipt",
+            }
+        )
+    return untracked
 
 
 def _scan_orphan_jobs(project_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     runs_root = project_dir / ".grove" / "runs"
     orphans: list[dict[str, Any]] = []
     if not runs_root.is_dir():
-        return (
-            {
-                "name": "orphan_jobs",
-                "status": "ok",
-                "ok": True,
-                "detail": "0 orphan jobs found",
-            },
-            orphans,
-        )
+        return (_result("orphan_jobs", "ok", "0 orphan jobs found"), orphans)
 
     for rdir in sorted(runs_root.iterdir()):
         if not rdir.is_dir():
             continue
         run_id = rdir.name
-        db_file = rdir / "grove.db"
-        jobs_dir = rdir / "jobs"
-        seen_job_ids: set[str] = set()
-
-        run_terminal = False
-        if db_file.is_file():
-            try:
-                with SQLiteStore(db_file) as store:
-                    run_row = store.get_run(run_id)
-                    if run_row is not None and run_row.status in TERMINAL_RUN_STATUSES:
-                        run_terminal = True
-                    for job in store.list_jobs(run_id):
-                        seen_job_ids.add(job.job_id)
-                        exit_exists = bool(job.exit_path and Path(job.exit_path).is_file())
-                        alive = _is_pid_alive(job.pid, job.proc_create_time)
-                        if run_terminal and alive:
-                            orphans.append(
-                                {
-                                    "run_id": run_id,
-                                    "job_id": job.job_id,
-                                    "task_id": job.task_id,
-                                    "pid": job.pid,
-                                    "alive": True,
-                                    "reason": "process_still_alive_on_terminal_run",
-                                }
-                            )
-                        elif job.status in ACTIVE_JOB_STATUSES and not exit_exists and not alive:
-                            orphans.append(
-                                {
-                                    "run_id": run_id,
-                                    "job_id": job.job_id,
-                                    "task_id": job.task_id,
-                                    "pid": job.pid,
-                                    "alive": False,
-                                    "reason": "active_job_process_dead_without_exit_receipt",
-                                }
-                            )
-            except sqlite3.Error:
-                pass
-
+        found, seen_job_ids = _jobs_of_run(rdir, run_id)
+        orphans.extend(found)
         # Also inspect raw .hb files on disk that lack a corresponding .exit.json receipt
-        if jobs_dir.is_dir():
-            for hb_file in sorted(jobs_dir.glob("*.hb")):
-                jid = hb_file.stem
-                if jid in seen_job_ids:
-                    continue
-                exit_file = jobs_dir / f"{jid}.exit.json"
-                if exit_file.is_file():
-                    continue
-                pid_val: int | None = None
-                ctime_val: float | None = None
-                try:
-                    hb_data = json.loads(hb_file.read_text(encoding="utf-8"))
-                    if isinstance(hb_data, Mapping):
-                        pid_val = int(hb_data["pid"]) if hb_data.get("pid") is not None else None
-                        ctime_val = float(hb_data["create_time"]) if hb_data.get("create_time") is not None else None
-                except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
-                    pass
-                alive = _is_pid_alive(pid_val, ctime_val)
-                orphans.append(
-                    {
-                        "run_id": run_id,
-                        "job_id": jid,
-                        "task_id": None,
-                        "pid": pid_val,
-                        "alive": alive,
-                        "reason": "untracked_heartbeat_without_exit_receipt",
-                    }
-                )
+        orphans.extend(_untracked_heartbeats(rdir / "jobs", seen_job_ids, run_id))
 
     status = "warn" if orphans else "ok"
     detail = f"{len(orphans)} orphan job(s) detected" if orphans else "0 orphan jobs found"
-    return (
-        {
-            "name": "orphan_jobs",
-            "status": status,
-            "ok": True,
-            "detail": detail,
-        },
-        orphans,
-    )
-
-
+    return (_result("orphan_jobs", status, detail), orphans)
 def _referenced_worktree_tasks_for_run(db_file: Path, run_id: str) -> tuple[bool, set[str]]:
     """Return ``(run_is_active, referenced_task_ids)`` for ``run_id``."""
     if not db_file.is_file():
@@ -632,15 +547,7 @@ def _scan_orphan_worktrees(project_dir: Path) -> tuple[dict[str, Any], list[dict
     runs_root = project_dir / ".grove" / "runs"
     orphans: list[dict[str, Any]] = []
     if not wt_root.is_dir():
-        return (
-            {
-                "name": "orphan_worktrees",
-                "status": "ok",
-                "ok": True,
-                "detail": "0 orphan worktrees found",
-            },
-            orphans,
-        )
+        return (_result("orphan_worktrees", "ok", "0 orphan worktrees found"), orphans)
 
     for run_wt_dir in sorted(wt_root.iterdir()):
         if not run_wt_dir.is_dir() or run_wt_dir.name.startswith("."):
@@ -673,15 +580,7 @@ def _scan_orphan_worktrees(project_dir: Path) -> tuple[dict[str, Any], list[dict
 
     status = "warn" if orphans else "ok"
     detail = f"{len(orphans)} orphan worktree(s) detected" if orphans else "0 orphan worktrees found"
-    return (
-        {
-            "name": "orphan_worktrees",
-            "status": status,
-            "ok": True,
-            "detail": detail,
-        },
-        orphans,
-    )
+    return (_result("orphan_worktrees", status, detail), orphans)
 
 
 def run_doctor(project_dir: Path | None = None) -> dict[str, Any]:
@@ -727,7 +626,8 @@ def format_doctor_report(report: Mapping[str, Any]) -> str:
     """Format ``run_doctor`` output for human terminal reading."""
     badge_map = {"ok": "[OK]  ", "warn": "[WARN]", "error": "[ERR] "}
     lines = [
-        f"Grove Doctor v{report.get('version', PACKAGE_VERSION)} (spec {report.get('spec', SPEC_VERSION)}) — {report.get('project_dir', '')}"
+        f"Grove Doctor v{report.get('version', PACKAGE_VERSION)} "
+        f"(spec {report.get('spec', SPEC_VERSION)}) — {report.get('project_dir', '')}"
     ]
     for chk in report.get("checks") or ():
         st = str(chk.get("status", "ok"))

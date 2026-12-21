@@ -6,7 +6,8 @@ spawns zero subprocesses, and executes 100% deterministically on replay.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from grove.api import (
     Action,
@@ -228,7 +229,7 @@ class ProfOpt(Method):
         for item in raw_jobs:
             if not isinstance(item, Mapping):
                 raise TypeError("Each entry in 'jobs' must be a mapping")
-            resources = item["resources"] if "resources" in item else {"gpu": 1}
+            resources = item.get("resources", {"gpu": 1})
             watch = item["watch"] if item.get("watch") is not None else DEFAULT_TRAIN_WATCH
             vid = str(item.get("vid", ""))
             spawned.append(
@@ -244,7 +245,8 @@ class ProfOpt(Method):
         return spawned
 
     def close(self, ctx: ContextProtocol, closing: bool = False) -> list[Task]:
-        """Drain barrier: never kill in-flight ``train`` tasks; dispatch ``po_report`` at most once after last ``train``."""
+        """Drain barrier: never kill in-flight ``train`` tasks; """
+        """dispatch ``po_report`` at most once after last ``train``."""
         s = ctx.state
         s["closing"] = bool(s.get("closing", False) or closing)
         if (

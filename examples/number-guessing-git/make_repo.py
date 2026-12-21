@@ -43,7 +43,9 @@ def make_repo(target: Path, *, interpreter: str | None = None) -> Path:
     env = {**os.environ, "GIT_AUTHOR_NAME": "grove-example", "GIT_AUTHOR_EMAIL": "grove-example@localhost",
            "GIT_COMMITTER_NAME": "grove-example", "GIT_COMMITTER_EMAIL": "grove-example@localhost"}
     for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "baseline: guess the middle of the range")):
-        done = subprocess.run(["git", *args], cwd=str(target), env=env, capture_output=True, text=True)
+        done = subprocess.run(
+            ["git", *args], cwd=str(target), env=env, capture_output=True, text=True, check=False
+        )
         if done.returncode != 0:
             raise SystemExit(f"git {' '.join(args)} failed in {target}:\n{done.stderr.strip()}")
     return target

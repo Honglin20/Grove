@@ -5,17 +5,15 @@ from __future__ import annotations
 import copy
 import json
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import yaml
 
-from grove.host.base import (
-    HostAdapter,
-    ParsedAgentTemplate,
-    backup_before_modify,
-    record_written,
-)
+from grove.host.base import HostAdapter
+from grove.host.files import backup_before_modify, record_written
+from grove.host.templates import ParsedAgentTemplate
 from grove.runtime.store import write_json_atomic, write_text_atomic
 from grove.spec import HostName
 
@@ -89,7 +87,9 @@ class OpenCodeHostAdapter(HostAdapter):
             "      tool_input: output.args || {},\n"
             "      cwd: project?.worktree || process.cwd(),\n"
             "    });\n"
-            f"    const res = spawnSync({json.dumps(sys.executable)}, ['-m', 'grove', 'hook', 'opencode', 'PreToolUse'], {{ input: payload, encoding: 'utf-8' }});\n"
+            f"    const res = spawnSync({json.dumps(sys.executable)}, "
+            f"['-m', 'grove', 'hook', 'opencode', 'PreToolUse'], "
+            f"{{ input: payload, encoding: 'utf-8' }});\n"
             "    if (res.status === 2) {\n"
             "      throw new Error(res.stderr || 'Blocked by Grove workspace guard');\n"
             "    }\n"

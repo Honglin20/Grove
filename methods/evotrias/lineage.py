@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple
 
 WARMUP_DELTA_COUNT = 4
 MAX_DELTA_HISTORY = 64
@@ -245,9 +246,8 @@ def attempt(
 
     prev_best = lin.get("best_fitness")
     state_best = s.get("best_fitness")
-    if isinstance(state_best, (int, float)) and not isinstance(state_best, bool):
-        if prev_best is None or float(state_best) > float(prev_best):
-            prev_best = float(state_best)
+    if _is_number(state_best) and (prev_best is None or float(state_best) > float(prev_best)):
+        prev_best = float(state_best)
 
     valid_fit: float | None = None
     if fitness is not None and not isinstance(fitness, bool) and math.isfinite(float(fitness)):
@@ -322,7 +322,7 @@ def note_requests(s: dict[str, Any], cand: dict[str, Any]) -> list[dict[str, Any
     parent_fit = cand.get("parent_fitness")
     if parent_fit is None and isinstance(parent_id, str) and parent_id in lin.get("cands", {}):
         raw_pf = lin["cands"][parent_id].get("fitness")
-        if isinstance(raw_pf, (int, float)) and not isinstance(raw_pf, bool):
+        if _is_number(raw_pf):
             parent_fit = float(raw_pf)
 
     reqs: list[dict[str, Any]] = []
@@ -366,7 +366,10 @@ def note_requests(s: dict[str, Any], cand: dict[str, Any]) -> list[dict[str, Any
                 "category": "error",
                 "fitness": fit,
                 "parent_fitness": parent_fit,
-                "detail": f"候选 {cid} 在第 {cand.get('attempt')} 次尝试成功修复故障（原错误：{err_trace}），最终评分 {fit}。",
+                "detail": (
+                    f"候选 {cid} 在第 {cand.get('attempt')} 次尝试成功修复故障（原错误：{err_trace}）"
+                    f"，最终评分 {fit}。"
+                ),
             }
         )
 
@@ -394,7 +397,7 @@ def note_requests(s: dict[str, Any], cand: dict[str, Any]) -> list[dict[str, Any
             }
         )
 
-    if isinstance(parent_fit, (int, float)) and not isinstance(parent_fit, bool):
+    if _is_number(parent_fit):
         pf_val = float(parent_fit)
         delta = fval - pf_val
 
@@ -474,7 +477,7 @@ def _stride_sample(items: Sequence[Any], limit: int) -> tuple[list[Any], bool]:
     indices: list[int] = []
     seen: set[int] = set()
     for i in range(limit - 1):
-        idx = int(round(i * step))
+        idx = round(i * step)
         if idx not in seen:
             seen.add(idx)
             indices.append(idx)
@@ -483,31 +486,92 @@ def _stride_sample(items: Sequence[Any], limit: int) -> tuple[list[Any], bool]:
     return [items[i] for i in indices], True
 
 
-def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build all 6 canonical EvoTrias Web panels conforming strictly to ``panel-contract.md`` §8."""
+def _candidate_outcome(candidate: Mapping[str, Any], state: str) -> str | None:
+    """What the method made of a finished candidate: it became the anchor, it improved on its parent, or it did not.
+
+    The tree colours a node by it (``docs/web/panel-contract.md`` §4, ``outcome``). ``None`` for a candidate that
+    is not finished, or that recorded no fitness to compare.
+    """
+    if state != "done":
+        return None
+    if candidate.get("achieved_new_best"):
+        return "accepted"
+    fitness, parent_fitness = candidate.get("fitness"), candidate.get("parent_fitness")
+    if isinstance(fitness, (int, float)) and isinstance(parent_fitness, (int, float)):
+        return "accepted" if float(fitness) > float(parent_fitness) else "rejected"
+    return None
+
+
+def _is_number(value: Any) -> bool:
+    """A number to compute with. ``bool`` is not one, though Python counts it an ``int``."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+class _Run(NamedTuple):
+    """What the six panels of a run are built from, read once."""
+
+    s: dict[str, Any]
+    lineage: Any
+    cands: dict[str, dict[str, Any]]
+    ordered: list[dict[str, Any]]
+    history: list[dict[str, Any]]
+    best_id: Any
+    best_fit: float | None
+    completed: int
+    minted: int
+    budget: int
+    inflight: int
+    barrier: bool
+    succeeded: int
+    repaired: int
+    failed: int
+
+
+def _read_run(s: dict[str, Any]) -> _Run:
+    """The candidates in the order the method recorded them, the best so far, and the counts of the stats panel."""
     lin = s.get("lineage", {})
-    cands_map: dict[str, dict[str, Any]] = lin.get("cands", {}) if isinstance(lin, Mapping) else {}
-    order_ids: list[str] = list(lin.get("order", [])) if isinstance(lin, Mapping) else list(cands_map.keys())
-    ordered_cands = [cands_map[cid] for cid in order_ids if cid in cands_map]
+    cands: dict[str, dict[str, Any]] = lin.get("cands", {}) if isinstance(lin, Mapping) else {}
+    order_ids: list[str] = list(lin.get("order", [])) if isinstance(lin, Mapping) else list(cands.keys())
+    ordered = [cands[cid] for cid in order_ids if cid in cands]
 
     best_id = lin.get("best_id") if isinstance(lin, Mapping) else None
     raw_best = s.get("best_fitness") if s.get("best_fitness") is not None else lin.get("best_fitness")
-    best_fit = float(raw_best) if isinstance(raw_best, (int, float)) and not isinstance(raw_best, bool) else None
+    best_fit = float(raw_best) if _is_number(raw_best) else None
 
     completed = int(s.get("completed", 0))
     minted = int(s.get("minted", 0))
     budget = int(s.get("max_total_tasks", 0))
     root_target = int(s.get("lineage_root_number", 0))
-    inflight_cnt = in_flight(s)
-    barrier_on = root_barrier(s, root_target) if root_target > 0 else False
+    inflight = in_flight(s)
+    barrier = root_barrier(s, root_target) if root_target > 0 else False
 
-    succ_cnt = sum(1 for c in ordered_cands if c.get("outcome") in ("success", "repaired"))
-    rep_cnt = sum(1 for c in ordered_cands if c.get("outcome") == "repaired")
-    fail_cnt = sum(1 for c in ordered_cands if c.get("outcome") == "all_failed")
+    succeeded = sum(1 for c in ordered if c.get("outcome") in ("success", "repaired"))
+    repaired = sum(1 for c in ordered if c.get("outcome") == "repaired")
+    failed = sum(1 for c in ordered if c.get("outcome") == "all_failed")
     history: list[dict[str, Any]] = list(lin.get("history", [])) if isinstance(lin, Mapping) else []
 
+    return _Run(
+        s=s,
+        lineage=lin,
+        cands=cands,
+        ordered=ordered,
+        history=history,
+        best_id=best_id,
+        best_fit=best_fit,
+        completed=completed,
+        minted=minted,
+        budget=budget,
+        inflight=inflight,
+        barrier=barrier,
+        succeeded=succeeded,
+        repaired=repaired,
+        failed=failed,
+    )
+
+
+def _stats_panel(run: _Run) -> dict[str, Any]:
     # 1. evo-stats (with pin: True on current best and candidate progress)
-    stats_panel: dict[str, Any] = {
+    return {
         "id": "evo-stats",
         "type": "stats",
         "title": "演化核心指标",
@@ -517,48 +581,50 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
             "items": [
                 {
                     "id": "best_fitness",
-                    "value": round(best_fit, 6) if best_fit is not None else "—",
+                    "value": round(run.best_fit, 6) if run.best_fit is not None else "—",
                     "caption": "当前最优",
-                    "compare": f"最优候选 {best_id}" if best_id else "等待首个有效评分",
+                    "compare": f"最优候选 {run.best_id}" if run.best_id else "等待首个有效评分",
                     "pin": True,
                 },
                 {
                     "id": "candidate_progress",
-                    "value": f"{completed}/{budget}" if budget > 0 else str(completed),
+                    "value": f"{run.completed}/{run.budget}" if run.budget > 0 else str(run.completed),
                     "caption": "候选进度",
-                    "compare": f"已铸造 {minted} 个候选",
+                    "compare": f"已铸造 {run.minted} 个候选",
                     "pin": True,
                 },
                 {
                     "id": "in_flight",
-                    "value": inflight_cnt,
+                    "value": run.inflight,
                     "caption": "在飞候选",
-                    "compare": "根屏障同步等待中" if barrier_on else "异步滚动补位中",
+                    "compare": "根屏障同步等待中" if run.barrier else "异步滚动补位中",
                 },
                 {
                     "id": "succeeded",
-                    "value": succ_cnt,
+                    "value": run.succeeded,
                     "caption": "成功候选",
-                    "compare": f"含调试修复 {rep_cnt} 个",
+                    "compare": f"含调试修复 {run.repaired} 个",
                 },
                 {
                     "id": "all_failed",
-                    "value": fail_cnt,
+                    "value": run.failed,
                     "caption": "全败候选",
-                    "compare": f"累计评测 {len(history)} 次",
+                    "compare": f"累计评测 {len(run.history)} 次",
                 },
             ]
         },
     }
 
-    # 2. evo-progress (running best step curve + attempt rings / null fail markers + root band + marks)
+
+def _best_points(history: list[dict[str, Any]]) -> list[list[float | int]]:
+    """The best score so far at every evaluation that had one: the steps of the curve."""
     best_pts: list[list[float | int]] = []
     running_best: float | None = None
     last_valid_idx: int | None = None
     for h in history:
         h_idx = int(h["idx"])
         h_fit = h.get("fitness")
-        if isinstance(h_fit, (int, float)) and not isinstance(h_fit, bool):
+        if _is_number(h_fit):
             fv = float(h_fit)
             last_valid_idx = h_idx
             if running_best is None or fv > running_best:
@@ -568,22 +634,24 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
     if running_best is not None and last_valid_idx is not None and best_pts and best_pts[-1][0] < last_valid_idx:
         best_pts.append([last_valid_idx, round(running_best, 6)])
 
-    raw_attempts: list[list[float | int | None]] = [
+    return best_pts
+
+
+def _attempt_points(history: list[dict[str, Any]]) -> list[list[float | int | None]]:
+    """Every evaluation as it scored, ``None`` for a failed one: the hollow circles and the crosses."""
+    return [
         [
             int(h["idx"]),
             round(float(h["fitness"]), 6)
-            if isinstance(h.get("fitness"), (int, float)) and not isinstance(h.get("fitness"), bool)
+            if _is_number(h.get("fitness"))
             else None,
         ]
         for h in history
     ]
 
-    sampled_best, s_b = _stride_sample(best_pts, 800)
-    sampled_att, s_a = _stride_sample(raw_attempts, 1000)
-    prog_caption = "空心圆为每次有效评分，底部 × 为失败尝试，主阶梯线为迄今历史最优。"
-    if s_b or s_a:
-        prog_caption += "（已抽样）"
 
+def _root_band(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The shaded span of the evaluations that belonged to the root phase."""
     root_eval_xs = [int(h["idx"]) for h in history if h.get("root")]
     bands: list[dict[str, Any]] = []
     if root_eval_xs:
@@ -595,11 +663,15 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
                 "role": "lilac",
             }
         )
+    return bands
 
+
+def _guidance_marks(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Where a person stepped in and where a guidance was used, keeping the last 24."""
     marks: list[dict[str, Any]] = []
     for h in history:
         h_fit = h.get("fitness")
-        if not isinstance(h_fit, (int, float)) or isinstance(h_fit, bool):
+        if not _is_number(h_fit):
             continue
         if h.get("tag") == "user":
             marks.append(
@@ -621,6 +693,19 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
             )
     if len(marks) > 24:
         marks = marks[-24:]
+    return marks
+
+
+def _progress_panel(run: _Run) -> dict[str, Any]:
+    # 2. evo-progress (running best step curve + attempt rings / null fail markers + root band + marks)
+    sampled_best, best_cut = _stride_sample(_best_points(run.history), 800)
+    sampled_att, attempts_cut = _stride_sample(_attempt_points(run.history), 1000)
+    prog_caption = "空心圆为每次有效评分，底部 × 为失败尝试，主阶梯线为迄今历史最优。"
+    if best_cut or attempts_cut:
+        prog_caption += "（已抽样）"
+
+    bands = _root_band(run.history)
+    marks = _guidance_marks(run.history)
 
     x_axis_cfg: dict[str, Any] = {"label": "评测次数", "kind": "index"}
     if not sampled_best and not any(a[1] is not None for a in sampled_att):
@@ -644,8 +729,9 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
         progress_data["bands"] = bands
     if marks:
         progress_data["marks"] = marks
-
-    progress_panel: dict[str, Any] = {
+    if best_cut or attempts_cut:
+        progress_data["sampled"] = True  # the page says it in the legend
+    return {
         "id": "evo-progress",
         "type": "progress",
         "title": "历史最优演进曲线",
@@ -656,96 +742,117 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
         "data": progress_data,
     }
 
+
+class _Span(NamedTuple):
+    """The lowest and the highest score among the candidates; a node's quality is measured between them."""
+
+    min: float
+    max: float
+
+
+def _node_badges(candidate: Mapping[str, Any], outcome: Any) -> list[str]:
+    """What the node shows next to its name: set by a person, repaired, its score, the guidance it followed."""
+    badges: list[str] = []
+    if candidate.get("tag") == "user":
+        badges.append("user")
+    if outcome == "repaired":
+        badges.append("修复")
+    raw_fit = candidate.get("fitness")
+    if _is_number(raw_fit):
+        badges.append(f"{float(raw_fit):.6g}")
+    g_info = candidate.get("guidance")
+    if isinstance(g_info, Mapping) and g_info.get("id"):
+        badges.append(str(g_info["id"]))
+    return badges
+
+
+def _tree_node(candidate: Mapping[str, Any], run: _Run, kept_ids: set[str], span: _Span) -> tuple[dict[str, Any], bool]:
+    """One node of the tree, and whether it refers to other nodes that the tree keeps (the last such is the focus)."""
+    cid = str(candidate["id"])
+    outcome = candidate.get("outcome")
+    if outcome in ("success", "repaired"):
+        n_state = "done"
+    elif outcome == "all_failed":
+        n_state = "failed"
+    else:
+        n_state = "running"
+
+    n_outcome = _candidate_outcome(candidate, n_state)
+
+    raw_cf = candidate.get("fitness")
+    quality: float | None = None
+    if _is_number(raw_cf):
+        cf = float(raw_cf)
+        if cid == run.best_id:
+            quality = 1.0
+        elif span.max > span.min:
+            quality = round(min(1.0, max(0.0, (cf - span.min) / (span.max - span.min))), 4)
+        else:
+            quality = 0.85
+
+    insp = [
+        str(r)
+        for r in candidate.get("refs", [])
+        if str(r) in kept_ids and str(r) != candidate.get("parent")
+    ]
+
+    parent_ref = candidate.get("parent")
+    if parent_ref not in kept_ids:
+        parent_ref = None
+
+    node = {
+        "id": cid,
+        "label": cid,
+        "name": _node_name(candidate, run.cands),
+        "summary": _node_summary(candidate),
+        "gen": int(candidate.get("gen", 0)),
+        "lane": str(candidate.get("lane") or cid),
+        "parent": parent_ref,
+        "order": int(candidate.get("order", 1)),
+        "quality": quality,
+        "state": n_state,
+        "outcome": n_outcome,
+        "badges": _node_badges(candidate, outcome),
+        "insp": insp,
+        "ref": {"meta": {"cand": cid}},
+    }
+    return node, bool(insp)
+
+
+def _lineage_panel(run: _Run) -> dict[str, Any]:
     # 3. evo-lineage (multi-lane DAG with normalized quality in [0, 1], user badges, insp, ref)
     valid_scores = [
         float(c["fitness"])
-        for c in ordered_cands
-        if isinstance(c.get("fitness"), (int, float)) and not isinstance(c.get("fitness"), bool)
+        for c in run.ordered
+        if _is_number(c.get("fitness"))
     ]
     min_sc = min(valid_scores) if valid_scores else 0.0
     max_sc = max(valid_scores) if valid_scores else 1.0
+    span = _Span(min_sc, max_sc)
 
-    cands_for_tree, tree_sampled = _stride_sample(ordered_cands, MAX_PLOT_ITEMS)
+    cands_for_tree, tree_sampled = _stride_sample(run.ordered, MAX_PLOT_ITEMS)
     kept_ids = {str(c["id"]) for c in cands_for_tree}
-    if best_id and best_id in cands_map and best_id not in kept_ids:
-        cands_for_tree.append(cands_map[best_id])
-        kept_ids.add(best_id)
+    if run.best_id and run.best_id in run.cands and run.best_id not in kept_ids:
+        cands_for_tree.append(run.cands[run.best_id])
+        kept_ids.add(run.best_id)
 
     nodes_out: list[dict[str, Any]] = []
     focus_cand_id: str | None = None
-    for c in cands_for_tree:
-        cid = str(c["id"])
-        outcome = c.get("outcome")
-        if outcome in ("success", "repaired"):
-            n_state = "done"
-        elif outcome == "all_failed":
-            n_state = "failed"
-        else:
-            n_state = "running"
-
-        raw_cf = c.get("fitness")
-        quality: float | None = None
-        if isinstance(raw_cf, (int, float)) and not isinstance(raw_cf, bool):
-            cf = float(raw_cf)
-            if cid == best_id:
-                quality = 1.0
-            elif max_sc > min_sc:
-                quality = round(min(1.0, max(0.0, (cf - min_sc) / (max_sc - min_sc))), 4)
-            else:
-                quality = 0.85
-
-        badges: list[str] = []
-        if c.get("tag") == "user":
-            badges.append("user")
-        if outcome == "repaired":
-            badges.append("修复")
-        raw_fit = c.get("fitness")
-        if isinstance(raw_fit, (int, float)) and not isinstance(raw_fit, bool):
-            badges.append(f"{float(raw_fit):.6g}")
-        g_info = c.get("guidance")
-        if isinstance(g_info, Mapping) and g_info.get("id"):
-            badges.append(str(g_info["id"]))
-
-        insp = [
-            str(r)
-            for r in c.get("refs", [])
-            if str(r) in kept_ids and str(r) != c.get("parent")
-        ]
-        if insp:
-            focus_cand_id = cid
-
-        parent_ref = c.get("parent")
-        if parent_ref not in kept_ids:
-            parent_ref = None
-
-        nodes_out.append(
-            {
-                "id": cid,
-                "label": cid,
-                "name": _node_name(c, cands_map),
-                "summary": _node_summary(c),
-                "gen": int(c.get("gen", 0)),
-                "lane": str(c.get("lane") or cid),
-                "parent": parent_ref,
-                "order": int(c.get("order", 1)),
-                "quality": quality,
-                "state": n_state,
-                "badges": badges,
-                "insp": insp,
-                "ref": {"meta": {"cand": cid}},
-            }
-        )
+    for candidate in cands_for_tree:
+        node, has_refs = _tree_node(candidate, run, kept_ids, span)
+        nodes_out.append(node)
+        if has_refs:
+            focus_cand_id = str(node["id"])
 
     lanes_out = [
         {"id": str(ln["id"]), "label": str(ln.get("label") or ln["id"])}
-        for ln in (lin.get("lanes", []) if isinstance(lin, Mapping) else [])
+        for ln in (run.lineage.get("lanes", []) if isinstance(run.lineage, Mapping) else [])
         if isinstance(ln, Mapping) and ln.get("id")
     ]
     lin_caption = "实线为父子演化边，虚线为跨谱系参考；圆半径随质量单调增大，★ 为当前全局最优。"
     if tree_sampled:
         lin_caption += "（已抽样）"
-
-    lineage_panel: dict[str, Any] = {
+    return {
         "id": "evo-lineage",
         "type": "lineage",
         "title": "多谱系候选演化树",
@@ -755,14 +862,18 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
         "caption": lin_caption,
         "data": {
             "lanes": lanes_out,
-            "best": best_id if (best_id and best_id in kept_ids) else None,
+            "best": run.best_id if (run.best_id and run.best_id in kept_ids) else None,
             "focus": focus_cand_id,
             "nodes": nodes_out,
+            "col_label": "第 {n} 代",  # a column is a generation
+            "sampled": True if tree_sampled else None,
         },
     }
 
+
+def _guidance_panel(run: _Run) -> dict[str, Any]:
     # 4. evo-guidance (table tracking meta-guidance usage and outcomes)
-    meta_items: list[dict[str, Any]] = list(s.get("meta", {}).get("items", []))
+    meta_items: list[dict[str, Any]] = list(run.s.get("meta", {}).get("items", []))
     guidance_rows: list[list[Any]] = []
     for it in meta_items[:MAX_PLOT_ITEMS]:
         if not isinstance(it, Mapping):
@@ -775,13 +886,12 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
                 str(it.get("title") or ""),
                 str(it.get("strategy_type") or ""),
                 f"{int(it.get('used', 0))}/{int(it.get('max_uses', 1))}",
-                round(float(af), 6) if isinstance(af, (int, float)) and not isinstance(af, bool) else None,
-                round(float(bcf), 6) if isinstance(bcf, (int, float)) and not isinstance(bcf, bool) else None,
+                round(float(af), 6) if _is_number(af) else None,
+                round(float(bcf), 6) if _is_number(bcf) else None,
                 str(it.get("outcome") or "pending"),
             ]
         )
-
-    guidance_panel: dict[str, Any] = {
+    return {
         "id": "evo-guidance",
         "type": "table",
         "title": "平台期元指导追踪",
@@ -793,8 +903,10 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
         },
     }
 
+
+def _notes_panel(run: _Run) -> dict[str, Any]:
     # 5. evo-notes (markdown overview of distilled knowledge)
-    note_items: list[dict[str, Any]] = list(s.get("notes", {}).get("items", []))
+    note_items: list[dict[str, Any]] = list(run.s.get("notes", {}).get("items", []))
     if not note_items:
         notes_md = "暂无已沉淀的经验 Notes。当候选产生新最优、显著增益、显著退步、调试修复或耗尽失败时将自动触发蒸馏。"
     else:
@@ -813,8 +925,7 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
                 f"- **[{cat_tag}] {n.get('title', '')}** (`{n.get('cand_id', '')}`): {n.get('actionable_guidance', '')}"
             )
         notes_md = "\n".join(md_lines)
-
-    notes_panel: dict[str, Any] = {
+    return {
         "id": "evo-notes",
         "type": "markdown",
         "title": "经验蒸馏知识库",
@@ -823,13 +934,11 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
         "data": {"text": notes_md},
     }
 
+
+def _attempts_panel(run: _Run) -> dict[str, Any]:
     # 6. evo-attempts (candidate leaderboard & attempt table)
-    scored_cands = [
-        c for c in ordered_cands if isinstance(c.get("fitness"), (int, float)) and not isinstance(c.get("fitness"), bool)
-    ]
-    unscored_cands = [
-        c for c in ordered_cands if not (isinstance(c.get("fitness"), (int, float)) and not isinstance(c.get("fitness"), bool))
-    ]
+    scored_cands = [c for c in run.ordered if _is_number(c.get("fitness"))]
+    unscored_cands = [c for c in run.ordered if not _is_number(c.get("fitness"))]
     scored_cands.sort(key=lambda c: float(c["fitness"]), reverse=True)
     ranked_cands, att_sampled = _stride_sample(scored_cands + unscored_cands, MAX_PLOT_ITEMS)
 
@@ -837,9 +946,9 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
     for c in ranked_cands:
         cf = c.get("fitness")
         pf = c.get("parent_fitness")
-        cf_num = round(float(cf), 6) if isinstance(cf, (int, float)) and not isinstance(cf, bool) else None
+        cf_num = round(float(cf), 6) if _is_number(cf) else None
         delta_str: str | None = None
-        if cf_num is not None and isinstance(pf, (int, float)) and not isinstance(pf, bool):
+        if cf_num is not None and _is_number(pf):
             diff = float(cf) - float(pf)
             delta_str = f"{diff:+.4f}"
 
@@ -863,8 +972,7 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
     att_caption = "按有效评分降序排列；前两名自动标记优胜徽标。"
     if att_sampled:
         att_caption += "（已抽样）"
-
-    attempts_panel: dict[str, Any] = {
+    return {
         "id": "evo-attempts",
         "type": "table",
         "title": "候选尝试与评分榜",
@@ -881,11 +989,15 @@ def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
         },
     }
 
+
+def panels(s: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build all 6 canonical EvoTrias Web panels conforming strictly to ``panel-contract.md`` §8."""
+    run = _read_run(s)
     return [
-        stats_panel,
-        progress_panel,
-        lineage_panel,
-        guidance_panel,
-        notes_panel,
-        attempts_panel,
+        _stats_panel(run),
+        _progress_panel(run),
+        _lineage_panel(run),
+        _guidance_panel(run),
+        _notes_panel(run),
+        _attempts_panel(run),
     ]

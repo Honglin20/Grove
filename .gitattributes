@@ -1,3 +1,5 @@
 # Shell scripts must stay LF in every checkout: they are run with bash on Windows too, and a wheel
 # built from a CRLF checkout would ship scripts that fail under Linux evaluators.
 *.sh text eol=lf
+# Vendored browser libraries are kept byte for byte as published, so each can be checked against its upstream file.
+src/grove/web/static/vendor/*.js -text

@@ -7,7 +7,8 @@ operations are 100% deterministic and scale-invariant across arbitrary objective
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 _TIE_EPS = 1e-12
 
@@ -102,10 +103,7 @@ def normalize_score(
     span = s_max - s_min
     if span <= 0.0 or not math.isfinite(span):
         return 0.5
-    if direction == "min":
-        q = (s_max - raw_score) / span
-    else:
-        q = (raw_score - s_min) / span
+    q = (s_max - raw_score) / span if direction == "min" else (raw_score - s_min) / span
     return min(1.0, max(0.0, q))
 
 

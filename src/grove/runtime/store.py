@@ -19,9 +19,10 @@ import re
 import sqlite3
 import tempfile
 import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any
 
 from grove.runtime._atomic import replace_file
 from grove.runtime._contracts import (
@@ -589,10 +590,6 @@ class SQLiteStore:
         row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         return _row_to_run(row) if row is not None else None
 
-    def list_runs(self) -> list[RunRow]:
-        rows = self._conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
-        return [_row_to_run(r) for r in rows]
-
     # ------------------------------------------------------------------
     # 2. events (with idempotency & single-copy state_json overwrite)
     # ------------------------------------------------------------------
@@ -667,7 +664,8 @@ class SQLiteStore:
         state_json: str,
         delivered_at: float | None = None,
     ) -> bool:
-        """Mark ``seq`` delivered, single-copy overwrite ``runs.state_json``, and write sparse checkpoint every 200 events.
+        """Mark ``seq`` delivered, single-copy overwrite ``runs.state_json``, and write sparse
+        checkpoint every 200 events.
 
         The event flip is conditional on ``delivered = 0`` and returns ``False`` (without touching the run row)
         when another caller already delivered it, so a stale read can never hand one event to the method twice.

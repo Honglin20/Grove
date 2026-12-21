@@ -34,7 +34,7 @@ def _softmax_cross_entropy_and_acc(
     correct = 0
     grad_logits: list[list[float]] = []
 
-    for row, y in zip(logits, targets):
+    for row, y in zip(logits, targets, strict=False):
         if any(not math.isfinite(v) for v in row):
             return float("nan"), 0.0, []
         m = max(row)

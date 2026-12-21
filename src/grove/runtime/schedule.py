@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Final, Mapping, Sequence
+from typing import Any, Final
 
 from grove.runtime._contracts import (
     CommitSnapshot,
@@ -16,7 +17,6 @@ from grove.runtime._contracts import (
     ProcessSupervisorProtocol,
     ResourcePoolProtocol,
     RunRow,
-    TaskRow,
     WorkdirSpec,
     WorkspaceManagerProtocol,
 )
@@ -221,7 +221,8 @@ def reclaim_exited_agents(
                         "reason": str(FailReason.AGENT_ABORTED),
                         "message": (
                             f"Subagent exited abnormally without calling grove_done "
-                            f"after {task.dispatch_count} dispatches (retry limit {MAX_ABNORMAL_EXIT_RETRIES} exhausted)"
+                            f"after {task.dispatch_count} dispatches "
+                            f"(retry limit {MAX_ABNORMAL_EXIT_RETRIES} exhausted)"
                         ),
                         "duration": total_dur,
                         "finished_at": ts,
@@ -602,10 +603,10 @@ def validate_and_record_done(
 
 
 __all__ = [
-    "GroveDoneValidationError",
     "MAX_ABNORMAL_EXIT_RETRIES",
     "SUBAGENT_WATCH_ORIGIN",
     "WAITER_LEASE_MARGIN_SECONDS",
+    "GroveDoneValidationError",
     "acquire_waiter_lease_if_needed",
     "claim_agent_dispatches",
     "reclaim_exited_agents",

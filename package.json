@@ -1,0 +1,16 @@
+{
+  "name": "grove-dashboard-scripts",
+  "private": true,
+  "description": "Lint and format tools for the dashboard's page scripts under src/grove/web/static/js. The product itself needs no Node: the scripts are loaded as they are.",
+  "scripts": {
+    "lint": "eslint src/grove/web/static/js",
+    "format": "prettier --write src/grove/web/static/js",
+    "format:check": "prettier --check src/grove/web/static/js"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "eslint": "^9.39.4",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.3"
+  }
+}

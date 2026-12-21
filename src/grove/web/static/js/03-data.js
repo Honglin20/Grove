@@ -1,0 +1,217 @@
+/* Grove dashboard: reading the data.
+   The connection to the server and its state, the reads themselves (with ETags, so an unchanged answer costs
+   nothing), the widths the drawings are laid out for, and the quiet polling that keeps the page current while
+   it is visible. */
+(function (G) {
+  "use strict";
+
+  const { store } = G;
+
+  // ---------- the connection ----------
+
+  const net = { online: true, lastOk: 0, error: "", status: 0 };
+
+  const etagCache = new Map();
+
+  async function getJSON(url) {
+    const hit = etagCache.get(url);
+    let res;
+    try {
+      res = await fetch(url, { cache: "no-store", headers: hit && hit.etag ? { "If-None-Match": hit.etag } : {} });
+    } catch (err) {
+      netOffline(err && err.message ? err.message : "网络错误");
+      throw err;
+    }
+    if (res.status === 304 && hit) {
+      netOk();
+      return hit.data;
+    }
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      const err = new Error((body && body.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      // A run that is not there is an answer, not a broken connection; the server failing to answer is both
+      if (res.status >= 500) netOffline(err.message);
+      else netOk();
+      throw err;
+    }
+    const data = await res.json();
+    etagCache.set(url, { etag: res.headers.get("ETag") || "", data });
+    netOk();
+    return data;
+  }
+
+  function netOk() {
+    net.status = 0;
+    net.error = "";
+    const was = net.online;
+    net.online = true;
+    net.lastOk = Date.now();
+    if (!was) G.emit("net");
+  }
+
+  function netOffline(message) {
+    const was = net.online;
+    net.online = false;
+    net.error = String(message || "");
+    if (was || !net.error) G.emit("net");
+  }
+
+  function qs(obj) {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined || v === null || v === "" || v === false) continue;
+      p.set(k, String(v));
+    }
+    return p.toString();
+  }
+
+  // The address of a read about the run the page is on
+  function runParams(extra) {
+    const r = G.route.current;
+    return qs({ run_id: r.runId, project: r.project, ...extra });
+  }
+
+  // ---------- the widths the drawings are laid out for ----------
+
+  // A drawing is laid out in units and shown at 12/11 px per unit (``grove.plot.charts.TEXT_SCALE``): 11 units
+  // of text are 12 px on the page.
+  const CARD_PAD_X = 48; // a chart card's left and right padding together, in px
+  const GRID_GAP = 16; // between two half-width cards, in px
+
+  const layout = { full: 1000, half: 492, used: "", width: 1000 };
+  function measureLayout() {
+    const main = document.querySelector("main.main");
+    let width = main ? main.clientWidth - 48 : window.innerWidth - 300;
+    if (!(width > 480)) width = 1000;
+    width = Math.min(width, 1760); // the content column is not laid out wider than this
+    const half = Math.max(240, Math.floor((width - CARD_PAD_X - GRID_GAP) / 2 / G.TEXT_SCALE));
+    const full = Math.max(480, Math.floor((width - CARD_PAD_X) / G.TEXT_SCALE));
+    layout.full = Math.min(full, 2600);
+    layout.half = Math.min(half, 1300);
+    layout.width = width; // how many pixels the content column has inside its padding
+  }
+
+  // ---------- the reads ----------
+
+  const api = {
+    projects() {
+      if (G.ARCHIVE)
+        return Promise.resolve({
+          projects: [{ project_id: "archive", project_name: G.ARCHIVE.run.project_name }],
+          runs: [G.ARCHIVE.home_row],
+        });
+      return getJSON("/api/projects");
+    },
+    run() {
+      if (G.ARCHIVE) return Promise.resolve(G.ARCHIVE.run);
+      layout.used = `${layout.full}x${layout.half}`;
+      return getJSON(`/api/run?${runParams({ w: layout.full, hw: layout.half })}`);
+    },
+    task(taskId) {
+      if (G.ARCHIVE) return Promise.resolve((G.ARCHIVE.tasks_detail || {})[taskId] || null);
+      return getJSON(`/api/task?${runParams({ task_id: taskId })}`);
+    },
+    log(taskId) {
+      if (G.ARCHIVE) {
+        const detail = (G.ARCHIVE.tasks_detail || {})[taskId];
+        return Promise.resolve(
+          detail && detail.log_full
+            ? detail.log_full
+            : { log: detail ? detail.log_tail || "" : "", total_lines: 0, start_line: 1, truncated: false },
+        );
+      }
+      return getJSON(`/api/job-log?${runParams({ task_id: taskId })}`);
+    },
+    transcript(taskId, dispatch) {
+      if (G.ARCHIVE) {
+        const byTask = (G.ARCHIVE.transcripts || {})[taskId] || {};
+        return Promise.resolve(byTask[String(dispatch)] || { found: false, messages: [] });
+      }
+      return getJSON(`/api/agent-transcript?${runParams({ task_id: taskId, dispatch })}`);
+    },
+    file(taskId, path) {
+      if (G.ARCHIVE) {
+        const byTask = (G.ARCHIVE.files || {})[taskId] || {};
+        return Promise.resolve({ path, content: byTask[path] || "", archived: path in byTask });
+      }
+      return getJSON(`/api/file?${runParams({ task_id: taskId, path })}`);
+    },
+    compare(specs) {
+      return getJSON(`/api/compare?${qs({ runs: specs.join(",") })}`);
+    },
+    archiveUrl(runId, project) {
+      return G.ARCHIVE ? "" : `/api/archive?${qs({ run_id: runId, project })}`;
+    },
+    logDownloadUrl(taskId) {
+      return G.ARCHIVE ? "" : `/api/job-log?${runParams({ task_id: taskId, raw: 1 })}`;
+    },
+  };
+
+  // ---------- polling ----------
+
+  // The page reads what changed every few seconds while the person watches. A run that is over hardly ever
+  // changes, so its page asks more slowly; a hidden tab asks not at all, and catches up when it is back.
+  const POLL_LIVE_MS = 4000;
+  const POLL_SETTLED_MS = 20000;
+
+  const poll = {
+    enabled: !G.ARCHIVE,
+    on: true,
+    timer: null,
+    tick: null,
+    running: false,
+    start() {
+      if (this.timer || !this.enabled) return;
+      const loop = () => {
+        this.timer = setTimeout(async () => {
+          this.timer = null;
+          await this.kick();
+          loop();
+        }, this.delay());
+      };
+      loop();
+    },
+    stop() {
+      clearTimeout(this.timer);
+      this.timer = null;
+    },
+    // How long the wait before the next read: a run that is over gets a slower beat
+    delay() {
+      const r = G.route.current;
+      const run = r && r.view === "run" ? store.run : null;
+      return run && G.TERMINAL_STATUSES.has(run.status) ? POLL_SETTLED_MS : POLL_LIVE_MS;
+    },
+    async kick() {
+      if (!this.enabled || !this.on || document.hidden || this.running || !this.tick) return;
+      this.running = true;
+      try {
+        await this.tick();
+      } catch {
+        // The page said so already (``net``); the next tick asks again
+      }
+      this.running = false;
+    },
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) poll.stop();
+    else {
+      poll.start();
+      poll.kick();
+    }
+  });
+
+  // Once a second: what counts by itself (how long a run has been going, how long ago it last changed)
+  const tockers = [];
+  setInterval(() => {
+    const now = Date.now();
+    tockers.forEach((fn) => fn(now));
+  }, 1000);
+
+  G.net = net;
+  G.api = api;
+  G.layout = layout;
+  G.measureLayout = measureLayout;
+  G.poll = poll;
+  G.tockers = tockers;
+})(window.Grove);

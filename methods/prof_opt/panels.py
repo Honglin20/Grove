@@ -7,7 +7,8 @@ standard library modules and ``grove.api``.
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from grove.api import ContextProtocol, TaskDone, TaskFailed
 
@@ -73,12 +74,6 @@ def extract_primary_metric_with_direction(payload: Mapping[str, Any]) -> tuple[f
     return None, "max"
 
 
-def extract_primary_metric(payload: Mapping[str, Any]) -> float | None:
-    """Extract a representative finite scalar metric from a ``train`` ``output_json`` mapping."""
-    metric, _ = extract_primary_metric_with_direction(payload)
-    return metric
-
-
 def record_spawned_trains(
     state: dict[str, Any],
     *,
@@ -116,7 +111,7 @@ def sync_train_task_ids(ctx: ContextProtocol) -> list[dict[str, Any]]:
     unbound_records = [r for r in records if not r.get("task_id")]
     unmatched_views = [v for v in known_views if v.id not in bound_ids]
 
-    for rec, view in zip(unbound_records, unmatched_views):
+    for rec, view in zip(unbound_records, unmatched_views, strict=False):
         rec["task_id"] = view.id
         v_vid = str(view.meta.get("vid") or "").strip()
         if v_vid:
@@ -203,7 +198,9 @@ def record_train_completion(
         target["outcome"] = str(ev.error).strip() or "训练异常终止"
 
 
-def _downsample_records(ordered: list[dict[str, Any]], limit: int = _MAX_TABLE_ROWS) -> tuple[list[dict[str, Any]], bool]:
+def _downsample_records(
+    ordered: list[dict[str, Any]], limit: int = _MAX_TABLE_ROWS
+) -> tuple[list[dict[str, Any]], bool]:
     """Deterministically downsample ``ordered`` train records to ``<= limit`` preserving top & latest entries."""
     total = len(ordered)
     if total <= limit:
@@ -216,7 +213,7 @@ def _downsample_records(ordered: list[dict[str, Any]], limit: int = _MAX_TABLE_R
         sampled_mid = mid_pool
     else:
         step = (len(mid_pool) - 1) / max(1, mid_budget - 1)
-        idxs = sorted({min(len(mid_pool) - 1, int(round(i * step))) for i in range(mid_budget)})
+        idxs = sorted({min(len(mid_pool) - 1, round(i * step)) for i in range(mid_budget)})
         sampled_mid = [mid_pool[i] for i in idxs]
     combined = ordered[:head_keep] + sampled_mid + ordered[total - tail_keep :]
     return combined[:limit], True
@@ -405,7 +402,6 @@ __all__ = [
     "EXECUTION_STEP_IDS",
     "STEP_ORDER",
     "build_panels",
-    "extract_primary_metric",
     "extract_primary_metric_with_direction",
     "initial_node_statuses",
     "record_spawned_trains",

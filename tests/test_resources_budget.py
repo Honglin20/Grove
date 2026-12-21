@@ -7,7 +7,8 @@ Covers:
 - Deadlock-free lexicographical all-or-nothing multi-pool acquisition & concurrent thread stress safety
 - Nested transaction safety (`BEGIN IMMEDIATE` outside vs `SAVEPOINT` when connection is already in a transaction)
 - Exact 1D interval union `active_seconds` (`merge_intervals`) excluding offline gaps and collapsing parallel overlaps
-- `agent_seconds` summation and multi-token `resource_seconds` overlap accounting (immune to delayed offline lease release)
+- `agent_seconds` summation and multi-token `resource_seconds` overlap accounting
+  (immune to delayed offline lease release)
 - `exceeded_reason` checks across `walltime`, `active_time`, and `tasks`
 """
 
@@ -70,7 +71,7 @@ class TestResourcePoolLeasing:
             acq1 = pool.try_acquire(run_id="r-1", holder_kind="job", holder_id="j-1", requests={"accel": 2})
             assert acq1 is not None
             leases1, env1 = acq1
-            assert [l.token for l in leases1] == ["0", "1"]
+            assert [lease.token for lease in leases1] == ["0", "1"]
             assert env1 == {
                 "VISIBLE_SLOTS": "0,1",
                 "PRIMARY_SLOT": "0",
@@ -81,7 +82,7 @@ class TestResourcePoolLeasing:
             acq2 = pool.try_acquire(run_id="r-1", holder_kind="job", holder_id="j-2", requests={"accel": 2})
             assert acq2 is not None
             leases2, env2 = acq2
-            assert [l.token for l in leases2] == ["2", "3"]
+            assert [lease.token for lease in leases2] == ["2", "3"]
             assert env2["VISIBLE_SLOTS"] == "2,3"
             assert env2["PRIMARY_SLOT"] == "2"
 
@@ -93,7 +94,7 @@ class TestResourcePoolLeasing:
             pool.release_for_holder(run_id="r-1", holder_id="j-1")
             acq3_retry = pool.try_acquire(run_id="r-1", holder_kind="job", holder_id="j-3", requests={"accel": 1})
             assert acq3_retry is not None
-            assert [l.token for l in acq3_retry[0]] == ["0"]
+            assert [lease.token for lease in acq3_retry[0]] == ["0"]
         finally:
             conn.close()
 
@@ -125,7 +126,7 @@ class TestResourcePoolLeasing:
                 acq1 = pool.try_acquire(run_id="r-1", holder_kind="job", holder_id="j-p1", requests={"port": 2})
                 assert acq1 is not None
                 leases1, env1 = acq1
-                leased_ports_1 = [int(l.token) for l in leases1]
+                leased_ports_1 = [int(lease.token) for lease in leases1]
                 assert len(leased_ports_1) == 2
                 assert len(set(leased_ports_1)) == 2
                 # Must NOT lease the OS-occupied port!

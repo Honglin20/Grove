@@ -14,7 +14,9 @@ import pytest
 from grove.runtime.loader import load_method, load_project_config
 from grove.runtime.run import RuntimeEngine
 from grove.spec import RunStatus
-from grove.web.server import build_run_payload, build_task_detail, read_task_file
+from grove.web.detail import build_task_detail
+from grove.web.diffs import read_task_file
+from grove.web.payload import build_run_payload
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[2] / "examples" / "number-guessing-git"
 SECRET = 42424
@@ -47,7 +49,9 @@ def test_make_repo_leaves_a_clean_repository_whose_baseline_the_evaluator_scores
     assert make_repo(target) == target.resolve()
     assert _git(target, "log", "--oneline").endswith("baseline: guess the middle of the range")
     assert _git(target, "status", "--porcelain") == ""
-    assert sorted(p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file() and ".git" not in p.parts) == [
+    assert sorted(
+        p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file() and ".git" not in p.parts
+    ) == [
         ".gitignore",
         "evaluator.py",
         "grove.yml",
@@ -73,13 +77,18 @@ def test_make_repo_leaves_a_clean_repository_whose_baseline_the_evaluator_scores
         text=True,
     )
     assert scored.returncode == 0, scored.stderr
-    assert json.loads(result.read_text(encoding="utf-8")) == {"fitness": 1.0 - (50000 - SECRET) / 100000, "metrics": {"guess": 50000, "distance": 50000 - SECRET}}
+    assert json.loads(result.read_text(encoding="utf-8")) == {
+        "fitness": 1.0 - (50000 - SECRET) / 100000,
+        "metrics": {"guess": 50000, "distance": 50000 - SECRET},
+    }
 
     with pytest.raises(SystemExit, match="not empty"):
         make_repo(target)
 
 
-def test_worktree_run_leaves_a_diff_and_a_full_file_for_every_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worktree_run_leaves_a_diff_and_a_full_file_for_every_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
     repo = _load_make_repo().make_repo(tmp_path / "guess-repo")
     config = _read(repo / "grove.yml").replace("max_total_tasks: 12", "max_total_tasks: 6").replace(
@@ -122,7 +131,9 @@ def test_worktree_run_leaves_a_diff_and_a_full_file_for_every_step(tmp_path: Pat
             assert "plan.md" in _read(order_path)  # the order asks for the purpose to be written down first
             _write(order_path.parent / "plan.md", f"## 目的\n{plan}\n")
             _write(strategy, re.sub(r"GUESS = \d+", f"GUESS = {guess}", _read(strategy)))
-            engine.complete_task(run_id, tid, disp["dispatch"], status="ok", summary=f"把 GUESS 从 {inherited} 改成 {guess}")
+            engine.complete_task(
+                run_id, tid, disp["dispatch"], status="ok", summary=f"把 GUESS 从 {inherited} 改成 {guess}"
+            )
             played[cand_id] = {"task": tid, "inherited": int(inherited), "plan": plan}
         if not step.get("dispatch"):
             engine.wait_for_change(run_id, seconds=5.0)
@@ -147,7 +158,8 @@ def test_worktree_run_leaves_a_diff_and_a_full_file_for_every_step(tmp_path: Pat
         "c0005": "accepted",
         "c0006": "rejected",
     }
-    assert cands["c0003"]["score"] == pytest.approx(1.0 - (52000 - SECRET) / 100000)  # equal to the baseline: not better
+    # equal to the baseline: not better
+    assert cands["c0003"]["score"] == pytest.approx(1.0 - (52000 - SECRET) / 100000)
     assert state["best_cand_id"] == "c0005" and state["best_score"] == pytest.approx(1.0)
     assert {cid: p["inherited"] for cid, p in played.items()} == {
         "c0001": 50000,
@@ -161,7 +173,10 @@ def test_worktree_run_leaves_a_diff_and_a_full_file_for_every_step(tmp_path: Pat
     # The repository itself is untouched; every step left its own commit, patch and full file behind
     assert _git(repo, "rev-parse", "HEAD") == head_before
     assert _git(repo, "status", "--porcelain") == ""
-    assert _read(repo / "solver" / "strategy.py").endswith("GUESS = 50000\r\n") or _read(repo / "solver" / "strategy.py").endswith("GUESS = 50000\n")
+    assert (
+        _read(repo / "solver" / "strategy.py").endswith("GUESS = 50000\r\n")
+        or _read(repo / "solver" / "strategy.py").endswith("GUESS = 50000\n")
+    )
     assert f"refs/grove/{run_id}/root" in _git(repo, "for-each-ref", f"refs/grove/{run_id}/")
 
     svg = build_run_payload(run_dir)["process_canvas"]["svg_html"]

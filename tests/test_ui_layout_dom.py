@@ -36,21 +36,24 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 import pytest
 
 pytest.importorskip("playwright", reason="the Web UI audit needs Playwright (pip install playwright)")
 
-from playwright.sync_api import Browser, Page, sync_playwright  # noqa: E402
+from playwright.sync_api import Browser, Page, sync_playwright
 
-from grove.host.transcripts import project_key  # noqa: E402
-from grove.plot.export import WebExporter  # noqa: E402
-from grove.runtime.run import RuntimeEngine  # noqa: E402
-from grove.spec import PANEL_TYPES  # noqa: E402
-from grove.web.server import build_run_payload, create_server, open_db_readonly  # noqa: E402
+from grove.host.transcripts import project_key
+from grove.runtime.run import RuntimeEngine
+from grove.spec import PANEL_TYPES
+from grove.web.export import WebExporter
+from grove.web.files import open_db_readonly
+from grove.web.payload import build_run_payload
+from grove.web.server import create_server
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,7 +104,7 @@ def browser_env() -> dict[str, str]:
 CHECK_DOM_GEOMETRY_JS = r"""
 (() => {
   const root = document.querySelector("#app") || document.body;
-  const out = {overlap: [], svg: [], trunc: []};
+  const out = {overlap: [], svg: [], trunc: [], keys: []};
   const box = (el) => el.getBoundingClientRect();
   const clippedBox = (el) => {
     const r0 = box(el);
@@ -216,6 +219,15 @@ CHECK_DOM_GEOMETRY_JS = r"""
         out.trunc.push([ident, el.textContent.trim().slice(0, 40), el.scrollWidth, el.clientWidth]);
       }
     }
+  }
+
+  // 4. A key matches an element on screen with the one in the new markup that carries it (morphdom); two
+  //    elements with one key make the page keep an element it should have removed
+  const keyed = new Map();
+  for (const el of root.querySelectorAll("[data-key]")) {
+    const key = el.getAttribute("data-key");
+    if (keyed.has(key)) out.keys.push([key, keyed.get(key), el.tagName.toLowerCase()]);
+    else keyed.set(key, el.tagName.toLowerCase());
   }
   return out;
 })()
@@ -693,7 +705,9 @@ def _build_prof_opt_run(work_root: Path) -> tuple[Path, str]:
             dst = ws_dir / "scripts" / "gate_node.sh"
             dst.write_bytes(gate_src.read_bytes())
             dst.chmod(0o755)
-            (ws_dir / "state.json").write_text('{"completed_rounds":0,"idle_rounds":0,"winner_found":false}', encoding="utf-8")
+            (ws_dir / "state.json").write_text(
+                '{"completed_rounds":0,"idle_rounds":0,"winner_found":false}', encoding="utf-8"
+            )
             done_json({"flatten_passed": True}, "工作区勘察通过")
         elif role == "po_contract":
             done_json({"viable": True}, "三项契约验证通过")
@@ -701,7 +715,13 @@ def _build_prof_opt_run(work_root: Path) -> tuple[Path, str]:
             done_json(
                 {
                     "status": "executed",
-                    "jobs": [{"vid": "baseline", "argv": [sys.executable, str(train_script), "baseline", "0.912"], "resources": {"gpu": 1}}],
+                    "jobs": [
+                        {
+                            "vid": "baseline",
+                            "argv": [sys.executable, str(train_script), "baseline", "0.912"],
+                            "resources": {"gpu": 1},
+                        }
+                    ],
                 },
                 "基线剖析完成并启动后台训练",
             )
@@ -725,7 +745,13 @@ def _build_prof_opt_run(work_root: Path) -> tuple[Path, str]:
             done_json(
                 {
                     "status": "executed",
-                    "jobs": [{"vid": vid, "argv": [sys.executable, str(train_script), vid, f"0.91{5 + probe_calls[0]}"], "resources": {"gpu": 1}}],
+                    "jobs": [
+                        {
+                            "vid": vid,
+                            "argv": [sys.executable, str(train_script), vid, f"0.91{5 + probe_calls[0]}"],
+                            "resources": {"gpu": 1},
+                        }
+                    ],
                 },
                 f"变体 {vid} 时延实测达标",
             )
@@ -743,7 +769,8 @@ def _build_showcase_13_run(work_root: Path) -> tuple[Path, str]:
     m_dir = proj / "methods" / "showcase_13"
     (m_dir / "agents").mkdir(parents=True)
     (m_dir / "agents" / "worker.md").write_text(
-        "---\nname: worker\ndescription: Showcase worker\ntools: [read, write, edit, bash, glob, grep]\n---\nRun task.\n",
+        "---\nname: worker\ndescription: Showcase worker\ntools: [read, write, edit, bash, glob, grep]\n"
+        "---\nRun task.\n",
         encoding="utf-8",
     )
     (m_dir / "method.yml").write_text(
@@ -766,8 +793,12 @@ class Showcase13(Method):
     def on_event(self, ctx, event):
         if isinstance(event, Started):
             return [
-                Task(name="calibrate", kind="agent", role="worker", brief="Calibrate baseline", deliverables=["cal.json"], meta={"cand": "c01"}),
-                Task(name="bad_probe", kind="script", argv=["python3", "-c", "import sys; print('singular matrix', flush=True); sys.exit(2)"], meta={"cand": "c02"}),
+                Task(name="calibrate", kind="agent", role="worker", brief="Calibrate baseline", """
+        """deliverables=["cal.json"], meta={"cand": "c01"}),"""
+        """
+                Task(name="bad_probe", kind="script", argv=["python3", "-c", "import sys; """
+        """print('singular matrix', flush=True); sys.exit(2)"], meta={"cand": "c02"}),"""
+        """
             ]
         panels = [
             {
@@ -776,8 +807,12 @@ class Showcase13(Method):
                 "span": 2,
                 "data": {
                     "items": [
-                        {"id": "best_gap", "value": "0.0271", "caption": "当前最优 tour_gap", "compare": "较基线 43.65 下降 −99.9%", "pin": True},
-                        {"id": "cand_prog", "value": "14", "unit": "/20", "caption": "已完成候选", "compare": "2 个在途", "pin": True},
+                        {"id": "best_gap", "value": "0.0271", "caption": "当前最优 tour_gap", "compare": """
+        '''"较基线 43.65 下降 −99.9%", "pin": True},'''
+        """
+                        {"id": "cand_prog", "value": "14", "unit": "/20", "caption": "已完成候选", """
+        '''"compare": "2 个在途", "pin": True},'''
+        """
                         {"id": "front_cnt", "value": "4", "caption": "非支配前沿解", "compare": "满足时延约束 ≤ 22ms"},
                         {"id": "accept_rate", "value": "64.3%", "caption": "有效改进率", "compare": "最近窗口 +12.4%"},
                     ]
@@ -794,14 +829,28 @@ class Showcase13(Method):
                     "x": {"label": "评估序号", "kind": "index"},
                     "y": {"label": "tour_gap", "direction": "min", "tail": [1.2, 50.0], "tail_ticks": [43.65]},
                     "series": [
-                        {"id": "best", "name": "历史最优", "role": "primary", "draw": "step", "points": [[0, 43.65], [1, 0.82], [3, 0.34], [6, 0.12], [9, 0.051], [12, 0.0271]]},
-                        {"id": "mean", "name": "窗口均值", "draw": "line", "points": [[1, 0.95], [3, 0.56], [6, 0.29], [9, 0.14], [12, 0.075]]},
-                        {"id": "unmapped", "name": "未知角色回退灰线", "role": "non_existent_role", "draw": "line", "points": [[1, 1.05], [6, 0.48], [12, 0.19]]},
+                        {"id": "best", "name": "历史最优", "role": "primary", "draw": "step", "points": """
+        """[[0, 43.65], [1, 0.82], [3, 0.34], [6, 0.12], [9, 0.051], [12, 0.0271]]},"""
+        """
+                        {"id": "mean", "name": "窗口均值", "draw": "line", "points": [[1, 0.95], [3, 0.56], """
+        """[6, 0.29], [9, 0.14], [12, 0.075]]},"""
+        """
+                        {"id": "unmapped", "name": "未知角色回退灰线", "role": "non_existent_role", "draw": """
+        '''"line", "points": [[1, 1.05], [6, 0.48], [12, 0.19]]},'''
+        """
                     ],
-                    "attempts": [[0, 43.65], [1, 0.82], [2, None], [3, 0.34], [4, 0.61], [5, None], [6, 0.12], [7, 0.22], [8, 0.15], [9, 0.051], [10, 0.088], [11, 0.064], [12, 0.0271]],
-                    "refs": [{"value": 43.65, "label": "初始基线"}, {"value": 0.10, "label": "达标阈值", "role": "good"}],
-                    "bands": [{"from": 0.5, "to": 4.5, "label": "根探索阶段", "role": "lilac"}, {"from": 4.5, "to": 12.5, "label": "定向演化阶段"}],
-                    "marks": [{"x": 6, "y": 0.12, "label": "P1", "role": "good"}, {"x": 9, "y": 0.051, "label": "G1", "role": "amber"}],
+                    "attempts": [[0, 43.65], [1, 0.82], [2, None], [3, 0.34], [4, 0.61], [5, None], [6, """
+        """0.12], [7, 0.22], [8, 0.15], [9, 0.051], [10, 0.088], [11, 0.064], [12, 0.0271]],"""
+        """
+                    "refs": [{"value": 43.65, "label": "初始基线"}, {"value": 0.10, "label": "达标阈值", """
+        '''"role": "good"}],'''
+        """
+                    "bands": [{"from": 0.5, "to": 4.5, "label": "根探索阶段", "role": "lilac"}, {"from": """
+        """4.5, "to": 12.5, "label": "定向演化阶段"}],"""
+        """
+                    "marks": [{"x": 6, "y": 0.12, "label": "P1", "role": "good"}, {"x": 9, "y": 0.051, """
+        '''"label": "G1", "role": "amber"}],'''
+        """
                     "stalls": [{"from": 6, "to": 8.6, "at": 0.12, "label": "局部平台期"}],
                 },
             },
@@ -838,7 +887,9 @@ class Showcase13(Method):
                     "direction": "max",
                     "x": {"label": "吞吐量 req/s"},
                     "rows": [
-                        {"label": "c12 (最优)", "value": 842.0, "ref": 710.0, "delta": {"text": "+18.6%", "role": "good"}},
+                        {"label": "c12 (最优)", "value": 842.0, "ref": 710.0, "delta": {"text": "+18.6%", """
+        '''"role": "good"}},'''
+        """
                         {"label": "c09", "value": 786.0, "ref": 710.0},
                         {"label": "c06", "value": 724.0, "ref": 710.0},
                         {"label": "c03", "value": 648.0, "ref": 710.0, "delta": {"text": "−8.7%", "role": "bad"}},
@@ -876,11 +927,21 @@ class Showcase13(Method):
                     "best": "c12",
                     "focus": "c12",
                     "nodes": [
-                        {"id": "c01", "label": "c01", "gen": 0, "lane": "l1", "parent": None, "quality": 0.35, "state": "done", "ref": {"meta": {"cand": "c01"}}},
-                        {"id": "c02", "label": "c02", "gen": 0, "lane": "l2", "parent": None, "quality": 0.0, "state": "failed", "ref": {"meta": {"cand": "c02"}}},
-                        {"id": "c06", "label": "c06", "gen": 1, "lane": "l1", "parent": "c01", "quality": 0.78, "state": "done", "ref": {"meta": {"cand": "c01"}}},
-                        {"id": "c12", "label": "c12", "gen": 2, "lane": "l1", "parent": "c06", "quality": 1.0, "state": "done", "badges": ["user"], "insp": ["c02"], "ref": {"meta": {"cand": "c01"}}},
-                        {"id": "c13", "label": "c13", "gen": 3, "lane": "l1", "parent": "c12", "quality": None, "state": "running", "ref": {"meta": {"cand": "c13"}}},
+                        {"id": "c01", "label": "c01", "gen": 0, "lane": "l1", "parent": None, """
+        '''"quality": 0.35, "state": "done", "ref": {"meta": {"cand": "c01"}}},'''
+        """
+                        {"id": "c02", "label": "c02", "gen": 0, "lane": "l2", "parent": None, """
+        '''"quality": 0.0, "state": "failed", "ref": {"meta": {"cand": "c02"}}},'''
+        """
+                        {"id": "c06", "label": "c06", "gen": 1, "lane": "l1", "parent": "c01", """
+        '''"quality": 0.78, "state": "done", "ref": {"meta": {"cand": "c01"}}},'''
+        """
+                        {"id": "c12", "label": "c12", "gen": 2, "lane": "l1", "parent": "c06", """
+        '''"quality": 1.0, "state": "done", "badges": ["user"], "insp": ["c02"], "ref": {"meta": {"cand": "c01"}}},'''
+        """
+                        {"id": "c13", "label": "c13", "gen": 3, "lane": "l1", "parent": "c12", """
+        '''"quality": None, "state": "running", "ref": {"meta": {"cand": "c13"}}},'''
+        """
                     ],
                 },
             },
@@ -891,7 +952,9 @@ class Showcase13(Method):
                 "data": {
                     "steps": [
                         {"id": "calibrate", "title": "基线标定", "status": "done", "next": "explore"},
-                        {"id": "explore", "title": "并行搜索", "status": "running", "next": [{"to": "calibrate", "kind": "loop"}, {"to": "verify", "kind": "exit"}]},
+                        {"id": "explore", "title": "并行搜索", "status": "running", "next": [{"to": """
+        '''"calibrate", "kind": "loop"}, {"to": "verify", "kind": "exit"}]},'''
+        """
                         {"id": "verify", "title": "终态校验", "status": "pending", "next": []},
                     ]
                 },
@@ -910,7 +973,10 @@ class Showcase13(Method):
                     "direction": "min",
                     "sections": [{"at": 0, "label": "有效收敛候选"}, {"at": 10, "label": "早期探索记录"}],
                     "rows": [
-                        [f"c{12 - i:02d}", "谱系 A" if i % 2 == 0 else "谱系 B", round(0.0271 + i * 0.031, 4), f"-{42.5 - i * 3.1:.1f}%" if i < 9 else "+6.4%", round(12.4 + i * 1.7, 1), None if i % 3 == 0 else "达标"]
+                        [f"c{12 - i:02d}", "谱系 A" if i % 2 == 0 else "谱系 B", round(0.0271 + i * 0.031, """
+        '''4), f"-{42.5 - i * 3.1:.1f}%" if i < 9 else "+6.4%", round(12.4 + i * 1.7, 1), None if i % 3 == 0 else '''
+        '''"达标"]'''
+        """
                         for i in range(12)
                     ],
                 },
@@ -921,7 +987,10 @@ class Showcase13(Method):
                 "title": "方法运行说明",
                 "overline": "SHOWCASE · MARKDOWN",
                 "data": {
-                    "text": "## 演化态势摘要\\n- **主导特征**：二阶曲率修正项在 `c12` 上将残差压缩至 `0.0271`。\\n- **约束检查**：所有前沿候选均满足 `latency <= 22ms`。"
+                    "text": "## 演化态势摘要\\n- **主导特征**：二阶曲率修正项在 `c12` 上将残差压缩至 `0.0271`。\\n- """
+        '''**约束检查**：所有前沿候选均满足 `latency <= 22ms`。\\n\\n```python\\ndef score(latency):\\n'''
+        '''    return 0.0271 if latency <= 22 else 0.0\\n```"'''
+        """
                 },
             },
             {
@@ -935,7 +1004,9 @@ class Showcase13(Method):
                     "series": [{"label": "Original", "role": "neutral"}, {"label": "OOD", "role": "primary"}],
                     "groups": [
                         {"label": "Baseline", "values": [0.664, 0.639], "caption": {"text": "−0.025", "role": "bad"}},
-                        {"label": "Proposed", "values": [0.785, 0.792], "role": "primary", "caption": {"text": "+0.007", "role": "good"}},
+                        {"label": "Proposed", "values": [0.785, 0.792], "role": "primary", "caption": """
+        """{"text": "+0.007", "role": "good"}},"""
+        """
                     ],
                 },
             },
@@ -946,7 +1017,9 @@ class Showcase13(Method):
                 "overline": "SHOWCASE · TRADEOFF",
                 "data": {
                     "x": ["c=1", "c=2", "c=4", "c=8"],
-                    "bars": {"label": "墙钟耗时 (s)", "values": [510, 320, 145, 92], "labels": ["", "−37%", "−72%", "−82%"]},
+                    "bars": {"label": "墙钟耗时 (s)", "values": [510, 320, 145, 92], "labels": ["", "−37%", """
+        '''"−72%", "−82%"]},'''
+        """
                     "line": {"label": "最终误差", "values": [0.031, 0.029, 0.027, 0.035]},
                     "select": 2,
                     "knee": 2,
@@ -993,14 +1066,20 @@ class Showcase13(Method):
                 "id": "malformed-progress-no-dir",
                 "type": "progress",
                 "title": "损坏的进度图",
-                "data": {"x": {"label": "step"}, "y": {"label": "score"}, "series": [{"id": "s", "points": [[0, 1.0]]}]},
+                "data": {"x": {"label": "step"}, "y": {"label": "score"}, "series": [{"id": "s", """
+        '''"points": [[0, 1.0]]}]},'''
+        """
             },
         ]
         ctx.publish(panels)
         if isinstance(event, TaskDone) and event.task.name == "calibrate":
             return [
-                Task(name="explore", kind="agent", role="worker", brief="Active worker 1", deliverables=["out1.json"], meta={"cand": "c13"}),
-                Task(name="explore_queued", kind="agent", role="worker", brief="Queued worker 2", deliverables=["out2.json"], meta={"cand": "c14"}),
+                Task(name="explore", kind="agent", role="worker", brief="Active worker 1", """
+        """deliverables=["out1.json"], meta={"cand": "c13"}),"""
+        """
+                Task(name="explore_queued", kind="agent", role="worker", brief="Queued worker 2", """
+        """deliverables=["out2.json"], meta={"cand": "c14"}),"""
+        """
             ]
         return []
 """,
@@ -1212,12 +1291,17 @@ def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnviron
 
 
 def _open_ready(page: Page, url: str, theme: str) -> dict[str, Any]:
-    """Navigate cleanly (forcing full hash reload via about:blank when needed), set theme, wait for fonts, and verify DOM."""
+    """Navigate cleanly (forcing a full hash reload through about:blank when needed), set theme, wait for fonts, and
+    verify the DOM.
+
+    The page is drawn at once and filled in when its data has come (the root carries ``data-loading`` until
+    then): what is looked at is the page with its data."""
     page.goto("about:blank")
     page.goto(url)
     page.wait_for_function(
-        "document.readyState === 'complete' && document.fonts.status === 'loaded' && "
-        "document.querySelector('#app') && document.querySelector('#app').children.length > 0"
+        "() => document.readyState === 'complete' && document.fonts.status === 'loaded' && "
+        "document.querySelector('#app') && document.querySelector('#app').children.length > 0 && "
+        "!document.documentElement.hasAttribute('data-loading')"
     )
     page.evaluate(f"document.documentElement.setAttribute('data-theme', '{theme}')")
     page.wait_for_timeout(120)
@@ -1228,10 +1312,20 @@ def _assert_zero_dom_defects(result: Mapping[str, Any], context_label: str) -> N
     assert result["overlap"] == [], f"[{context_label}] HTML text overlap detected: {result['overlap']}"
     assert result["svg"] == [], f"[{context_label}] SVG label/marker collision detected: {result['svg']}"
     assert result["trunc"] == [], f"[{context_label}] Untitled text truncation detected: {result['trunc']}"
+    assert result.get("keys", []) == [], f"[{context_label}] Two elements with one key: {result.get('keys')}"
+
+
+def _figure_as_shown(text: str) -> str:
+    """What the page writes for a figure the server sent as text: six significant digits at most, as JSON writes
+    them (1.0 is 1). What is not a figure is shown as it came."""
+    try:
+        return format(float(text), ".6g")
+    except ValueError:
+        return text
 
 
 def test_negative_dom_verifier_self_test(playwright_browser: Browser, tmp_path: Path) -> None:
-    """Mandatory negative self-test (master-plan.md §6.2.1): prove checker flags all 3 defect classes."""
+    """Mandatory negative self-test (master-plan.md §6.2.1): prove checker flags all 4 defect classes."""
     defective_html = tmp_path / "defective_selftest.html"
     defective_html.write_text(
         """<!DOCTYPE html>
@@ -1246,6 +1340,8 @@ def test_negative_dom_verifier_self_test(playwright_browser: Browser, tmp_path: 
       <circle cx="70" cy="55" r="5" fill="#d8414f"/>
       <text x="70" y="58" class="lab" text-anchor="middle">CollidingLabel</text>
     </svg>
+    <div data-key="row:run:r-1">First element with a key</div>
+    <div data-key="row:run:r-1">Second element with the same key</div>
   </div>
 </body></html>""",
         encoding="utf-8",
@@ -1253,11 +1349,12 @@ def test_negative_dom_verifier_self_test(playwright_browser: Browser, tmp_path: 
     page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
     try:
         page.goto(defective_html.as_uri())
-        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        page.wait_for_function("() => document.readyState === 'complete' && document.fonts.status === 'loaded'")
         res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
         assert len(res["overlap"]) > 0, f"Expected overlap > 0 on synthetic overlap, got {res}"
         assert len(res["svg"]) > 0, f"Expected svg > 0 on synthetic marker collision, got {res}"
         assert len(res["trunc"]) > 0, f"Expected trunc > 0 on synthetic untitled clipping, got {res}"
+        assert len(res["keys"]) > 0, f"Expected keys > 0 on synthetic duplicate key, got {res}"
     finally:
         page.close()
 
@@ -1291,7 +1388,9 @@ def test_negative_dom_verifier_self_test_closed_folds(playwright_browser: Browse
   <div id="app" style="position:relative;padding:20px;font-family:monospace">
     <div style="position:absolute;left:30px;top:240px;width:300px">Neighbour line of the summary</div>
     <details>
-      <summary style="position:absolute;left:24px;top:236px;width:320px">Summary overlapping a neighbour while closed</summary>
+      <summary style="position:absolute;left:24px;top:236px;width:320px">Summary overlapping a """
+        """neighbour while closed</summary>"""
+        """
       <div>Hidden body of the same fold</div>
     </details>
   </div>
@@ -1303,13 +1402,13 @@ def test_negative_dom_verifier_self_test_closed_folds(playwright_browser: Browse
     try:
         # (i) The hidden content of the closed fold would overlap the paragraph; nothing is painted → clean
         page.goto(closed_html.as_uri())
-        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        page.wait_for_function("() => document.readyState === 'complete' && document.fonts.status === 'loaded'")
         res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
-        assert res == {"overlap": [], "svg": [], "trunc": []}, f"closed fold must be clean, got {res}"
+        assert res == {"overlap": [], "svg": [], "trunc": [], "keys": []}, f"closed fold must be clean, got {res}"
 
         # (ii) The same markup with the fold open: the content really overlaps the paragraph → reported
         page.goto(open_html.as_uri())
-        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        page.wait_for_function("() => document.readyState === 'complete' && document.fonts.status === 'loaded'")
         res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
         assert len(res["overlap"]) >= 1, f"Expected the open fold's overlap to be reported, got {res}"
         assert any(
@@ -1320,7 +1419,7 @@ def test_negative_dom_verifier_self_test_closed_folds(playwright_browser: Browse
 
         # (iii) The summary of a closed fold stays visible: an overlap of its text is still reported
         page.goto(summary_html.as_uri())
-        page.wait_for_function("document.readyState === 'complete' && document.fonts.status === 'loaded'")
+        page.wait_for_function("() => document.readyState === 'complete' && document.fonts.status === 'loaded'")
         res = page.evaluate(CHECK_DOM_GEOMETRY_JS)
         assert len(res["overlap"]) >= 1, f"Expected the closed fold's summary overlap to be reported, got {res}"
         assert any(
@@ -1405,6 +1504,29 @@ def test_all_13_panel_types_covered_and_comparative_svgs_rendered(
                 page.close()
 
 
+def test_code_in_a_markdown_panel_is_coloured_and_stays_coloured(
+    playwright_browser: Browser, audit_env: AuditEnvironment
+) -> None:
+    """The server sends a Markdown panel's code as plain text. The page colours it with highlight.js, as it does
+    in the reading view, and a redraw keeps the coloured block as it is."""
+    sc = audit_env.runs["showcase_13"]
+    ctx = playwright_browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    try:
+        _open_ready(page, f"{audit_env.base_url}/#/run/{sc.run_id}/overview?project={sc.project_id}", "light")
+        code = page.locator('.gcard[data-panel-id="sc-markdown"] pre code')
+        assert code.text_content() == "def score(latency):\n    return 0.0271 if latency <= 22 else 0.0\n"
+        assert code.locator(".hljs-keyword").count() >= 1
+        # A property set from the test survives only while this exact element is on the page
+        code.evaluate("el => { el.__groveProbe = 'kept'; }")
+        page.evaluate("() => window.Grove.redraw()")
+        page.wait_for_timeout(80)
+        assert code.evaluate("el => el.__groveProbe") == "kept"
+        assert code.locator(".hljs-keyword").count() >= 1
+    finally:
+        ctx.close()
+
+
 def test_inspector_slides_with_canvas(playwright_browser: Browser, audit_env: AuditEnvironment) -> None:
     evo = audit_env.runs["evotrias"]
     page = playwright_browser.new_page(reduced_motion="no-preference")
@@ -1469,6 +1591,44 @@ def test_full_matrix_live_server_views_and_interactions(
         assert "full-13-panel-showcase" in first_row_text
         assert "运行中" in first_row_text
 
+        # A filter leaves in the table only the runs it names. The sidebar lists the same runs: a row is matched
+        # with the row on screen by its key, which no other element on the page may share
+        running = int(page.locator("[data-home-filter='running'] .seg-n").inner_text())
+        page.locator("[data-home-filter='running']").click()
+        page.wait_for_function(
+            f"() => document.querySelectorAll('table.bt tbody tr').length === {running} && "
+            "!document.documentElement.hasAttribute('data-loading')",
+            timeout=8000,
+        )
+        assert page.locator("table.bt tbody tr").count() == running, "the table kept rows the filter leaves out"
+        assert "filter=running" in page.url, page.url
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"home:running:{tag}")
+        page.locator("[data-home-filter='all']").click()
+        page.wait_for_function(
+            "() => document.querySelectorAll('[data-home-filter=\"all\"] .seg-n').length === 1 && "
+            "document.querySelectorAll('table.bt tbody tr').length === "
+            "Number(document.querySelector('[data-home-filter=\"all\"] .seg-n').textContent)",
+            timeout=8000,
+        )
+
+        # Picking a run for the comparison: the tick is on the box and the pick is in the address, whether the
+        # click is on the checkbox or on the box around it; the next click takes both away
+        first_box = page.locator("table.bt .row-check").first
+        first_tick = first_box.locator("input")
+        for click in (
+            first_tick.click,
+            first_tick.click,
+            lambda: page.mouse.click(first_box.bounding_box()["x"] + 2, first_box.bounding_box()["y"] + 2),
+            lambda: page.mouse.click(first_box.bounding_box()["x"] + 2, first_box.bounding_box()["y"] + 2),
+        ):
+            before = first_tick.is_checked()
+            wanted = "true" if not before else "false"
+            click()
+            page.wait_for_function(
+                f"() => document.querySelector('table.bt .row-check input').checked === {wanted}", timeout=8000
+            )
+            assert ("pick=" in page.url) is (not before), page.url
+
         # 2. Every run across Overview, Process, Charts, Tables, Records
         for key, ar in audit_env.runs.items():
             for tab in ("overview", "process", "charts", "tables", "records"):
@@ -1478,7 +1638,8 @@ def test_full_matrix_live_server_views_and_interactions(
 
                 # Topbar MUST NEVER overflow horizontally off-screen
                 top_overflow = page.evaluate(
-                    "() => { const t = document.querySelector('header.top'); return t ? t.scrollWidth - t.clientWidth : 0; }"
+                    "() => { const t = document.querySelector('header.top'); "
+                    "return t ? t.scrollWidth - t.clientWidth : 0; }"
                 )
                 assert top_overflow <= 1, f"[{key}:{tab}:{tag}] Topbar overflowed horizontally by {top_overflow}px"
 
@@ -1568,23 +1729,23 @@ def test_full_matrix_live_server_views_and_interactions(
 
         # Clicking the order card opens the reading view with the order set out as a document
         order_card.first.click()
-        page.wait_for_selector("#read-Overlay:not([hidden])")
+        page.wait_for_selector("#read-overlay:not([hidden])")
         page.wait_for_selector("#read-pane .doc h1")
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:order:{tag}")
         page.keyboard.press("Escape")
         page.wait_for_timeout(120)
-        assert page.locator("#read-Overlay").is_hidden()
+        assert page.locator("#read-overlay").is_hidden()
         page.wait_for_selector("#inspector:not([hidden]) .insp-body")
 
         # The conversation card opens the transcript: one entry per message, an outline to jump with
         transcript_card.first.click()
-        page.wait_for_selector("#read-Overlay:not([hidden])")
+        page.wait_for_selector("#read-overlay:not([hidden])")
         page.wait_for_selector("#read-pane .ag-list .ag-item")
         assert page.locator(".read-files .read-step").count() >= 1
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:transcript:{tag}")
         page.keyboard.press("Escape")
         page.wait_for_timeout(120)
-        assert page.locator("#read-Overlay").is_hidden()
+        assert page.locator("#read-overlay").is_hidden()
         page.wait_for_selector("#inspector:not([hidden]) .insp-body")
 
         # Geometry gate on the page with the open inspector (runs after the interactions above so a defect
@@ -1602,14 +1763,15 @@ def test_full_matrix_live_server_views_and_interactions(
         full_log_btn = page.locator('#inspector [data-read-open="log"]')
         if full_log_btn.count() > 0:
             full_log_btn.click()
-            page.wait_for_selector("#read-Overlay:not([hidden])")
+            page.wait_for_selector("#read-overlay:not([hidden])")
             page.wait_for_function(
-                "document.querySelector('#read-pane') && document.querySelector('#read-pane').textContent.includes('[eval] step=01')"
+                "() => document.querySelector('#read-pane') && "
+                "document.querySelector('#read-pane').textContent.includes('[eval] step=01')"
             )
             _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:fulllog:{tag}")
             page.locator("[data-close-read]").click()
             page.wait_for_timeout(120)
-            assert page.locator("#read-Overlay").is_hidden()
+            assert page.locator("#read-overlay").is_hidden()
 
         # Switch back to debug/implement code task and open Unified & Side-by-Side Code Diff + Full File!
         code_chip = page.locator("#inspector [data-open-task]").filter(has_text="debug")
@@ -1623,23 +1785,23 @@ def test_full_matrix_live_server_views_and_interactions(
             arg=chip_text,
         )
         page.locator("[data-open-diff]").first.click()
-        page.wait_for_selector("#diff-Overlay:not([hidden])")
+        page.wait_for_selector("#diff-overlay:not([hidden])")
         page.wait_for_function(
-            "() => (document.querySelector('#diff-Overlay')?.innerText || '').includes('COEFF_A')"
+            "() => (document.querySelector('#diff-overlay')?.innerText || '').includes('COEFF_A')"
         )
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:unified:{tag}")
-        assert "COEFF_A" in page.locator("#diff-Overlay").inner_text()
+        assert "COEFF_A" in page.locator("#diff-overlay").inner_text()
 
         page.locator('[data-diff-mode="split"]').click()
-        page.wait_for_selector("#diff-Overlay .sbs-row")
-        assert page.locator("#diff-Overlay .sbs-row").count() > 0
+        page.wait_for_selector("#diff-overlay .sbs-row")
+        assert page.locator("#diff-overlay .sbs-row").count() > 0
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:split:{tag}")
 
         page.locator("[data-open-full-file]").first.click()
         page.wait_for_function(
-            "() => (document.querySelector('#diff-Overlay')?.innerText || '').includes('def predict')"
+            "() => (document.querySelector('#diff-overlay')?.innerText || '').includes('def predict')"
         )
-        assert "def predict" in page.locator("#diff-Overlay").inner_text()
+        assert "def predict" in page.locator("#diff-overlay").inner_text()
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:fullfile:{tag}")
 
         # 4. Interactive Task Inspector on `steps` node (`prof_opt` `po_propose`)
@@ -1741,9 +1903,9 @@ def test_exported_offline_run_page_archives_matrix(
                 # The archive carries the agent conversation too: its entry card sits next to the order's
                 assert page.locator('#inspector .doc-entry[data-read-open="transcript"]').count() >= 1
                 page.locator("[data-open-diff]").first.click()
-                page.wait_for_selector("#diff-Overlay:not([hidden])")
+                page.wait_for_selector("#diff-overlay:not([hidden])")
                 page.wait_for_function(
-                    "() => (document.querySelector('#diff-Overlay')?.innerText || '').includes('COEFF_A')"
+                    "() => (document.querySelector('#diff-overlay')?.innerText || '').includes('COEFF_A')"
                 )
                 _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:diff_unified")
                 page.locator('[data-diff-mode="split"]').click()
@@ -1753,7 +1915,7 @@ def test_exported_offline_run_page_archives_matrix(
                 # so a defect here never hides the behavioural ones)
                 page.locator('[data-close-diff="1"]').click()
                 page.wait_for_timeout(100)
-                assert page.locator("#diff-Overlay").is_hidden()
+                assert page.locator("#diff-overlay").is_hidden()
                 page.wait_for_selector("#inspector:not([hidden]) .insp-body")
                 _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:inspector")
     finally:
@@ -1772,8 +1934,12 @@ def test_ground_truth_numerical_recomputation_and_style_tokens(
         conn = open_db_readonly(ar.run_dir / "grove.db")
         try:
             run_row = dict(conn.execute("SELECT * FROM runs WHERE run_id = ?", (ar.run_id,)).fetchone())
-            task_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE run_id = ?", (ar.run_id,)).fetchall()]
-            event_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM events WHERE run_id = ?", (ar.run_id,)).fetchone()["c"])
+            task_rows = [
+                dict(r) for r in conn.execute("SELECT * FROM tasks WHERE run_id = ?", (ar.run_id,)).fetchall()
+            ]
+            event_cnt = int(
+                conn.execute("SELECT COUNT(*) AS c FROM events WHERE run_id = ?", (ar.run_id,)).fetchone()["c"]
+            )
         finally:
             conn.close()
 
@@ -1819,15 +1985,19 @@ def test_ground_truth_numerical_recomputation_and_style_tokens(
             assert float(payload["best_text"]) == pytest.approx(max(train_accs), abs=1e-4)
 
         elif key == "prof_opt":
-            # prof_opt pins round ("1/2") and background trains ("3/3"), neither of which is a best score;
+            # prof_opt pins round ("1/2") and background trains ("3/3"),
+            # neither of which is a best score;
             # per pages.md §2.1 ("当前最佳：方法钉上来的；没钉时留空"), best_text MUST be empty, NOT "3/3"!
-            assert payload["best_text"] == "", f"Non-best train ratio leaked into Home best_text: {payload['best_text']!r}"
+            assert payload["best_text"] == "", (
+                f"Non-best train ratio leaked into Home best_text: {payload['best_text']!r}"
+            )
 
         elif key == "fallback_strip":
             assert payload["best_text"] == ""
             assert f"{payload['task_counts']['done']} / {payload['task_counts']['total']}" in payload["progress_text"]
 
-        expected_home_best[ar.project_dir.name] = payload["best_text"]
+        # The page writes a figure with no more digits than it needs (1.0 is 1), as it does for a pinned card
+        expected_home_best[ar.project_dir.name] = _figure_as_shown(payload["best_text"])
 
     # Verify live Chrome DOM renders exact ground-truth Home "当前最佳" cells, Overview KPIs, fonts & glow
     page = playwright_browser.new_page(viewport={"width": 1600, "height": 1000})
@@ -1849,7 +2019,8 @@ def test_ground_truth_numerical_recomputation_and_style_tokens(
 
         evo = audit_env.runs["evotrias"]
         _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/overview?project={evo.project_id}", "light")
-        assert expected_home_best[evo.project_dir.name] in page.locator(".counters").inner_text()
+        # What the method pinned stands in the overview's strip of key numbers beside the base's four
+        assert expected_home_best[evo.project_dir.name] in page.locator(".base-kpis").inner_text()
         assert "20 / 21" in page.locator(".base-kpis").inner_text().replace("\n", " ")
 
         sc = audit_env.runs["showcase_13"]

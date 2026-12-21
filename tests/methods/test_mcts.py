@@ -38,8 +38,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
@@ -116,10 +117,7 @@ class _FakeTaskQuery:
     ) -> list[TaskView]:
         statuses: set[str] | None = None
         if status is not None:
-            if isinstance(status, (str, TaskStatus)):
-                statuses = {str(status)}
-            else:
-                statuses = {str(s) for s in status}
+            statuses = {str(status)} if isinstance(status, (str, TaskStatus)) else {str(s) for s in status}
         names: set[str] | None = None
         if name is not None:
             names = {name} if isinstance(name, str) else set(name)
@@ -343,9 +341,9 @@ class TestMctsManifestAndBoundaries:
                             "unlink",
                         }, f"Forbidden filesystem I/O .{node.func.attr}() in {py_file}"
                         if isinstance(node.func.value, ast.Name) and node.func.value.id == "time":
-                            assert False, f"Wall-clock time.{node.func.attr}() forbidden in {py_file}"
+                            pytest.fail(f"Wall-clock time.{node.func.attr}() forbidden in {py_file}")
                         if isinstance(node.func.value, ast.Name) and node.func.value.id == "random":
-                            assert False, f"Global random.{node.func.attr}() forbidden in {py_file}; use ctx.rng"
+                            pytest.fail(f"Global random.{node.func.attr}() forbidden in {py_file}; use ctx.rng")
 
     def test_example_mcts_grove_yml_is_valid_and_references_existing_files(self) -> None:
         cfg = load_project_config(EXAMPLE_MCTS_DIR)
@@ -697,7 +695,7 @@ class TestMctsStateMachineBehavior:
             ("Tried uniform grid sweep", 45.0),
         ]
         next_actions: list[Any] = []
-        for task, (summary_txt, score_val) in zip(init_tasks, summaries):
+        for task, (summary_txt, score_val) in zip(init_tasks, summaries, strict=False):
             impl_view = ctx.mint_view(task)
             eval_tasks = ctx.step(mcts, TaskDone(task=impl_view, summary=summary_txt))
             assert len(eval_tasks) == 1
@@ -892,9 +890,7 @@ class TestMctsStateMachineBehavior:
                     sc = scores[score_idx]
                     score_idx += 1
                     nxt = ctx.step(mcts, TaskDone(task=ctx.mint_view(t), output_json={"fitness": sc}))
-                for item in nxt:
-                    if isinstance(item, Task):
-                        pending.append(item)
+                pending.extend(item for item in nxt if isinstance(item, Task))
             return ctx.state, ctx.headlines, ctx.latest_panels
 
         s1, h1, p1 = execute_trace(tmp_path / "rep1")
@@ -913,7 +909,8 @@ class TestMctsStateMachineBehavior:
         assert p1 == p2
 
         # Verify throttled notify=True headlines:
-        # Scores were [50 (new best #1 -> notify), 40 (no), 35 (no), 30 (no), 20 (completed==5 -> notify), 95 (new best #6 -> notify)]
+        # Scores were [50 (new best #1 -> notify), 40 (no), 35 (no), 30 (no), 20 (completed==5 -> notify),
+        # 95 (new best #6 -> notify)]
         notified = [txt for txt, flag in h1 if flag]
         assert len(notified) == 3
 
@@ -985,7 +982,9 @@ class TestMctsPanelsAndHostCompilation:
         root = roots[0]
         assert root["id"] == "root"
         assert root["clickable"] is False and "ref" not in root and root["insp"] == []
-        assert (root["lane"], root["gen"], root["order"], root["quality"], root["state"]) == ("root", 0, 0, None, "done")
+        assert (root["lane"], root["gen"], root["order"], root["quality"], root["state"]) == (
+            "root", 0, 0, None, "done"
+        )
         # No initial program and no worktree: the root is named after the artifact
         assert root["label"] == "solution.py"
         assert lineage_data["lanes"][0] == {"id": "root", "label": "起点", "role": "dim"}

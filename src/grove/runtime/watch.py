@@ -15,8 +15,9 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Final
+from typing import Final
 
 from grove.runtime._contracts import (
     JobExitReceipt,
@@ -29,9 +30,9 @@ from grove.runtime._contracts import (
 from grove.spec import (
     DEFAULT_WAIT_SECONDS,
     DEFAULT_WATCH_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS,
     FailReason,
     JobStatus,
-    MAX_WAIT_SECONDS,
     WatchEventKind,
 )
 

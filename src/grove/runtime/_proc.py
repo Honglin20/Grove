@@ -19,9 +19,11 @@ and the flags Grove passes are the ones that apply. Without a venv nothing chang
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
-from typing import Final, Mapping, NamedTuple
+from collections.abc import Mapping
+from typing import Final, NamedTuple
 
 NO_WINDOW: Final[int] = 0x0800_0000 if sys.platform == "win32" else 0
 
@@ -37,9 +39,6 @@ class InterpreterLaunch(NamedTuple):
     env: Mapping[str, str]  # what its environment needs in addition
     launcher: str  # the venv's python.exe, or ``executable`` when there is no venv
     handover: bool  # whether ``executable`` is the real interpreter behind a venv's launcher
-
-
-_launch: InterpreterLaunch | None = None
 
 
 def _same_path(left: str, right: str) -> bool:
@@ -65,7 +64,13 @@ def _handover_reproduces_prefix(base: str, handover_env: Mapping[str, str]) -> b
     return probe.returncode == 0 and _same_path(probe.stdout.strip(), sys.prefix)
 
 
-def _find_launch() -> InterpreterLaunch:
+@functools.cache
+def interpreter_launch() -> InterpreterLaunch:
+    """The interpreter to start Grove's own processes with, and what their environment needs.
+
+    Found once: asking costs a process start, and nothing it depends on changes while Grove runs.
+    A test that changes those clears it with ``interpreter_launch.cache_clear()``.
+    """
     executable = sys.executable
     base = getattr(sys, "_base_executable", None) or ""
     if sys.platform != "win32" or not executable or not base or _same_path(base, executable):
@@ -74,14 +79,6 @@ def _find_launch() -> InterpreterLaunch:
     if os.environ.get(_HANDOVER_CHECKED) == "1" or _handover_reproduces_prefix(base, handover_env):
         return InterpreterLaunch(base, handover_env, executable, True)
     return InterpreterLaunch(executable, {}, executable, False)
-
-
-def interpreter_launch() -> InterpreterLaunch:
-    """The interpreter to start Grove's own processes with, and what their environment needs."""
-    global _launch
-    if _launch is None:
-        _launch = _find_launch()
-    return _launch
 
 
 def _is_venv_launcher(path: str, launcher: str) -> bool:

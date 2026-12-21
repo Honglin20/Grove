@@ -3,3 +3,5 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+# The lint and format tools of the dashboard's scripts (package.json); `npm install` makes it
+node_modules/

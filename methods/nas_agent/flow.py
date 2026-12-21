@@ -13,7 +13,8 @@ Implements ``docs/architecture/master-plan.md`` §5.4 using ONLY Python stdlib a
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from grove.api import (
     Action,
@@ -112,7 +113,11 @@ def _commit_to_dict(commit: CommitInfo | None) -> dict[str, Any] | None:
     }
 
 
-def _resolve_commit_dict(ctx: ContextProtocol, arch: Mapping[str, Any], event_commit: CommitInfo | None = None) -> dict[str, Any] | None:
+def _resolve_commit_dict(
+    ctx: ContextProtocol,
+    arch: Mapping[str, Any],
+    event_commit: CommitInfo | None = None,
+) -> dict[str, Any] | None:
     if event_commit is not None:
         return _commit_to_dict(event_commit)
     coder_tid = arch.get("coder_task_id")
@@ -196,7 +201,10 @@ def _build_architect_brief(ctx: ContextProtocol, state: Mapping[str, Any], arch:
 
     retry_note = ""
     if arch.get("last_architect_error"):
-        retry_note = f"\n## Previous Proposal Attempt Failed\nError: {arch['last_architect_error']}\nFix the deliverable format and call grove_done.\n"
+        retry_note = (
+            f"\n## Previous Proposal Attempt Failed\nError: {arch['last_architect_error']}\n"
+            "Fix the deliverable format and call grove_done.\n"
+        )
 
     return (
         f"# Neural Architecture Hypothesis Request — {arch['id']}\n\n"
@@ -291,7 +299,8 @@ def _normalize_proposal(
         else:
             changes = [
                 f"Introduce parameter-efficient residual/bottleneck structural variation optimizing "
-                f"{inp['primary_metric']} ({inp['primary_direction']}) vs {inp['secondary_metric']} ({inp['secondary_direction']})"
+                f"{inp['primary_metric']} ({inp['primary_direction']}) "
+                f"vs {inp['secondary_metric']} ({inp['secondary_direction']})"
             ]
 
     raw_hyp = payload.get("hypothesis")
@@ -387,7 +396,8 @@ def _build_coder_task(
         f"## Required Structural Changes\n{changes_bullet}\n"
         f"{debug_block}\n"
         f"## Deliverable Contract\n"
-        f"1. Edit architecture code directly inside your isolated Git worktree (never edit protected evaluation scripts).\n"
+        f"1. Edit architecture code directly inside your isolated Git worktree "
+        f"(never edit protected evaluation scripts).\n"
         f"2. Write `impl.json` in your task directory (`{{arch_name, mode, modified_files, motif_tags, summary}}`).\n"
         f"3. Call `grove_done` before ending your turn.\n"
     )
@@ -548,7 +558,6 @@ def _record_final_evaluation(
     inp = ctx.inputs
     p_metric = str(inp["primary_metric"])
     p_dir = str(inp["primary_direction"])
-    s_metric = str(inp["secondary_metric"])
     s_dir = str(inp["secondary_direction"])
 
     state["eval_seq"] = int(state.get("eval_seq", 0)) + 1
@@ -726,7 +735,8 @@ def _refill(ctx: ContextProtocol, state: dict[str, Any]) -> list[Task]:
 
 
 def _is_fully_drained(ctx: ContextProtocol, state: Mapping[str, Any]) -> bool:
-    """Return ``True`` strictly when budget is minted, notes queue is empty, and ALL pipelines/trains/reflectors finished."""
+    """Return ``True`` strictly when budget is minted, notes queue is empty, and ALL"""
+    """ pipelines/trains/reflectors finished."""
     max_arch = max(1, int(ctx.inputs["max_architectures"]))
     if int(state.get("planned_minted", 0)) < max_arch:
         return False
@@ -736,9 +746,7 @@ def _is_fully_drained(ctx: ContextProtocol, state: Mapping[str, Any]) -> bool:
     if any(isinstance(a, Mapping) and a.get("stage") not in _TERMINAL_ARCH_STAGES for a in archs):
         return False
     active_runtime_tasks = ctx.tasks.list(status=("ready", "running"))
-    if active_runtime_tasks:
-        return False
-    return True
+    return not active_runtime_tasks
 
 
 def _build_scatter_constraint(inputs: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -865,10 +873,10 @@ def _publish_panels(ctx: ContextProtocol, state: Mapping[str, Any]) -> None:
         prog_sampled = True
         if len(best_curve) > 980:
             step_b = max(1, (len(best_curve) - 1) // 979)
-            best_curve = best_curve[::step_b][:979] + [best_curve[-1]]
+            best_curve = [*best_curve[::step_b][:979], best_curve[-1]]
         if len(attempts_pts) > 980:
             step_a = max(1, (len(attempts_pts) - 1) // 979)
-            attempts_pts = attempts_pts[::step_a][:979] + [attempts_pts[-1]]
+            attempts_pts = [*attempts_pts[::step_a][:979], attempts_pts[-1]]
     marks_raw = [
         {
             "x": int(mk["x"]),
@@ -974,7 +982,11 @@ def _publish_panels(ctx: ContextProtocol, state: Mapping[str, Any]) -> None:
 
     for a in archs:
         aid = str(a["id"])
-        parent_id = a.get("base_arch_id") if (isinstance(a.get("base_arch_id"), str) and a.get("base_arch_id") in by_id) else None
+        parent_id = (
+            a.get("base_arch_id")
+            if (isinstance(a.get("base_arch_id"), str) and a.get("base_arch_id") in by_id)
+            else None
+        )
         lane_id = str(a.get("lane") or (by_id[parent_id]["lane"] if parent_id else aid))
         if lane_id not in seen_lanes:
             seen_lanes.add(lane_id)
@@ -1052,7 +1064,10 @@ def _publish_panels(ctx: ContextProtocol, state: Mapping[str, Any]) -> None:
     }
     if focus_id is not None and any(n["id"] == focus_id for n in lineage_nodes):
         lineage_data["focus"] = focus_id
-    lineage_caption = "每个节点对应独立 Git Worktree 演化出的架构分支；点击任意节点可在右侧检查器查看其全流程工单与代码 patch.diff。"
+    lineage_caption = (
+        "每个节点对应独立 Git Worktree 演化出的架构分支；"
+        "点击任意节点可在右侧检查器查看其全流程工单与代码 patch.diff。"
+    )
     if lineage_sampled:
         lineage_caption += "（已抽样）"
     panels.append(
@@ -1528,4 +1543,4 @@ class NasAgent(Method):
         return []
 
 
-__all__ = ["NasAgent", "PROBE_ABORT_REGEX"]
+__all__ = ["PROBE_ABORT_REGEX", "NasAgent"]

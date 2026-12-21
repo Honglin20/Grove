@@ -14,6 +14,7 @@ its heartbeat (``os.replace`` fails on Windows while a reader holds the destinat
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -21,14 +22,15 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
 
 from grove.runtime.locks import LockTimeout, file_lock, named_lock, run_lock
-from grove.runtime.run import ActiveRunExistsError, GUARD_SENTINEL_NAME, RuntimeEngine
+from grove.runtime.run import GUARD_SENTINEL_NAME, ActiveRunExistsError, RuntimeEngine
 from grove.runtime.store import SQLiteStore, project_registry_id
 from grove.spec import (
     ACTIVE_JOB_STATUSES,
@@ -112,10 +114,8 @@ def _hermetic_grove_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
     for pids_file in tmp_path.rglob("pids"):
         for raw in pids_file.read_text().split():
             if raw.isdigit():
-                try:
+                with contextlib.suppress(OSError):
                     os.kill(int(raw), signal.SIGTERM)
-                except OSError:
-                    pass
 
 
 def _make_project(root: Path, mode: str, delay_ms: int = 0, run_yaml: str = "") -> Path:
@@ -199,9 +199,8 @@ def test_named_lock_serializes_threads_and_is_reentrant(tmp_path: Path) -> None:
         t.join(5)
 
     assert order == ["first-in", "first-out", "second-in"]
-    with run_lock(tmp_path):
-        with run_lock(tmp_path):
-            pass
+    with run_lock(tmp_path), run_lock(tmp_path):
+        pass
 
 
 def test_file_lock_spans_processes_and_times_out(tmp_path: Path) -> None:
@@ -223,9 +222,8 @@ def test_file_lock_spans_processes_and_times_out(tmp_path: Path) -> None:
     )
     try:
         assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        with pytest.raises(LockTimeout):
-            with file_lock(lock_path, timeout=0.2):
-                pass
+        with pytest.raises(LockTimeout), file_lock(lock_path, timeout=0.2):
+            pass
         started = time.monotonic()
         with file_lock(lock_path, timeout=10.0):
             waited = time.monotonic() - started
@@ -252,11 +250,11 @@ def test_waiter_and_grove_done_deliver_each_event_exactly_once(tmp_path: Path, d
         stop = threading.Event()
         errors: list[BaseException] = []
 
-        def waiter() -> None:
+        def waiter(stop=stop, proj=proj, run_id=run_id, errors=errors) -> None:
             while not stop.is_set():
                 try:
                     _engine(proj).wait_for_change(run_id, seconds=1.0)
-                except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
+                except BaseException as exc:
                     errors.append(exc)
                     return
 
@@ -296,7 +294,7 @@ def test_concurrent_grove_next_claims_are_disjoint_and_error_free(tmp_path: Path
         try:
             barrier.wait(5)
             got[name] = sorted(d["task_id"] for d in _engine(proj).next_step(run_id)["dispatch"])
-        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
+        except BaseException as exc:
             errors.append(exc)
 
     threads = [threading.Thread(target=claim, args=(name,)) for name in ("n1", "n2", "n3")]
@@ -323,18 +321,18 @@ def test_grove_done_racing_another_advance_caller_launches_one_process(tmp_path:
         task_id = engine.next_step(run_id)["dispatch"][0]["task_id"]
         errors: list[BaseException] = []
 
-        def done() -> None:
+        def done(proj=proj, run_id=run_id, task_id=task_id, errors=errors) -> None:
             try:
                 _engine(proj).complete_task(run_id, task_id, 1)
-            except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
+            except BaseException as exc:
                 errors.append(exc)
 
-        def poller() -> None:
+        def poller(proj=proj, run_id=run_id, errors=errors) -> None:
             end = time.monotonic() + 1.0
             while time.monotonic() < end:
                 try:
                     _engine(proj).advance(run_id)
-                except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
+                except BaseException as exc:
                     errors.append(exc)
                     return
 
@@ -517,7 +515,7 @@ def test_guard_sentinel_tracks_the_active_run(tmp_path: Path) -> None:
     time.sleep(1.1)
     finishing = engine.start_or_resume()["run_id"]
     assert marker.is_file()
-    task_id = engine.next_step(finishing)["dispatch"][0]["task_id"]
+    engine.next_step(finishing)  # dispatch reserves the job row; the binding is not needed here
     engine.start_or_resume(finishing)  # requeue keeps the run active: the marker must stay
     assert marker.is_file()
     engine.control_run(finishing)

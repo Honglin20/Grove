@@ -7,13 +7,15 @@ process-tree cleanup. Contains zero domain-specific or method-specific vocabular
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import subprocess
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from ctypes import wintypes
 from pathlib import Path
-from typing import Final, Mapping, Sequence
+from typing import Final
 
 CREATE_NEW_PROCESS_GROUP: Final[int] = 0x00000200
 DETACHED_PROCESS: Final[int] = 0x00000008
@@ -87,9 +89,7 @@ def is_process_alive(
     ctime = read_process_create_time(pid)
     if ctime is None:
         return False
-    if expected_create_time is not None and abs(ctime - expected_create_time) > tolerance:
-        return False
-    return True
+    return not (expected_create_time is not None and abs(ctime - expected_create_time) > tolerance)
 
 
 def terminate_process_tree(
@@ -108,7 +108,7 @@ def terminate_process_tree(
     # own (0.3-0.5 s measured on Windows 11). It is worth making only when the processes get longer
     # than that to act on it; the abort and watch paths ask for a few hundredths of a second.
     if grace_seconds >= _POLITE_REQUEST_MIN_GRACE_SECONDS:
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["taskkill", "/T", "/PID", str(pid)],
                 creationflags=CREATE_NO_WINDOW,
@@ -118,8 +118,6 @@ def terminate_process_tree(
                 check=False,
                 timeout=5.0,
             )
-        except (OSError, subprocess.SubprocessError):
-            pass
 
         deadline = time.monotonic() + float(grace_seconds)
         while time.monotonic() < deadline:
@@ -130,7 +128,7 @@ def terminate_process_tree(
     if not is_process_alive(pid, expected_create_time):
         return
 
-    try:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(pid)],
             creationflags=CREATE_NO_WINDOW,
@@ -140,8 +138,6 @@ def terminate_process_tree(
             check=False,
             timeout=10.0,
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
 
 
 def spawn_detached_wrapper(

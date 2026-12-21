@@ -12,16 +12,14 @@ from grove.plot.charts import (
     decimals,
     extract_pinned_stats,
     fmt_axis_number,
-    render_document,
-    render_markdown,
     render_panel,
     render_panel_svg,
 )
+from grove.plot.markdown import render_markdown
 from grove.plot.tokens import TOKENS_CSS, chart_css, font_face_css, role_color
 from grove.plot.validator import PanelValidator
 from grove.runtime._contracts import PanelValidationIssue, PanelValidatorProtocol
 from grove.spec import COLOR_ROLES, MAX_PANEL_POINTS, PANEL_TYPES
-
 
 # ---------------------------------------------------------------------------
 # 1. Design Tokens & Role Color Resolution (docs/web/chart-style.md §1)
@@ -294,7 +292,12 @@ class TestPanelValidator:
                 "type": "steps",
                 "data": {
                     "steps": [
-                        {"id": "s1", "title": "准备", "status": "done", "next": [{"to": "non_existent", "kind": "exit"}]}
+                        {
+                            "id": "s1",
+                            "title": "准备",
+                            "status": "done",
+                            "next": [{"to": "non_existent", "kind": "exit"}],
+                        }
                     ]
                 },
             },
@@ -515,8 +518,14 @@ class TestSvgAndPanelRenderers:
                 "best": "c3",
                 "focus": "c4",
                 "nodes": [
-                    {"id": "c1", "label": "c1", "gen": 0, "lane": "l1", "parent": None, "quality": 0.1, "state": "done"},
-                    {"id": "c2", "label": "c2", "gen": 0, "lane": "l2", "parent": None, "quality": 0.5, "state": "done"},
+                    {
+                        "id": "c1", "label": "c1", "gen": 0,
+                        "lane": "l1", "parent": None, "quality": 0.1, "state": "done",
+                    },
+                    {
+                        "id": "c2", "label": "c2", "gen": 0,
+                        "lane": "l2", "parent": None, "quality": 0.5, "state": "done",
+                    },
                     {
                         "id": "c3",
                         "label": "c3",
@@ -607,7 +616,7 @@ class TestSvgAndPanelRenderers:
         assert "看全部" in tbl_html
         assert len(re.findall(r'data-extra-row="1"', tbl_html)) == 2
 
-        # Markdown: strict XSS escaping while allowing safe subset
+        # Markdown: raw HTML is shown as text, a link that would run code is not a link (test_plot_markdown.py)
         md_html = render_markdown(
             {
                 "text": (
@@ -622,8 +631,9 @@ class TestSvgAndPanelRenderers:
         assert "<script>" not in md_html
         assert "<img" not in md_html
         assert "&lt;img src=x onerror=alert(1)&gt;" in md_html
-        assert "javascript:alert" not in md_html
+        assert 'href="javascript:' not in md_html
         assert "&lt;script&gt;" in md_html
+        assert "<h1>标题</h1>" in md_html
         assert "<strong>加粗</strong>" in md_html
         assert "<code>inline_code</code>" in md_html
         assert 'href="https://example.com"' in md_html
@@ -737,7 +747,11 @@ class TestComparativeRenderersAndPolish:
                 "type": "tradeoff",
                 "data": {
                     "x": ["c=1", "c=2", "c=4", "c=8"],
-                    "bars": {"label": "耗时 (s)", "values": [510, 320, 145, 92], "labels": ["", "−37%", "−72%", "−82%"]},
+                    "bars": {
+                        "label": "耗时 (s)",
+                        "values": [510, 320, 145, 92],
+                        "labels": ["", "−37%", "−72%", "−82%"],
+                    },
                     "line": {"label": "误差", "values": [0.031, 0.029, 0.027, 0.035]},
                     "select": 2,
                     "knee": 2,
@@ -829,7 +843,10 @@ class TestComparativeRenderersAndPolish:
             {
                 "id": "tf",
                 "type": "table",
-                "data": {"columns": ["名", "值", "比"], "rows": [["x", 26.0, 1.0], ["y", 24.3, 0.9988], ["z", 27.7, -0.5]]},
+                "data": {
+                    "columns": ["名", "值", "比"],
+                    "rows": [["x", 26.0, 1.0], ["y", 24.3, 0.9988], ["z", 27.7, -0.5]],
+                },
             }
         )
         assert ">26.0<" in html_out and ">24.3<" in html_out
@@ -847,15 +864,18 @@ class TestComparativeRenderersAndPolish:
 
     def test_steps_shared_error_target_merges_into_single_bus_arrow(self) -> None:
         steps = [{"id": "repair", "title": "修复", "status": "done", "next": []}]
-        for i in range(5):
-            steps.append(
-                {
-                    "id": f"s{i}",
-                    "title": f"步骤 {i}",
-                    "status": "done",
-                    "next": [{"to": f"s{i + 1}" if i < 4 else "repair", "kind": "exit"}, {"to": "repair", "kind": "on_error"}],
-                }
-            )
+        steps.extend(
+            {
+                "id": f"s{i}",
+                "title": f"步骤 {i}",
+                "status": "done",
+                "next": [
+                    {"to": f"s{i + 1}" if i < 4 else "repair", "kind": "exit"},
+                    {"to": "repair", "kind": "on_error"},
+                ],
+            }
+            for i in range(5)
+        )
         svg, legend = render_panel_svg({"id": "st", "type": "steps", "data": {"steps": steps}}, width=760)
         _assert_well_formed_svg(svg)
         err_arrows = re.findall(r'marker-end="url\(#ar-err-\d+\)"', svg)
@@ -869,8 +889,14 @@ class TestComparativeRenderersAndPolish:
                 "type": "lineage",
                 "data": {
                     "nodes": [
-                        {"id": "a", "label": "a", "gen": 0, "lane": "l1", "parent": None, "quality": 0.3, "state": "done"},
-                        {"id": "b", "label": "b", "gen": 1, "lane": "l1", "parent": "a", "quality": 0.9, "state": "done"},
+                        {
+                            "id": "a", "label": "a", "gen": 0,
+                            "lane": "l1", "parent": None, "quality": 0.3, "state": "done",
+                        },
+                        {
+                            "id": "b", "label": "b", "gen": 1,
+                            "lane": "l1", "parent": "a", "quality": 0.9, "state": "done",
+                        },
                     ],
                     "best": "b",
                 },
@@ -885,60 +911,41 @@ class TestComparativeRenderersAndPolish:
         assert x1 - x0 <= 240.0 + 1e-6
         assert abs((x0 + x1) / 2.0 - 440.0) < 1.0
 
+    def test_sampled_panel_says_so_in_its_legend(self) -> None:
+        """A method that thinned its points sets ``data.sampled``: the legend then says so in one entry at its
+        end, and a chart without a legend of its own gets that entry as its legend."""
+        bars = {"id": "b", "type": "bars", "data": {"direction": "max", "rows": [{"label": "方案 A", "value": 82.4}]}}
+        progress = {
+            "id": "p",
+            "type": "progress",
+            "data": {
+                "x": {"label": "评估序号", "kind": "index"},
+                "series": [
+                    {
+                        "id": "best",
+                        "name": "历史最优",
+                        "role": "primary",
+                        "draw": "step",
+                        "points": [[0, 4.0], [1, 1.0]],
+                    }
+                ],
+            },
+        }
+        _, plain_bars = render_panel_svg(bars, width=760)
+        _, plain_progress = render_panel_svg(progress, width=760)
+        assert plain_bars == ""
+        assert "历史最优" in plain_progress
+        assert "抽样显示" not in plain_progress
 
-# ---------------------------------------------------------------------------
-# 5. render_document: a work order set out for reading (docs/web/pages.md §5)
-# ---------------------------------------------------------------------------
+        svg, thin_bars = render_panel_svg({**bars, "data": {**bars["data"], "sampled": True}}, width=760)
+        _assert_well_formed_svg(svg)
+        assert thin_bars.startswith('<div class="glegend">')
+        assert thin_bars.endswith("抽样显示</span></span></div>")
+        assert thin_bars.count("抽样显示") == 1
 
-
-class TestRenderDocument:
-    def test_headings_keep_their_level_and_lists_nest_by_indentation(self) -> None:
-        html = render_document(
-            "# 一级标题\n\n"
-            "## 二级标题\n\n"
-            "### 三级标题\n\n"
-            "#### 四级标题\n\n"
-            "##### 五级也只到四级\n"
-        )
-        assert html.startswith('<div class="doc">') and html.endswith("</div>")
-        assert "<h1>一级标题</h1>" in html
-        assert "<h2>二级标题</h2>" in html
-        assert "<h3>三级标题</h3>" in html
-        assert "<h4>四级标题</h4>" in html and "<h4>五级也只到四级</h4>" in html
-        assert "<h5" not in html
-
-        nested = render_document("- 顶层的\n  - 缩进的\n- 又回到顶层\n")
-        assert "<ul><li>顶层的<ul><li>缩进的</li></ul></li><li>又回到顶层</li></ul>" in nested
-
-        ordered = render_document("第一步先用别的方法\n\n1. 先读工单\n2. 再改代码\n")
-        assert "<ol><li>先读工单</li><li>再改代码</li></ol>" in ordered
-        assert "第一步先用别的方法" in ordered
-
-    def test_fenced_blocks_stay_code_and_text_is_escaped_before_any_inline_rule(self) -> None:
-        html = render_document("开工前先看：\n\n```\nprint(\"<value>\")\nprint('<a href=\"x\">')\n```\n")
-        assert "<pre><code>" in html and "</code></pre>" in html
-        assert 'print(&quot;&lt;value&gt;&quot;)' in html
-        assert "<value>" not in html
-
-        raw = render_document("<script>alert(1)</script> 与 <img src=x onerror=alert(1)>\n")
-        assert "<script>" not in raw and "<img" not in raw
-        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in raw
-
-    def test_three_key_value_lines_become_a_table_and_fewer_stay_paragraphs(self) -> None:
-        table = render_document("## 运行输入\n\ngoal: 把猜测逼近秘密整数\nartifact: guess.py\nseed: 11\n")
-        assert '<table class="kv"><tbody>' in table
-        assert "<th>goal</th><td>把猜测逼近秘密整数</td>" in table
-        assert "<th>artifact</th><td>guess.py</td>" in table
-        assert "<th>seed</th><td>11</td>" in table
-
-        para = render_document("goal: 把猜测逼近秘密整数\nartifact: guess.py\n")
-        assert '<table class="kv">' not in para
-        assert "<p>goal: 把猜测逼近秘密整数<br>artifact: guess.py</p>" in para
-
-    def test_inline_rules_and_the_reading_wrapper(self) -> None:
-        html = render_document("把 `GUESS` **对半收窄**，一次到位。\n")
-        assert "<p>" in html and "<code>GUESS</code>" in html and "<strong>对半收窄</strong>" in html
-        assert html.startswith('<div class="doc">') and html.endswith("</div>")
-
-        empty = render_document("")
-        assert empty == '<div class="doc"></div>'
+        svg, thin_progress = render_panel_svg({**progress, "data": {**progress["data"], "sampled": True}}, width=760)
+        _assert_well_formed_svg(svg)
+        assert thin_progress.startswith(plain_progress[: -len("</div>")])
+        assert thin_progress.endswith("抽样显示</span></span></div>")
+        assert thin_progress.count('class="glegend"') == 1
+        assert thin_progress.count("抽样显示") == 1

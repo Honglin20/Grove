@@ -8,7 +8,8 @@ Covers:
 - Real multi-child process tree termination on `abort_regex` in < 300ms with zero orphans
 - Real `idle_timeout` hang termination & wall `timeout_seconds` termination
 - 4-tier output harvesting priority (`$GROVE_OUTPUT_JSON` > `output_regex` > last stdout JSON dict > `{}`)
-- Zero-byte-loss cursor continuation, multi-line chunk exact `k+1` byte offset, partial multi-byte UTF-8 boundary safety, and simulated watcher crash re-attach
+- Zero-byte-loss cursor continuation, multi-line chunk exact `k+1` byte offset, partial multi-byte UTF-8
+  boundary safety, and simulated watcher crash re-attach
 - Detached survivor process outliving its parent launcher process
 - `starting` 60s grace window vs `lost` reconciliation
 - `wait_for_predicate` long-poll anti-drop contract (`WaitOutcome`)
@@ -19,7 +20,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import signal
 import subprocess
 import sys
 import textwrap
@@ -37,7 +37,7 @@ from grove.runtime._contracts import (
     ProcessSupervisorProtocol,
     WatchSpec,
 )
-from grove.spec import FailReason, JobStatus, MAX_WAIT_SECONDS, WatchEventKind
+from grove.spec import MAX_WAIT_SECONDS, FailReason, JobStatus, WatchEventKind
 
 # How long a watch waits for a job to reach the state its test asserts on. It is an upper bound and
 # only matters when the job does not get there. Every job here is a Python process, and on Windows
@@ -83,7 +83,10 @@ class TestPosixAndWindowsBackends:
 
     @pytest.mark.skipif(
         os.name == "nt",
-        reason="exercises the POSIX backend (jobs_posix): Windows has neither /proc nor a BSD-format `ps`, so read_process_create_time() cannot work there",
+        reason=(
+            "exercises the POSIX backend (jobs_posix): Windows has neither /proc nor a BSD-format `ps`, "
+            "so read_process_create_time() cannot work there"
+        ),
     )
     def test_posix_proc_stat_identity_zombie_and_pid_reuse_guard(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -795,7 +798,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         # Window 1 has to find the partial bytes at the end of the log, so wait until they are on
         # disk: a job's script can take seconds to start, which is not the watcher's doing. The
         # second half cannot arrive early, because it waits for the file below.
-        split_point = len("阶段一：完成\n".encode("utf-8")) + 4
+        split_point = len("阶段一：完成\n".encode()) + 4
         deadline = time.monotonic() + JOB_WINDOW_SECONDS
         while time.monotonic() < deadline:
             if log_path.is_file() and log_path.stat().st_size >= split_point:
@@ -809,7 +812,7 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         assert w1.must_continue is True
         # next_offset MUST stop cleanly at the end of complete line 1, NOT inside the partial UTF-8 bytes!
         assert w1.log_tail == "阶段一：完成\n"
-        assert w1.next_offset == len("阶段一：完成\n".encode("utf-8"))
+        assert w1.next_offset == len("阶段一：完成\n".encode())
 
         (tmp_path / "second_half.go").write_text("", encoding="utf-8")
         w2 = sup.watch_job(job, from_offset=w1.next_offset, window_seconds=JOB_WINDOW_SECONDS)
@@ -827,7 +830,8 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         # 1. External terminate_job escalates SIGTERM -> SIGKILL cleanly
         stubborn = tmp_path / "stubborn.py"
         stubborn.write_text(
-            "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('up', flush=True)\ntime.sleep(60)\n",
+            "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('up', flush=True)\ntime.sleep(60)\n",
             encoding="utf-8",
         )
         log_k, hb_k, exit_k, out_k = _job_paths(tmp_path, "j-kill")
@@ -1142,12 +1146,15 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             output_json_path=out_mw,
             watch=WatchSpec(abort_regex=(r"JOB_ABORT_ERR",)),
         )
-        w1 = sup.watch_job(jmw, from_offset=0, watch=WatchSpec(until_regex=(r"STEP_1",)), window_seconds=JOB_WINDOW_SECONDS)
+        w1 = sup.watch_job(
+            jmw, from_offset=0, watch=WatchSpec(until_regex=(r"STEP_1",)), window_seconds=JOB_WINDOW_SECONDS
+        )
         # On line 0, STEP_1 matched first!
         assert w1.event == WatchEventKind.UNTIL_MATCHED
         assert w1.next_offset == len(b"STEP_1\n")
 
-        # Window 2 passes ONLY until_regex("NEVER_SEEN"); merged job abort_regex MUST stop at line 1 (`JOB_ABORT_ERR: boom\n`)!
+        # Window 2 passes ONLY until_regex("NEVER_SEEN");
+        # merged job abort_regex MUST stop at line 1 (`JOB_ABORT_ERR: boom\n`)!
         w2 = sup.watch_job(
             jmw,
             from_offset=w1.next_offset,

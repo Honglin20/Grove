@@ -102,7 +102,7 @@ To eliminate merge conflicts and race conditions, every worker operates within *
 
 ## 4. Frozen CP0 Contract Architecture & Wave 1 Integration Wiring
 
-1. **`src/grove/spec.py`**: Canonical constants (`PACKAGE_VERSION = "0.3.1"`, `SPEC_VERSION = "3.1"`, `COMPATIBLE_SPEC_VERSIONS`, `GROVE_HOME_ENV = "GROVE_HOME"`, `FORBIDDEN_DELIVERABLE_PREFIXES = ("report", "summary", "findings", "analysis")`, all 13 `PANEL_TYPES` including `"steps"`, all 16 `COLOR_ROLES`, all 4 `VALID_NODE_STATES = ("pending", "running", "done", "failed")`, `MCP_TOOL_NAMES`), `StrEnum`s (`TaskKind`, `TaskStatus`, `RunStatus`, `EventKind`, `FailReason` with all 10 failure reasons, `PanelType`, `ColorRole`, `NodeState`, `JobStatus`, `DispatchStatus`, `WatchEventKind`, `NotesPolicy`, `HostName`), and helpers `parse_duration_seconds`, `is_compatible_spec_version`, and `resolve_grove_home`.
+1. **`src/grove/spec.py`**: Canonical constants (`PACKAGE_VERSION = "0.3.1"`, `SPEC_VERSION = "3.2"`, `GROVE_HOME_ENV = "GROVE_HOME"`, `FORBIDDEN_DELIVERABLE_PREFIXES = ("report", "summary", "findings", "analysis")`, all 13 `PANEL_TYPES` including `"steps"`, all 16 `COLOR_ROLES`, all 4 `VALID_NODE_STATES = ("pending", "running", "done", "failed")`, `MCP_TOOL_NAMES`), `StrEnum`s (`TaskKind`, `TaskStatus`, `RunStatus`, `EventKind`, `FailReason` with all 10 failure reasons, `PanelType`, `ColorRole`, `NodeState`, `JobStatus`, `DispatchStatus`, `WatchEventKind`, `NotesPolicy`, `HostName`), and helpers `parse_duration_seconds`, `is_compatible_spec_version`, and `resolve_grove_home`.
 2. **`src/grove/api.py`**: The **sole** module importable by `methods/<name>/*.py`:
    - `Method` (ABC with `@abstractmethod on_event(ctx, event) -> list[Action]` and optional hook `on_finish(ctx, reason) -> None`).
    - `Task` (frozen, strictly validated descriptor supporting `kind="agent"` and `kind="script"`, `workdir` on **both** `agent` and `script`, `cwd` and `watch` (`abort_regex`, `idle_timeout`, named-group `output_regex`) on `script`, positive integer `resources` on `script`, case-insensitive forbidden deliverable prefix blocking `report*`/`summary*`/`findings*`/`analysis*`, segment-whitespace & path-traversal blocking, and JSON-serializable `meta`).
@@ -128,7 +128,7 @@ To guarantee zero `ImportError` or constructor mismatch when `core-engine` wires
 | `wt-guard` | `grove.runtime.workspace` | `WorkspaceManager()` | `WorkspaceManagerProtocol` |
 | `wt-guard` | `grove.runtime.guard` | `WorkspaceGuard()` | `GuardProtocol` |
 | `web-plot` | `grove.plot.validator` | `PanelValidator()` | `PanelValidatorProtocol` |
-| `web-plot` | `grove.plot.export` | `WebExporter()` | `WebExporterProtocol` |
+| `web-plot` | `grove.web.export` | `WebExporter()` | `WebExporterProtocol` |
 
 ### 4.2 Global Multi-Project Registry & `GROVE_HOME` Hermetic Test Isolation
 - Per `docs/web/pages.md` §2.1, the multi-project Home dashboard reads registered project pointers from `<grove_home>/projects/<project_slug_or_hash>.json` (recording `{project_name, project_dir, updated_at, latest_run_id}`), resolved exclusively via `grove.spec.resolve_grove_home()`.

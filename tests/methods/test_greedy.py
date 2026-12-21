@@ -9,8 +9,9 @@ import random
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
@@ -80,16 +81,10 @@ class _FakeTaskQuery(TaskQueryProtocol):
     ) -> list[TaskView]:
         statuses: set[str] | None = None
         if status is not None:
-            if isinstance(status, (str, TaskStatus)):
-                statuses = {str(status)}
-            else:
-                statuses = {str(s) for s in status}
+            statuses = {str(status)} if isinstance(status, (str, TaskStatus)) else {str(s) for s in status}
         names: set[str] | None = None
         if name is not None:
-            if isinstance(name, str):
-                names = {name}
-            else:
-                names = {str(n) for n in name}
+            names = {name} if isinstance(name, str) else {str(n) for n in name}
 
         out: list[TaskView] = []
         for tv in self._tasks.values():
@@ -445,7 +440,7 @@ class TestMonotonicHillClimbing:
         assert h.state["candidates"]["c0002"]["parent"] == "c0001"
         assert "c0001" in impl2.brief
         [(e2, _)] = h.finish_done(t2, summary="bad perturbation")
-        [(t3, impl3)] = h.finish_done(e2, output_json={"fitness": 0.40})
+        [(t3, _impl3)] = h.finish_done(e2, output_json={"fitness": 0.40})
         assert h.state["best_cand_id"] == "c0001"
         assert h.state["best_score"] == pytest.approx(0.50)
         assert h.state["candidates"]["c0002"]["outcome"] == "rejected"
@@ -453,7 +448,7 @@ class TestMonotonicHillClimbing:
         # 3. c0003 STILL anchors on c0001; exact tie 0.50 -> strictly rejected!
         assert h.state["candidates"]["c0003"]["parent"] == "c0001"
         [(e3, _)] = h.finish_done(t3, summary="neutral refactor")
-        [(t4, impl4)] = h.finish_done(e3, output_json={"fitness": 0.50})
+        [(t4, _impl4)] = h.finish_done(e3, output_json={"fitness": 0.50})
         assert h.state["best_cand_id"] == "c0001"
         assert h.state["best_score"] == pytest.approx(0.50)
         assert h.state["improvements"] == 1
@@ -862,7 +857,7 @@ class TestDebugRetryLoop:
         assert "mutator syntax confusion" in dbg1.brief
 
         [(e1, _)] = h.finish_done(d1, summary="attempted recovery")
-        [(t2, impl2)] = h.finish_failed(
+        [(_t2, impl2)] = h.finish_failed(
             e1,
             message="SyntaxError: invalid syntax",
             output_json={"fitness": None, "error": "SyntaxError: invalid syntax"},
@@ -981,7 +976,8 @@ class TestBareEvaluatorCircuitBreaker:
             },
         )
 
-        # c0001: 2 bare failures ({}) -> bare == 2, then 1 normal failure WITH score_key ({fitness: None}) -> bare resets to 0!
+        # c0001: 2 bare failures ({}) -> bare == 2,
+        # then 1 normal failure WITH score_key ({fitness: None}) -> bare resets to 0!
         [(t1, _)] = h.send(Started())
         [(e1, _)] = h.finish_done(t1)
         [(d1, _)] = h.finish_failed(e1, output_json={})
@@ -1020,7 +1016,7 @@ class TestBareEvaluatorCircuitBreaker:
         assert re_eval_task.meta["cand"] == paused_cand_id
 
         # Now fixed evaluator returns valid fitness -> accepted as new best!
-        [(t4, impl4)] = h.finish_done(re_eval_tid, output_json={"fitness": 0.88})
+        [(_t4, impl4)] = h.finish_done(re_eval_tid, output_json={"fitness": 0.88})
         assert h.state["best_cand_id"] == paused_cand_id
         assert h.state["best_score"] == pytest.approx(0.88)
         assert impl4.meta["cand"] == "c0004"
@@ -1062,7 +1058,10 @@ class TestBareEvaluatorCircuitBreaker:
         resumed_batch = h.finish_done(e2c, output_json={"fitness": 0.62})
         # paused_cid MUST be re-evaluated immediately without leaking its running slot!
         assert h.state["reevaluate"] is None
-        assert any(isinstance(it, tuple) and it[1].name == "evaluate" and it[1].meta["cand"] == paused_cid for it in resumed_batch)
+        assert any(
+            isinstance(it, tuple) and it[1].name == "evaluate" and it[1].meta["cand"] == paused_cid
+            for it in resumed_batch
+        )
         re_tid = next(it[0] for it in resumed_batch if isinstance(it, tuple) and it[1].meta["cand"] == paused_cid)
         [fin] = h.finish_done(re_tid, output_json={"fitness": 0.91})
         assert isinstance(fin, Finish)
@@ -1107,8 +1106,7 @@ class TestDeterministicReplay:
                 return obj
 
             def normalize_task(t: Task) -> dict[str, Any]:
-                d = normalize(t.to_dict())
-                return d
+                return normalize(t.to_dict())
 
             def record(items: list[Any]) -> None:
                 for it in items:
@@ -1397,7 +1395,9 @@ class TestPanelsAndSvgRendering:
         the worktree HEAD, else the artifact."""
         start_label = _greedy_flow()._start_label
 
-        assert start_label({"initial_program": "bench/initial_program.py", "artifact": "guess.py"}) == "initial_program.py"
+        assert start_label({"initial_program": "bench/initial_program.py", "artifact": "guess.py"}) == (
+            "initial_program.py"
+        )
         assert start_label({"initial_program": "", "use_worktree": True, "artifact": "guess.py"}) == "HEAD"
         assert start_label({"artifact": "guess.py"}) == "guess.py"
         # Nothing at all to start from (no initial program, no worktree, no artifact): still one root
@@ -1770,7 +1770,8 @@ class TestRuntimeEngineEndToEnd:
         final_step = engine.next_step(run_id)
         assert final_step["status"] == str(RunStatus.FINISHED)
 
-        # Proof that Candidate 3 branched from global best Candidate 1 (VALUE = 50), NOT rejected Candidate 2 (VALUE = 30)!
+        # Proof that Candidate 3 branched from global best Candidate 1 (VALUE = 50),
+        # NOT rejected Candidate 2 (VALUE = 30)!
         assert observed_inherited_values == ["VALUE = 10", "VALUE = 50", "VALUE = 50"]
 
         # Host Git repository remains 100% clean and unpolluted, while private refs/grove/<run_id>/* exist!

@@ -6,13 +6,14 @@ import json
 import random
 import subprocess
 import sys
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
 import grove
-from grove import cli, spec
+from grove import cli
 from grove.api import (
     Attention,
     CommitInfo,
@@ -82,7 +83,6 @@ from grove.spec import (
     parse_duration_seconds,
     resolve_grove_home,
 )
-
 
 # ---------------------------------------------------------------------------
 # 1. Spec v3.2 Constants & StrEnums
@@ -325,7 +325,7 @@ class TestPublicApiTasksAndSignals:
         assert tuple(script_t.workdir["parents"]) == ("t-0003", "t-0001")
 
         # Cannot combine workdir and cwd on script task
-        with pytest.raises(ValueError, match="workdir.*cwd|cwd.*workdir"):
+        with pytest.raises(ValueError, match=r"workdir.*cwd|cwd.*workdir"):
             Task(
                 kind="script",
                 name="conflict",
@@ -351,7 +351,7 @@ class TestPublicApiTasksAndSignals:
         ],
     )
     def test_forbidden_deliverable_prefixes_rejected_case_insensitively(self, bad_deliverable: str) -> None:
-        with pytest.raises(ValueError, match="(?i)forbidden|deliverable|report|summary|findings|analysis"):
+        with pytest.raises(ValueError, match=r"(?i)forbidden|deliverable|report|summary|findings|analysis"):
             Task(
                 kind="agent",
                 name="write_doc",

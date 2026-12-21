@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Final, Mapping, Sequence
+from typing import Any, Final
 
 from grove.api import (
     Action,
@@ -143,6 +144,70 @@ def _start_label(inputs: Mapping[str, Any]) -> str:
     if initial:
         return Path(initial).name
     return "HEAD" if inputs.get("use_worktree") else str(inputs.get("artifact") or "起点")
+
+
+def _spine_of(cands_map: Mapping[str, Mapping[str, Any]], best_id: str | None) -> list[str]:
+    """The candidates behind the best one, from the first to the best itself."""
+    chain: list[str] = []
+    seen: set[str] = set()
+    cursor = best_id
+    while cursor and cursor in cands_map and cursor not in seen:
+        chain.append(cursor)
+        seen.add(cursor)
+        cursor = cands_map[cursor].get("parent")
+    chain.reverse()
+    return chain
+
+
+def _spread_over(items: Sequence[Any], count: int) -> list[Any]:
+    """``count`` of ``items`` taken evenly over them, the last of them always among those taken."""
+    if len(items) <= count:
+        return list(items)
+    if count <= 1:
+        return [items[-1]]
+    step = (len(items) - 1) / float(count - 1)
+    return [items[round(i * step)] for i in range(count - 1)] + [items[-1]]
+
+
+def _kept_under_cap(
+    cands_map: Mapping[str, Mapping[str, Any]], cand_ids: Sequence[str], best_id: str | None
+) -> list[str]:
+    """The candidates the tree keeps once there are more than the cap.
+
+    The running ones and the best one's spine come first; what is left of the cap goes to the most recent.
+    """
+    cap = _NODE_SAMPLE_CAP - 1  # one node of the panel is the start
+    running = [cid for cid in cand_ids if cands_map[cid]["status"] == "running"]
+    if len(running) >= cap:
+        kept = set(running[-cap:])
+    else:
+        spine = _spread_over(_spine_of(cands_map, best_id), max(1, cap - len(running)))
+        must_keep = set(spine) | set(running)
+        recent = [cid for cid in reversed(cand_ids) if cid not in must_keep][: max(0, cap - len(must_keep))]
+        kept = must_keep | set(recent)
+    return [cid for cid in cand_ids if cid in kept]
+
+
+def _sampled_history(history: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """The evaluations to draw once there are more than the cap.
+
+    The first, the last, every stride-th and every improvement stay, in their order; still too many, every step-th of
+    those stays and the last evaluation replaces the final one kept.
+    """
+    stride = max(1, math.ceil(len(history) / _PANEL_SAMPLE_CAP))
+    keep = {
+        0,
+        len(history) - 1,
+        *(idx for idx in range(0, len(history), stride)),
+        *(idx for idx, item in enumerate(history) if item.get("improved")),
+    }
+    ordered = sorted(keep)
+    if len(ordered) > _PANEL_SAMPLE_CAP:
+        step = max(1, math.ceil(len(ordered) / _PANEL_SAMPLE_CAP))
+        ordered = ordered[::step]
+        if (len(history) - 1) not in ordered:
+            ordered[-1] = len(history) - 1
+    return [history[i] for i in ordered], True
 
 
 def _build_eval_argv(evaluator_template: Sequence[Any], artifact_path: str) -> list[str]:
@@ -365,7 +430,6 @@ class Greedy(Method):
         score_val: float,
         out_json: Mapping[str, Any],
     ) -> list[Action]:
-        s = ctx.state
         cand["score"] = score_val
         raw_metrics = out_json.get("metrics")
         if isinstance(raw_metrics, Mapping):
@@ -440,7 +504,9 @@ class Greedy(Method):
             text = f"Greedy {completed}/{max_total} · new best {best_disp} · improvements {s['improvements']}"
             ctx.headline(text, notify=True)
         elif completed > 0 and completed % 5 == 0:
-            ctx.headline(f"Greedy {completed}/{max_total} · best {best_disp} · improvements {s['improvements']}", notify=True)
+            ctx.headline(
+                f"Greedy {completed}/{max_total} · best {best_disp} · improvements {s['improvements']}", notify=True
+            )
         else:
             ctx.headline(f"Greedy {completed}/{max_total} · best {best_disp}", notify=False)
 
@@ -645,7 +711,9 @@ class Greedy(Method):
         inp = ctx.inputs
         score_key = str(inp["score_key"])
         direction = str(inp["direction"])
-        dir_phrase = "maximize (strictly higher is better)" if direction == "max" else "minimize (strictly lower is better)"
+        dir_phrase = (
+            "maximize (strictly higher is better)" if direction == "max" else "minimize (strictly lower is better)"
+        )
         use_wt = bool(inp.get("use_worktree"))
         artifact = str(inp["artifact"])
 
@@ -657,7 +725,8 @@ class Greedy(Method):
             f"## Greedy Hill-Climbing Mutation — Candidate `{cand['id']}`",
             f"- **Optimization Goal**: {inp['goal']}",
             f"- **Objective Metric**: `{score_key}` — {dir_phrase}",
-            f"- **Target Artifact**: `{artifact}` ({'Git worktree in-place edit' if use_wt else 'write to current task directory'})",
+            f"- **Target Artifact**: `{artifact}`"
+            f" ({'Git worktree in-place edit' if use_wt else 'write to current task directory'})",
         ]
         if cand.get("round") is not None:
             # A round's orders are written while its members are minted one by one, so the count cannot be taken
@@ -749,12 +818,16 @@ class Greedy(Method):
                 "",
                 "### Delivery Checklist",
                 (
-                    f"1. Edit the codebase inside your assigned worktree (`{artifact}` entry point) without touching protected evaluator files."
+                    f"1. Edit the codebase inside your assigned worktree (`{artifact}` entry point)"
+                    " without touching protected evaluator files."
                     if use_wt
-                    else f"1. Write the complete runnable candidate program to `{artifact}` inside your current task directory."
+                    else f"1. Write the complete runnable candidate program to `{artifact}`"
+                    " inside your current task directory."
                 ),
-                "2. Do NOT run or modify protected black-box evaluator files to self-report scores; Grove launches objective evaluation automatically after sign-off.",
-                "3. Call `grove_done` with `status=\"ok\"` and a one-line `summary` (at most 40 characters) that says what you changed and what it is meant to improve.",
+                "2. Do NOT run or modify protected black-box evaluator files to self-report scores; "
+                "Grove launches objective evaluation automatically after sign-off.",
+                "3. Call `grove_done` with `status=\"ok\"` and a one-line `summary` (at most 40 characters) "
+                "that says what you changed and what it is meant to improve.",
             ]
         )
         return "\n".join(lines)
@@ -783,11 +856,13 @@ class Greedy(Method):
         if use_wt:
             if cand.get("last_code_task"):
                 lines.append(
-                    f"- **Previous Snapshot**: Your worktree is checked out directly from broken attempt `{cand['last_code_task']}`."
+                    f"- **Previous Snapshot**: Your worktree is checked out directly from broken attempt "
+                    f"`{cand['last_code_task']}`."
                 )
             else:
                 lines.append(
-                    "- **Previous Snapshot**: Prior attempt exited before committing code; worktree is checked out from the anchor baseline."
+                    "- **Previous Snapshot**: Prior attempt exited before committing code; "
+                    "worktree is checked out from the anchor baseline."
                 )
         else:
             if cand.get("file"):
@@ -799,7 +874,8 @@ class Greedy(Method):
                     lines.append(f"- **Anchor Parent Artifact Path**: `{parent_cand['file']}`")
                 elif inp.get("initial_program"):
                     lines.append(
-                        f"- **Starting Reference Program**: `{Path(ctx.paths.project_dir) / str(inp['initial_program'])}`"
+                        f"- **Starting Reference Program**: "
+                        f"`{Path(ctx.paths.project_dir) / str(inp['initial_program'])}`"
                     )
 
         lines.extend(
@@ -809,7 +885,8 @@ class Greedy(Method):
                 f"```text\n{error_msg}\n```",
                 "",
                 "### Repair Instructions",
-                "1. Inspect the failing candidate code and fix the exact defect above while preserving the intended mutation direction.",
+                "1. Inspect the failing candidate code and fix the exact defect above "
+                "while preserving the intended mutation direction.",
                 (
                     "2. Save your repaired edits inside the assigned Git worktree."
                     if use_wt
@@ -877,10 +954,14 @@ class Greedy(Method):
         rounds = len(s["rounds"])
         if s["best_cand_id"] is not None and s["best_score"] is not None:
             return (
-                f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates, {improvements} accepted improvements): "
+                f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates, "
+                f"{improvements} accepted improvements): "
                 f"best {s['best_cand_id']} with {score_key}={_format_score(s['best_score'])}."
             )
-        return f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates) without a valid scored candidate."
+        return (
+            f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates) "
+            "without a valid scored candidate."
+        )
 
     # ------------------------------------------------------------------
     # What a candidate is called on the panels
@@ -959,7 +1040,9 @@ class Greedy(Method):
             rounded_best = round(float(s["best_score"]), 6)
             best_val = str(rounded_best).replace("-", "\u2212") if rounded_best < 0 else rounded_best
         best_cmp = (
-            f"根 {s['best_cand_id']} · 方向 {direction}" if s["best_cand_id"] is not None else f"等待首个有效评分 · 方向 {direction}"
+            f"根 {s['best_cand_id']} · 方向 {direction}"
+            if s["best_cand_id"] is not None
+            else f"等待首个有效评分 · 方向 {direction}"
         )
         acc_rate = f"{(100.0 * improvements / completed):.1f}%" if completed > 0 else "—"
 
@@ -1015,21 +1098,7 @@ class Greedy(Method):
 
         sampled = False
         if len(history) > _PANEL_SAMPLE_CAP:
-            sampled = True
-            stride = max(1, math.ceil(len(history) / _PANEL_SAMPLE_CAP))
-            keep_indices = {
-                0,
-                len(history) - 1,
-                *(idx for idx in range(0, len(history), stride)),
-                *(idx for idx, item in enumerate(history) if item.get("improved")),
-            }
-            ordered_keep = sorted(keep_indices)
-            if len(ordered_keep) > _PANEL_SAMPLE_CAP:
-                step2 = max(1, math.ceil(len(ordered_keep) / _PANEL_SAMPLE_CAP))
-                ordered_keep = ordered_keep[::step2]
-                if (len(history) - 1) not in ordered_keep:
-                    ordered_keep[-1] = len(history) - 1
-            history = [history[i] for i in ordered_keep]
+            history, sampled = _sampled_history(history)
 
         attempts: list[list[float | int | None]] = [[int(item["idx"]), item["score"]] for item in history]
 
@@ -1090,6 +1159,7 @@ class Greedy(Method):
         caption = "阶梯主线为严格单调接受的全局最优；空心圆为单次尝试得分，底部 × 为失败尝试。"
         if sampled:
             caption += "（已抽样）"
+            data["sampled"] = True  # the page says it in the legend
 
         return {
             "id": "greedy-progress",
@@ -1109,39 +1179,9 @@ class Greedy(Method):
         cand_ids: list[str] = list(s["cand_order"])
         best_id: str | None = s["best_cand_id"]
 
-        sampled = False
-        if len(cand_ids) > _NODE_SAMPLE_CAP:
-            sampled = True
-            cap = _NODE_SAMPLE_CAP - 1  # one node of the panel is the start
-            spine_chain: list[str] = []
-            seen_spine: set[str] = set()
-            cursor = best_id
-            while cursor and cursor in cands_map and cursor not in seen_spine:
-                spine_chain.append(cursor)
-                seen_spine.add(cursor)
-                cursor = cands_map[cursor].get("parent")
-            spine_chain.reverse()
-
-            running_list = [cid for cid in cand_ids if cands_map[cid]["status"] == "running"]
-            if len(running_list) >= cap:
-                kept_set = set(running_list[-cap:])
-            else:
-                spine_cap = max(1, cap - len(running_list))
-                if len(spine_chain) > spine_cap:
-                    if spine_cap == 1:
-                        sampled_spine = [spine_chain[-1]]
-                    else:
-                        step_f = (len(spine_chain) - 1) / float(spine_cap - 1)
-                        sampled_spine = [spine_chain[int(round(i * step_f))] for i in range(spine_cap - 1)]
-                        sampled_spine.append(spine_chain[-1])
-                else:
-                    sampled_spine = spine_chain
-
-                must_keep = set(sampled_spine) | set(running_list)
-                budget_rem = max(0, cap - len(must_keep))
-                recent_tail = [cid for cid in reversed(cand_ids) if cid not in must_keep][:budget_rem]
-                kept_set = must_keep | set(recent_tail)
-            cand_ids = [cid for cid in cand_ids if cid in kept_set]
+        sampled = len(cand_ids) > _NODE_SAMPLE_CAP
+        if sampled:
+            cand_ids = _kept_under_cap(cands_map, cand_ids, best_id)
 
         kept_lookup = set(cand_ids)
         valid_scores = [float(cands_map[cid]["score"]) for cid in cand_ids if cands_map[cid]["score"] is not None]
@@ -1163,6 +1203,7 @@ class Greedy(Method):
 
             st = str(c["status"])
             node_state = st if st in ("pending", "running", "done", "failed") else "running"
+            outcome = str(c.get("outcome") or "")
 
             sc = c["score"]
             quality: float | None
@@ -1188,6 +1229,8 @@ class Greedy(Method):
                     "order": int(c["order"]),
                     "quality": quality,
                     "state": node_state,
+                    # What the method made of it: the anchor it moved to, or one it left as a side leaf
+                    "outcome": outcome if outcome in ("accepted", "rejected") else None,
                     "badges": self._node_badges(c),
                     "insp": [],
                     "ref": {"meta": {"cand": cid}},
@@ -1223,6 +1266,16 @@ class Greedy(Method):
         if sampled:
             caption += "（已抽样）"
 
+        # A column is a round; the first is the code the first round set out from
+        lineage_data: dict[str, Any] = {
+            "lanes": [{"id": "greedy", "label": "贪心爬山主干", "role": "primary"}],
+            "best": best_id if (best_id and best_id in kept_lookup) else None,
+            "nodes": nodes,
+            "col_label": ["起点"]
+            + [f"第 {g} 轮" for g in range(1, max((int(n["gen"]) for n in nodes), default=0) + 1)],
+        }
+        if sampled:
+            lineage_data["sampled"] = True  # the page says it in the legend
         return {
             "id": "greedy-lineage",
             "type": "lineage",
@@ -1231,11 +1284,7 @@ class Greedy(Method):
             "span": 2,
             "height": 420,
             "caption": caption,
-            "data": {
-                "lanes": [{"id": "greedy", "label": "贪心爬山主干", "role": "primary"}],
-                "best": best_id if (best_id and best_id in kept_lookup) else None,
-                "nodes": nodes,
-            },
+            "data": lineage_data,
         }
 
     def _panel_table(self, ctx: ContextProtocol) -> dict[str, Any]:
@@ -1326,4 +1375,4 @@ class Greedy(Method):
         }
 
 
-__all__ = ["Greedy", "MUTATION_FOCI"]
+__all__ = ["MUTATION_FOCI", "Greedy"]

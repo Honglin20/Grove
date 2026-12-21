@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import random
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from . import notes
 
@@ -53,7 +54,7 @@ def _weighted_pick(items: Sequence[Any], weights: Sequence[float], rng: random.R
         return items[int(rng.random() * len(items)) % len(items)]
     target = rng.random() * total
     acc = 0.0
-    for item, w in zip(items, weights):
+    for item, w in zip(items, weights, strict=True):
         acc += w
         if target <= acc:
             return item
@@ -303,7 +304,8 @@ def brief(
         lines.extend(
             [
                 f"## 模式：定点调试修复（TARGETED DEBUG MODE · 候选 `{cid}` · 第 {attempt_no}/{max_att} 次尝试）",
-                "上一轮代码在客观评测或交付检查中失败。请定位并修复下述具体缺陷，**严禁推倒重写无关模块，严禁使用 `try ... except Exception:` 静默吞掉异常退回父代结果**！",
+                "上一轮代码在客观评测或交付检查中失败。请定位并修复下述具体缺陷，"
+                "**严禁推倒重写无关模块，严禁使用 `try ... except Exception:` 静默吞掉异常退回父代结果**！",
                 "",
                 "### 本次失败详情",
                 f"```text\n{error.strip()}\n```",
@@ -315,7 +317,8 @@ def brief(
         phase_label = "初始正交探索（Root Phase）" if cand.get("root") else "谱系演化变异（Evolution Phase）"
         lines.extend(
             [
-                f"## 模式：候选程序生成与演化（IMPLEMENT MODE · 候选 `{cid}` · {phase_label} · 第 {attempt_no}/{max_att} 次尝试）",
+                f"## 模式：候选程序生成与演化（IMPLEMENT MODE · 候选 `{cid}` · {phase_label}"
+                f" · 第 {attempt_no}/{max_att} 次尝试）",
                 "请结合优化目标、锚点父代、参考实现与历史经验，完整实现核心优化策略（**严禁使用静默异常回退父代的伪实现**）。",
             ]
         )
@@ -329,7 +332,8 @@ def brief(
     )
     if use_wt:
         lines.append(
-            f"- **多文件工作树模式（`use_worktree: true`）**：直接在当前任务隔离 Git 工作树中修改代码（主入口提示：`{artifact}`），严禁触碰受保护的评测脚本。"
+            f"- **多文件工作树模式（`use_worktree: true`）**：直接在当前任务隔离 Git 工作树中修改代码"
+            f"（主入口提示：`{artifact}`），严禁触碰受保护的评测脚本。"
         )
     else:
         lines.append(
@@ -405,9 +409,10 @@ def brief(
 
     if err_notes:
         lines.extend(["", "## 近期故障防呆清单（Recent Error Guardrails）"])
-        for en in err_notes:
-            lines.append(
-                f"- **[故障防呆] {en.get('title')}**: {en.get('lesson')} → **规避措施**：{en.get('actionable_guidance')}"
-            )
+        lines.extend(
+            f"- **[故障防呆] {en.get('title')}**: {en.get('lesson')}"
+            f" → **规避措施**：{en.get('actionable_guidance')}"
+            for en in err_notes
+        )
 
     return "\n".join(lines)

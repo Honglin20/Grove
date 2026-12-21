@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import random
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 KIND = "notes"
 MAX_VALIDATION_RETRIES = 3

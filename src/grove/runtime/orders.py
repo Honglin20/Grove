@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from grove.runtime._contracts import JobRow, RunRow, TaskRow
 from grove.runtime.store import write_text_atomic
@@ -123,8 +124,7 @@ def render_work_order_markdown(
 
     deliverables: list[str] = json.loads(task.deliverables_json or "[]")
     if deliverables:
-        for rel in deliverables:
-            lines.append(f"- {rel}（必须存在于 {td_disp}{rel} 且非空）")
+        lines.extend(f"- {rel}（必须存在于 {td_disp}{rel} 且非空）" for rel in deliverables)
     elif task.worktree_path:
         wt_disp = _rel_display(Path(task.worktree_path), project_dir)
         lines.append(f"- 在代码工作树 `{wt_disp}` 内直接完成文件修改（基座将在完工打卡时自动生成 Git 快照与差异补丁）")
@@ -135,7 +135,8 @@ def render_work_order_markdown(
         [
             "",
             "## 开工前先写明目的",
-            f"动手之前，把你这一步打算做什么、想解决什么写成一句话（不超过 40 字），存到 `{td_disp}plan.md`，文件里只写这一句。"
+            f"动手之前，把你这一步打算做什么、想解决什么写成一句话（不超过 40 字），存到 `{td_disp}plan.md`，"
+            "文件里只写这一句。"
             "看板上这个节点的名字就是它，所以要写得让没看过工单的人也看得懂。",
         ]
     )
@@ -145,7 +146,8 @@ def render_work_order_markdown(
             [
                 "",
                 "## 在途受管子进程续接（崩溃恢复必读）",
-                "检测到上一轮派发留有仍在运行的受管后台子进程，严禁重复启动新进程！请立即携带下列游标无损续接监控（或传 `kill=True` 终止）：",
+                "检测到上一轮派发留有仍在运行的受管后台子进程，严禁重复启动新进程！"
+                "请立即携带下列游标无损续接监控（或传 `kill=True` 终止）：",
             ]
         )
         for job in active_watch_jobs:
@@ -160,8 +162,10 @@ def render_work_order_markdown(
             "",
             "## 完工打卡（强制要求）",
             "全部写完并核对无误后，在结束回复前必须调用一次 `grove_done` 工具：",
-            f'`grove_done(run_id="{run.run_id}", task_id="{task.task_id}", dispatch={dispatch}, status="ok", summary="一句话总结改动")`',
-            f'若遇不可恢复阻塞无法完成交付，调用 `grove_done(run_id="{run.run_id}", task_id="{task.task_id}", dispatch={dispatch}, status="failed", summary="失败原因")`。',
+            f'`grove_done(run_id="{run.run_id}", task_id="{task.task_id}", dispatch={dispatch}, '
+            f'status="ok", summary="一句话总结改动")`',
+            f'若遇不可恢复阻塞无法完成交付，调用 `grove_done(run_id="{run.run_id}", task_id="{task.task_id}", '
+            f'dispatch={dispatch}, status="failed", summary="失败原因")`。',
             "注意：若 `grove_done` 返回缺交付文件或存在未结束受管子进程的报错，必须当场补齐后再重新调用 `grove_done`！",
             "",
         ]
@@ -184,7 +188,8 @@ def write_work_order(
     mounts: Sequence[str] = (),
     active_watch_jobs: Sequence[JobRow] = (),
 ) -> tuple[Path, Path]:
-    """Atomically write ``tasks/<task_id>/order.md`` AND immutable archive ``tasks/<task_id>/orders/dispatch-<n>.md``."""
+    """Atomically write ``tasks/<task_id>/order.md`` AND immutable archive
+    ``tasks/<task_id>/orders/dispatch-<n>.md``."""
     markdown = render_work_order_markdown(
         run=run,
         task=task,

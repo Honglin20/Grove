@@ -6,17 +6,15 @@ import json
 import re
 import sys
 import tomllib
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import yaml
 
-from grove.host.base import (
-    HostAdapter,
-    ParsedAgentTemplate,
-    backup_before_modify,
-    record_written,
-)
+from grove.host.base import HostAdapter
+from grove.host.files import backup_before_modify, record_written
+from grove.host.templates import ParsedAgentTemplate
 from grove.runtime.store import write_text_atomic
 from grove.spec import HostName
 
@@ -90,7 +88,12 @@ class CodexHostAdapter(HostAdapter):
         if _GROVE_TOML_SECTION_RE.search(existing_text):
             merged_text = _GROVE_TOML_SECTION_RE.sub(new_section, existing_text)
         else:
-            sep = "" if (not existing_text or existing_text.endswith("\n\n")) else ("\n" if existing_text.endswith("\n") else "\n\n")
+            if not existing_text or existing_text.endswith("\n\n"):
+                sep = ""
+            elif existing_text.endswith("\n"):
+                sep = "\n"
+            else:
+                sep = "\n\n"
             merged_text = f"{existing_text}{sep}{new_section}"
 
         # Validate merged TOML syntax before writing

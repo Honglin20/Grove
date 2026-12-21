@@ -7,13 +7,15 @@ Contains zero domain-specific or method-specific vocabulary.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import os
 import signal
 import subprocess
 import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 _PROC_ROOT = Path("/proc")
 _DEAD_PROC_STATES: frozenset[str] = frozenset({"Z", "X", "x"})
@@ -140,9 +142,7 @@ def is_process_alive(
     ctime = read_process_create_time(pid)
     if ctime is None:
         return False
-    if expected_create_time is not None and abs(ctime - expected_create_time) > tolerance:
-        return False
-    return True
+    return not (expected_create_time is not None and abs(ctime - expected_create_time) > tolerance)
 
 
 def discover_descendant_pgids_and_pids(root_pids: Iterable[int]) -> tuple[set[int], set[int]]:
@@ -193,9 +193,7 @@ def discover_descendant_pgids_and_pids(root_pids: Iterable[int]) -> tuple[set[in
                 pg = pgrp_by_pid.get(curr, 0)
                 if pg > 1:
                     found_pgids.add(pg)
-            for child_pid in children_by_ppid.get(curr, ()):
-                if child_pid not in visited:
-                    queue.append(child_pid)
+            queue.extend(child_pid for child_pid in children_by_ppid.get(curr, ()) if child_pid not in visited)
         return (found_pgids, found_pids)
 
     # Fallback when /proc is absent
@@ -223,8 +221,8 @@ def discover_descendant_pgids_and_pids(root_pids: Iterable[int]) -> tuple[set[in
                 timeout=1.0,
             )
             if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    line = line.strip()
+                for raw_line in res.stdout.splitlines():
+                    line = raw_line.strip()
                     if line.isdigit():
                         cpid = int(line)
                         if cpid not in visited_fb:
@@ -283,19 +281,15 @@ def is_process_group_alive(pgid: int) -> bool:
 def _signal_group(pgid: int, sig: int) -> None:
     if pgid <= 1:
         return
-    try:
+    with contextlib.suppress(OSError):
         os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
 
 
 def _signal_pid(pid: int, sig: int) -> None:
     if pid <= 1:
         return
-    try:
+    with contextlib.suppress(OSError):
         os.kill(pid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
 
 
 def terminate_process_group(
@@ -347,18 +341,14 @@ def terminate_process_group(
             _signal_pid(p, signal.SIGTERM)
 
     if reap_fn is not None:
-        try:
+        with contextlib.suppress(Exception):
             reap_fn()
-        except Exception:
-            pass
 
     deadline = time.monotonic() + max(0.0, float(grace_seconds))
     while time.monotonic() < deadline:
         if reap_fn is not None:
-            try:
+            with contextlib.suppress(Exception):
                 reap_fn()
-            except Exception:
-                pass
         if not any(is_process_group_alive(g) for g in target_pgids) and not any(
             is_process_alive(p) for p in desc_pids if p != os.getpid()
         ):
@@ -379,10 +369,8 @@ def terminate_process_group(
             _signal_pid(p, signal.SIGKILL)
 
     if reap_fn is not None:
-        try:
+        with contextlib.suppress(Exception):
             reap_fn()
-        except Exception:
-            pass
 
 
 def spawn_detached_wrapper(

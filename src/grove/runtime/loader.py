@@ -16,10 +16,11 @@ import math
 import os
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 
@@ -89,9 +90,8 @@ def _check_input_value_type(key: str, value: Any, expected_type: str, enum_value
     else:
         raise ValueError(f"Unsupported input schema type {expected_type!r} for {key!r}")
 
-    if enum_values is not None:
-        if norm not in enum_values:
-            raise ValueError(f"Input {key!r} value {norm!r} is not in allowed enum {list(enum_values)!r}")
+    if enum_values is not None and norm not in enum_values:
+        raise ValueError(f"Input {key!r} value {norm!r} is not in allowed enum {list(enum_values)!r}")
     return norm
 
 
@@ -105,7 +105,8 @@ def render_env_templates(
     work_dir: Path | None = None,
     task_workdir: Path | None = None,
 ) -> dict[str, str]:
-    """Resolve ``{{ inputs.x }}``, ``{{ run.dir }}``, ``{{ work.dir }}``, ``{{ project.dir }}``, ``{{ method.dir }}``, and ``{{ task.workdir }}``."""
+    """Resolve ``{{ inputs.x }}``, ``{{ run.dir }}``, ``{{ work.dir }}``, ``{{ project.dir }}``,
+    ``{{ method.dir }}``, and ``{{ task.workdir }}``."""
     proj_str = str(Path(project_dir).resolve())
     meth_str = str(Path(method_dir).resolve())
     run_str = str(Path(run_dir).resolve()) if run_dir is not None else proj_str
@@ -433,23 +434,9 @@ def resolve_method_dir(project_dir: Path, method_ref: str) -> Path:
     raise FileNotFoundError(f"Could not locate method {method_ref!r} (searched: {searched})")
 
 
-def discover_available_methods(project_dir: Path) -> list[Path]:
-    """List all valid method directories containing ``method.yml`` visible to ``project_dir``."""
-    resolved_proj = Path(project_dir).resolve()
-    seen_names: set[str] = set()
-    found: list[Path] = []
-    for root in (resolved_proj / "methods", _builtin_methods_root()):
-        if not root.is_dir():
-            continue
-        for child in sorted(root.iterdir()):
-            if child.is_dir() and (child / "method.yml").is_file() and child.name not in seen_names:
-                seen_names.add(child.name)
-                found.append(child.resolve())
-    return found
-
-
 def _load_method_class_from_package(method_dir: Path, method_name: str, entry: str) -> type[Method]:
-    """Load ``<module_file>:<ClassName>`` inside ``method_dir`` as a synthetic package supporting ``from . import ...``."""
+    """Load ``<module_file>:<ClassName>`` inside ``method_dir`` as a synthetic package
+    supporting ``from . import ...``."""
     if ":" not in entry:
         raise ValueError(f"Invalid method.yml entry {entry!r}: expected '<module_file>:<ClassName>'")
     mod_part, cls_name = entry.split(":", 1)
@@ -660,7 +647,6 @@ __all__ = [
     "LoadedMethod",
     "MissingInputError",
     "ProjectConfig",
-    "discover_available_methods",
     "load_method",
     "load_project_config",
     "parse_method_manifest",

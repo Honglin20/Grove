@@ -14,12 +14,12 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from grove.runtime import _proc
-from grove.runtime._contracts import JobRow
 from grove.runtime.jobs import ProcessSupervisor
 from grove.spec import WatchEventKind
 
@@ -39,16 +39,18 @@ class Venv:
 
 
 @pytest.fixture()
-def venv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Venv:
+def venv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Venv]:
     """Pretend this process runs under a venv whose hand-over works, and forget what was found."""
     fake = Venv(tmp_path)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "executable", fake.launcher)
     monkeypatch.setattr(sys, "_base_executable", fake.base, raising=False)
-    monkeypatch.setattr(_proc, "_launch", None)
+    _proc.interpreter_launch.cache_clear()
     monkeypatch.delenv(_proc._HANDOVER_CHECKED, raising=False)
     monkeypatch.setattr(_proc, "_handover_reproduces_prefix", lambda base, env: True)
-    return fake
+    yield fake
+    # What was found under the pretence must not outlive the test
+    _proc.interpreter_launch.cache_clear()
 
 
 def _must_not_probe(base, env):  # pragma: no cover - the test that uses it fails on the call
@@ -83,7 +85,12 @@ class TestInterpreterLaunch:
     def test_a_process_started_through_the_hand_over_does_not_check_again(self, venv: Venv, monkeypatch) -> None:
         monkeypatch.setenv(_proc._HANDOVER_CHECKED, "1")
         monkeypatch.setattr(_proc, "_handover_reproduces_prefix", _must_not_probe)
-        assert _proc.interpreter_launch() == (venv.base, {"__PYVENV_LAUNCHER__": venv.launcher, _proc._HANDOVER_CHECKED: "1"}, venv.launcher, True)
+        assert _proc.interpreter_launch() == (
+            venv.base,
+            {"__PYVENV_LAUNCHER__": venv.launcher, _proc._HANDOVER_CHECKED: "1"},
+            venv.launcher,
+            True,
+        )
 
     def test_without_a_venv_nothing_changes(self, venv: Venv, monkeypatch) -> None:
         monkeypatch.setattr(sys, "_base_executable", venv.launcher, raising=False)
@@ -185,7 +192,8 @@ class TestAJobOnWindows:
         script = tmp_path / "where.py"
         script.write_text(
             "import json, sys\n"
-            "print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix, 'base': sys._base_executable}), flush=True)\n",
+            "print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix, "
+            "'base': sys._base_executable}), flush=True)\n",
             encoding="utf-8",
         )
         launch = _proc.interpreter_launch()

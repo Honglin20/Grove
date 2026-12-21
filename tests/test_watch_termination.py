@@ -167,7 +167,9 @@ class TestPoliteRequestOnWindows:
             calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        monkeypatch.setattr(jobs_windows, "read_process_create_time", lambda pid: 1_700_000_000.0 if pid == 4242 else None)
+        monkeypatch.setattr(
+            jobs_windows, "read_process_create_time", lambda pid: 1_700_000_000.0 if pid == 4242 else None
+        )
         monkeypatch.setattr(subprocess, "run", fake_run)
         return calls
 
@@ -178,7 +180,9 @@ class TestPoliteRequestOnWindows:
 
         assert fake_backend == [["taskkill", "/T", "/F", "/PID", "4242"]]
 
-    def test_a_long_grace_period_asks_politely_first(self, monkeypatch: pytest.MonkeyPatch, fake_backend: list[list[str]]) -> None:
+    def test_a_long_grace_period_asks_politely_first(
+        self, monkeypatch: pytest.MonkeyPatch, fake_backend: list[list[str]]
+    ) -> None:
         from grove.runtime import jobs_windows
 
         def exits_on_the_polite_request(pid: int) -> float | None:

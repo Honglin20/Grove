@@ -15,11 +15,12 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Iterable, Mapping, Sequence
+from typing import Any, Final
 
 from grove.api import (
     Action,
@@ -41,6 +42,7 @@ from grove.api import (
     TaskView,
 )
 from grove.runtime._contracts import (
+    AgentRefreshResult,
     BudgetTrackerProtocol,
     FourDimMetrics,
     GuardProtocol,
@@ -59,6 +61,12 @@ from grove.runtime._contracts import (
     WorkspaceManagerProtocol,
 )
 from grove.runtime._proc import NO_WINDOW
+from grove.runtime._wiring import (
+    clear_hook_bindings,
+    default_exporter,
+    default_panel_validator,
+    refresh_method_agents,
+)
 from grove.runtime.loader import (
     LoadedMethod,
     MissingInputError,
@@ -105,9 +113,6 @@ from grove.spec import (
     WatchEventKind,
 )
 
-if TYPE_CHECKING:
-    from grove.host.base import AgentRefreshResult
-
 STALL_BACKOFF_SCHEDULE: Final[tuple[float, ...]] = (
     60.0,
     300.0,
@@ -153,7 +158,8 @@ class ActiveRunExistsError(RuntimeError):
         self.status = status
         super().__init__(
             f"Project already has an unfinished run {run_id!r} (status={status}); "
-            f"resume it with grove_start(run_id={run_id!r}) or stop it with grove_control before starting another method"
+            f"resume it with grove_start(run_id={run_id!r}) or stop it with grove_control "
+            "before starting another method"
         )
 
 
@@ -254,17 +260,11 @@ class _StoreTaskQuery(TaskQueryProtocol):
     ) -> list[TaskView]:
         statuses: tuple[str, ...] | None = None
         if status is not None:
-            if isinstance(status, (str, TaskStatus)):
-                statuses = (str(status),)
-            else:
-                statuses = tuple(str(s) for s in status)
+            statuses = (str(status),) if isinstance(status, (str, TaskStatus)) else tuple(str(s) for s in status)
 
         names: tuple[str, ...] | None = None
         if name is not None:
-            if isinstance(name, str):
-                names = (name,)
-            else:
-                names = tuple(str(n) for n in name)
+            names = (name,) if isinstance(name, str) else tuple(str(n) for n in name)
 
         rows = self._store.list_tasks(self._run_id, statuses=statuses, names=names)
         return [_task_row_to_view(r, self._run_dir) for r in rows]
@@ -334,66 +334,6 @@ class _DeliveryContext(ContextProtocol):
         if not isinstance(text, str):
             raise TypeError("log text must be a string")
         self._logs.append(text)
-
-
-class _FallbackPanelValidator(PanelValidatorProtocol):
-    """Graceful fallback validator used only if ``grove.plot.validator`` is unavailable during isolated unit tests."""
-
-    def validate_panels(
-        self, panels: Sequence[Mapping[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[PanelValidationIssue]]:
-        valid: list[dict[str, Any]] = []
-        issues: list[PanelValidationIssue] = []
-        seen: set[str] = set()
-        for idx, p in enumerate(panels):
-            if not isinstance(p, Mapping):
-                issues.append(PanelValidationIssue(idx, None, None, "panel", "panel must be a mapping"))
-                continue
-            pid = p.get("id")
-            ptype = p.get("type")
-            if not isinstance(pid, str) or not pid or pid in seen:
-                issues.append(
-                    PanelValidationIssue(
-                        idx,
-                        pid if isinstance(pid, str) else None,
-                        ptype if isinstance(ptype, str) else None,
-                        "id",
-                        "missing or duplicate panel id",
-                    )
-                )
-                continue
-            if not isinstance(ptype, str) or not isinstance(p.get("data"), Mapping):
-                issues.append(PanelValidationIssue(idx, pid, ptype if isinstance(ptype, str) else None, "data", "invalid data"))
-                continue
-            seen.add(pid)
-            valid.append(dict(p))
-        return valid, issues
-
-
-class _FallbackExporter(WebExporterProtocol):
-    """Graceful fallback exporter used only if ``grove.plot.export`` is not yet written during parallel Wave 1 tests."""
-
-    def export_run_archive(self, run_dir: Path) -> Path:
-        out = Path(run_dir) / "run-page.html"
-        if not out.exists():
-            out.write_text("<!doctype html><html><body>Grove Run Archive</body></html>\n", encoding="utf-8")
-        summary_md = Path(run_dir) / "summary.md"
-        if not summary_md.exists():
-            summary_md.write_text("# Grove Run Summary\n", encoding="utf-8")
-        summary_json = Path(run_dir) / "summary.json"
-        if not summary_json.exists():
-            summary_json.write_text("{}\n", encoding="utf-8")
-        return out
-
-    def ensure_server(
-        self,
-        *,
-        project_dir: Path,
-        host: str = "127.0.0.1",
-        port: int = 0,
-        run_id: str | None = None,
-    ) -> str:
-        return f"http://{host}:{port or 8765}"
 
 
 def _is_git_repo(project_dir: Path) -> bool:
@@ -476,23 +416,13 @@ class RuntimeEngine:
     @property
     def panel_validator(self) -> PanelValidatorProtocol:
         if self._panel_validator is None:
-            try:
-                from grove.plot.validator import PanelValidator
-
-                self._panel_validator = PanelValidator()
-            except ImportError:
-                self._panel_validator = _FallbackPanelValidator()
+            self._panel_validator = default_panel_validator()
         return self._panel_validator
 
     @property
     def exporter(self) -> WebExporterProtocol:
         if self._exporter is None:
-            try:
-                from grove.plot.export import WebExporter
-
-                self._exporter = WebExporter()
-            except ImportError:
-                self._exporter = _FallbackExporter()
+            self._exporter = default_exporter()
         return self._exporter
 
     def _make_resource_pool(
@@ -523,7 +453,7 @@ class RuntimeEngine:
         return SQLiteStore(db_file)
 
     def _mint_run_id(self) -> str:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         candidate = f"r-{stamp}"
         if not (self.runs_root / candidate).exists():
             return candidate
@@ -593,7 +523,7 @@ class RuntimeEngine:
         if not lines:
             return
         log_file = rdir / "run.log"
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = datetime.now(UTC).isoformat()
         with log_file.open("a", encoding="utf-8") as handle:
             for entry in lines:
                 handle.write(f"{now_iso} [seq={seq}] {entry}\n")
@@ -892,7 +822,8 @@ class RuntimeEngine:
         else:
             commit_info = _task_row_to_commit_info(t_row)
 
-        log_p = Path(payload["log_path"]) if payload.get("log_path") else (Path(t_row.log_path) if t_row.log_path else None)
+        fallback_log = Path(t_row.log_path) if t_row.log_path else None
+        log_p = Path(payload["log_path"]) if payload.get("log_path") else fallback_log
         out_map = payload.get("output_json") if isinstance(payload.get("output_json"), Mapping) else {}
         dur = float(payload.get("duration") or 0.0)
 
@@ -998,7 +929,9 @@ class RuntimeEngine:
                                         summary=str(payload.get("summary") or t_row.summary or ""),
                                         output_json=out_str,
                                         exit_code=int(payload.get("exit_code", 0)),
-                                        log_path=str(payload["log_path"]) if payload.get("log_path") else t_row.log_path,
+                                        log_path=(
+                                            str(payload["log_path"]) if payload.get("log_path") else t_row.log_path
+                                        ),
                                         finished_at=fin_ts,
                                     )
                                 )
@@ -1014,7 +947,9 @@ class RuntimeEngine:
                                         error_message=str(payload.get("message") or ""),
                                         matched_line=payload.get("matched_line"),
                                         exit_code=int(raw_ec) if raw_ec is not None else None,
-                                        log_path=str(payload["log_path"]) if payload.get("log_path") else t_row.log_path,
+                                        log_path=(
+                                            str(payload["log_path"]) if payload.get("log_path") else t_row.log_path
+                                        ),
                                         finished_at=fin_ts,
                                     )
                                 )
@@ -1057,7 +992,8 @@ class RuntimeEngine:
                                 actions = list(raw_actions)
                             else:
                                 raise TypeError(
-                                    f"Method.on_event must return a sequence of Task | Finish | Attention, got {type(raw_actions).__name__}"
+                                    f"Method.on_event must return a sequence of Task | Finish | Attention, "
+                                    f"got {type(raw_actions).__name__}"
                                 )
                             for act in actions:
                                 if not isinstance(act, (Task, Finish, Attention)):
@@ -1077,7 +1013,8 @@ class RuntimeEngine:
                                 if str(pool_name) not in declared_pools:
                                     raise _MethodExecutionFailure(
                                         ValueError(
-                                            f"Script task {act.name!r} requests undeclared resource pool {pool_name!r}; "
+                                            f"Script task {act.name!r} requests undeclared resource pool "
+                                            f"{pool_name!r}; "
                                             f"declare it under run.resources in grove.yml and resume the run"
                                         )
                                     )
@@ -1781,12 +1718,7 @@ class RuntimeEngine:
         return self._start_result(updated, refresh)
 
     def _drop_hook_bindings(self, **scope: str) -> None:
-        """Tell the host layer that these subagents are over.
-
-        Imported on use: runtime -> host is the one backward edge between the layers.
-        """
-        from grove.host.base import clear_hook_bindings
-
+        """Tell the host that these agent sessions are over (``grove.runtime._wiring``)."""
         clear_hook_bindings(self.project_dir, **scope)
 
     @staticmethod
@@ -1799,8 +1731,6 @@ class RuntimeEngine:
 
     def _refresh_agents(self, method_name: str, agent_files: Sequence[Path]) -> AgentRefreshResult:
         """Compile the method's roles into the project; a role file that does not compile stops the start."""
-        from grove.host.base import refresh_method_agents
-
         try:
             return refresh_method_agents(self.project_dir, method_name, agent_files)
         except Exception as exc:
@@ -2532,7 +2462,8 @@ class RuntimeEngine:
         branch: str | None = None,
         patch_out: Path | None = None,
     ) -> dict[str, Any]:
-        """``grove apply``: export unified diff patch or check out a git branch from ``refs/grove/<run_id>/<task_id>``."""
+        """``grove apply``: export unified diff patch or check out a git branch from ``refs/grove/
+        <run_id>/<task_id>``."""
         res = self.workspace.apply_snapshot(
             project_dir=self.project_dir,
             run_id=run_id,
@@ -2549,4 +2480,4 @@ class RuntimeEngine:
         }
 
 
-__all__ = ["DEFAULT_GIT_EXCLUDES", "RuntimeEngine", "STALL_BACKOFF_SCHEDULE"]
+__all__ = ["DEFAULT_GIT_EXCLUDES", "STALL_BACKOFF_SCHEDULE", "RuntimeEngine"]

@@ -9,6 +9,7 @@ description = "First-principles research and deep-learning auto-optimization pla
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "markdown-it-py>=4.0",
     "mcp>=2.0",
     "PyYAML>=6.0",
 ]
@@ -17,6 +18,30 @@ dependencies = [
 grove = "grove.cli:main"
 
 # Packages and package data are listed in setup.py: the built-in methods live outside src/.
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [
+    "build",
+    "dist",
+    # Reference pages and the prototype they were drawn with (docs/web/examples/README.md): evidence, not code
+    "docs/web/examples",
+    "src/grove/web/static/vendor",
+]
+
+[tool.ruff.lint]
+select = ["F", "E", "W", "I", "B", "UP", "SIM", "C4", "PIE", "RET", "RUF", "PLW", "PERF"]
+ignore = [
+    # Full-width punctuation in the Chinese texts, docstrings and comments is the product's own writing
+    "RUF001",
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["grove"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

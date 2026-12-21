@@ -1,0 +1,370 @@
+"""What each command does once its arguments are read, and how its result or its failure is reported."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable
+from typing import Any
+
+from grove.spec import (
+    INSTALL_SCOPE_USER,
+    guard_is_on,
+    parse_hook_stdin,
+    resolve_hook_project_dir,
+)
+
+
+def _emit_result(
+    args: argparse.Namespace,
+    payload: Any,
+    human_fn: Callable[[Any], str],
+) -> int:
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        rendered = human_fn(payload)
+        if rendered:
+            print(rendered)
+    return 0
+
+
+def _run_guarded(
+    args: argparse.Namespace,
+    command_name: str,
+    action: Callable[[], int],
+) -> int:
+    from grove.runtime.loader import MissingInputError
+    from grove.runtime.notes import NoteRejectedError
+    from grove.runtime.run import start_error_payload
+    from grove.runtime.schedule import GroveDoneValidationError
+
+    try:
+        return action()
+    except GroveDoneValidationError as exc:
+        if getattr(args, "json", False):
+            err_payload = {"ok": False, "code": exc.code, "error": str(exc), **exc.details}
+            print(json.dumps(err_payload, ensure_ascii=False))
+        else:
+            print(f"grove {command_name}: [{exc.code}] {exc}", file=sys.stderr)
+        return 1
+    except (
+        MissingInputError,
+        NoteRejectedError,
+        FileNotFoundError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
+        # The two grove_start refusals a session has to act on keep their structure (same shape as the MCP tool).
+        structured = start_error_payload(exc)
+        if getattr(args, "json", False):
+            if structured is not None:
+                print(json.dumps({"ok": False, "command": command_name, **structured}, ensure_ascii=False))
+            else:
+                print(json.dumps({"ok": False, "command": command_name, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"grove {command_name}: {exc}", file=sys.stderr)
+            for name, question in (structured or {}).get("missing_inputs", {}).items():
+                print(f"  - {name}: {question}", file=sys.stderr)
+        return 1
+
+
+def handle_install(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.host import install_default_scope
+
+        receipt, adapter = install_default_scope(
+            args.project_dir,
+            host=args.host,
+            method_ref=args.method,
+            scope=args.scope,
+        )
+        payload = receipt.to_dict()
+        if args.scope is None and not adapter.supports_user_scope:
+            payload["notice"] = f"Host {adapter.host_name} has no user-level installation; installed for this project"
+
+        def _format(d: dict[str, Any]) -> str:
+            if d["scope"] == INSTALL_SCOPE_USER:
+                target = f"for every project (files under {d['project_dir']})"
+            else:
+                target = f"in {d['project_dir']} (methods={d['method_names']})"
+            line = f"Installed Grove for host={d['host']} {target}, files={len(d['written_files'])}"
+            if d.get("notice"):
+                line += f"\n{d['notice']}"
+            return line
+
+        return _emit_result(args, payload, _format)
+
+    return _run_guarded(args, "install", _do)
+
+
+def handle_prepare(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).prepare(args.method)
+        return _emit_result(args, res, lambda d: json.dumps(d, ensure_ascii=False, indent=2))
+
+    return _run_guarded(args, "prepare", _do)
+
+
+def handle_start(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).start_or_resume(args.run_id)
+        return _emit_result(
+            args,
+            res,
+            lambda d: (
+                f"run_id={d['run_id']} method={d['method']} status={d['status']}"
+                + (f" dashboard={d['dashboard_url']}" if d.get("dashboard_url") else "")
+            ),
+        )
+
+    return _run_guarded(args, "start", _do)
+
+
+def handle_next(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).next_step(
+            args.run_id,
+            exited=tuple(args.exited or ()),
+        )
+
+        def _fmt(d: dict[str, Any]) -> str:
+            lines: list[str] = []
+            if d.get("headline"):
+                lines.append(str(d["headline"]))
+            lines.append(
+                f"run_id={d['run_id']} status={d['status']} "
+                f"dispatches={len(d['dispatch'])} spawn_waiter={d['spawn_waiter']}"
+            )
+            return "\n".join(lines)
+
+        return _emit_result(args, res, _fmt)
+
+    return _run_guarded(args, "next", _do)
+
+
+def handle_done(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).complete_task(
+            args.run_id,
+            args.task_id,
+            args.dispatch,
+            status=args.status,
+            summary=args.summary,
+        )
+        return _emit_result(
+            args,
+            res,
+            lambda d: (
+                f"Completed task={d['task_id']} dispatch={d['dispatch']} "
+                f"(task_status={d['task_status']}, run_status={d['run_status']})"
+            ),
+        )
+
+    return _run_guarded(args, "done", _do)
+
+
+def handle_wait(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).wait_for_change(
+            args.run_id,
+            seconds=args.seconds,
+        )
+        return _emit_result(
+            args,
+            res,
+            lambda d: json.dumps(d, ensure_ascii=False),
+        )
+
+    return _run_guarded(args, "wait", _do)
+
+
+def handle_watch(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).watch_subprocess(
+            args.run_id,
+            args.task_id,
+            job_id=args.job_id,
+            argv=args.argv if args.argv else None,
+            cwd=args.cwd,
+            env=args.env,
+            resources=args.resources,
+            from_offset=args.from_offset,
+            until_regex=args.until_regex,
+            fail_regex=args.fail_regex,
+            idle_timeout=args.idle_timeout,
+            timeout=args.timeout,
+            kill=args.kill,
+        )
+        return _emit_result(
+            args,
+            res,
+            lambda d: json.dumps(d, ensure_ascii=False),
+        )
+
+    return _run_guarded(args, "watch", _do)
+
+
+def handle_note(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).add_note(args.run_id, args.text)
+        return _emit_result(
+            args,
+            res,
+            lambda d: f"Recorded note seq={d['event_seq']} for run_id={d['run_id']} (status={d['status']})",
+        )
+
+    return _run_guarded(args, "note", _do)
+
+
+def handle_status(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).get_status(args.run_id)
+
+        def _fmt(d: dict[str, Any]) -> str:
+            m = d.get("metrics") or {}
+            return (
+                f"run_id={d['run_id']} method={d['method']} status={d['status']} "
+                f"wall={m.get('wall_seconds', 0.0):.2f}s active={m.get('active_seconds', 0.0):.2f}s "
+                f"agent={m.get('agent_seconds', 0.0):.2f}s"
+            )
+
+        return _emit_result(args, res, _fmt)
+
+    return _run_guarded(args, "status", _do)
+
+
+def handle_control(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).control_run(
+            args.run_id,
+            action=args.action,
+            jobs=args.jobs,
+        )
+        return _emit_result(
+            args,
+            res,
+            lambda d: f"Run {d['run_id']} -> {d['status']} (jobs={d['jobs_policy']})",
+        )
+
+    return _run_guarded(args, "control", _do)
+
+
+def handle_serve(args: argparse.Namespace) -> int:
+    if getattr(args, "mcp", False):
+        from grove.mcp import run_stdio_server
+
+        return run_stdio_server(args.project_dir)
+
+    from grove.web.server import run_server
+
+    return run_server(
+        project_dir=args.project_dir,
+        host=args.host,
+        port=args.port,
+    )
+
+
+def handle_apply(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.run import RuntimeEngine
+
+        res = RuntimeEngine(args.project_dir).apply_task_snapshot(
+            args.run_id,
+            args.task_id,
+            branch=args.branch,
+            patch_out=args.patch_out,
+        )
+        return _emit_result(
+            args,
+            res,
+            lambda d: str(d["result"]),
+        )
+
+    return _run_guarded(args, "apply", _do)
+
+
+def handle_doctor(args: argparse.Namespace) -> int:
+    from grove.doctor import format_doctor_report, run_doctor
+
+    report = run_doctor(args.project_dir)
+    _emit_result(args, report, format_doctor_report)
+    return 0 if report.get("ok") else 1
+
+
+def handle_hook(args: argparse.Namespace) -> int:
+    try:
+        is_tty = sys.stdin.isatty()
+    except Exception:
+        is_tty = False
+    stdin_text = "" if is_tty else sys.stdin.read()
+
+    if str(args.event).strip() == "PreToolUse":
+        payload = parse_hook_stdin(stdin_text)
+        if not guard_is_on(resolve_hook_project_dir(args.project_dir, payload)):
+            # The host runs this on every tool call while a run is active: with no unfinished run in
+            # the project there is nothing to guard, so allow without importing the rest of Grove.
+            return 0
+    else:
+        payload = {}
+
+    from grove.host import execute_hook_event
+
+    rc, out_str, err_str = execute_hook_event(
+        project_dir=resolve_hook_project_dir(args.project_dir, payload),
+        host=args.host,
+        event=args.event,
+        stdin_text=stdin_text,
+    )
+    if out_str:
+        sys.stdout.write(out_str)
+    if err_str:
+        sys.stderr.write(err_str)
+    return int(rc)
+
+
+def handle_mcp(args: argparse.Namespace) -> int:
+    from grove.mcp import run_stdio_server
+
+    return run_stdio_server(args.project_dir)
+
+
+__all__ = [
+    "_emit_result",
+    "_run_guarded",
+    "handle_apply",
+    "handle_control",
+    "handle_doctor",
+    "handle_done",
+    "handle_hook",
+    "handle_install",
+    "handle_mcp",
+    "handle_next",
+    "handle_note",
+    "handle_prepare",
+    "handle_serve",
+    "handle_start",
+    "handle_status",
+    "handle_wait",
+    "handle_watch",
+]

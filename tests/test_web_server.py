@@ -1,7 +1,8 @@
-"""Red-Green-Refactor TDD test suite for ``grove.web.server`` and ``grove.plot.export``."""
+"""The dashboard's HTTP server, its archive and its exporter (``grove.web``)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -16,9 +17,10 @@ from typing import Any
 
 import pytest
 
-from grove.plot.export import WebExporter
 from grove.runtime._contracts import WebExporterProtocol
-from grove.web.server import create_server, open_db_readonly
+from grove.web.export import WebExporter
+from grove.web.files import open_db_readonly
+from grove.web.server import create_server
 
 
 def find_chrome() -> Path | None:
@@ -416,7 +418,16 @@ def _init_sqlite_run_db(
             """,
             [
                 (1, run_id, "started", "{}", None, 1, 1700000000.0, 1700000000.1),
-                (2, run_id, "task_done", '{"summary":"Implemented fast solver"}', "t-0001", 1, 1700000060.0, 1700000060.1),
+                (
+                    2,
+                    run_id,
+                    "task_done",
+                    '{"summary":"Implemented fast solver"}',
+                    "t-0001",
+                    1,
+                    1700000060.0,
+                    1700000060.1,
+                ),
                 (
                     3,
                     run_id,
@@ -463,7 +474,7 @@ class TestReadOnlySqliteAndMultiProjectServer:
         try:
             row = ro_conn.execute("SELECT run_id, status FROM runs").fetchone()
             assert row["run_id"] == "r-1"
-            with pytest.raises(sqlite3.OperationalError, match="(?i)readonly"):
+            with pytest.raises(sqlite3.OperationalError, match=r"(?i)readonly"):
                 ro_conn.execute("UPDATE runs SET status = 'stopped'")
         finally:
             ro_conn.close()
@@ -491,7 +502,8 @@ class TestReadOnlySqliteAndMultiProjectServer:
             encoding="utf-8",
         )
 
-        # Project B: active git repo with permanent refs/grove/<run_id>/<task_id>, pruned worktree, 100-line log, and views.json
+        # Project B: active git repo with permanent refs/grove/<run_id>/<task_id>, pruned worktree,
+        # 100-line log, and views.json
         proj_b = tmp_path / "beta_repo"
         proj_b.mkdir(parents=True)
         git_env = {
@@ -711,7 +723,7 @@ class TestReadOnlySqliteAndMultiProjectServer:
             run_b = _fetch_json(f"{base_url}/api/run?run_id=r-beta")
             assert "运行中：" in run_b["status_sentence"]
             assert "1 个任务在跑" in run_b["status_sentence"]
-            assert "1 个等认领" in run_b["status_sentence"]
+            assert "1 个排队中" in run_b["status_sentence"]  # the same word the task chips use
             assert run_b["budget"]["unset"] is True
             assert len(run_b["dropped_panel_issues"]) == 1
             assert run_b["dropped_panel_issues"][0]["panel_id"] == "b-malformed"
@@ -732,12 +744,12 @@ class TestReadOnlySqliteAndMultiProjectServer:
             task_detail = _fetch_json(f"{base_url}/api/task?run_id=r-beta&task_id=t-0001")
             assert len(task_detail["dispatches"]) == 3
             assert "工单 t-0001" in task_detail["order_md"]
-            # Every dispatch also carries its order set out for reading; a dispatch without an order has none
+            # Every dispatch carries the text of its order; a dispatch without an order has none. The page sets
+            # an order out itself, with the same Markdown engine as the agents' messages
             for disp in task_detail["dispatches"][:2]:
-                assert disp["order_html"].startswith('<div class="doc">') and disp["order_html"].endswith("</div>")
-                assert "<h1>派发 #1</h1>" in disp["order_html"] or "<h1>派发 #2</h1>" in disp["order_html"]
+                assert "# 派发 #" in disp["order_md"]
             assert task_detail["dispatches"][2]["order_md"] == ""
-            assert task_detail["dispatches"][2]["order_html"] == ""
+            assert "order_html" not in task_detail["dispatches"][0]
             assert any(d["path"] == "result.json" for d in task_detail["deliverables"])
             tail_lines = task_detail["log_tail"].strip().splitlines()
             assert len(tail_lines) == 40
@@ -750,11 +762,9 @@ class TestReadOnlySqliteAndMultiProjectServer:
             assert full_log["total_lines"] == 100
             assert "line-001: ok" in full_log["log"]
 
-            # 5. Diff & Full File endpoints surviving .grove/wt/ pruning via patch.diff & refs/grove/*
-            diff_payload = _fetch_json(f"{base_url}/api/diff?run_id=r-beta&task_id=t-0001")
-            assert len(diff_payload["files"]) == 1
-            assert diff_payload["files"][0]["path"] == "solver.py"
-            assert diff_payload["files"][0]["additions"] >= 2
+            # 5. The diff comes with the task, parsed; a full file survives .grove/wt/ pruning via refs/grove/*
+            assert [f["path"] for f in task_detail["parsed_diff"]] == ["solver.py"]
+            assert task_detail["parsed_diff"][0]["additions"] >= 2
 
             encoded_path = urllib.parse.quote("solver.py")
             file_payload = _fetch_json(f"{base_url}/api/file?run_id=r-beta&task_id=t-0001&path={encoded_path}")
@@ -766,6 +776,35 @@ class TestReadOnlySqliteAndMultiProjectServer:
             with pytest.raises(urllib.error.HTTPError) as file_exc:
                 urllib.request.urlopen(f"{base_url}/api/file?run_id=r-beta&task_id=t-0001&path={bad_path}", timeout=5.0)
             assert file_exc.value.code == 400
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_archive_download_endpoint(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """What the top bar's download asks for: the single-file page of a run, sent as a file named after it."""
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
+        proj = tmp_path / "gamma_proj"
+        run_dir = proj / ".grove" / "runs" / "r-gamma"
+        _init_sqlite_run_db(run_dir / "grove.db", run_id="r-gamma", project_dir=proj, status="finished")
+
+        srv = create_server(project_dir=proj, host="127.0.0.1", port=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"{srv.url}/api/archive?run_id=r-gamma", timeout=15.0) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Type"] == "text/html; charset=utf-8"
+                assert resp.headers["Content-Disposition"] == 'attachment; filename="grove-r-gamma.html"'
+                page = resp.read().decode("utf-8")
+            # The page stands alone: its fonts are inside, and it carries the run's data and its name
+            assert page.lower().startswith("<!doctype html>")
+            assert "data:font/woff2;base64," in page
+            assert "grove-archive-data" in page
+            assert "r-gamma" in page
+
+            # A run that does not exist is a readable 404, not a download of an error page
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"{srv.url}/api/archive?run_id=no-such-run", timeout=5.0)
+            assert exc_info.value.code == 404
         finally:
             srv.shutdown()
             srv.server_close()
@@ -854,10 +893,8 @@ class TestWebExporterAndHeadlessUi:
             meta_2 = json.loads(web_meta_path.read_text(encoding="utf-8"))
             assert int(meta_2["pid"]) == pid_1
         finally:
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.kill(pid_1, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
 
     @pytest.mark.skipif(
         CHROME_EXECUTABLE is None,
@@ -875,7 +912,8 @@ class TestWebExporterAndHeadlessUi:
         patch_file = run_dir / "tasks" / "t-0001" / "patch.diff"
         patch_file.parent.mkdir(parents=True, exist_ok=True)
         patch_file.write_text(
-            "diff --git a/solver.py b/solver.py\n--- a/solver.py\n+++ b/solver.py\n@@ -1,2 +1,2 @@\n-SCALE = 1\n+SCALE = 8\n",
+            "diff --git a/solver.py b/solver.py\n--- a/solver.py\n+++ b/solver.py\n"
+            "@@ -1,2 +1,2 @@\n-SCALE = 1\n+SCALE = 8\n",
             encoding="utf-8",
         )
         _init_sqlite_run_db(
@@ -896,7 +934,13 @@ class TestWebExporterAndHeadlessUi:
                         "span": 2,
                         "data": {
                             "items": [
-                                {"id": "best", "value": "0.0271", "caption": "当前最优", "compare": "基线 43.65", "pin": True},
+                                {
+                                    "id": "best",
+                                    "value": "0.0271",
+                                    "caption": "当前最优",
+                                    "compare": "基线 43.65",
+                                    "pin": True,
+                                },
                                 {"id": "prog", "value": "4/16", "caption": "进展", "pin": True},
                             ]
                         },
@@ -910,7 +954,12 @@ class TestWebExporterAndHeadlessUi:
                             "x": {"label": "评估序号", "kind": "index"},
                             "y": {"label": "gap", "direction": "min", "tail": [1.2, 50.0], "tail_ticks": [43.65]},
                             "series": [
-                                {"id": "best", "name": "最优", "role": "primary", "points": [[0, 43.65], [1, 0.52], [3, 0.0271]]}
+                                {
+                                    "id": "best",
+                                    "name": "最优",
+                                    "role": "primary",
+                                    "points": [[0, 43.65], [1, 0.52], [3, 0.0271]],
+                                }
                             ],
                             "attempts": [[0, 43.65], [1, 0.52], [2, None], [3, 0.0271]],
                             "refs": [{"value": 43.65, "label": "基线"}],
@@ -954,7 +1003,8 @@ class TestWebExporterAndHeadlessUi:
 
         archive_path = WebExporter().export_run_archive(run_dir)
 
-        dom_check_js = r"""
+        dom_check_js = (
+            r"""
         () => {
           const out = {overlap: [], svg: [], trunc: []};
           const box = (el) => el.getBoundingClientRect();
@@ -970,7 +1020,10 @@ class TestWebExporterAndHeadlessUi:
           const hasText = (el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
           const root = document.querySelector("#app") || document.body;
           const leaves = [...root.querySelectorAll("*")].filter((el) =>
-            !el.closest("svg") && visible(el) && hasText(el) && box(el).width > 0 && ![...el.querySelectorAll("*")].some(hasText)
+"""
+            '            !el.closest("svg") && visible(el) && hasText(el) && box(el).width > 0 '
+            '&& ![...el.querySelectorAll("*")].some(hasText)'
+            r"""
           );
           const items = leaves.map((el) => ({el, r: box(el), t: el.textContent.trim().slice(0, 24)}));
           for (let i = 0; i < items.length; i++) {
@@ -985,7 +1038,10 @@ class TestWebExporterAndHeadlessUi:
             if (!visible(svg)) continue;
             const marks = [...svg.querySelectorAll("circle, rect")].filter((el) => {
               const r = box(el);
-              return r.width <= 14 && r.height <= 14 && r.width > 0 && (el.tagName.toLowerCase() === "circle" || Number(el.getAttribute("width") || 999) <= 14);
+"""
+            '              return r.width <= 14 && r.height <= 14 && r.width > 0 '
+            '&& (el.tagName.toLowerCase() === "circle" || Number(el.getAttribute("width") || 999) <= 14);'
+            r"""
             }).map((el) => ({el, r: box(el)}));
             const labels = [...svg.querySelectorAll("text")].filter((el) =>
               /^(tk|lab|ann|mini|val|big|delta|pill|note)/.test(el.getAttribute("class") || "") && box(el).width > 0
@@ -1006,16 +1062,23 @@ class TestWebExporterAndHeadlessUi:
           for (const el of root.querySelectorAll("*")) {
             if (el.closest("svg") || !visible(el)) continue;
             const cs = getComputedStyle(el);
-            if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1 && ["hidden", "clip"].includes(cs.overflowX) && !el.hasAttribute("title")) {
-              out.trunc.push([el.tagName.toLowerCase() + "." + (el.className || ""), el.textContent.trim().slice(0, 40)]);
+"""
+            '            if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1 '
+            '&& ["hidden", "clip"].includes(cs.overflowX) && !el.hasAttribute("title")) {\n'
+            '              out.trunc.push([el.tagName.toLowerCase() + "." + (el.className || ""), '
+            'el.textContent.trim().slice(0, 40)]);'
+            r"""
             }
           }
           return out;
         }
         """
+        )
 
         with playwright_sync.sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=str(CHROME_EXECUTABLE), args=["--no-sandbox"], env=browser_env())
+            browser = p.chromium.launch(
+                executable_path=str(CHROME_EXECUTABLE), args=["--no-sandbox"], env=browser_env()
+            )
             try:
                 for vw, vh in ((1280, 800), (1600, 1000)):
                     page = browser.new_page(viewport={"width": vw, "height": vh})
@@ -1029,7 +1092,10 @@ class TestWebExporterAndHeadlessUi:
 
                     for theme in ("light", "dark"):
                         page.evaluate(f"document.documentElement.setAttribute('data-theme', '{theme}')")
-                        for tab_hash in ("#/run/r-ui/overview", "#/run/r-ui/process", "#/run/r-ui/charts", "#/run/r-ui/tables", "#/run/r-ui/records"):
+                        for tab_hash in (
+                            "#/run/r-ui/overview", "#/run/r-ui/process", "#/run/r-ui/charts",
+                            "#/run/r-ui/tables", "#/run/r-ui/records",
+                        ):
                             page.evaluate(f"location.hash = '{tab_hash}'")
                             page.wait_for_timeout(40)
                             res = page.evaluate(dom_check_js)
@@ -1067,7 +1133,8 @@ class TestWebExporterAndHeadlessUi:
                       <span style="position:absolute;left:10px;top:10px">Overlap Text Alpha</span>
                       <span style="position:absolute;left:14px;top:12px">Overlap Text Beta</span>
                     </div>
-                    <div style="width:40px;overflow-x:hidden;white-space:nowrap">Clipped long text without title tooltip</div>
+                    <div style="width:40px;overflow-x:hidden;white-space:nowrap">Clipped"""
+                    """ long text without title tooltip</div>
                     <svg viewBox="0 0 200 80" width="200" height="80">
                       <circle cx="50" cy="40" r="5" fill="red"/>
                       <text x="50" y="43" text-anchor="middle" class="lab">Collide</text>
@@ -1089,7 +1156,7 @@ class TestWebExporterAndHeadlessUi:
 
 
 def test_home_best_text_ignores_ratio_and_counter_pins() -> None:
-    from grove.web.server import _summarize_pinned_for_home
+    from grove.web.views import summarize_pinned_for_home as _summarize_pinned_for_home
 
     prog, best = _summarize_pinned_for_home(
         [
