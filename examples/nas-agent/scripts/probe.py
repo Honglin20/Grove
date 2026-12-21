@@ -30,7 +30,7 @@ def _softmax_cross_entropy(logits: list[list[float]], targets: list[int]) -> tup
     total_loss = 0.0
     grad_logits: list[list[float]] = []
 
-    for row, y in zip(logits, targets):
+    for row, y in zip(logits, targets, strict=False):
         if any(not math.isfinite(v) for v in row):
             return float("nan"), []
         m = max(row)
@@ -150,7 +150,9 @@ def run_probe(dataset_path: Path, *, batch_size: int = 32, repeats: int = 6) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Probe TinyNet architecture validity, latency, params, and proxy score.")
+    parser = argparse.ArgumentParser(
+        description="Probe TinyNet architecture validity, latency, params, and proxy score."
+    )
     parser.add_argument("--dataset", default=str(REPO_DIR / "data" / "dataset.json"), help="Path to dataset JSON")
     parser.add_argument("--batch-size", type=int, default=32, help="Mini-batch size for probe")
     parser.add_argument("--repeats", type=int, default=6, help="Timed forward-pass repetitions")

@@ -181,7 +181,8 @@ def _write_long_script_method(proj: Path) -> None:
         "class Sleeper(Method):\n"
         "    def on_event(self, ctx, event):\n"
         "        if isinstance(event, Started):\n"
-        "            return [Task(kind='script', name='hold', argv=['$GROVE_PYTHON', '-c', 'import time; time.sleep(30)'], resources={'slot': 1})]\n"
+        "            return [Task(kind='script', name='hold', argv=['$GROVE_PYTHON', '-c',"
+        " 'import time; time.sleep(30)'], resources={'slot': 1})]\n"
         "        return []\n",
         encoding="utf-8",
     )
@@ -364,7 +365,8 @@ def test_polymorphic_apply_git_worktree_in_place_and_branch_checkout(tmp_path: P
         "class WtFlow(Method):\n"
         "    def on_event(self, ctx, event):\n"
         "        if isinstance(event, Started):\n"
-        "            return [Task(kind='agent', name='code', role='dev', workdir={'from': 'HEAD'}, brief='edit', meta={'candidate_id': 'c0001'})]\n"
+        "            return [Task(kind='agent', name='code', role='dev', workdir={'from': 'HEAD'},"
+        " brief='edit', meta={'candidate_id': 'c0001'})]\n"
         "        if isinstance(event, TaskDone):\n"
         "            return [Finish('completed', summary='done', task_id=event.task.id)]\n"
         "        return []\n",
@@ -598,7 +600,8 @@ def test_mcts_recovers_from_dead_children_and_notes_do_not_consume_planned_root_
     assert st["status"] == "finished"
     with eng._open_store(rid) as store:
         agent_tasks = [t for t in store.list_tasks(rid) if str(t.kind) == "agent"]
-    # 6 planned MCTS expansions + 2 user-note expansions = 8 agent tasks (neither notes nor dead children starved planned slots)
+    # 6 planned MCTS expansions + 2 user-note expansions = 8 agent tasks
+    # (neither notes nor dead children starved planned slots)
     assert len(agent_tasks) == 8
 
 
@@ -611,9 +614,37 @@ def test_chartkit_lineage_cards_tidy_and_insp_dashed_edges_plus_steps_svg() -> N
             "lanes": [{"id": "l0", "label": "Lane 0"}, {"id": "l1", "label": "Lane 1"}],
             "best": "c2",
             "nodes": [
-                {"id": "r0", "lane": "l0", "gen": 0, "order": 1, "state": "done", "score": 1.0, "name": "Root 0", "summary": "base"},
-                {"id": "r1", "lane": "l1", "gen": 0, "order": 2, "state": "done", "score": 1.2, "name": "Root 1", "summary": "alt"},
-                {"id": "c1", "parent": "r0", "lane": "l0", "gen": 1, "order": 3, "state": "done", "score": 1.5, "name": "Child 1", "summary": "branch a"},
+                {
+                    "id": "r0",
+                    "lane": "l0",
+                    "gen": 0,
+                    "order": 1,
+                    "state": "done",
+                    "score": 1.0,
+                    "name": "Root 0",
+                    "summary": "base",
+                },
+                {
+                    "id": "r1",
+                    "lane": "l1",
+                    "gen": 0,
+                    "order": 2,
+                    "state": "done",
+                    "score": 1.2,
+                    "name": "Root 1",
+                    "summary": "alt",
+                },
+                {
+                    "id": "c1",
+                    "parent": "r0",
+                    "lane": "l0",
+                    "gen": 1,
+                    "order": 3,
+                    "state": "done",
+                    "score": 1.5,
+                    "name": "Child 1",
+                    "summary": "branch a",
+                },
                 {
                     "id": "c2",
                     "parent": "r0",
@@ -718,7 +749,8 @@ def test_archive_bundles_deliverables_and_apply_command_and_transcript_excludes_
         "method: greedy\n"
         "inputs:\n"
         "  goal: test archive\n"
-        "  evaluator: ['$GROVE_PYTHON', '-c', 'import json, sys; json.dump({\"fitness\": 5.0}, open(sys.argv[1], \"w\"))', '$OUTPUT_JSON']\n"
+        "  evaluator: ['$GROVE_PYTHON', '-c',"
+        " 'import json, sys; json.dump({\"fitness\": 5.0}, open(sys.argv[1], \"w\"))', '$OUTPUT_JSON']\n"
         "  artifact: sol.py\n"
         "  use_worktree: false\n"
         "  max_total_tasks: 1\n"

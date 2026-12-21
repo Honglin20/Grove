@@ -1,7 +1,8 @@
 """Internal typed data rows, value specs, and subsystem Protocols for ``grove.runtime``.
 
-Wave 1 workers (``core-engine``, ``proc-watch``, ``wt-guard``, ``web-plot``) build
-against these frozen contracts without modifying shared files.
+These frozen contracts are the shared boundary every runtime subsystem
+(``run``, ``jobs``, ``workspace``, ``guard``, and the plot exporters) builds
+against, so the files defining them stay unmodified by each subsystem.
 Contains zero method-specific or domain-specific vocabulary.
 """
 
@@ -10,12 +11,13 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
-from grove.api import CommitInfo, _freeze_json_value, _thaw_json_value
+from grove.api import CommitInfo, freeze_json_value, thaw_json_value
 from grove.spec import (
     DispatchStatus,
     EventKind,
@@ -370,22 +372,13 @@ class WatchSpec:
         if not mapping:
             return cls()
         raw_abort = mapping.get("abort_regex") or mapping.get("fail_regex") or ()
-        if isinstance(raw_abort, str):
-            abort_tuple = (raw_abort,)
-        else:
-            abort_tuple = tuple(raw_abort)
+        abort_tuple = (raw_abort,) if isinstance(raw_abort, str) else tuple(raw_abort)
 
         raw_until = mapping.get("until_regex") or ()
-        if isinstance(raw_until, str):
-            until_tuple = (raw_until,)
-        else:
-            until_tuple = tuple(raw_until)
+        until_tuple = (raw_until,) if isinstance(raw_until, str) else tuple(raw_until)
 
         raw_out = mapping.get("output_regex") or ()
-        if isinstance(raw_out, str):
-            out_tuple = (raw_out,)
-        else:
-            out_tuple = tuple(raw_out)
+        out_tuple = (raw_out,) if isinstance(raw_out, str) else tuple(raw_out)
 
         idle_raw = mapping.get("idle_timeout")
         if idle_raw is None:
@@ -579,7 +572,7 @@ class JobExitReceipt:
         if not isinstance(self.output_json, Mapping):
             raise TypeError("JobExitReceipt.output_json must be a mapping")
         object.__setattr__(
-            self, "output_json", _freeze_json_value(self.output_json, path="JobExitReceipt.output_json")
+            self, "output_json", freeze_json_value(self.output_json, path="JobExitReceipt.output_json")
         )
         if isinstance(self.final_offset, bool) or not isinstance(self.final_offset, int) or self.final_offset < 0:
             raise ValueError(f"JobExitReceipt.final_offset must be integer >= 0, got {self.final_offset!r}")
@@ -591,7 +584,7 @@ class JobExitReceipt:
             "finished_at": self.finished_at,
             "term_reason": str(self.term_reason) if self.term_reason is not None else None,
             "matched_line": self.matched_line,
-            "output_json": _thaw_json_value(self.output_json),
+            "output_json": thaw_json_value(self.output_json),
             "final_offset": self.final_offset,
         }
 
@@ -772,8 +765,24 @@ class HostInstallReceipt:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class AgentRefreshResult:
+    """Outcome of compiling one method's role files into a project (``grove.host.registry.refresh_method_agents``).
+
+    ``files`` are the names written under ``agents_dir``; ``agents`` the names of the roles; ``changed`` says
+    whether anything there was written or removed this time.
+    """
+
+    method_name: str
+    host: HostName
+    agents_dir: Path
+    files: tuple[str, ...]
+    agents: tuple[str, ...]
+    changed: bool
+
+
 # ---------------------------------------------------------------------------
-# Wave 1 Subsystem Boundary Protocols
+# Subsystem Boundary Protocols
 # ---------------------------------------------------------------------------
 
 
@@ -905,7 +914,8 @@ class WorkspaceManagerProtocol(Protocol):
         force: bool = False,
         checkout: bool = False,
     ) -> Path | str:
-        """Export unified patch to ``patch_out``, create/checkout ``branch``, or apply files in-place from ``refs/grove/<run_id>/<task_id>``."""
+        """Export unified patch to ``patch_out``, create/checkout ``branch``,
+        or apply files in-place from ``refs/grove/<run_id>/<task_id>``."""
         ...
 
 
@@ -960,7 +970,7 @@ class PanelValidatorProtocol(Protocol):
 
 @runtime_checkable
 class WebExporterProtocol(Protocol):
-    """Contract implemented by ``web-plot`` (``grove.plot.export.WebExporter``)."""
+    """Contract implemented by ``grove.web.export.WebExporter``."""
 
     def export_run_archive(self, run_dir: Path) -> Path:
         """Write standalone ``run-page.html``, ``summary.md``, and ``summary.json`` into ``run_dir``.
@@ -982,6 +992,7 @@ class WebExporterProtocol(Protocol):
 
 
 __all__ = [
+    "AgentRefreshResult",
     "BudgetTrackerProtocol",
     "CommitSnapshot",
     "DispatchRow",

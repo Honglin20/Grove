@@ -1,0 +1,11 @@
+# Only the dashboard's page scripts are kept in Prettier's format (``npx prettier --write src/grove/web/static/js``).
+# Everything else in the repository, Python, docs, CSS and the vendored libraries, keeps the format it has.
+*
+!src/
+!src/grove/
+!src/grove/web/
+!src/grove/web/static/
+!src/grove/web/static/js/
+!src/grove/web/static/js/*.js
+# The icon table is written by a script from Lucide's drawings
+src/grove/web/static/js/05-icons.js

@@ -278,8 +278,12 @@ MCP 严格保持 **9 个原子工具**，与 CLI 共享核心操作。MCP 新建
 
 ## Web 实时看板与 ChartKit 可视化
 
-Grove Web 服务严格遵循**只读、极简、高信噪比**规范（详见 [`docs/web/`](docs/web/)）：
+Grove Web 服务严格遵循**只读、极简、高信噪比**规范（详见 [`docs/web/`](docs/web/)）。页面上没有小字备注：标题、图例和图上的记号把每张图说清楚，正文 14 px，最小的字 12 px，两套主题里当文字用的颜色都不低于 4.5:1。
+- **主页**：所有项目的运行在一张表里（状态、方法与目标、进展、当前最佳、更新时间），按状态筛、搜索、点表头排序、导出 CSV；勾选两到四次运行可以并排对比。
 - **三栏骨架**：左侧多项目运行导航栏、中间核心工作区、右侧滑出式任务检视器（Task Inspector，直达 `order.md` 工单、交付物、日志尾部以及 Unified / Side-by-Side / 全文代码 Diff）。工单、子代理的会话和作业日志点开后进阅读视图，占满中间一列；自动刷新只在数据有变化时重画，并保留滚动位置。
+- **页面状态在地址栏里**：打开的任务、阅读视图、筛选、排序、缩放都写进 URL，刷新和前进后退不丢；连接断了页面会说。
+- **通用件用成熟库**：增量渲染 morphdom、语法高亮 highlight.js（文件算哪种语言，问它自己的注册表）、工单和代理正文的 Markdown 用 markdown-it 加 DOMPurify、图标 Lucide（图标表由 `tools/gen_icons.py` 从官方包生成），浏览器构建放在 `src/grove/web/static/vendor/`，与发布的文件逐字节一致（版本与许可证见其中的 `LICENSES.md`），离线归档一并内嵌；绘图仍是 Grove 自己的 Python ChartKit。
+- **看板怎么验**：除了布局门禁（每个页面状态下还查没有两个元素同 `data-key`、主页筛选后表格里只剩筛出来的行、勾选后勾在框上），每个 `/api` 应答的每个字段都换成注入串走遍全部视图（`tests/test_web_injection.py`）；页面脚本有一致性检查和 Node 单元测试（`tests/test_web_front_end.py`、`tests/front_end/`）。做法和通过线在 [`docs/web/pages.md`](docs/web/pages.md) 第八节。
 - **五标签职责分离**：
   - `总览`：两屏以内直接回答研究者最关心的 5 个问题（跑的什么、当前最佳、本轮变化、下一步是什么、有无异常）；
   - `流程`：方法发布的演化谱系图（`lineage`）或有向状态步骤图（`steps`），点击节点直接联动右侧代码检视器；
@@ -513,25 +517,27 @@ inputs:                               # 透传给 method.yml 声明并做强类�
 
 ```text
 Grove/
-├── pyproject.toml                    # 包定义与 CLI 入口 (grove = grove.cli:main)
+├── pyproject.toml                    # 包定义、CLI 入口与 Ruff 复杂度门禁 (C901/PLR0911/PLR0912/PLR0915)
+├── setup.py                          # setuptools 打包发现（把 methods/ 随轮子装为 grove.builtin_methods.*）
+├── package.json / eslint.config.mjs  # 前端看板脚本 ESLint / Prettier 门禁（运行期零 Node 依赖）
 ├── src/grove/
 │   ├── spec.py                       # 全局冻结常量、枚举、13 类面板与语义令牌表
-│   ├── api.py                        # 方法插件唯一允许导入的公共 SDK
-│   ├── cli.py                        # 13 个 CLI 子命令注册与执行器
-│   ├── mcp.py                        # MCP 2.x Server (9 个工具)
-│   ├── doctor.py                     # 运行环境与方法完整性自检器
-│   ├── runtime/                      # 原子运行时内核 (SQLite WAL / 三阶段调度 / 进程组监管 / Worktree / 防作弊)
-│   ├── host/                         # Claude Code / CAC / Codex / OpenCode 宿主编译器与安全 Hook
-│   ├── plot/                         # PanelValidator、13 类防碰撞原生 SVG ChartKit 与离线 HTML 导出器
-│   └── web/                          # 独立只读多项目 HTTP 看板服务端与三栏五标签前端
-├── methods/                          # 4 大内置生产级预置方法 (evotrias, greedy, mcts, nas_agent)
-├── examples/                         # 5 套最小可运行示例工程
+│   ├── api.py / _api_checks.py       # 方法插件唯一允许导入的公共 SDK 及边界校验
+│   ├── cli.py / _cli_args.py / _cli_handlers.py  # 13 个 CLI 子命令参数解析与执行器
+│   ├── mcp.py                        # MCP 2.x Server (9 个原子工具)
+│   ├── doctor.py                     # 运行环境、宿主配置与方法完整性自检器
+│   ├── runtime/                      # 原子运行时内核 (_wiring / run & _engine_* / store & _store_* / loader & _loader_* / schedule & _schedule_done / jobs* & jobrun & _jobrun_stream / watch / resources / budget / workspace & _workspace_* / guard & _guard_*)
+│   ├── host/                         # 四大宿主适配器 (base / registry / claude / cac / codex / opencode / hooks / transcripts / templates)
+│   ├── plot/                         # PanelValidator (_validate_shapes)、markdown-it-py 渲染器与 22 模块防碰撞 SVG ChartKit (charts/)
+│   └── web/                          # 12 模块只读多项目 HTTP 看板服务端、离线归档导出器与 static/js/ 22 个视图脚本
+├── methods/                          # 4 大内置生产级预置方法 (evotrias, greedy, mcts, nas_agent；每包按 flow/prompts/panels/state 等职责拆分)
+├── examples/                         # 5 套最小可运行示例工程 (number-guessing, number-guessing-git, greedy, mcts, nas-agent)
 ├── docs/
 │   ├── spec/                         # 核心规范 (grove-v3.md, methods.md)
 │   ├── web/                          # Web 架构、绘图风格与 13 类面板契约 (pages.md, chart-style.md, panel-contract.md)
 │   ├── architecture/                 # 总体架构与阶段验收门禁 (master-plan.md)
-│   └── status/                       # 阶段审计与验收报告 (ui-audit-report.md 等)
-└── tests/                            # 契约、边界、并发、双层防作弊、4 方法及 Playwright DOM 几何测试
+│   └── status/                       # 变更日志与阶段交接/验收记录 (CHANGELOG.md 等)
+└── tests/                            # 分层与领域边界、并发、双层防作弊、4 方法、Node 前端单测及 Playwright DOM 几何测试
 ```
 
 运行全量测试套件（使用临时隔离的 `GROVE_HOME` 防止污染本地 `~/.grove`）：

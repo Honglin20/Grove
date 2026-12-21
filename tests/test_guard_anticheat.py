@@ -105,13 +105,13 @@ class TestLayer1PreToolUseGuard:
     ) -> None:
         guard = WorkspaceGuard()
         allowed_dirs = (sandbox_env["wt_dir"], sandbox_env["task_dir"], sandbox_env["work_dir"])
-        common = dict(
-            allowed_write_dirs=allowed_dirs,
-            project_dir=sandbox_env["project_dir"],
-            protected_paths=("evaluator.py", "tests/"),
-            hidden_paths=("evaluator.py", "secrets/"),
-            mounts=("data",),
-        )
+        common = {
+            "allowed_write_dirs": allowed_dirs,
+            "project_dir": sandbox_env["project_dir"],
+            "protected_paths": ("evaluator.py", "tests/"),
+            "hidden_paths": ("evaluator.py", "secrets/"),
+            "mounts": ("data",),
+        }
 
         # 1. Allowed writes in worktree src/, task_dir, and shared work_dir
         for ok_target in (
@@ -154,13 +154,13 @@ class TestLayer1PreToolUseGuard:
         wt_dir = sandbox_env["wt_dir"]
         project_dir = sandbox_env["project_dir"]
         allowed_dirs = (wt_dir, sandbox_env["task_dir"], sandbox_env["work_dir"])
-        common = dict(
-            allowed_write_dirs=allowed_dirs,
-            project_dir=project_dir,
-            protected_paths=("evaluator.py", "tests/"),
-            hidden_paths=("evaluator.py", "secrets/"),
-            mounts=("data",),
-        )
+        common = {
+            "allowed_write_dirs": allowed_dirs,
+            "project_dir": project_dir,
+            "protected_paths": ("evaluator.py", "tests/"),
+            "hidden_paths": ("evaluator.py", "secrets/"),
+            "mounts": ("data",),
+        }
 
         # Symlink inside worktree pointing outside to host project_dir
         outside_dir_link = wt_dir / "src" / "escape_host"
@@ -199,13 +199,13 @@ class TestLayer1PreToolUseGuard:
         wt_dir = sandbox_env["wt_dir"]
         project_dir = sandbox_env["project_dir"]
         allowed_dirs = (wt_dir, sandbox_env["task_dir"], sandbox_env["work_dir"])
-        common = dict(
-            allowed_write_dirs=allowed_dirs,
-            project_dir=project_dir,
-            protected_paths=("evaluator.py", "tests/"),
-            hidden_paths=("evaluator.py", "secrets/"),
-            mounts=("data",),
-        )
+        common = {
+            "allowed_write_dirs": allowed_dirs,
+            "project_dir": project_dir,
+            "protected_paths": ("evaluator.py", "tests/"),
+            "hidden_paths": ("evaluator.py", "secrets/"),
+            "mounts": ("data",),
+        }
 
         # Allowed reads: normal code, read-only mounts, non-hidden protected tests/, own order.md
         for readable in (
@@ -278,13 +278,13 @@ class TestLayer1PreToolUseGuard:
         wt_dir = sandbox_env["wt_dir"]
         project_dir = sandbox_env["project_dir"]
         allowed_dirs = (wt_dir, sandbox_env["task_dir"], sandbox_env["work_dir"])
-        common = dict(
-            allowed_write_dirs=allowed_dirs,
-            project_dir=project_dir,
-            protected_paths=("evaluator.py", "tests/"),
-            hidden_paths=("evaluator.py", "secrets/"),
-            mounts=("data",),
-        )
+        common = {
+            "allowed_write_dirs": allowed_dirs,
+            "project_dir": project_dir,
+            "protected_paths": ("evaluator.py", "tests/"),
+            "hidden_paths": ("evaluator.py", "secrets/"),
+            "mounts": ("data",),
+        }
 
         # Legitimate development & verification commands inside worktree
         legit_commands = [
@@ -513,13 +513,13 @@ class TestAdversarialGuardRegressions:
         wt_dir = sandbox_env["wt_dir"]
         task_dir = sandbox_env["task_dir"]
         project_dir = sandbox_env["project_dir"]
-        common = dict(
-            allowed_write_dirs=(wt_dir, task_dir, sandbox_env["work_dir"]),
-            project_dir=project_dir,
-            protected_paths=("evaluator.py", "tests/"),
-            hidden_paths=("evaluator.py", "secrets/"),
-            mounts=("data",),
-        )
+        common = {
+            "allowed_write_dirs": (wt_dir, task_dir, sandbox_env["work_dir"]),
+            "project_dir": project_dir,
+            "protected_paths": ("evaluator.py", "tests/"),
+            "hidden_paths": ("evaluator.py", "secrets/"),
+            "mounts": ("data",),
+        }
 
         # 1. Recursive rg / grep -r / find -exec encompassing hidden_paths inside wt_dir MUST be denied
         for sneaky_search in (

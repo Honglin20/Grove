@@ -1,0 +1,224 @@
+/* Grove dashboard: a run's column.
+   The five tabs of a run and the column they stand in, the table a tab asks for (searched, sorted, paged, and
+   saved as a file), the legend that switches a drawing's layers, and what stays open as the person moves
+   between the tabs. The tabs themselves are the parts after this one. */
+(function (G) {
+  "use strict";
+  const { esc, route, store, icon } = G;
+  const views = (G.views = G.views || {});
+  const shell = G.shell;
+  const kit = G.tableKit;
+  const ui = G.ui;
+  const runKey = () => shell.runKeyOf(store.run || { run_id: route.current.runId, project_id: route.current.project });
+
+  // ---------- a table that can be searched, sorted, paged and saved ----------
+
+  // ``cfg``: ``id``, ``cols`` (``k``, ``label``, ``sort`` function or null, ``render``, ``align``, ``first`` sort
+  // direction), ``rows`` (already filtered), ``key``, ``rowAttrs``, ``empty``, ``csvName``, ``pageSize``.
+  // Sort and page live in the address (``sort``, ``dir``, ``page``).
+  function tableBodyHtml(cfg, rows) {
+    if (!rows.length)
+      return `<tr class="dt-empty"><td colspan="${cfg.cols.length}">${cfg.empty || '<span class="empty">暂无记录</span>'}</td></tr>`;
+    return rows
+      .map(
+        (row) =>
+          `<tr class="clickable" data-key="${esc(cfg.key(row))}" ${cfg.rowAttrs ? cfg.rowAttrs(row) : ""}>${cfg.cols.map((c) => `<td${c.align ? ` class="${c.align}"` : ""}>${c.render(row)}</td>`).join("")}</tr>`,
+      )
+      .join("");
+  }
+
+  // How many rows there are, the pages to walk through them, and the button that saves the table as a file
+  function tableFootHtml(cfg, rows, page, pages) {
+    const count = `<div class="tbl-foot"><span>共 ${rows.length} 条</span>${pages > 1 ? G.pager(page, pages) : ""}</div>`;
+    const csv = cfg.csvName
+      ? `<button type="button" class="btn" data-dt-csv="${esc(cfg.id)}" title="把这张表存成 CSV">${icon("download", 15)}导出 CSV</button>`
+      : "";
+    return `<div class="tbl-foot-row">${count}${csv}</div>`;
+  }
+
+  // The tables as last drawn, by id: the CSV button saves what is on screen
+  const tables = {};
+
+  function dataTable(cfg) {
+    const rows = kit.sortedRows(cfg.rows, cfg.cols);
+    const size = cfg.pageSize || 50;
+    const { page, pages } = kit.pageOf(rows.length, size);
+    tables[cfg.id] = { cfg, rows };
+    const body = tableBodyHtml(cfg, rows.slice((page - 1) * size, page * size));
+    const foot = rows.length > size || cfg.csvName ? tableFootHtml(cfg, rows, page, pages) : "";
+    return `<div class="tbl-scroll"><table class="bt data-table" data-table="${esc(cfg.id)}"><thead><tr>${cfg.cols.map(kit.sortHead).join("")}</tr></thead><tbody>${body}</tbody></table></div>${foot}`;
+  }
+
+  // A task as a table cell says it: its name, and its id below in smaller type
+  function taskName(t) {
+    return `<span class="nowrap"><span class="cell-main">${esc(t.name || t.task_id)}</span><span class="cell-sub mono" title="${esc(t.task_id)}">${esc(t.task_id)}</span></span>`;
+  }
+
+  function emptyRow(span, text) {
+    return `<tr class="dt-empty"><td colspan="${span}"><span class="empty">${esc(text)}</span></td></tr>`;
+  }
+
+  // CSV of a data table: each column says what it writes to a file (markup is not for a file); a tab of this
+  // column brings its own columns when it loads
+  const csvOf = (views.csv = views.csv || {});
+  function withCsv(id, cols) {
+    return cols.map((c, i) => ({ ...c, csv: (row) => csvOf[id](row)[i] }));
+  }
+
+  // ---------- the column ----------
+
+  // The parameters that stay when the person moves to another tab of the run: what is open in the inspector
+  function openParams(r) {
+    const keep = {};
+    for (const key of ["task", "node", "dispatch"]) {
+      if (r.get(key)) keep[key] = r.get(key);
+    }
+    return keep;
+  }
+
+  function tabLinks(r, run, project) {
+    return G.TABS.map(([key, label]) => {
+      const on = r.tab === key;
+      return `<a class="tab-link${on ? " on" : ""}" href="${esc(shell.runHref(run.run_id, key, { project, ...openParams(r) }))}" data-tab-key="${key}" role="tab" aria-selected="${on}"${on ? ' aria-current="page"' : ""}>${label}</a>`;
+    }).join("");
+  }
+
+  function applyActionBtn(run) {
+    if (!run.finish_task_id || !run.apply_command) return "";
+    return `<button type="button" class="btn-ctl" style="margin-left:auto;align-self:center" data-open-task="${esc(run.finish_task_id)}" title="${esc(run.apply_command)}">优选结果落地${icon("arrow-right", 13)}</button>`;
+  }
+
+  function columnShell(run, body) {
+    const covered = G.detail.covered();
+    return `<div class="col" data-key="col">
+      ${shell.topHTML(run)}
+      <nav class="tabs" role="tablist" aria-label="这次运行的页面">${tabLinks(route.current, run, route.current.project || run.project_id || null)}${applyActionBtn(run)}</nav>
+      <div class="body-split${covered ? " is-covered" : ""}${G.detail.isOpen() ? " is-insp" : ""}">
+        <main class="main" ${covered ? 'inert="inert"' : ""}>${body}</main>
+        ${views.inspector()}
+        ${views.readOverlay()}
+        ${views.diffOverlay()}
+      </div>
+    </div>`;
+  }
+
+  // A tab registers itself as ``views.runTab.<name>`` when its part loads; an unknown name is the overview
+  const runTab = (views.runTab = views.runTab || {});
+
+  function runColumn() {
+    const run = store.run;
+    const bare = (inner) =>
+      `<div class="col" data-key="col">${shell.topHTML(null)}<div class="body-split"><main class="main">${inner}</main></div></div>`;
+    if (store.error && !run) {
+      const notFound = store.error.status === 404;
+      return bare(
+        `<div class="state state-error" role="alert">${icon("alert", 40)}<h2>${notFound ? "找不到这次运行" : "这次运行读不出来"}</h2><p>${esc(String(store.error.message || store.error))}</p><div class="state-actions"><a class="btn" href="#/home">${icon("home", 15)}回到所有项目</a><button type="button" class="btn" data-reload>${icon("refresh", 15)}重新加载</button></div></div>`,
+      );
+    }
+    if (!run) {
+      const rows =
+        '<div class="sk-row"><span class="sk" style="width:22%"></span><span class="sk" style="width:30%"></span><span class="sk" style="width:14%"></span></div>'.repeat(
+          5,
+        );
+      return bare(
+        `<div class="sk-wrap" aria-busy="true" aria-label="正在读取"><div class="sk sk-title"></div>${rows}</div>`,
+      );
+    }
+    return columnShell(run, (runTab[route.current.tab] || runTab.overview)(run));
+  }
+  views.runColumn = runColumn;
+
+  // ---------- the legend, and the method tables' rows ----------
+
+  const layerKey = (card, target) => `${runKey()}|${card.getAttribute("data-panel-id") || ""}|${target}`;
+
+  // Draw what the legend says: a layer switched off from a legend is faint and out of the pointer's way
+  function applyLayers() {
+    document.querySelectorAll(".gcard, .canvas-card").forEach((card) => {
+      const layers = card.querySelectorAll("[data-layer], [data-layer-ref]");
+      card.querySelectorAll(".glegend [data-target]").forEach((btn) => {
+        const target = btn.getAttribute("data-target");
+        const off = ui.legendOff.has(layerKey(card, target));
+        btn.classList.toggle("is-off", off);
+        btn.setAttribute("aria-pressed", off ? "false" : "true");
+        layers.forEach((layer) => {
+          if (layer.getAttribute("data-layer") === target || layer.getAttribute("data-layer-ref") === target) {
+            layer.classList.toggle("layer-off", off);
+            layer.setAttribute("aria-hidden", off ? "true" : "false");
+          }
+        });
+      });
+    });
+  }
+
+  // A legend button switches its layer off and on; the choice lasts for the tab's session
+  function toggleLayer(el) {
+    const card = el.closest(".gcard, .canvas-card");
+    const key = layerKey(card, el.getAttribute("data-target"));
+    if (ui.legendOff.has(key)) ui.legendOff.delete(key);
+    else ui.legendOff.add(key);
+    try {
+      sessionStorage.setItem("grove-layers", Array.from(ui.legendOff).join("\n"));
+    } catch {
+      /* no storage */
+    }
+    applyLayers();
+  }
+
+  // The method's table shows its first rows; the button brings the rest, in both places it stands
+  function toggleRows(el) {
+    const scope = el.closest(".gcard") || el.closest(".twrap");
+    if (!scope) return;
+    const extras = scope.querySelectorAll('[data-extra-row="1"]');
+    const expanding = extras.length > 0 && extras[0].hasAttribute("hidden");
+    extras.forEach((tr) => {
+      if (expanding) tr.removeAttribute("hidden");
+      else tr.setAttribute("hidden", "");
+    });
+    const total = el.getAttribute("data-total") || String(extras.length + 10);
+    const next = expanding ? "收起" : `看全部（共 ${total} 行）`;
+    scope.querySelectorAll("[data-toggle-rows]").forEach((btn) => {
+      btn.textContent = next;
+    });
+  }
+
+  function exportTableCsv(el) {
+    const entry = tables[el.getAttribute("data-dt-csv")];
+    if (!entry) return;
+    const name = `${(store.run && store.run.run_id) || "run"}-${entry.cfg.id}.csv`;
+    const lines = entry.rows.map((row) => entry.cfg.cols.map((col) => (col.csv ? col.csv(row) : "")));
+    shell.downloadCsv(name, [entry.cfg.cols.map((col) => col.label), ...lines]);
+  }
+
+  // The task, the node and the dispatch that are open stay open on the tab the person switches to
+  function switchTab(el, _t, ev) {
+    ev.preventDefault();
+    const carry = {};
+    for (const key of ["task", "node", "dispatch"]) {
+      if (route.current.get(key)) carry[key] = route.current.get(key);
+    }
+    route.go(
+      shell.runHref(route.current.runId, el.getAttribute("data-switch-tab"), {
+        project: route.current.project,
+        ...carry,
+      }),
+    );
+  }
+
+  for (const [selector, action] of [
+    ["[data-switch-tab]", switchTab],
+    [".glegend [data-target]", toggleLayer],
+    ["[data-toggle-rows]", toggleRows],
+    ["[data-dt-csv]", exportTableCsv],
+  ]) {
+    G.onClick(selector, action);
+  }
+
+  // Once the page is on screen, the legend buttons say what is drawn
+  G.afterDraw(applyLayers);
+
+  views.taskName = taskName;
+  views.emptyRow = emptyRow;
+  views.dataTable = dataTable;
+  views.withCsv = withCsv;
+})(window.Grove);

@@ -15,8 +15,9 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple, Sequence
+from typing import Any, NamedTuple
 
 # (host, environment variable that moves the config dir, default config dir under the home directory)
 HOSTS: tuple[tuple[str, str, str], ...] = (
@@ -128,12 +129,59 @@ def _points_at(path: Path, run_id: str, task_id: str) -> bool:
 
 
 def _transcript_file_groups(projects: Path, project_dir: Path | str) -> tuple[list[Path], list[Path]]:
-    """Return ``(own_project_files, fallback_other_project_files)`` so ``own`` is searched first without blocking fallback."""
+    """Return ``(own_project_files, fallback_other_project_files)`` so ``own`` is searched before fallback."""
     key_dir = projects / project_key(project_dir)
     own = sorted(key_dir.glob("*/subagents/agent-*.jsonl")) if key_dir.is_dir() else []
     own_set = set(own)
     others = [p for p in sorted(projects.glob("*/*/subagents/agent-*.jsonl")) if p not in own_set]
     return own, others
+
+
+def _collect_host_listings(
+    project_dir: Path | str,
+    homes: Sequence[tuple[str, Path]] | None,
+) -> tuple[list[tuple[str, list[Path]]], ...]:
+    own_listings: list[tuple[str, list[Path]]] = []
+    other_listings: list[tuple[str, list[Path]]] = []
+    for host, root in config_dirs(homes):
+        projects = root / "projects"
+        if projects.is_dir():
+            own, others = _transcript_file_groups(projects, project_dir)
+            if own:
+                own_listings.append((host, own))
+            if others:
+                other_listings.append((host, others))
+    return (own_listings, other_listings)
+
+
+def _find_by_bound_agent_id(
+    listing_tiers: Sequence[Sequence[tuple[str, list[Path]]]],
+    safe_agent: str,
+    run_id: str,
+    task_id: str,
+) -> TranscriptLocation | None:
+    wanted = f"agent-{safe_agent}.jsonl"
+    for listings in listing_tiers:
+        for host, files in listings:
+            for path in files:
+                if path.name == wanted and _points_at(path, run_id, task_id):
+                    return TranscriptLocation(host, path, "agent_id")
+    return None
+
+
+def _find_by_order_prompt(
+    listing_tiers: Sequence[Sequence[tuple[str, list[Path]]]],
+    excluded_names: set[str],
+    run_id: str,
+    task_id: str,
+) -> TranscriptLocation | None:
+    for listings in listing_tiers:
+        for host, files in listings:
+            newest = sorted(files, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0, reverse=True)
+            for path in newest[:_SCAN_LIMIT]:
+                if path.name not in excluded_names and _points_at(path, run_id, task_id):
+                    return TranscriptLocation(host, path, "order_path")
+    return None
 
 
 def find_transcript(
@@ -164,36 +212,12 @@ def find_transcript(
         for aid in exclude_agent_ids
         if isinstance(aid, str) and aid.strip() and str(aid).strip() != safe_agent
     }
-
-    own_listings: list[tuple[str, list[Path]]] = []
-    other_listings: list[tuple[str, list[Path]]] = []
-    for host, root in config_dirs(homes):
-        projects = root / "projects"
-        if projects.is_dir():
-            own, others = _transcript_file_groups(projects, project_dir)
-            if own:
-                own_listings.append((host, own))
-            if others:
-                other_listings.append((host, others))
-
-    # The bound agent id is exact, so it is looked for in every host's directory before any search by prompt.
+    listing_tiers = _collect_host_listings(project_dir, homes)
     if safe_agent:
-        wanted = f"agent-{safe_agent}.jsonl"
-        for listings in (own_listings, other_listings):
-            for host, files in listings:
-                for path in files:
-                    if path.name == wanted and _points_at(path, run_id, task_id):
-                        return TranscriptLocation(host, path, "agent_id")
-
-    for listings in (own_listings, other_listings):
-        for host, files in listings:
-            newest = sorted(files, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0, reverse=True)
-            for path in newest[:_SCAN_LIMIT]:
-                if path.name in excluded_names:
-                    continue
-                if _points_at(path, run_id, task_id):
-                    return TranscriptLocation(host, path, "order_path")
-    return None
+        bound = _find_by_bound_agent_id(listing_tiers, safe_agent, run_id, task_id)
+        if bound is not None:
+            return bound
+    return _find_by_order_prompt(listing_tiers, excluded_names, run_id, task_id)
 
 
 def _clamp(text: str, limit: int) -> str:
@@ -202,6 +226,7 @@ def _clamp(text: str, limit: int) -> str:
 
 def _brief(name: str, raw_input: Any) -> str:
     """One line naming what a tool call is about: the file, the command, the pattern, else the raw input."""
+    del name
     if not isinstance(raw_input, dict):
         return _clamp(json.dumps(raw_input, ensure_ascii=False), 160) if raw_input is not None else ""
     lowered = {str(k).lower(): v for k, v in raw_input.items()}
@@ -212,92 +237,146 @@ def _brief(name: str, raw_input: Any) -> str:
     return _clamp(json.dumps(raw_input, ensure_ascii=False), 160)
 
 
+_USAGE_KEYS: tuple[str, ...] = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+def _usage_of(raw: Any) -> dict[str, int] | None:
+    """Token counts of one model response as the host wrote them; ``None`` when the record has none."""
+    if not isinstance(raw, dict):
+        return None
+    out = {key: int(raw[key]) for key in _USAGE_KEYS if isinstance(raw.get(key), int)}
+    return out or None
+
+
+class _Items:
+    """The items of a transcript as they are read: each kept once, and no more than ``limit`` of them."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.messages: list[dict[str, Any]] = []
+        self.truncated = False
+        self._seen: set[tuple[str, str, str]] = set()
+
+    def add(self, role: str, kind: str, **fields: Any) -> int | None:
+        """Append an item unless it repeats one already read; its index, or ``None`` where it was left out."""
+        key = (role, kind, str(fields.get("tool_use_id") or fields.get("text") or "")[:300])
+        if key in self._seen:
+            return None
+        self._seen.add(key)
+        if len(self.messages) >= self.limit:
+            self.truncated = True
+            return None
+        self.messages.append({"role": role, "kind": kind, **fields})
+        return len(self.messages) - 1
+
+
+def _tool_use_item(block: Mapping[str, Any]) -> dict[str, Any]:
+    """A tool call as the reading view prints it: the tool, a one-line brief of what it was asked, and the input."""
+    return {
+        "tool": str(block.get("name") or ""),
+        "tool_use_id": str(block.get("id") or ""),
+        "brief": _brief(str(block.get("name") or ""), block.get("input")),
+        "input": _clamp(json.dumps(block.get("input"), ensure_ascii=False), _INPUT_CAP),
+    }
+
+
+def _read_response(message: Mapping[str, Any], at: str, items: _Items) -> str:
+    """The items of one model response (its text, its tool calls, its thinking); the model's name, if any."""
+    usage = _usage_of(message.get("usage"))
+    first: int | None = None
+    content = message.get("content")
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "")
+        if btype == "text" and isinstance(block.get("text"), str):
+            index = items.add("assistant", "text", text=_clamp(block["text"], _TEXT_CAP * 4), at=at)
+        elif btype == "tool_use":
+            index = items.add("assistant", "tool_use", **_tool_use_item(block), at=at)
+        elif btype == "thinking" and isinstance(block.get("thinking"), str):
+            index = items.add("assistant", "thinking", text=_clamp(block["thinking"], _TEXT_CAP), at=at)
+        else:
+            continue
+        if first is None:
+            first = index
+    # The tokens of a model response belong to the response; the reading view shows them on its first item
+    if usage is not None and first is not None:
+        items.messages[first]["usage"] = usage
+    return str(message["model"]) if message.get("model") else ""
+
+
+def _read_user_turn(message: Mapping[str, Any], at: str, items: _Items) -> None:
+    """The items of one user turn: what was said, and what a tool answered."""
+    content = message.get("content")
+    if isinstance(content, str):
+        items.add("user", "text", text=_clamp(content, _TEXT_CAP * 4), at=at)
+        return
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_result":
+            items.add(
+                "user",
+                "tool_result",
+                tool_use_id=str(block.get("tool_use_id") or ""),
+                text=_clamp(flatten_content(block.get("content")), _TEXT_CAP),
+                is_error=bool(block.get("is_error")),
+                at=at,
+            )
+        elif block.get("type") == "text" and isinstance(block.get("text"), str):
+            items.add("user", "text", text=_clamp(block["text"], _TEXT_CAP * 4), at=at)
+
+
+def _conversation_records(path: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any], str]]:
+    """``(record, message, timestamp)`` of every line of a transcript file that is a conversation record.
+
+    Lines that are not JSON objects, that carry no message object, or that are too long to be one are skipped.
+    """
+    with path.open("rb") as handle:
+        for raw_line in handle:
+            if len(raw_line) > _MAX_LINE_BYTES:
+                continue
+            try:
+                record = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            message = record.get("message")
+            if isinstance(message, dict):
+                at = record.get("timestamp")
+                yield record, message, at if isinstance(at, str) else ""
+
+
 def read_transcript(location: TranscriptLocation, *, max_messages: int = _MAX_MESSAGES) -> dict[str, Any]:
     """A subagent transcript as an ordered list of plain items the dashboard can print.
 
     Records that are not conversation (API request shapes, attachments) are skipped, and a message that the
     host wrote more than once is kept once.
     """
-    messages: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    model = ""
-    started_at = ""
-    ended_at = ""
-    truncated = False
+    items = _Items(max_messages)
+    model = started_at = ended_at = ""
     size_bytes = 0
-
-    def add(role: str, kind: str, **fields: Any) -> None:
-        nonlocal truncated
-        key = (role, kind, str(fields.get("tool_use_id") or fields.get("text") or "")[:300])
-        if key in seen:
-            return
-        seen.add(key)
-        if len(messages) >= max_messages:
-            truncated = True
-            return
-        messages.append({"role": role, "kind": kind, **fields})
-
     try:
         size_bytes = location.path.stat().st_size
-        with location.path.open("rb") as handle:
-            for raw_line in handle:
-                if len(raw_line) > _MAX_LINE_BYTES:
-                    continue
-                try:
-                    record = json.loads(raw_line.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                message = record.get("message")
-                if not isinstance(message, dict):
-                    continue
-                at = record.get("timestamp")
-                at = at if isinstance(at, str) else ""
-                if at:
-                    # Records can repeat or arrive out of order; the span is the earliest to the latest.
-                    started_at = min(started_at or at, at)
-                    ended_at = max(ended_at or at, at)
-                content = message.get("content")
-                rtype = str(record.get("type") or "")
-                if rtype == "assistant":
-                    model = model or (str(message.get("model")) if message.get("model") else "")
-                    for block in content if isinstance(content, list) else []:
-                        if not isinstance(block, dict):
-                            continue
-                        btype = str(block.get("type") or "")
-                        if btype == "text" and isinstance(block.get("text"), str):
-                            add("assistant", "text", text=_clamp(block["text"], _TEXT_CAP * 4), at=at)
-                        elif btype == "tool_use":
-                            add(
-                                "assistant",
-                                "tool_use",
-                                tool=str(block.get("name") or ""),
-                                tool_use_id=str(block.get("id") or ""),
-                                brief=_brief(str(block.get("name") or ""), block.get("input")),
-                                input=_clamp(json.dumps(block.get("input"), ensure_ascii=False), _INPUT_CAP),
-                                at=at,
-                            )
-                        elif btype == "thinking" and isinstance(block.get("thinking"), str):
-                            add("assistant", "thinking", text=_clamp(block["thinking"], _TEXT_CAP), at=at)
-                elif rtype == "user":
-                    if isinstance(content, str):
-                        add("user", "text", text=_clamp(content, _TEXT_CAP * 4), at=at)
-                    elif isinstance(content, list):
-                        for block in content:
-                            if not isinstance(block, dict):
-                                continue
-                            if block.get("type") == "tool_result":
-                                add(
-                                    "user",
-                                    "tool_result",
-                                    tool_use_id=str(block.get("tool_use_id") or ""),
-                                    text=_clamp(flatten_content(block.get("content")), _TEXT_CAP),
-                                    is_error=bool(block.get("is_error")),
-                                    at=at,
-                                )
-                            elif block.get("type") == "text" and isinstance(block.get("text"), str):
-                                add("user", "text", text=_clamp(block["text"], _TEXT_CAP * 4), at=at)
+        for record, message, at in _conversation_records(location.path):
+            if at:
+                # Records can repeat or arrive out of order; the span is the earliest to the latest.
+                started_at = min(started_at or at, at)
+                ended_at = max(ended_at or at, at)
+            kind = str(record.get("type") or "")
+            if kind == "assistant":
+                model = _read_response(message, at, items) or model
+
+            elif kind == "user":
+                _read_user_turn(message, at, items)
     except OSError as exc:
         return {"found": False, "error": str(exc), "messages": []}
 
@@ -310,8 +389,8 @@ def read_transcript(location: TranscriptLocation, *, max_messages: int = _MAX_ME
         "model": model,
         "started_at": started_at,
         "ended_at": ended_at,
-        "truncated": truncated,
-        "messages": messages,
+        "truncated": items.truncated,
+        "messages": items.messages,
     }
 
 

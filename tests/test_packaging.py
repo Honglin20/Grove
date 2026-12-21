@@ -35,14 +35,18 @@ class TestBuiltinMethodsRoot:
         (repo / "methods" / "greedy" / "method.yml").touch()
         return installed, repo_loader
 
-    def test_checkout_resolves_the_methods_directory_of_the_repository(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_checkout_resolves_the_methods_directory_of_the_repository(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         _, repo_loader = self._layouts(tmp_path)
         monkeypatch.delenv("GROVE_METHODS_DIR", raising=False)
         monkeypatch.setattr(loader, "__file__", str(repo_loader))
 
         assert loader._builtin_methods_root() == (tmp_path / "repo" / "methods").resolve()
 
-    def test_installation_resolves_the_methods_shipped_inside_the_package(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_installation_resolves_the_methods_shipped_inside_the_package(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         installed, _ = self._layouts(tmp_path)
         shipped = tmp_path / "site-packages" / "grove" / "builtin_methods"
         (shipped / "greedy").mkdir(parents=True)
@@ -52,7 +56,9 @@ class TestBuiltinMethodsRoot:
 
         assert loader._builtin_methods_root() == shipped.resolve()
 
-    def test_installation_without_methods_names_no_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_installation_without_methods_names_no_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         installed, _ = self._layouts(tmp_path)
         monkeypatch.delenv("GROVE_METHODS_DIR", raising=False)
         monkeypatch.setattr(loader, "__file__", str(installed))
@@ -73,7 +79,9 @@ class TestWheelCarriesTheMethods:
     def test_every_method_directory_becomes_a_package(self) -> None:
         builtin_package = _setup_constant("BUILTIN_PACKAGE")
         assert builtin_package == "grove.builtin_methods"
-        on_disk = sorted(p.name for p in (REPO_ROOT / "methods").iterdir() if p.is_dir() and (p / "method.yml").is_file())
+        on_disk = sorted(
+            p.name for p in (REPO_ROOT / "methods").iterdir() if p.is_dir() and (p / "method.yml").is_file()
+        )
         assert on_disk == ["evotrias", "greedy", "mcts", "nas_agent"]
         # find_packages() only picks up directories with __init__.py, so each method must be a package.
         for name in on_disk:

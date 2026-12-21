@@ -4,8 +4,10 @@ Enforces first-principles isolation across all `src/grove/**/*.py`
 (`src/grove/{runtime,host,plot,web}` and top-level `src/grove/*.py`):
 1. Never imports `methods` or `methods.*` statically (`import` / `from`) or dynamically
    (`importlib.import_module` / `__import__` via constants, f-strings, `+`, `%`, or `.format`).
-2. Contains zero hardcoded preset/competitor method names (`evotrias`, `prof_opt`, `nas_agent`, `mcts`, `greedy`, ...).
-3. Contains zero ML/DL/optimization domain vocabulary (`fitness`, `epoch`, `cuda`, `nccl`, `pytorch`, `population`, ...),
+2. Contains zero hardcoded preset/competitor method names
+   (`evotrias`, `prof_opt`, `nas_agent`, `mcts`, `greedy`, ...).
+3. Contains zero ML/DL/optimization domain vocabulary
+   (`fitness`, `epoch`, `cuda`, `nccl`, `pytorch`, `population`, ...),
    and additionally zero hardware-pool or evolution terms (`gpu`, `lineage`, `pareto`, ...) inside
    `{runtime, host}` and top-level `{mcp.py, doctor.py}`.
 4. Includes mandatory negative self-tests proving the scanner catches every violation category.

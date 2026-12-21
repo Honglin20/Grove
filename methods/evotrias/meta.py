@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 KIND = "meta"
 MAX_VALIDATION_RETRIES = 3
@@ -30,17 +31,6 @@ def _contains_placeholder(text: str) -> bool:
     if _PLACEHOLDER_RE.search(text):
         return True
     return any(tok in text for tok in _PLACEHOLDER_SUBSTRINGS)
-
-
-def has_available(s: dict[str, Any]) -> bool:
-    """Return True if at least one committed guidance item still has remaining ``max_uses``."""
-    ms = s.get("meta")
-    if not isinstance(ms, Mapping):
-        return False
-    return any(
-        isinstance(it, Mapping) and int(it.get("used", 0)) < int(it.get("max_uses", 1))
-        for it in ms.get("items", [])
-    )
 
 
 def request(s: dict[str, Any]) -> None:
@@ -98,12 +88,12 @@ def pending(s: dict[str, Any]) -> str | None:
         scored.sort(key=lambda c: float(c["fitness"]), reverse=True)
         if scored:
             lines.append("- 当前高分候选概览：")
-            for c in scored[:6]:
-                lines.append(
-                    f"  - `{c['id']}` (谱系 `{c.get('lane')}`, 代数 G{c.get('gen', 0)}): "
-                    f"fitness={c['fitness']}"
-                    + (f" | 摘要: {c['last_summary']}" if c.get("last_summary") else "")
-                )
+            lines.extend(
+                f"  - `{c['id']}` (谱系 `{c.get('lane')}`, 代数 G{c.get('gen', 0)}): "
+                f"fitness={c['fitness']}"
+                + (f" | 摘要: {c['last_summary']}" if c.get("last_summary") else "")
+                for c in scored[:6]
+            )
 
     avoid_list: list[dict[str, Any]] = list(ms.get("avoid", []))
     if avoid_list:
@@ -114,11 +104,11 @@ def pending(s: dict[str, Any]) -> str | None:
                 "以下元指导在历史尝试中未带来任何收益（`no_gain`），严禁重复相同思路或标题：",
             ]
         )
-        for av in avoid_list:
-            lines.append(
-                f"- [{av.get('id', '')}] **{av.get('title', '')}** (`strategy_type`: `{av.get('strategy_type', '')}`) "
-                f"— 结局：`{av.get('outcome', 'no_gain')}`；原诊断：{av.get('diagnosis', '')}"
-            )
+        lines.extend(
+            f"- [{av.get('id', '')}] **{av.get('title', '')}** (`strategy_type`: `{av.get('strategy_type', '')}`) "
+            f"— 结局：`{av.get('outcome', 'no_gain')}`；原诊断：{av.get('diagnosis', '')}"
+            for av in avoid_list
+        )
 
     lines.extend(
         [
@@ -126,7 +116,8 @@ def pending(s: dict[str, Any]) -> str | None:
             "### `meta.json` 严格 JSON Schema 要求",
             "输出顶层对象 `{\"guidances\": [ ... ]}`（1~6 条破局策略），每条必须包含：",
             "- `title`（字符串，4~120 字符）：策略标题（不得与 Avoid 清单重复）；",
-            "- `strategy_type`（字符串，2~80 字符）：策略维度标识，**同一批内每条的 `strategy_type` 必须互不相同（unique）**；",
+            "- `strategy_type`（字符串，2~80 字符）：策略维度标识，"
+            "**同一批内每条的 `strategy_type` 必须互不相同（unique）**；",
             "- `diagnosis`（字符串，10~800 字符）：平台期停滞根因诊断；",
             "- `actionable_plan`（字符串，10~1000 字符）：围绕当前全局最优候选的具体改造步骤；",
             "- `max_uses`（整数，1~10，默认 1）：该指导分配给多少个演化候选验证。",
@@ -304,21 +295,44 @@ def assign(s: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _find_guidance_item(ms: Mapping[str, Any], gid: str) -> dict[str, Any] | None:
+    for item in ms.get("items", []):
+        if isinstance(item, dict) and item.get("id") == gid:
+            return item
+    return None
+
+
+def _update_guidance_outcome(ms: dict[str, Any], target: dict[str, Any], gid: str) -> None:
+    if target.get("hit_new_best"):
+        target["outcome"] = "new_best"
+    elif target.get("hit_improved_anchor"):
+        target["outcome"] = "improved_anchor"
+    elif int(target.get("completed_uses", 0)) >= int(target.get("max_uses", 1)):
+        target["outcome"] = "no_gain"
+        avoid_list: list[dict[str, Any]] = ms.setdefault("avoid", [])
+        if not any(isinstance(a, Mapping) and a.get("id") == gid for a in avoid_list):
+            avoid_list.append(
+                {
+                    "id": gid,
+                    "title": target["title"],
+                    "strategy_type": target["strategy_type"],
+                    "diagnosis": target["diagnosis"],
+                    "outcome": "no_gain",
+                }
+            )
+    else:
+        target["outcome"] = "active"
+
+
 def observe_candidate(s: dict[str, Any], cand: Mapping[str, Any]) -> None:
     """Record terminal candidate evaluation outcome against its assigned meta-guidance item."""
     g_ref = cand.get("guidance")
-    if not isinstance(g_ref, Mapping) or not g_ref.get("id"):
-        return
     ms = s.get("meta")
-    if not isinstance(ms, dict):
+    if not isinstance(g_ref, Mapping) or not g_ref.get("id") or not isinstance(ms, dict):
         return
 
     gid = str(g_ref["id"])
-    target: dict[str, Any] | None = None
-    for item in ms.get("items", []):
-        if isinstance(item, dict) and item.get("id") == gid:
-            target = item
-            break
+    target = _find_guidance_item(ms, gid)
     if target is None:
         return
 
@@ -339,27 +353,8 @@ def observe_candidate(s: dict[str, Any], cand: Mapping[str, Any]) -> None:
             target["hit_new_best"] = True
         else:
             pfit = cand.get("parent_fitness")
-            afit = target.get("anchor_fitness")
-            ref_fit = pfit if pfit is not None else afit
+            ref_fit = pfit if pfit is not None else target.get("anchor_fitness")
             if ref_fit is not None and fval > float(ref_fit):
                 target["hit_improved_anchor"] = True
 
-    if target.get("hit_new_best"):
-        target["outcome"] = "new_best"
-    elif target.get("hit_improved_anchor"):
-        target["outcome"] = "improved_anchor"
-    elif int(target.get("completed_uses", 0)) >= int(target.get("max_uses", 1)):
-        target["outcome"] = "no_gain"
-        avoid_list: list[dict[str, Any]] = ms.setdefault("avoid", [])
-        if not any(isinstance(a, Mapping) and a.get("id") == gid for a in avoid_list):
-            avoid_list.append(
-                {
-                    "id": gid,
-                    "title": target["title"],
-                    "strategy_type": target["strategy_type"],
-                    "diagnosis": target["diagnosis"],
-                    "outcome": "no_gain",
-                }
-            )
-    else:
-        target["outcome"] = "active"
+    _update_guidance_outcome(ms, target, gid)

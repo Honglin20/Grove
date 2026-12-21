@@ -2,17 +2,28 @@
 
 Covers:
 1. Pure-plugin AST isolation (stdlib + ``grove.api`` only; zero global RNG, wall-clock, or direct I/O).
-2. Host-neutral ``agents/{explorer,executor,notes_writer,meta_writer}.md`` frontmatter, body rules, and ``install_host``.
+2. Host-neutral ``agents/{explorer,executor,notes_writer,meta_writer}.md`` frontmatter, body rules, and
+   ``install_host``.
 3. Parity 1: ``explore`` task dispatch & graceful fallback ``["自由探索"] * lineage_root_number``.
-4. Parity 2 & 3: Root phase minting (``max_attempts=10``, ``initial_program`` ref, round-robin directions) & strict Root Barrier.
-5. Parity 4 & 5: Rolling evolution refill (``max_concurrent_tasks``, ``max_attempts=3``) & ``implement`` vs ``debug`` retry routing.
-6. Parity 6: Lineage-aware parent selection (meta-guidance best-anchoring, lineage-share, intra-rank, local UCB, elite protection, annealed temperature).
-7. Parity 7: Cross-lineage reference selection (``p_migrate=0.1`` from external top-2 elites, intra-lineage Boltzmann, intra-first ordering).
-8. Parity 8: 5-trigger Notes distillation, programmatic ``notes.json`` validation with up-to-3 feedback retries, and brief selection (10 errors + 5 anchor-relevant/shuffled pos/neg).
-9. Parity 9 & 10: Sliding-window plateau detector (``window=5, threshold=0.0, patience=4``) & Meta-guidance lifecycle (validation retry, ``max_uses``, ``new_best``/``improved_anchor``/``no_gain``, ``avoid`` archive, minting pause).
-10. Parity 11: User ``Note`` FIFO priority insertion (no budget deduction, ``c0001`` mention parsing, ``tag="user"``, ``"user"`` badge, uniform brief shape).
-11. Parity 12: Objective ``script`` evaluation & 5-consecutive bare-JSON circuit breaker (``Attention`` -> ``Resumed`` re-evaluate).
-12. Parity 13–16: Dual workspace modes, throttled ``headline(..., notify=True)``, 6 ``PanelValidator`` 0-issue panels + ``charts`` SVG rendering, deterministic seed replay, and ``RuntimeEngine`` E2E runs in both single-file (``examples/number-guessing/evaluator.py``) and Git worktree (``use_worktree: true``) modes.
+4. Parity 2 & 3: Root phase minting (``max_attempts=10``, ``initial_program`` ref, round-robin directions) &
+   strict Root Barrier.
+5. Parity 4 & 5: Rolling evolution refill (``max_concurrent_tasks``, ``max_attempts=3``) &
+   ``implement`` vs ``debug`` retry routing.
+6. Parity 6: Lineage-aware parent selection (meta-guidance best-anchoring, lineage-share, intra-rank, local UCB,
+   elite protection, annealed temperature).
+7. Parity 7: Cross-lineage reference selection (``p_migrate=0.1`` from external top-2 elites, intra-lineage Boltzmann,
+   intra-first ordering).
+8. Parity 8: 5-trigger Notes distillation, programmatic ``notes.json`` validation with up-to-3 feedback retries, and
+   brief selection (10 errors + 5 anchor-relevant/shuffled pos/neg).
+9. Parity 9 & 10: Sliding-window plateau detector (``window=5, threshold=0.0, patience=4``) & Meta-guidance lifecycle
+   (validation retry, ``max_uses``, ``new_best``/``improved_anchor``/``no_gain``, ``avoid`` archive, minting pause).
+10. Parity 11: User ``Note`` FIFO priority insertion (no budget deduction, ``c0001`` mention parsing, ``tag="user"``,
+    ``"user"`` badge, uniform brief shape).
+11. Parity 12: Objective ``script`` evaluation & 5-consecutive bare-JSON circuit breaker
+    (``Attention`` -> ``Resumed`` re-evaluate).
+12. Parity 13–16: Dual workspace modes, throttled ``headline(..., notify=True)``, 6 ``PanelValidator`` 0-issue panels +
+    ``charts`` SVG rendering, deterministic seed replay, and ``RuntimeEngine`` E2E runs in both single-file
+    (``examples/number-guessing/evaluator.py``) and Git worktree (``use_worktree: true``) modes.
 """
 
 from __future__ import annotations
@@ -27,8 +38,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
@@ -56,7 +68,7 @@ from grove.plot import charts
 from grove.plot.validator import PanelValidator
 from grove.runtime.loader import load_method
 from grove.runtime.run import RuntimeEngine
-from grove.spec import FailReason, HostName, TaskKind, TaskStatus
+from grove.spec import FailReason, HostName, TaskStatus
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -320,7 +332,7 @@ class TestPurePluginAndRoles:
                     elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                         assert not (
                             node.func.value.id == "random"
-                            and node.func.attr in {"random", "choice", "choices", "shuffle", "randint", "uniform", "sample"}
+                            and node.func.attr in {"random", "choice", "choices", "shuffle", "randint", "uniform", "sample"}  # noqa: E501 - set literal of banned attrs reads best unwrapped
                         ), f"{py_path.name} calls global random.{node.func.attr} instead of ctx.rng!"
                         assert node.func.value.id != "subprocess", f"{py_path.name} uses subprocess!"
 
@@ -392,7 +404,7 @@ class TestThreePhaseSchedulingAndRetries:
 
     def test_root_phase_strict_root_barrier_and_mixed_root_outcomes(self, tmp_path: Path) -> None:
         method, pkg = _load_evotrias()
-        lineage_mod = getattr(pkg, "lineage")
+        lineage_mod = pkg.lineage
         ctx = HarnessCtx(
             tmp_path / "barrier",
             {
@@ -449,7 +461,10 @@ class TestThreePhaseSchedulingAndRetries:
             [ev_t3] = ctx.step_event(method, ctx.done_agent(cur_t3, {"solution.py": "bad"}))
             assert isinstance(ev_t3, Task) and ev_t3.name == "evaluate"
             [dbg_t3] = ctx.step_event(
-                method, ctx.fail_task(ev_t3, FailReason.EXIT, f"syntax failure #{attempt_idx}", {"fitness": None, "error": "bad"})
+                method,
+                ctx.fail_task(
+                    ev_t3, FailReason.EXIT, f"syntax failure #{attempt_idx}", {"fitness": None, "error": "bad"}
+                ),
             )
             assert isinstance(dbg_t3, Task) and dbg_t3.name == "debug"
             assert dbg_t3.meta["cand"] == "c0003" and dbg_t3.meta["attempt"] == attempt_idx + 1
@@ -476,7 +491,7 @@ class TestThreePhaseSchedulingAndRetries:
         self, tmp_path: Path
     ) -> None:
         method, pkg = _load_evotrias()
-        lineage_mod = getattr(pkg, "lineage")
+        lineage_mod = pkg.lineage
         ctx = HarnessCtx(
             tmp_path / "attempts",
             {
@@ -508,7 +523,10 @@ class TestThreePhaseSchedulingAndRetries:
         [evo_eval2] = ctx.step_event(method, ctx.done_agent(evo_impl2, {"solution.py": "buggy"}))
         assert isinstance(evo_eval2, Task)
         [evo_dbg3] = ctx.step_event(
-            method, ctx.fail_task(evo_eval2, FailReason.EXIT, "ZeroDivisionError", {"fitness": None, "error": "ZeroDivisionError"})
+            method,
+            ctx.fail_task(
+                evo_eval2, FailReason.EXIT, "ZeroDivisionError", {"fitness": None, "error": "ZeroDivisionError"}
+            ),
         )
         assert isinstance(evo_dbg3, Task)
         assert evo_dbg3.name == "debug"
@@ -532,8 +550,8 @@ class TestThreePhaseSchedulingAndRetries:
 class TestSelectionAlgorithms:
     def test_parent_selection_empty_pool_guidance_anchor_and_lineage_aware_sampling(self) -> None:
         _, pkg = _load_evotrias()
-        lineage_mod = getattr(pkg, "lineage")
-        selection_mod = getattr(pkg, "selection")
+        lineage_mod = pkg.lineage
+        selection_mod = pkg.selection
 
         s: dict[str, Any] = {
             "lineage": lineage_mod.empty(),
@@ -581,8 +599,8 @@ class TestSelectionAlgorithms:
 
     def test_reference_selection_p_migrate_top2_external_elites_and_intra_first_ordering(self) -> None:
         _, pkg = _load_evotrias()
-        lineage_mod = getattr(pkg, "lineage")
-        selection_mod = getattr(pkg, "selection")
+        lineage_mod = pkg.lineage
+        selection_mod = pkg.selection
 
         s: dict[str, Any] = {
             "lineage": lineage_mod.empty(),
@@ -647,7 +665,7 @@ class TestSelectionAlgorithms:
 class TestNotesDistillationAndValidation:
     def test_all_five_canonical_triggers_and_quantile_gating(self) -> None:
         _, pkg = _load_evotrias()
-        lineage_mod = getattr(pkg, "lineage")
+        lineage_mod = pkg.lineage
 
         s: dict[str, Any] = {"lineage": lineage_mod.empty(), "best_fitness": None}
 
@@ -713,9 +731,9 @@ class TestNotesDistillationAndValidation:
         self, tmp_path: Path
     ) -> None:
         method, pkg = _load_evotrias()
-        notes_mod = getattr(pkg, "notes")
-        lineage_mod = getattr(pkg, "lineage")
-        selection_mod = getattr(pkg, "selection")
+        notes_mod = pkg.notes
+        lineage_mod = pkg.lineage
+        selection_mod = pkg.selection
 
         ctx = HarnessCtx(
             tmp_path / "notes_retry",
@@ -773,7 +791,15 @@ class TestNotesDistillationAndValidation:
         for i in range(12):
             notes_mod.enqueue(
                 ctx.state,
-                [{"cand_id": "c0001", "lane": "c0001", "trigger": "all_failed", "category": "error", "detail": f"err {i}"}],
+                [
+                    {
+                        "cand_id": "c0001",
+                        "lane": "c0001",
+                        "trigger": "all_failed",
+                        "category": "error",
+                        "detail": f"err {i}",
+                    }
+                ],
             )
             assert notes_mod.commit(
                 ctx.state,
@@ -810,7 +836,9 @@ class TestNotesDistillationAndValidation:
                             "category": cat,
                             "title": f"Strategy Note {i:02d}",
                             "lesson": f"Algorithmic insight number {i:02d} explaining performance shift on target.",
-                            "actionable_guidance": f"Use structured step sizing adjustment variant {i:02d} when mutating.",
+                            "actionable_guidance": (
+                                f"Use structured step sizing adjustment variant {i:02d} when mutating."
+                            ),
                             "evidence_summary": f"Verified fitness delta on candidate {lane} in trial {i:02d}.",
                             "confidence": 0.9,
                         }
@@ -843,9 +871,9 @@ class TestNotesDistillationAndValidation:
 class TestPlateauAndMetaGuidance:
     def test_plateau_window_5_threshold_0_patience_4_and_meta_lifecycle(self, tmp_path: Path) -> None:
         method, pkg = _load_evotrias()
-        plateau_mod = getattr(pkg, "plateau")
-        meta_mod = getattr(pkg, "meta")
-        lineage_mod = getattr(pkg, "lineage")
+        plateau_mod = pkg.plateau
+        meta_mod = pkg.meta
+        lineage_mod = pkg.lineage
 
         # Direct unit test of plateau detector: window=5, threshold=0.0, patience=4
         st: dict[str, Any] = {"watch": plateau_mod.empty(), "meta": meta_mod.empty()}
@@ -856,7 +884,8 @@ class TestPlateauAndMetaGuidance:
         plateau_mod.observe(st, 0.50)
         assert plateau_mod.should_request(st) is True
 
-        # Now verify full state-machine integration: minting pause, validation retry, max_uses, outcome tracking, avoid list!
+        # Now verify full state-machine integration: minting pause, validation retry, max_uses, outcome tracking,
+        # avoid list!
         ctx = HarnessCtx(
             tmp_path / "meta_flow",
             {
@@ -992,7 +1021,7 @@ class TestPlateauAndMetaGuidance:
 class TestUserNoteCircuitBreakerPanelsAndDeterminism:
     def test_user_note_fifo_priority_no_budget_consumption_and_mention_parsing(self, tmp_path: Path) -> None:
         method, pkg = _load_evotrias()
-        lineage_mod = getattr(pkg, "lineage")
+        lineage_mod = pkg.lineage
         ctx = HarnessCtx(
             tmp_path / "user_note",
             {
@@ -1080,7 +1109,7 @@ class TestUserNoteCircuitBreakerPanelsAndDeterminism:
 
         # Now 5 consecutive bare outputs -> trips Attention circuit breaker!
         cur_code_task = next_impl
-        for i in range(4):
+        for _i in range(4):
             [ev_b] = ctx.step_event(method, ctx.done_agent(cur_code_task, {"solution.py": "y"}))
             assert isinstance(ev_b, Task)
             [nxt_b] = ctx.step_event(method, ctx.done_script(ev_b, {"wrong_key": 1}))
@@ -1137,7 +1166,9 @@ class TestUserNoteCircuitBreakerPanelsAndDeterminism:
                                     {
                                         "title": "Bisection Convergence Step",
                                         "lesson": "Halving search interval improved proximity to hidden secret.",
-                                        "actionable_guidance": "Continue narrowing interval around highest-scoring midpoint.",
+                                        "actionable_guidance": (
+                                            "Continue narrowing interval around highest-scoring midpoint."
+                                        ),
                                         "evidence_summary": "Fitness rose from 0.40 to 0.75 on candidate evaluation.",
                                         "confidence": 0.88,
                                     }
@@ -1182,7 +1213,8 @@ class TestUserNoteCircuitBreakerPanelsAndDeterminism:
                 svg, _ = charts.render_panel_svg(panel)
                 assert svg.startswith("<svg") and svg.endswith("</svg>")
 
-        # Check throttled headlines: notified ONLY on new best (0.40 at completed=1, 0.75 at completed=5) or completed % 5 == 0
+        # Check throttled headlines: notified ONLY on new best (0.40 at completed=1, 0.75 at completed=5)
+        # or completed % 5 == 0
         notified = [txt for txt, flag in ctx.headlines if flag]
         assert len(notified) == 2
         assert "0.4" in notified[0] and "0.75" in notified[1]
@@ -1245,9 +1277,9 @@ class TestUserNoteCircuitBreakerPanelsAndDeterminism:
         self, tmp_path: Path
     ) -> None:
         method, pkg = _load_evotrias()
-        flow_mod = getattr(pkg, "flow")
-        meta_mod = getattr(pkg, "meta")
-        lineage_mod = getattr(pkg, "lineage")
+        flow_mod = pkg.flow
+        meta_mod = pkg.meta
+        lineage_mod = pkg.lineage
 
         # 1. Boolean fitness values MUST be rejected by objective score() check
         assert flow_mod.score({"fitness": True}) is None
@@ -1300,7 +1332,8 @@ class TestUserNoteCircuitBreakerPanelsAndDeterminism:
 
         assert any("Progress 5/6" in txt and flag for txt, flag in ctx.headlines)
 
-        # 3. Verify improved_anchor outcome on meta-guidance (improves over anchor 0.50 -> 0.70 while global best is 0.90)
+        # 3. Verify improved_anchor outcome on meta-guidance
+        # (improves over anchor 0.50 -> 0.70 while global best is 0.90)
         st_meta: dict[str, Any] = {
             "lineage": lineage_mod.empty(),
             "meta": meta_mod.empty(),
@@ -1373,15 +1406,20 @@ def _drive_runtime_to_finish(
 class TestNodeNames:
     def test_node_name_says_what_the_candidate_was_minted_for(self) -> None:
         _, pkg = _load_evotrias()
-        name = getattr(pkg, "lineage")._node_name
+        name = pkg.lineage._node_name
         # A user's note, then the meta-guidance being carried out
         assert name({"id": "c0001", "tag": "user", "direction": "把二次项调大"}) == "人工指定：把二次项调大"
         assert name({"id": "c0001", "tag": "user"}) == "人工指定"
-        guided = {"id": "c0002", "tag": "planned", "parent": "c0001", "guidance": {"id": "g1", "title": "修复 NaN 并稳定二阶系数"}}
+        guided = {
+            "id": "c0002", "tag": "planned", "parent": "c0001",
+            "guidance": {"id": "g1", "title": "修复 NaN 并稳定二阶系数"},
+        }
         assert name(guided) == "修复 NaN 并稳定二阶系数"
         # A root opens a lineage on a direction; the default one is not worth repeating
         assert name({"id": "c0001", "tag": "planned", "parent": None, "direction": "自由探索"}) == "起点候选"
-        assert name({"id": "c0001", "tag": "planned", "parent": None, "direction": "先保证稳定再提速"}) == "起点 · 先保证稳定再提速"
+        assert name(
+            {"id": "c0001", "tag": "planned", "parent": None, "direction": "先保证稳定再提速"}
+        ) == "起点 · 先保证稳定再提速"
         # A variant of a parent: its own lineage, or borrowing from another one
         cands = {"c0001": {"lane": "c0001"}, "c0003": {"lane": "c0003"}, "c0004": {"lane": "c0003"}}
         child = {"id": "c0005", "tag": "planned", "parent": "c0003", "lane": "c0003", "gen": 1, "refs": ["c0004"]}
@@ -1440,7 +1478,9 @@ class TestRuntimeEngineEndToEnd:
                         {
                             "title": "Narrow Around 42424 Target",
                             "lesson": "Values near 42400 dramatically reduced absolute distance metric.",
-                            "actionable_guidance": "Refine integer guesses within [42400, 42450] and avoid negative ints.",
+                            "actionable_guidance": (
+                                "Refine integer guesses within [42400, 42450] and avoid negative ints."
+                            ),
                             "evidence_summary": "Invalid -999 repaired cleanly and 42424 hit fitness 1.0.",
                             "confidence": 0.95,
                         }

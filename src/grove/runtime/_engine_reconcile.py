@@ -1,0 +1,150 @@
+"""Phase 1 (Reconcile) and stall backoff transitions for ``RuntimeEngine``."""
+
+from __future__ import annotations
+
+import json
+import time
+
+from grove.runtime._contracts import (
+    JobRow,
+    ProcessSupervisorProtocol,
+    ResourcePoolProtocol,
+    RunRow,
+)
+from grove.runtime._engine_context import (
+    STALL_BACKOFF_SCHEDULE,
+    read_stall_state,
+    write_stall_state,
+)
+from grove.runtime.store import SQLiteStore
+from grove.spec import (
+    ACTIVE_JOB_STATUSES,
+    EventKind,
+    FailReason,
+    JobStatus,
+    RunStatus,
+    TaskStatus,
+)
+
+
+def _enqueue_reconciled_job_event(store: SQLiteStore, run_id: str, inspected: JobRow, now: float) -> None:
+    """Enqueue idempotent ``TASK_DONE`` or ``TASK_FAILED`` for a terminated script job."""
+    finished_ts = inspected.finished_at or now
+    dur = max(0.0, finished_ts - inspected.started_at)
+    try:
+        out_obj = json.loads(inspected.output_json or "{}")
+        if not isinstance(out_obj, dict):
+            out_obj = {}
+    except json.JSONDecodeError:
+        out_obj = {}
+
+    if inspected.status is JobStatus.EXITED and inspected.exit_code == 0 and inspected.term_reason is None:
+        store.enqueue_event(
+            run_id,
+            EventKind.TASK_DONE,
+            task_id=inspected.task_id,
+            created_at=finished_ts,
+            idempotency_key=f"task_term:{inspected.task_id}",
+            payload={
+                "summary": "",
+                "output_json": out_obj,
+                "exit_code": 0,
+                "duration": dur,
+                "log_path": inspected.log_path or None,
+                "finished_at": finished_ts,
+            },
+        )
+        return
+
+    if inspected.term_reason is not None:
+        reason = inspected.term_reason
+    elif inspected.status is JobStatus.KILLED:
+        reason = FailReason.KILLED
+    elif inspected.status is JobStatus.LOST:
+        reason = FailReason.LOST
+    else:
+        reason = FailReason.EXIT
+
+    store.enqueue_event(
+        run_id,
+        EventKind.TASK_FAILED,
+        task_id=inspected.task_id,
+        created_at=finished_ts,
+        idempotency_key=f"task_term:{inspected.task_id}",
+        payload={
+            "reason": str(reason),
+            "message": (
+                f"Script job {inspected.job_id} terminated with reason={reason} "
+                f"(exit_code={inspected.exit_code})"
+            ),
+            "matched_line": inspected.matched_line,
+            "output_json": out_obj,
+            "exit_code": inspected.exit_code,
+            "duration": dur,
+            "log_path": inspected.log_path or None,
+            "finished_at": finished_ts,
+        },
+    )
+
+
+def phase1_reconcile(
+    supervisor: ProcessSupervisorProtocol,
+    store: SQLiteStore,
+    resource_pool: ResourcePoolProtocol,
+    run_id: str,
+) -> None:
+    """Phase 1 (Reconcile): inspect active script jobs, release finished leases, enqueue idempotent events."""
+    active_jobs = store.list_jobs(run_id, origin="script", active_only=True)
+    now = time.time()
+    for job in active_jobs:
+        inspected = supervisor.inspect_job(job)
+        if inspected != job:
+            store.update_job(inspected)
+        if inspected.status in ACTIVE_JOB_STATUSES:
+            continue
+
+        resource_pool.release_for_holder(run_id=run_id, holder_id=inspected.job_id)
+        store.release_leases_for_holder(run_id, inspected.job_id, released_at=inspected.finished_at or now)
+        _enqueue_reconciled_job_event(store, run_id, inspected, now)
+
+
+def wakeup_stalled_run_if_due(store: SQLiteStore, run_id: str, rdir, now: float) -> None:
+    """Flip a ``STALLED`` run back to ``RUNNING`` and enqueue ``RESUMED`` once its backoff elapses."""
+    stall = read_stall_state(rdir)
+    wake_at = stall.get("wake_at")
+    if wake_at is None or now < float(wake_at):
+        return
+    delay = max(0.0, float(stall.get("delay") or 0.0))
+    write_stall_state(rdir, retries=int(stall.get("retries", 0)), wake_at=None, delay=0.0)
+    with store.transaction():
+        latest = store.get_run(run_id)
+        if latest is not None and latest.status is RunStatus.STALLED:
+            latest.status = RunStatus.RUNNING
+            latest.updated_at = now
+            store.update_run(latest)
+            store.enqueue_event(run_id, EventKind.RESUMED, payload={"after": delay}, created_at=now)
+
+
+def update_post_advance_stall(store: SQLiteStore, run: RunRow, rdir) -> None:
+    """Transition an idle ``RUNNING`` run into ``STALLED`` backoff or ``ATTENTION``."""
+    if run.status is not RunStatus.RUNNING:
+        return
+    if store.list_undelivered_events(run.run_id):
+        return
+    if store.list_tasks(run.run_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING)):
+        return
+
+    now_s = time.time()
+    stall = read_stall_state(rdir)
+    retries = int(stall.get("retries", 0))
+    if retries < len(STALL_BACKOFF_SCHEDULE):
+        delay = STALL_BACKOFF_SCHEDULE[retries]
+        write_stall_state(rdir, retries=retries + 1, wake_at=now_s + delay, delay=delay)
+        run.status = RunStatus.STALLED
+    else:
+        run.status = RunStatus.ATTENTION
+        run.attention_message = (
+            f"Run stalled with zero active tasks after {len(STALL_BACKOFF_SCHEDULE)} backoff retries"
+        )
+    run.updated_at = now_s
+    store.update_run(run)

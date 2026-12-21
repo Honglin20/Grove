@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import random
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 KIND = "notes"
 MAX_VALIDATION_RETRIES = 3
@@ -126,11 +127,96 @@ def pending(s: dict[str, Any]) -> str | None:
     return "\n".join(lines)
 
 
+_NOTE_FIELD_BOUNDS: tuple[tuple[str, int, int], ...] = (
+    ("title", 4, 120),
+    ("lesson", 12, 800),
+    ("actionable_guidance", 12, 800),
+    ("evidence_summary", 8, 600),
+)
+
+
+def _validate_note_text_fields(prefix: str, item: Mapping[str, Any], errors: list[str]) -> dict[str, str] | None:
+    cleaned_strs: dict[str, str] = {}
+    ok = True
+    for fname, min_len, max_len in _NOTE_FIELD_BOUNDS:
+        raw_val = item.get(fname)
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            errors.append(f"{prefix}.{fname}: 缺失或非字符串。")
+            ok = False
+            continue
+        s_val = raw_val.strip()
+        if len(s_val) < min_len or len(s_val) > max_len:
+            errors.append(f"{prefix}.{fname}: 长度需在 [{min_len}, {max_len}] 字符之间（当前 {len(s_val)}）。")
+            ok = False
+        if _contains_placeholder(s_val):
+            errors.append(f"{prefix}.{fname}: 包含禁止使用的占位词（TODO/FIXME/TBD/placeholder）。")
+            ok = False
+        cleaned_strs[fname] = s_val
+    return cleaned_strs if ok else None
+
+
+def _validate_single_note_item(
+    idx: int,
+    item: Any,
+    matched_req: Mapping[str, Any],
+    defaults: tuple[str, str, str],
+    errors: list[str],
+) -> dict[str, Any] | None:
+    prefix = f"notes[{idx}]"
+    if not isinstance(item, Mapping):
+        errors.append(f"{prefix}: 必须是 JSON 对象。")
+        return None
+
+    default_cid, default_lane, default_cat = defaults
+    cleaned_strs = _validate_note_text_fields(prefix, item, errors)
+    item_ok = cleaned_strs is not None
+
+    raw_conf = item.get("confidence")
+    conf_val = 0.0
+    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
+        errors.append(f"{prefix}.confidence: 必须是 [0.0, 1.0] 范围内的有限数值。")
+        item_ok = False
+    else:
+        conf_val = float(raw_conf)
+        if not (0.0 <= conf_val <= 1.0):
+            errors.append(f"{prefix}.confidence: 数值 {conf_val} 超出 [0.0, 1.0] 范围。")
+            item_ok = False
+
+    raw_cat = item.get("category")
+    if raw_cat is None:
+        cat = str(matched_req.get("category") or default_cat)
+    elif isinstance(raw_cat, str) and raw_cat.strip().lower() in _VALID_CATEGORIES:
+        cat = raw_cat.strip().lower()
+    else:
+        errors.append(f"{prefix}.category: 必须是 'positive'、'negative' 或 'error' 之一。")
+        item_ok = False
+        cat = default_cat
+    if cat not in _VALID_CATEGORIES:
+        cat = default_cat
+
+    if not item_ok or cleaned_strs is None:
+        return None
+
+    cid = str(item.get("cand_id") or matched_req.get("cand_id") or default_cid).strip()
+    lane = str(item.get("lane") or matched_req.get("lane") or default_lane or cid).strip()
+    trigger = str(item.get("trigger") or matched_req.get("trigger") or "distilled").strip()
+    return {
+        "cand_id": cid,
+        "lane": lane,
+        "category": cat,
+        "trigger": trigger,
+        "title": cleaned_strs["title"],
+        "lesson": cleaned_strs["lesson"],
+        "actionable_guidance": cleaned_strs["actionable_guidance"],
+        "evidence_summary": cleaned_strs["evidence_summary"],
+        "confidence": round(conf_val, 4),
+    }
+
+
 def _validate_notes_payload(
     payload: Any,
     active_batch: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    errors: list[str] = []
     if not isinstance(payload, Mapping):
         return [], ["`notes.json` 顶层必须是 JSON 对象（形如 `{\"notes\": [...]}`）。"]
 
@@ -144,82 +230,15 @@ def _validate_notes_payload(
     default_cat = str(default_req.get("category") or "positive")
     if default_cat not in _VALID_CATEGORIES:
         default_cat = "positive"
+    defaults = (default_cid, default_lane, default_cat)
 
+    errors: list[str] = []
     validated: list[dict[str, Any]] = []
-    field_bounds: tuple[tuple[str, int, int], ...] = (
-        ("title", 4, 120),
-        ("lesson", 12, 800),
-        ("actionable_guidance", 12, 800),
-        ("evidence_summary", 8, 600),
-    )
-
     for idx, item in enumerate(raw_list):
-        prefix = f"notes[{idx}]"
-        if not isinstance(item, Mapping):
-            errors.append(f"{prefix}: 必须是 JSON 对象。")
-            continue
-
-        item_ok = True
-        cleaned_strs: dict[str, str] = {}
-        for fname, min_len, max_len in field_bounds:
-            raw_val = item.get(fname)
-            if not isinstance(raw_val, str) or not raw_val.strip():
-                errors.append(f"{prefix}.{fname}: 缺失或非字符串。")
-                item_ok = False
-                continue
-            s_val = raw_val.strip()
-            if len(s_val) < min_len or len(s_val) > max_len:
-                errors.append(f"{prefix}.{fname}: 长度需在 [{min_len}, {max_len}] 字符之间（当前 {len(s_val)}）。")
-                item_ok = False
-            if _contains_placeholder(s_val):
-                errors.append(f"{prefix}.{fname}: 包含禁止使用的占位词（TODO/FIXME/TBD/placeholder）。")
-                item_ok = False
-            cleaned_strs[fname] = s_val
-
-        raw_conf = item.get("confidence")
-        conf_val = 0.0
-        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
-            errors.append(f"{prefix}.confidence: 必须是 [0.0, 1.0] 范围内的有限数值。")
-            item_ok = False
-        else:
-            conf_val = float(raw_conf)
-            if not (0.0 <= conf_val <= 1.0):
-                errors.append(f"{prefix}.confidence: 数值 {conf_val} 超出 [0.0, 1.0] 范围。")
-                item_ok = False
-
         matched_req = active_batch[idx] if idx < len(active_batch) else default_req
-        raw_cat = item.get("category")
-        if raw_cat is None:
-            cat = str(matched_req.get("category") or default_cat)
-        elif isinstance(raw_cat, str) and raw_cat.strip().lower() in _VALID_CATEGORIES:
-            cat = raw_cat.strip().lower()
-        else:
-            errors.append(f"{prefix}.category: 必须是 'positive'、'negative' 或 'error' 之一。")
-            item_ok = False
-            cat = default_cat
-
-        if cat not in _VALID_CATEGORIES:
-            cat = default_cat
-
-        cid = str(item.get("cand_id") or matched_req.get("cand_id") or default_cid).strip()
-        lane = str(item.get("lane") or matched_req.get("lane") or default_lane or cid).strip()
-        trigger = str(item.get("trigger") or matched_req.get("trigger") or "distilled").strip()
-
-        if item_ok:
-            validated.append(
-                {
-                    "cand_id": cid,
-                    "lane": lane,
-                    "category": cat,
-                    "trigger": trigger,
-                    "title": cleaned_strs["title"],
-                    "lesson": cleaned_strs["lesson"],
-                    "actionable_guidance": cleaned_strs["actionable_guidance"],
-                    "evidence_summary": cleaned_strs["evidence_summary"],
-                    "confidence": round(conf_val, 4),
-                }
-            )
-
+        entry = _validate_single_note_item(idx, item, matched_req, defaults, errors)
+        if entry is not None:
+            validated.append(entry)
     return validated, errors
 
 

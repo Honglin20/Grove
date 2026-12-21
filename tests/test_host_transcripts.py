@@ -53,7 +53,14 @@ def _conversation(task_id: str, *, run_id: str = RUN, note: str = "x") -> list[d
                 "role": "assistant",
                 "model": "deepseek-flash",
                 "id": "msg_2",
-                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": ".grove/runs/x/order.md"}}],
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "Read",
+                        "input": {"file_path": ".grove/runs/x/order.md"},
+                    }
+                ],
             },
             "timestamp": "2026-12-16T09:00:03.000Z",
         },
@@ -62,14 +69,25 @@ def _conversation(task_id: str, *, run_id: str = RUN, note: str = "x") -> list[d
             "type": "user",
             "message": {
                 "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "# 工单 t-0001"}]}],
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "# 工单 t-0001"}],
+                    }
+                ],
             },
             "timestamp": "2026-12-16T09:00:04.000Z",
         },
         {
             **base,
             "type": "assistant",
-            "message": {"role": "assistant", "model": "deepseek-flash", "id": "msg_3", "content": [{"type": "thinking", "thinking": "改哪一行"}]},
+            "message": {
+                "role": "assistant",
+                "model": "deepseek-flash",
+                "id": "msg_3",
+                "content": [{"type": "thinking", "thinking": "改哪一行"}],
+            },
             "timestamp": "2026-12-16T09:00:05.000Z",
         },
         {"type": "api-request", "message": {"role": "assistant", "content": []}},
@@ -88,7 +106,9 @@ def test_project_key_replaces_everything_but_letters_and_digits() -> None:
     assert tx.project_key("/home/u/a.b_c-d") == "-home-u-a-b-c-d"
 
 
-def test_config_dirs_follow_the_environment_and_default_to_the_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_config_dirs_follow_the_environment_and_default_to_the_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CAC_CONFIG_DIR", raising=False)
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
@@ -108,19 +128,30 @@ class TestFinding:
     def test_claude_and_cac_are_found_the_same_way_under_their_own_directory(self, tmp_path: Path, homes) -> None:
         project = tmp_path / "proj"
         # The same conversation filed under each host's directory: only the directory name differs.
-        for host, root in homes:
-            _write_lines(root / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-a1.jsonl", _conversation("t-0001"))
+        for _host, root in homes:
+            _write_lines(
+                root / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-a1.jsonl",
+                _conversation("t-0001"),
+            )
         for host, _ in homes:
             found = tx.find_transcript(project, RUN, "t-0001", homes=[(host, dict(homes)[host])])
             assert found is not None and found.host == host, found
             assert found.path.name == "agent-a1.jsonl"
             assert found.matched_by == "order_path"
 
-    def test_the_bound_agent_id_is_tried_first_and_the_cac_one_is_not_mistaken_for_claude(self, tmp_path: Path, homes) -> None:
+    def test_the_bound_agent_id_is_tried_first_and_the_cac_one_is_not_mistaken_for_claude(
+        self, tmp_path: Path, homes
+    ) -> None:
         project = tmp_path / "proj"
         claude_home, cac_home = homes[0][1], homes[1][1]
-        _write_lines(cac_home / "projects" / tx.project_key(project) / "s-9" / "subagents" / "agent-cac99.jsonl", _conversation("t-0007"))
-        _write_lines(claude_home / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-claude1.jsonl", _conversation("t-0007"))
+        _write_lines(
+            cac_home / "projects" / tx.project_key(project) / "s-9" / "subagents" / "agent-cac99.jsonl",
+            _conversation("t-0007"),
+        )
+        _write_lines(
+            claude_home / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-claude1.jsonl",
+            _conversation("t-0007"),
+        )
 
         by_id = tx.find_transcript(project, RUN, "t-0007", agent_id="cac99", homes=homes)
         assert by_id is not None
@@ -135,9 +166,18 @@ class TestFinding:
     def test_a_transcript_of_another_task_or_run_is_never_returned(self, tmp_path: Path, homes) -> None:
         project = tmp_path / "proj"
         root = homes[0][1]
-        _write_lines(root / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-a1.jsonl", _conversation("t-0002"))
-        _write_lines(root / "projects" / tx.project_key(project) / "s-2" / "subagents" / "agent-a2.jsonl", _conversation("t-0001", run_id="r-other"))
-        _write_lines(root / "projects" / tx.project_key(project) / "s-3" / "subagents" / "agent-a3.jsonl", _conversation("t-0003"))
+        _write_lines(
+            root / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-a1.jsonl",
+            _conversation("t-0002"),
+        )
+        _write_lines(
+            root / "projects" / tx.project_key(project) / "s-2" / "subagents" / "agent-a2.jsonl",
+            _conversation("t-0001", run_id="r-other"),
+        )
+        _write_lines(
+            root / "projects" / tx.project_key(project) / "s-3" / "subagents" / "agent-a3.jsonl",
+            _conversation("t-0003"),
+        )
         assert tx.find_transcript(project, RUN, "t-0001", homes=homes) is None
         # Not even through an agent id that names a file: the prompt must point at this task.
         assert tx.find_transcript(project, RUN, "t-0001", agent_id="a1", homes=homes) is None
@@ -146,7 +186,10 @@ class TestFinding:
     def test_another_spelling_of_the_project_path_still_finds_the_transcript(self, tmp_path: Path, homes) -> None:
         root = homes[0][1]
         real = tmp_path / "Proj"
-        _write_lines(root / "projects" / tx.project_key(real) / "s-1" / "subagents" / "agent-a1.jsonl", _conversation("t-0001"))
+        _write_lines(
+            root / "projects" / tx.project_key(real) / "s-1" / "subagents" / "agent-a1.jsonl",
+            _conversation("t-0001"),
+        )
         found = tx.find_transcript(tmp_path / "proj", RUN, "t-0001", homes=homes)
         assert found is not None and found.matched_by == "order_path"
         alias_found = tx.find_transcript(tmp_path / "alias" / "proj", RUN, "t-0001", homes=homes)
@@ -167,8 +210,11 @@ class TestFinding:
             if isinstance(record, dict) and "cwd" in record:
                 record["cwd"] = str(project)
         assert '"type"' not in json.dumps(records[0], ensure_ascii=False)[:200]
-        records[0]["message"]["content"] = _prompt("t-0001") + "\n" + "背景说明。" * 1500  # a prompt of some 7000 characters
-        _write_lines(homes[0][1] / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-a1.jsonl", records)
+        # a prompt of some 7000 characters
+        records[0]["message"]["content"] = _prompt("t-0001") + "\n" + "背景说明。" * 1500
+        _write_lines(
+            homes[0][1] / "projects" / tx.project_key(project) / "s-1" / "subagents" / "agent-a1.jsonl", records
+        )
 
         found = tx.find_transcript(project, RUN, "t-0001", homes=homes)
         assert found is not None and found.matched_by == "order_path"
@@ -209,8 +255,15 @@ class TestReading:
 
     def test_long_texts_are_cut_and_marked_and_a_missing_file_is_not_found(self, tmp_path: Path) -> None:
         records = [
-            {"type": "user", "message": {"role": "user", "content": _prompt("t-0001")}, "timestamp": "2026-12-16T09:00:00Z"},
-            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "很" * 20000}]}},
+            {
+                "type": "user",
+                "message": {"role": "user", "content": _prompt("t-0001")},
+                "timestamp": "2026-12-16T09:00:00Z",
+            },
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "很" * 20000}]},
+            },
         ]
         path = tmp_path / "agent-a1.jsonl"
         _write_lines(path, records)

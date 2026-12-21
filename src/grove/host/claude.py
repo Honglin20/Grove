@@ -3,7 +3,7 @@
 The user scope writes ``~/.claude/skills/grove/SKILL.md``, ``~/.claude/agents/grove-waiter.md``,
 ``~/.claude/settings.json`` and ``~/.claude.json``. Neither the hook nor the MCP server entry names a
 project: Claude Code exports ``CLAUDE_PROJECT_DIR`` to both, so one entry serves every project.
-Role files of a method are not installed here; see ``grove.host.base.refresh_method_agents``.
+Role files of a method are not installed here; see ``grove.host.registry.refresh_method_agents``.
 """
 
 from __future__ import annotations
@@ -12,19 +12,17 @@ import copy
 import json
 import shlex
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
-from grove.host.base import (
-    INSTALL_SCOPE_PROJECT,
-    INSTALL_SCOPE_USER,
-    HostAdapter,
-    ParsedAgentTemplate,
-    backup_before_modify,
-    record_written,
-    write_json_object,
-)
+from grove.host.base import INSTALL_SCOPE_PROJECT, INSTALL_SCOPE_USER, HostAdapter
+from grove.host.files import backup_before_modify, record_written, write_json_object
+from grove.host.templates import ParsedAgentTemplate
 from grove.spec import GUARD_SENTINEL_NAME, HostName, resolve_grove_home
+
+if TYPE_CHECKING:
+    from grove.runtime import HostInstallReceipt
 
 _NEUTRAL_TO_CLAUDE_TOOL: dict[str, str] = {
     "read": "Read",
@@ -55,6 +53,64 @@ def _format_frontmatter_and_body(frontmatter: Mapping[str, Any], verbatim_body: 
 
     dumped = yaml.safe_dump(dict(frontmatter), sort_keys=False, allow_unicode=True).strip()
     return f"---\n{dumped}\n---\n{verbatim_body}"
+
+
+def _approve_project_server(existing: dict[str, Any]) -> None:
+    """Approve the project-scoped server in ``.mcp.json``. ``enableAllProjectMcpServers`` is not Grove's to
+    switch on: it approves every server of every project."""
+    enabled_servers = existing.get("enabledMcpjsonServers")
+    if not isinstance(enabled_servers, list):
+        enabled_servers = []
+    if "grove" not in enabled_servers:
+        enabled_servers.append("grove")
+    existing["enabledMcpjsonServers"] = enabled_servers
+
+
+def _allow_required_permissions(existing: dict[str, Any]) -> None:
+    """Add what Grove's roles need to the permissions' allow list, keeping what the person allowed already."""
+    perms = existing.get("permissions")
+    if not isinstance(perms, dict):
+        perms = {}
+        existing["permissions"] = perms
+    allow_list = perms.get("allow")
+    if not isinstance(allow_list, list):
+        allow_list = []
+    for req in _REQUIRED_PERMISSIONS:
+        if req not in allow_list:
+            allow_list.append(req)
+    perms["allow"] = allow_list
+
+
+def _without_grove_hooks(entries: Any, marker: str) -> tuple[list[Any], bool]:
+    """The entries of a hook event without Grove's own hooks, and whether it took any out.
+
+    An entry is copied when it loses some of its hooks, and left out when it is left with none; an entry that
+    is not shaped like a hook entry stays as it is.
+    """
+    remaining: list[Any] = []
+    retired = False
+    for raw_entry in entries or []:
+        entry = raw_entry
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+            kept_items = [item for item in entry["hooks"] if not _is_grove_hook(item, marker)]
+            if kept_items and len(kept_items) != len(entry["hooks"]):
+                entry = {**entry, "hooks": kept_items}
+                retired = True
+            elif not kept_items:
+                retired = True
+                continue
+        remaining.append(entry)
+    return (remaining, retired)
+
+
+def _retire_hook_events(hooks_root: dict[str, Any], host: str) -> None:
+    """Take out what earlier installs wrote for the events Grove does no work on."""
+    for ev_name in _RETIRED_HOOK_EVENTS:
+        remaining, _ = _without_grove_hooks(hooks_root.get(ev_name), f"grove hook {host} {ev_name}")
+        if remaining:
+            hooks_root[ev_name] = remaining
+        elif ev_name in hooks_root:
+            del hooks_root[ev_name]
 
 
 def _load_json_object(path: Path, *, strict: bool) -> dict[str, Any]:
@@ -163,75 +219,40 @@ class ClaudeHostAdapter(HostAdapter):
         *,
         scope: str,
     ) -> None:
-        user_scope = scope == INSTALL_SCOPE_USER
-        existing = _load_json_object(settings_path, strict=user_scope)
+        existing = _load_json_object(settings_path, strict=scope == INSTALL_SCOPE_USER)
         backup_before_modify(settings_path, root, backups)
 
-        if not user_scope:
-            # Approval of the project-scoped server in .mcp.json. enableAllProjectMcpServers is not
-            # Grove's to switch on: it approves every server of every project.
-            enabled_servers = existing.get("enabledMcpjsonServers")
-            if not isinstance(enabled_servers, list):
-                enabled_servers = []
-            if "grove" not in enabled_servers:
-                enabled_servers.append("grove")
-            existing["enabledMcpjsonServers"] = enabled_servers
-
-        perms = existing.get("permissions")
-        if not isinstance(perms, dict):
-            perms = {}
-            existing["permissions"] = perms
-        allow_list = perms.get("allow")
-        if not isinstance(allow_list, list):
-            allow_list = []
-        for req in _REQUIRED_PERMISSIONS:
-            if req not in allow_list:
-                allow_list.append(req)
-        perms["allow"] = allow_list
-
+        if scope != INSTALL_SCOPE_USER:
+            _approve_project_server(existing)
+        _allow_required_permissions(existing)
         hooks_root = existing.get("hooks")
         if not isinstance(hooks_root, dict):
             hooks_root = {}
             existing["hooks"] = hooks_root
-
-        # One PreToolUse entry, replaced in place when an earlier install wrote it.
-        host_val = str(self.host_name)
-        command = self.hook_command()
-        pretool_list = hooks_root.get("PreToolUse")
-        if not isinstance(pretool_list, list):
-            pretool_list = []
-            hooks_root["PreToolUse"] = pretool_list
-        updated_in_place = False
-        for entry in pretool_list:
-            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-                for hook_item in entry["hooks"]:
-                    if _is_grove_hook(hook_item, f"grove hook {host_val} PreToolUse"):
-                        hook_item["command"] = command
-                        entry["matcher"] = _PRETOOLUSE_MATCHER
-                        updated_in_place = True
-        if not updated_in_place:
-            pretool_list.append(
-                {"matcher": _PRETOOLUSE_MATCHER, "hooks": [{"type": "command", "command": command}]}
-            )
-
-        for ev_name in _RETIRED_HOOK_EVENTS:
-            marker = f"grove hook {host_val} {ev_name}"
-            remaining: list[Any] = []
-            for entry in hooks_root.get(ev_name) or []:
-                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-                    kept_items = [item for item in entry["hooks"] if not _is_grove_hook(item, marker)]
-                    if kept_items and len(kept_items) != len(entry["hooks"]):
-                        entry = {**entry, "hooks": kept_items}
-                    elif not kept_items:
-                        continue
-                remaining.append(entry)
-            if remaining:
-                hooks_root[ev_name] = remaining
-            elif ev_name in hooks_root:
-                del hooks_root[ev_name]
+        self._set_pretooluse_hook(hooks_root)
+        _retire_hook_events(hooks_root, str(self.host_name))
 
         write_json_object(settings_path, existing)
         record_written(settings_path, root, written)
+
+    def _set_pretooluse_hook(self, hooks_root: dict[str, Any]) -> None:
+        """One PreToolUse entry, replaced in place when an earlier install wrote it."""
+        marker = f"grove hook {self.host_name} PreToolUse"
+        command = self.hook_command()
+        entries = hooks_root.get("PreToolUse")
+        if not isinstance(entries, list):
+            entries = []
+            hooks_root["PreToolUse"] = entries
+        in_place = False
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                for hook_item in entry["hooks"]:
+                    if _is_grove_hook(hook_item, marker):
+                        hook_item["command"] = command
+                        entry["matcher"] = _PRETOOLUSE_MATCHER
+                        in_place = True
+        if not in_place:
+            entries.append({"matcher": _PRETOOLUSE_MATCHER, "hooks": [{"type": "command", "command": command}]})
 
     def retire_project_hooks(self, project_dir: Path, backups: list[str]) -> bool:
         """Remove every Grove hook from ``<project>/.claude/settings.json``; return True when the file changed.
@@ -239,7 +260,7 @@ class ClaudeHostAdapter(HostAdapter):
         Called by the user-scope installation for the project it is run from: the user-level hook
         covers that project too, so its project-level twins would only run a second time.
         """
-        from grove.host.base import ensure_project_git_excludes
+        from grove.host.project import ensure_project_git_excludes
 
         settings_path = Path(project_dir) / self.config_dirname / "settings.json"
         existing = _load_json_object(settings_path, strict=False)
@@ -250,25 +271,14 @@ class ClaudeHostAdapter(HostAdapter):
         host_val = str(self.host_name)
         changed = False
         for ev_name in (*_RETIRED_HOOK_EVENTS, "PreToolUse"):
-            kept_entries: list[Any] = []
-            event_changed = False
-            for entry in hooks_root.get(ev_name) or []:
-                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-                    marker = f"grove hook {host_val} {ev_name}"
-                    kept_items = [item for item in entry["hooks"] if not _is_grove_hook(item, marker)]
-                    if not kept_items:
-                        event_changed = True
-                        continue
-                    if len(kept_items) != len(entry["hooks"]):
-                        entry = {**entry, "hooks": kept_items}
-                        event_changed = True
-                kept_entries.append(entry)
-            if event_changed and ev_name in hooks_root:
-                if kept_entries:
-                    hooks_root[ev_name] = kept_entries
-                else:
-                    del hooks_root[ev_name]
-                changed = True
+            kept_entries, retired = _without_grove_hooks(hooks_root.get(ev_name), f"grove hook {host_val} {ev_name}")
+            if not retired:
+                continue
+            if kept_entries:
+                hooks_root[ev_name] = kept_entries
+            else:
+                del hooks_root[ev_name]
+            changed = True
         if not changed:
             return False
 

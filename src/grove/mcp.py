@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Callable, Sequence, TypeVar
+from typing import Any, TypeVar
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -281,7 +282,8 @@ def create_mcp_server(
         description=(
             "Explicitly stop an active run (terminal transition; stopped runs cannot be resumed). "
             "Defaults to jobs='kill' to terminate active background processes cleanly and release leased resources; "
-            "pass jobs='wait' only if active background processes should finish on their own (new runs remain blocked until they exit)."
+            "pass jobs='wait' only if active background processes should finish on their own "
+            "(new runs remain blocked until they exit)."
         ),
     )
     async def grove_control(

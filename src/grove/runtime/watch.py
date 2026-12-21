@@ -15,8 +15,10 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Final
+from typing import Final
 
 from grove.runtime._contracts import (
     JobExitReceipt,
@@ -29,15 +31,21 @@ from grove.runtime._contracts import (
 from grove.spec import (
     DEFAULT_WAIT_SECONDS,
     DEFAULT_WATCH_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS,
     FailReason,
     JobStatus,
-    MAX_WAIT_SECONDS,
     WatchEventKind,
 )
 
 MAX_WINDOW_SECONDS: Final[float] = float(MAX_WAIT_SECONDS)
 DEFAULT_POLL_INTERVAL_SECONDS: Final[float] = 0.03
 _DEFAULT_MAX_TAIL_BYTES: Final[int] = 16384
+
+_RECEIPT_REASON_EVENTS: Final[dict[FailReason, WatchEventKind]] = {
+    FailReason.IDLE_TIMEOUT: WatchEventKind.IDLE_TIMEOUT,
+    FailReason.TIMEOUT: WatchEventKind.TIMEOUT,
+    FailReason.KILLED: WatchEventKind.KILLED,
+}
 
 
 def _clamp_window_seconds(window_seconds: float) -> float:
@@ -207,6 +215,241 @@ def _await_or_terminate_on_fail_match(
     return _await_receipt(job.exit_path, FailReason.MATCHED_ABORT, matched_line=matched_line)
 
 
+@dataclass(slots=True)
+class _WatchLoopState:
+    job: JobRow
+    supervisor: ProcessSupervisorProtocol | None
+    job_spec: WatchSpec
+    spec: WatchSpec
+    job_abort_patterns: tuple[re.Pattern[str], ...]
+    abort_patterns: tuple[re.Pattern[str], ...]
+    until_patterns: tuple[re.Pattern[str], ...]
+    log_file: Path | None
+    max_tail_bytes: int
+    cursor: int
+    consumed_bytes: bytearray
+    start_mono: float
+    window_deadline: float
+    last_growth_mono: float
+    last_seen_size: int
+    last_liveness_check_mono: float
+    terminal_dead_job: JobRow | None = None
+
+    def tail_text(self) -> str:
+        return _format_tail_bytes(self.consumed_bytes, self.max_tail_bytes)
+
+
+def _read_new_log_bytes(state: _WatchLoopState) -> bytes:
+    if state.log_file is None or not state.log_file.is_file():
+        return b""
+    try:
+        current_size = state.log_file.stat().st_size
+        if current_size > state.last_seen_size:
+            state.last_seen_size = current_size
+            state.last_growth_mono = time.monotonic()
+        if current_size <= state.cursor:
+            return b""
+        with open(state.log_file, "rb") as handle:
+            handle.seek(state.cursor)
+            return handle.read()
+    except OSError:
+        return b""
+
+
+def _match_line_patterns(
+    state: _WatchLoopState,
+    line_text: str,
+    receipt: JobExitReceipt | None,
+    *,
+    is_trailing_eof: bool,
+) -> WatchOutcome | None:
+    if any(pat.search(line_text) is not None for pat in state.abort_patterns):
+        if is_trailing_eof:
+            settled = (
+                _override_killed_receipt_reason(
+                    state.job.exit_path,
+                    FailReason.MATCHED_ABORT,
+                    matched_line=line_text,
+                )
+                or receipt
+            )
+        else:
+            owns_abort = any(jp.search(line_text) is not None for jp in state.job_abort_patterns)
+            settled = receipt or _await_or_terminate_on_fail_match(
+                state.job,
+                state.supervisor,
+                matched_line=line_text,
+                jobrun_owns_abort=owns_abort,
+            )
+        return WatchOutcome(
+            job_id=state.job.job_id,
+            event=WatchEventKind.FAIL_MATCHED,
+            terminal=True,
+            next_offset=state.cursor,
+            log_tail=state.tail_text(),
+            matched_line=line_text,
+            exit_code=settled.exit_code if settled is not None else None,
+        )
+
+    if any(pat.search(line_text) is not None for pat in state.until_patterns):
+        return WatchOutcome(
+            job_id=state.job.job_id,
+            event=WatchEventKind.UNTIL_MATCHED,
+            terminal=False,
+            next_offset=state.cursor,
+            log_tail=state.tail_text(),
+            matched_line=line_text,
+        )
+    return None
+
+
+def _consume_log_chunk(
+    state: _WatchLoopState,
+    raw_chunk: bytes,
+    receipt: JobExitReceipt | None,
+    *,
+    job_is_eof: bool,
+) -> WatchOutcome | None:
+    pos = 0
+    chunk_len = len(raw_chunk)
+    while True:
+        nl_idx = raw_chunk.find(b"\n", pos)
+        if nl_idx == -1:
+            break
+        line_bytes = raw_chunk[pos : nl_idx + 1]
+        state.cursor += (nl_idx - pos) + 1
+        pos = nl_idx + 1
+        state.consumed_bytes.extend(line_bytes)
+        line_text = line_bytes.rstrip(b"\r\n").decode("utf-8", errors="replace")
+        matched = _match_line_patterns(state, line_text, receipt, is_trailing_eof=False)
+        if matched is not None:
+            return matched
+
+    # Consume unterminated trailing bytes ONLY when the job has already reached terminal EOF
+    if job_is_eof and pos < chunk_len:
+        trailing_bytes = raw_chunk[pos:chunk_len]
+        state.consumed_bytes.extend(trailing_bytes)
+        state.cursor += len(trailing_bytes)
+        trailing_text = trailing_bytes.rstrip(b"\r\n").decode("utf-8", errors="replace")
+        return _match_line_patterns(state, trailing_text, receipt, is_trailing_eof=True)
+    return None
+
+
+def _outcome_from_terminal_state(
+    state: _WatchLoopState,
+    receipt: JobExitReceipt | None,
+) -> WatchOutcome | None:
+    if receipt is not None:
+        tail_str = state.tail_text()
+        if receipt.term_reason == FailReason.MATCHED_ABORT:
+            return WatchOutcome(
+                job_id=state.job.job_id,
+                event=WatchEventKind.FAIL_MATCHED,
+                terminal=True,
+                next_offset=state.cursor,
+                log_tail=tail_str,
+                matched_line=receipt.matched_line,
+                exit_code=receipt.exit_code,
+            )
+        event = (
+            _RECEIPT_REASON_EVENTS.get(receipt.term_reason, WatchEventKind.EXITED)
+            if receipt.term_reason is not None
+            else WatchEventKind.EXITED
+        )
+        return WatchOutcome(
+            job_id=state.job.job_id,
+            event=event,
+            terminal=True,
+            next_offset=state.cursor,
+            log_tail=tail_str,
+            exit_code=receipt.exit_code,
+        )
+
+    if state.terminal_dead_job is not None:
+        dead = state.terminal_dead_job
+        is_killed = dead.status == JobStatus.KILLED
+        return WatchOutcome(
+            job_id=state.job.job_id,
+            event=WatchEventKind.KILLED if is_killed else WatchEventKind.EXITED,
+            terminal=True,
+            next_offset=state.cursor,
+            log_tail=state.tail_text(),
+            exit_code=dead.exit_code if is_killed else -1,
+        )
+    return None
+
+
+def _check_watch_timeouts(state: _WatchLoopState, now_mono: float) -> WatchOutcome | None:
+    """Dynamic watch-side `idle_timeout` / wall `timeout` enforcement."""
+    if state.spec.idle_timeout_seconds is not None:
+        # Give jobrun 0.25s headroom when jobrun itself owns the same idle_timeout_seconds
+        idle_grace = (
+            0.25
+            if (
+                state.job_spec.idle_timeout_seconds is not None
+                and state.job_spec.idle_timeout_seconds <= state.spec.idle_timeout_seconds
+            )
+            else 0.0
+        )
+        if (now_mono - state.last_growth_mono) >= (state.spec.idle_timeout_seconds + idle_grace):
+            settled_idle = _load_exit_receipt(state.job.exit_path)
+            if settled_idle is None and state.supervisor is not None:
+                state.supervisor.terminate_job(state.job, grace_seconds=0.1)
+                settled_idle = _await_receipt(state.job.exit_path, FailReason.IDLE_TIMEOUT)
+            return WatchOutcome(
+                job_id=state.job.job_id,
+                event=WatchEventKind.IDLE_TIMEOUT,
+                terminal=True,
+                next_offset=state.cursor,
+                log_tail=state.tail_text(),
+                exit_code=settled_idle.exit_code if settled_idle is not None else None,
+            )
+
+    wall_limit = (
+        state.spec.timeout_seconds if state.spec.timeout_seconds is not None else state.job.timeout_seconds
+    )
+    if wall_limit is not None:
+        jobrun_wall = (
+            state.job_spec.timeout_seconds
+            if state.job_spec.timeout_seconds is not None
+            else state.job.timeout_seconds
+        )
+        wall_grace = 0.25 if (jobrun_wall is not None and jobrun_wall <= wall_limit) else 0.0
+        elapsed_wall = (
+            (time.time() - state.job.started_at)
+            if state.job.started_at > 0
+            else (now_mono - state.start_mono)
+        )
+        if elapsed_wall >= (wall_limit + wall_grace):
+            settled_to = _load_exit_receipt(state.job.exit_path)
+            if settled_to is None and state.supervisor is not None:
+                state.supervisor.terminate_job(state.job, grace_seconds=0.1)
+                settled_to = _await_receipt(state.job.exit_path, FailReason.TIMEOUT)
+            return WatchOutcome(
+                job_id=state.job.job_id,
+                event=WatchEventKind.TIMEOUT,
+                terminal=True,
+                next_offset=state.cursor,
+                log_tail=state.tail_text(),
+                exit_code=settled_to.exit_code if settled_to is not None else None,
+            )
+    return None
+
+
+def _refresh_wrapper_liveness(state: _WatchLoopState, now_mono: float) -> bool:
+    """Periodically verify wrapper liveness; return True to loop immediately and drain final bytes."""
+    if state.supervisor is None or (now_mono - state.last_liveness_check_mono) < 0.20:
+        return False
+    state.last_liveness_check_mono = now_mono
+    inspected = state.supervisor.inspect_job(state.job)
+    if _load_exit_receipt(state.job.exit_path) is not None:
+        return True
+    if inspected.status in (JobStatus.LOST, JobStatus.KILLED):
+        state.terminal_dead_job = inspected
+        return True
+    return False
+
+
 def watch_job(
     job: JobRow,
     *,
@@ -225,267 +468,69 @@ def watch_job(
     poll_step = _clamp_poll_interval(poll_interval_seconds)
     job_spec = _parse_job_watch_spec(job)
     spec = _resolve_effective_watch(job, watch)
-
-    job_abort_patterns = tuple(re.compile(p) for p in job_spec.abort_regex)
-    abort_patterns = tuple(re.compile(p) for p in spec.abort_regex)
-    until_patterns = tuple(re.compile(p) for p in spec.until_regex)
-
     log_file = Path(job.log_path) if job.log_path else None
-    cursor = from_offset
-    consumed_bytes = bytearray()
-
     start_mono = time.monotonic()
-    window_deadline = start_mono + effective_window
-    last_growth_mono = start_mono
-    last_seen_size = cursor
-    last_liveness_check_mono = start_mono
-    terminal_dead_job: JobRow | None = None
 
+    initial_size = from_offset
     if log_file is not None and log_file.is_file():
         try:
-            last_seen_size = log_file.stat().st_size
+            initial_size = log_file.stat().st_size
         except OSError:
-            last_seen_size = cursor
+            initial_size = from_offset
+
+    state = _WatchLoopState(
+        job=job,
+        supervisor=supervisor,
+        job_spec=job_spec,
+        spec=spec,
+        job_abort_patterns=tuple(re.compile(p) for p in job_spec.abort_regex),
+        abort_patterns=tuple(re.compile(p) for p in spec.abort_regex),
+        until_patterns=tuple(re.compile(p) for p in spec.until_regex),
+        log_file=log_file,
+        max_tail_bytes=max_tail_bytes,
+        cursor=from_offset,
+        consumed_bytes=bytearray(),
+        start_mono=start_mono,
+        window_deadline=start_mono + effective_window,
+        last_growth_mono=start_mono,
+        last_seen_size=initial_size,
+        last_liveness_check_mono=start_mono,
+    )
 
     while True:
         # Check exit receipt BEFORE reading log_path so happens-before ordering guarantees
         # we read 100% of flushed log bytes written prior to atomic `.exit.json` creation.
         receipt = _load_exit_receipt(job.exit_path)
-        job_is_eof = receipt is not None or terminal_dead_job is not None
+        job_is_eof = receipt is not None or state.terminal_dead_job is not None
 
-        raw_chunk = b""
-        if log_file is not None and log_file.is_file():
-            try:
-                current_size = log_file.stat().st_size
-                if current_size > last_seen_size:
-                    last_seen_size = current_size
-                    last_growth_mono = time.monotonic()
-                if current_size > cursor:
-                    with open(log_file, "rb") as handle:
-                        handle.seek(cursor)
-                        raw_chunk = handle.read()
-            except OSError:
-                raw_chunk = b""
-
+        raw_chunk = _read_new_log_bytes(state)
         if raw_chunk:
-            pos = 0
-            chunk_len = len(raw_chunk)
-            while True:
-                nl_idx = raw_chunk.find(b"\n", pos)
-                if nl_idx == -1:
-                    break
-                line_bytes = raw_chunk[pos : nl_idx + 1]
-                next_line_offset = cursor + (nl_idx - pos) + 1
-                pos = nl_idx + 1
+            matched = _consume_log_chunk(state, raw_chunk, receipt, job_is_eof=job_is_eof)
+            if matched is not None:
+                return matched
 
-                consumed_bytes.extend(line_bytes)
-                cursor = next_line_offset
-                line_text = line_bytes.rstrip(b"\r\n").decode("utf-8", errors="replace")
-
-                for abort_pat in abort_patterns:
-                    if abort_pat.search(line_text) is not None:
-                        owns_abort = any(jp.search(line_text) is not None for jp in job_abort_patterns)
-                        settled = receipt or _await_or_terminate_on_fail_match(
-                            job,
-                            supervisor,
-                            matched_line=line_text,
-                            jobrun_owns_abort=owns_abort,
-                        )
-                        return WatchOutcome(
-                            job_id=job.job_id,
-                            event=WatchEventKind.FAIL_MATCHED,
-                            terminal=True,
-                            next_offset=cursor,
-                            log_tail=_format_tail_bytes(consumed_bytes, max_tail_bytes),
-                            matched_line=line_text,
-                            exit_code=settled.exit_code if settled is not None else None,
-                        )
-
-                for until_pat in until_patterns:
-                    if until_pat.search(line_text) is not None:
-                        return WatchOutcome(
-                            job_id=job.job_id,
-                            event=WatchEventKind.UNTIL_MATCHED,
-                            terminal=False,
-                            next_offset=cursor,
-                            log_tail=_format_tail_bytes(consumed_bytes, max_tail_bytes),
-                            matched_line=line_text,
-                        )
-
-            # Consume unterminated trailing bytes ONLY when the job has already reached terminal EOF
-            if job_is_eof and pos < chunk_len:
-                trailing_bytes = raw_chunk[pos:chunk_len]
-                consumed_bytes.extend(trailing_bytes)
-                cursor += len(trailing_bytes)
-                trailing_text = trailing_bytes.rstrip(b"\r\n").decode("utf-8", errors="replace")
-
-                for abort_pat in abort_patterns:
-                    if abort_pat.search(trailing_text) is not None:
-                        settled_eof = _override_killed_receipt_reason(
-                            job.exit_path,
-                            FailReason.MATCHED_ABORT,
-                            matched_line=trailing_text,
-                        ) or receipt
-                        return WatchOutcome(
-                            job_id=job.job_id,
-                            event=WatchEventKind.FAIL_MATCHED,
-                            terminal=True,
-                            next_offset=cursor,
-                            log_tail=_format_tail_bytes(consumed_bytes, max_tail_bytes),
-                            matched_line=trailing_text,
-                            exit_code=settled_eof.exit_code if settled_eof is not None else None,
-                        )
-
-                for until_pat in until_patterns:
-                    if until_pat.search(trailing_text) is not None:
-                        return WatchOutcome(
-                            job_id=job.job_id,
-                            event=WatchEventKind.UNTIL_MATCHED,
-                            terminal=False,
-                            next_offset=cursor,
-                            log_tail=_format_tail_bytes(consumed_bytes, max_tail_bytes),
-                            matched_line=trailing_text,
-                        )
-
-        if receipt is not None:
-            tail_str = _format_tail_bytes(consumed_bytes, max_tail_bytes)
-            if receipt.term_reason == FailReason.MATCHED_ABORT:
-                return WatchOutcome(
-                    job_id=job.job_id,
-                    event=WatchEventKind.FAIL_MATCHED,
-                    terminal=True,
-                    next_offset=cursor,
-                    log_tail=tail_str,
-                    matched_line=receipt.matched_line,
-                    exit_code=receipt.exit_code,
-                )
-            if receipt.term_reason == FailReason.IDLE_TIMEOUT:
-                return WatchOutcome(
-                    job_id=job.job_id,
-                    event=WatchEventKind.IDLE_TIMEOUT,
-                    terminal=True,
-                    next_offset=cursor,
-                    log_tail=tail_str,
-                    exit_code=receipt.exit_code,
-                )
-            if receipt.term_reason == FailReason.TIMEOUT:
-                return WatchOutcome(
-                    job_id=job.job_id,
-                    event=WatchEventKind.TIMEOUT,
-                    terminal=True,
-                    next_offset=cursor,
-                    log_tail=tail_str,
-                    exit_code=receipt.exit_code,
-                )
-            if receipt.term_reason == FailReason.KILLED:
-                return WatchOutcome(
-                    job_id=job.job_id,
-                    event=WatchEventKind.KILLED,
-                    terminal=True,
-                    next_offset=cursor,
-                    log_tail=tail_str,
-                    exit_code=receipt.exit_code,
-                )
-            return WatchOutcome(
-                job_id=job.job_id,
-                event=WatchEventKind.EXITED,
-                terminal=True,
-                next_offset=cursor,
-                log_tail=tail_str,
-                exit_code=receipt.exit_code,
-            )
-
-        if terminal_dead_job is not None:
-            tail_str = _format_tail_bytes(consumed_bytes, max_tail_bytes)
-            if terminal_dead_job.status == JobStatus.KILLED:
-                return WatchOutcome(
-                    job_id=job.job_id,
-                    event=WatchEventKind.KILLED,
-                    terminal=True,
-                    next_offset=cursor,
-                    log_tail=tail_str,
-                    exit_code=terminal_dead_job.exit_code,
-                )
-            return WatchOutcome(
-                job_id=job.job_id,
-                event=WatchEventKind.EXITED,
-                terminal=True,
-                next_offset=cursor,
-                log_tail=tail_str,
-                exit_code=-1,
-            )
+        term_outcome = _outcome_from_terminal_state(state, receipt)
+        if term_outcome is not None:
+            return term_outcome
 
         now_mono = time.monotonic()
+        timeout_outcome = _check_watch_timeouts(state, now_mono)
+        if timeout_outcome is not None:
+            return timeout_outcome
 
-        # Dynamic watch-side idle_timeout / wall timeout enforcement
-        if spec.idle_timeout_seconds is not None:
-            # Give jobrun 0.25s headroom when jobrun itself owns the same idle_timeout_seconds
-            idle_grace = (
-                0.25
-                if (
-                    job_spec.idle_timeout_seconds is not None
-                    and job_spec.idle_timeout_seconds <= spec.idle_timeout_seconds
-                )
-                else 0.0
-            )
-            if (now_mono - last_growth_mono) >= (spec.idle_timeout_seconds + idle_grace):
-                settled_idle = _load_exit_receipt(job.exit_path)
-                if settled_idle is None and supervisor is not None:
-                    supervisor.terminate_job(job, grace_seconds=0.1)
-                    settled_idle = _await_receipt(job.exit_path, FailReason.IDLE_TIMEOUT)
-                return WatchOutcome(
-                    job_id=job.job_id,
-                    event=WatchEventKind.IDLE_TIMEOUT,
-                    terminal=True,
-                    next_offset=cursor,
-                    log_tail=_format_tail_bytes(consumed_bytes, max_tail_bytes),
-                    exit_code=settled_idle.exit_code if settled_idle is not None else None,
-                )
+        if _refresh_wrapper_liveness(state, now_mono):
+            continue
 
-        wall_limit = spec.timeout_seconds if spec.timeout_seconds is not None else job.timeout_seconds
-        if wall_limit is not None:
-            jobrun_wall = (
-                job_spec.timeout_seconds if job_spec.timeout_seconds is not None else job.timeout_seconds
-            )
-            wall_grace = 0.25 if (jobrun_wall is not None and jobrun_wall <= wall_limit) else 0.0
-            elapsed_wall = (time.time() - job.started_at) if job.started_at > 0 else (now_mono - start_mono)
-            if elapsed_wall >= (wall_limit + wall_grace):
-                settled_to = _load_exit_receipt(job.exit_path)
-                if settled_to is None and supervisor is not None:
-                    supervisor.terminate_job(job, grace_seconds=0.1)
-                    settled_to = _await_receipt(job.exit_path, FailReason.TIMEOUT)
-                return WatchOutcome(
-                    job_id=job.job_id,
-                    event=WatchEventKind.TIMEOUT,
-                    terminal=True,
-                    next_offset=cursor,
-                    log_tail=_format_tail_bytes(consumed_bytes, max_tail_bytes),
-                    exit_code=settled_to.exit_code if settled_to is not None else None,
-                )
-
-        # Periodically verify wrapper process liveness so an abrupt crash (`LOST`) never stalls the window.
-        # On terminal detection (`LOST`, `KILLED`, or late `.exit.json`), loop back once so the top-of-loop
-        # reader drains 100% of remaining + unterminated trailing log bytes before returning!
-        if supervisor is not None and (now_mono - last_liveness_check_mono) >= 0.20:
-            last_liveness_check_mono = now_mono
-            inspected = supervisor.inspect_job(job)
-            if _load_exit_receipt(job.exit_path) is not None:
-                continue
-            if inspected.status in (JobStatus.LOST, JobStatus.KILLED):
-                terminal_dead_job = inspected
-                continue
-
-        if now_mono >= window_deadline:
+        if now_mono >= state.window_deadline:
             return WatchOutcome(
                 job_id=job.job_id,
                 event=WatchEventKind.WINDOW_TIMEOUT,
                 terminal=False,
-                next_offset=cursor,
-                log_tail=_format_tail_bytes(consumed_bytes, max_tail_bytes),
+                next_offset=state.cursor,
+                log_tail=state.tail_text(),
             )
 
-        sleep_for = min(poll_step, max(0.001, window_deadline - now_mono))
-        time.sleep(sleep_for)
+        time.sleep(min(poll_step, max(0.001, state.window_deadline - now_mono)))
 
 
 def wait_for_predicate(

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from grove.api import (
     Action,
@@ -51,38 +52,112 @@ def _parse_directions(ev: Event, root_count: int) -> list[str]:
 class Evotrias(Method):
     """Lineage-aware evolutionary program optimization state machine (Spec v3.1)."""
 
+    def _on_started(self, ctx: ContextProtocol) -> list[Action]:
+        s = ctx.state
+        root_num = int(ctx.inputs["lineage_root_number"])
+        s.update(
+            lineage=lineage.empty(),
+            notes=notes.empty(),
+            meta=meta.empty(),
+            watch=plateau.empty(),
+            aux={"explore": True},
+            inserts=[],
+            directions=[],
+            minted=0,
+            completed=0,
+            max_total_tasks=int(ctx.inputs["max_total_tasks"]),
+            lineage_root_number=root_num,
+            best_fitness=None,
+            bare=0,
+        )
+        ctx.publish(lineage.panels(s))
+        init_line = (
+            f"- 起始参考程序：`{ctx.inputs['initial_program']}`\n"
+            if ctx.inputs.get("initial_program")
+            else ""
+        )
+        explore_brief = (
+            f"围绕以下优化目标，设计 {root_num} 个在算法路径上互相正交、彼此独立的初始探索方向，"
+            f"写入本任务目录的 `directions.json`（格式：`{{\"directions\": [\"方向1\", ...]}}`）：\n\n"
+            f"- 优化目标：{ctx.inputs['goal']}\n"
+            f"{init_line}"
+        )
+        return [self.agent("explore", "explorer", explore_brief, ["directions.json"])]
+
+    def _on_aux_task(self, ctx: ContextProtocol, event: TaskDone | TaskFailed, name: str) -> list[Action]:
+        s = ctx.state
+        if name == "explore":
+            s["aux"].pop("explore", None)
+            s["directions"] = _parse_directions(event, int(ctx.inputs["lineage_root_number"]))
+            return self.refill(ctx)
+
+        mod = notes if name == "notes" else meta
+        s["aux"].pop(name, None)
+        if isinstance(event, TaskDone):
+            committed = mod.commit(s, event.json(f"{name}.json"))
+            if name == "meta" and committed:
+                ctx.headline(
+                    f"Progress {s['completed']}/{ctx.inputs['max_total_tasks']} · meta-guidance updated",
+                    notify=True,
+                )
+        else:
+            mod.drop(s)
+        return self.refill(ctx)
+
+    def _on_code_task(
+        self,
+        ctx: ContextProtocol,
+        event: TaskDone | TaskFailed,
+        cand: dict[str, Any],
+    ) -> list[Action]:
+        if isinstance(event, TaskFailed):
+            return self.failed(ctx, cand, f"代码交付失败：{event.error}")
+        cand["last_code_task"] = event.task.id
+        if event.summary:
+            cand["last_summary"] = event.summary
+        if event.commit is not None and event.commit.diff_stat:
+            cand["commit_summary"] = event.commit.diff_stat
+        cand["file"] = (
+            f"{ctx.inputs['artifact']}"
+            if ctx.inputs.get("use_worktree")
+            else f"{event.task.dir}/{ctx.inputs['artifact']}"
+        )
+        ev_task = self.evaluate(ctx, cand)
+        ctx.publish(lineage.panels(ctx.state))
+        return [ev_task]
+
+    def _on_evaluate_task(
+        self,
+        ctx: ContextProtocol,
+        event: TaskDone | TaskFailed,
+        cand: dict[str, Any],
+    ) -> list[Action]:
+        s = ctx.state
+        o: Mapping[str, Any] = event.output_json if isinstance(event.output_json, Mapping) else {}
+        v = score(o)
+        if isinstance(event, TaskDone) and v is not None:
+            s["bare"] = 0
+            return self.succeeded(ctx, cand, v, o)
+
+        if "fitness" not in o:
+            s["bare"] = int(s.get("bare", 0)) + 1
+            if s["bare"] >= BARE_EVAL_CIRCUIT_BREAKER:
+                s["reevaluate"] = str(event.task.meta["cand"])
+                s["bare"] = 0
+                ctx.publish(lineage.panels(s))
+                return [
+                    Attention("评测命令连续 5 次未产出含 fitness 的结果 JSON，请检查 evaluator 后恢复运行")
+                ]
+        else:
+            s["bare"] = 0
+
+        err_msg = str(o.get("error") or getattr(event, "error", "") or "候选程序无效")
+        return self.failed(ctx, cand, err_msg)
+
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         s = ctx.state
         if isinstance(event, Started):
-            root_num = int(ctx.inputs["lineage_root_number"])
-            s.update(
-                lineage=lineage.empty(),
-                notes=notes.empty(),
-                meta=meta.empty(),
-                watch=plateau.empty(),
-                aux={"explore": True},
-                inserts=[],
-                directions=[],
-                minted=0,
-                completed=0,
-                max_total_tasks=int(ctx.inputs["max_total_tasks"]),
-                lineage_root_number=root_num,
-                best_fitness=None,
-                bare=0,
-            )
-            ctx.publish(lineage.panels(s))
-            explore_brief = (
-                f"围绕以下优化目标，设计 {root_num} 个在算法路径上互相正交、彼此独立的初始探索方向，"
-                f"写入本任务目录的 `directions.json`（格式：`{{\"directions\": [\"方向1\", ...]}}`）：\n\n"
-                f"- 优化目标：{ctx.inputs['goal']}\n"
-                + (
-                    f"- 起始参考程序：`{ctx.inputs['initial_program']}`\n"
-                    if ctx.inputs.get("initial_program")
-                    else ""
-                )
-            )
-            return [self.agent("explore", "explorer", explore_brief, ["directions.json"])]
-
+            return self._on_started(ctx)
         if isinstance(event, Note):
             if event.text.strip():
                 s.setdefault("inserts", []).append(event.text.strip())
@@ -90,75 +165,25 @@ class Evotrias(Method):
                 ctx.publish(lineage.panels(s))
                 return []
             return self.refill(ctx)
-
         if isinstance(event, Resumed):
             cid = s.pop("reevaluate", None)
-            if cid:
-                return [self.evaluate(ctx, lineage.get(s, str(cid)))]
-            if s.get("aux", {}).get("explore"):
-                return []
+            return (
+                [self.evaluate(ctx, lineage.get(s, str(cid)))]
+                if cid
+                else ([] if s.get("aux", {}).get("explore") else self.refill(ctx))
+            )
+        if not isinstance(event, (TaskDone, TaskFailed)):
             return self.refill(ctx)
 
         name = event.task.name
-        if name == "explore":
-            s["aux"].pop("explore", None)
-            s["directions"] = _parse_directions(event, int(ctx.inputs["lineage_root_number"]))
-            return self.refill(ctx)
-
-        if name in ("notes", "meta"):
-            mod = notes if name == "notes" else meta
-            s["aux"].pop(name, None)
-            if isinstance(event, TaskDone):
-                committed = mod.commit(s, event.json(f"{name}.json"))
-                if name == "meta" and committed:
-                    ctx.headline(
-                        f"Progress {s['completed']}/{ctx.inputs['max_total_tasks']} · meta-guidance updated",
-                        notify=True,
-                    )
-            else:
-                mod.drop(s)
-            return self.refill(ctx)
+        if name in ("explore", "notes", "meta"):
+            return self._on_aux_task(ctx, event, name)
 
         cand = lineage.get(s, str(event.task.meta["cand"]))
         if name in ("implement", "debug"):
-            if isinstance(event, TaskFailed):
-                return self.failed(ctx, cand, f"代码交付失败：{event.error}")
-            cand["last_code_task"] = event.task.id
-            if event.summary:
-                cand["last_summary"] = event.summary
-            if event.commit is not None and event.commit.diff_stat:
-                cand["commit_summary"] = event.commit.diff_stat
-            cand["file"] = (
-                f"{ctx.inputs['artifact']}"
-                if ctx.inputs.get("use_worktree")
-                else f"{event.task.dir}/{ctx.inputs['artifact']}"
-            )
-            ev_task = self.evaluate(ctx, cand)
-            ctx.publish(lineage.panels(s))
-            return [ev_task]
-
+            return self._on_code_task(ctx, event, cand)
         if name == "evaluate":
-            o: Mapping[str, Any] = event.output_json if isinstance(event.output_json, Mapping) else {}
-            v = score(o)
-            if isinstance(event, TaskDone) and v is not None:
-                s["bare"] = 0
-                return self.succeeded(ctx, cand, v, o)
-
-            if "fitness" not in o:
-                s["bare"] = int(s.get("bare", 0)) + 1
-                if s["bare"] >= BARE_EVAL_CIRCUIT_BREAKER:
-                    s["reevaluate"] = str(event.task.meta["cand"])
-                    s["bare"] = 0
-                    ctx.publish(lineage.panels(s))
-                    return [
-                        Attention("评测命令连续 5 次未产出含 fitness 的结果 JSON，请检查 evaluator 后恢复运行")
-                    ]
-            else:
-                s["bare"] = 0
-
-            err_msg = str(o.get("error") or getattr(event, "error", "") or "候选程序无效")
-            return self.failed(ctx, cand, err_msg)
-
+            return self._on_evaluate_task(ctx, event, cand)
         raise RuntimeError(f"未预期的任务名：{name}")
 
     def on_finish(self, ctx: ContextProtocol, reason: str) -> None:

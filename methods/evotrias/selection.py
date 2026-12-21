@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import random
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from . import notes
 
@@ -53,7 +54,7 @@ def _weighted_pick(items: Sequence[Any], weights: Sequence[float], rng: random.R
         return items[int(rng.random() * len(items)) % len(items)]
     target = rng.random() * total
     acc = 0.0
-    for item, w in zip(items, weights):
+    for item, w in zip(items, weights, strict=True):
         acc += w
         if target <= acc:
             return item
@@ -276,6 +277,98 @@ def evaluate_argv(evaluator: Sequence[str], artifact_file: str) -> list[str]:
     return [str(arg).replace("$ARTIFACT", art) for arg in evaluator]
 
 
+def _brief_mode_lines(cand: Mapping[str, Any], error: str | None) -> list[str]:
+    cid = str(cand.get("id") or "c0000")
+    attempt_no = int(cand.get("attempt", 1))
+    max_att = int(cand.get("max_attempts", 3))
+    if error is not None:
+        lines = [
+            f"## 模式：定点调试修复（TARGETED DEBUG MODE · 候选 `{cid}` · 第 {attempt_no}/{max_att} 次尝试）",
+            "上一轮代码在客观评测或交付检查中失败。请定位并修复下述具体缺陷，"
+            "**严禁推倒重写无关模块，严禁使用 `try ... except Exception:` 静默吞掉异常退回父代结果**！",
+            "",
+            "### 本次失败详情",
+            f"```text\n{error.strip()}\n```",
+        ]
+        if cand.get("file"):
+            lines.append(f"- 上一轮代码快照位置：`{cand['file']}`")
+        return lines
+
+    phase_label = "初始正交探索（Root Phase）" if cand.get("root") else "谱系演化变异（Evolution Phase）"
+    return [
+        f"## 模式：候选程序生成与演化（IMPLEMENT MODE · 候选 `{cid}` · {phase_label}"
+        f" · 第 {attempt_no}/{max_att} 次尝试）",
+        "请结合优化目标、锚点父代、参考实现与历史经验，完整实现核心优化策略（**严禁使用静默异常回退父代的伪实现**）。",
+    ]
+
+
+def _brief_lineage_lines(
+    cand: Mapping[str, Any],
+    cands_map: Mapping[str, Any],
+    *,
+    use_wt: bool,
+) -> list[str]:
+    parent_id = cand.get("parent")
+    refs = list(cand.get("refs") or [])
+    if not parent_id and not refs:
+        return []
+
+    lines: list[str] = ["", "## 锚点父代与参考实现"]
+    if isinstance(parent_id, str) and parent_id in cands_map:
+        pc = cands_map[parent_id]
+        metrics_tail = f"，指标 `{pc.get('metrics')}`" if pc.get("metrics") else ""
+        lines.append(
+            f"- **主父代（Primary Parent）`{parent_id}`**"
+            f"（谱系 `{pc.get('lane')}`，评分 `{pc.get('fitness')}`{metrics_tail}）"
+        )
+        if use_wt and pc.get("last_code_task"):
+            lines.append(f"  - 父代永久变更补丁：`.grove/runs/$GROVE_RUN_ID/tasks/{pc['last_code_task']}/patch.diff`")
+        elif pc.get("file"):
+            lines.append(f"  - 父代代码路径：`{pc['file']}`")
+        if pc.get("last_summary"):
+            lines.append(f"  - 父代改动摘要：{pc['last_summary']}")
+        if pc.get("commit_summary"):
+            lines.append(f"  - 父代 Git 变更统计：{pc['commit_summary']}")
+
+    for r_idx, ref_item in enumerate(refs, start=1):
+        r_str = str(ref_item)
+        if r_str in cands_map:
+            rc = cands_map[r_str]
+            cross = "跨谱系精英迁移" if rc.get("lane") != cand.get("lane") else "同谱系参考"
+            if use_wt and rc.get("last_code_task"):
+                ref_loc = f"，变更补丁：`.grove/runs/$GROVE_RUN_ID/tasks/{rc['last_code_task']}/patch.diff`"
+            elif rc.get("file"):
+                ref_loc = f"，代码路径：`{rc['file']}`"
+            else:
+                ref_loc = ""
+            lines.append(f"- **参考候选 #{r_idx} `{r_str}`**（{cross}，评分 `{rc.get('fitness')}`{ref_loc}）")
+        else:
+            lines.append(f"- **起始参考程序**：`{r_str}`（可在宿主项目目录只读查阅）")
+    return lines
+
+
+def _brief_notes_lines(picked_notes: Mapping[str, Any]) -> list[str]:
+    lines: list[str] = []
+    strat_notes = picked_notes.get("strategies", [])
+    err_notes = picked_notes.get("errors", [])
+    if strat_notes:
+        lines.extend(["", "## 历史蒸馏策略经验（Distilled Strategy Notes）"])
+        for sn in strat_notes:
+            cat_badge = "正向借鉴" if sn.get("category") == "positive" else "退步规避"
+            lines.append(
+                f"- **[{cat_badge}] {sn.get('title')}** (置信度 {sn.get('confidence')}): "
+                f"{sn.get('lesson')} → **行动建议**：{sn.get('actionable_guidance')}"
+            )
+    if err_notes:
+        lines.extend(["", "## 近期故障防呆清单（Recent Error Guardrails）"])
+        lines.extend(
+            f"- **[故障防呆] {en.get('title')}**: {en.get('lesson')}"
+            f" → **规避措施**：{en.get('actionable_guidance')}"
+            for en in err_notes
+        )
+    return lines
+
+
 def brief(
     s: dict[str, Any],
     inputs: Mapping[str, Any],
@@ -287,49 +380,21 @@ def brief(
     """Assemble a self-contained, uniform-shape work-order brief for ``executor`` (implement & debug)."""
     cid = str(cand.get("id") or "c0000")
     attempt_no = int(cand.get("attempt", 1))
-    max_att = int(cand.get("max_attempts", 3))
     eff_rng = rng if rng is not None else random.Random(f"evotrias-brief:{cid}:{attempt_no}")
 
     use_wt = bool(inputs.get("use_worktree", False))
     artifact = str(inputs.get("artifact") or "solution.py")
     goal = str(inputs.get("goal") or "")
 
-    cands_map = s.get("lineage", {}).get("cands", {})
-    if not isinstance(cands_map, Mapping):
-        cands_map = {}
+    raw_cands = s.get("lineage", {}).get("cands", {})
+    cands_map = raw_cands if isinstance(raw_cands, Mapping) else {}
 
-    lines: list[str] = []
-    if error is not None:
-        lines.extend(
-            [
-                f"## 模式：定点调试修复（TARGETED DEBUG MODE · 候选 `{cid}` · 第 {attempt_no}/{max_att} 次尝试）",
-                "上一轮代码在客观评测或交付检查中失败。请定位并修复下述具体缺陷，**严禁推倒重写无关模块，严禁使用 `try ... except Exception:` 静默吞掉异常退回父代结果**！",
-                "",
-                "### 本次失败详情",
-                f"```text\n{error.strip()}\n```",
-            ]
-        )
-        if cand.get("file"):
-            lines.append(f"- 上一轮代码快照位置：`{cand['file']}`")
-    else:
-        phase_label = "初始正交探索（Root Phase）" if cand.get("root") else "谱系演化变异（Evolution Phase）"
-        lines.extend(
-            [
-                f"## 模式：候选程序生成与演化（IMPLEMENT MODE · 候选 `{cid}` · {phase_label} · 第 {attempt_no}/{max_att} 次尝试）",
-                "请结合优化目标、锚点父代、参考实现与历史经验，完整实现核心优化策略（**严禁使用静默异常回退父代的伪实现**）。",
-            ]
-        )
-
-    lines.extend(
-        [
-            "",
-            "## 优化目标与交付方式",
-            f"- **核心目标**：{goal}",
-        ]
-    )
+    lines = _brief_mode_lines(cand, error)
+    lines.extend(["", "## 优化目标与交付方式", f"- **核心目标**：{goal}"])
     if use_wt:
         lines.append(
-            f"- **多文件工作树模式（`use_worktree: true`）**：直接在当前任务隔离 Git 工作树中修改代码（主入口提示：`{artifact}`），严禁触碰受保护的评测脚本。"
+            f"- **多文件工作树模式（`use_worktree: true`）**：直接在当前任务隔离 Git 工作树中修改代码"
+            f"（主入口提示：`{artifact}`），严禁触碰受保护的评测脚本。"
         )
     else:
         lines.append(
@@ -350,70 +415,12 @@ def brief(
             ]
         )
     elif isinstance(direction, str) and direction.strip():
-        lines.extend(
-            [
-                "",
-                "## 本轮演化方向",
-                direction.strip(),
-            ]
-        )
+        lines.extend(["", "## 本轮演化方向", direction.strip()])
+
+    lines.extend(_brief_lineage_lines(cand, cands_map, use_wt=use_wt))
 
     parent_id = cand.get("parent")
-    refs = list(cand.get("refs") or [])
-    if parent_id or refs:
-        lines.extend(["", "## 锚点父代与参考实现"])
-        if isinstance(parent_id, str) and parent_id in cands_map:
-            pc = cands_map[parent_id]
-            lines.append(
-                f"- **主父代（Primary Parent）`{parent_id}`**（谱系 `{pc.get('lane')}`，评分 `{pc.get('fitness')}`"
-                + (f"，指标 `{pc.get('metrics')}`" if pc.get("metrics") else "")
-                + "）"
-            )
-            if use_wt and pc.get("last_code_task"):
-                lines.append(f"  - 父代永久变更补丁：`.grove/runs/$GROVE_RUN_ID/tasks/{pc['last_code_task']}/patch.diff`")
-            elif pc.get("file"):
-                lines.append(f"  - 父代代码路径：`{pc['file']}`")
-            if pc.get("last_summary"):
-                lines.append(f"  - 父代改动摘要：{pc['last_summary']}")
-            if pc.get("commit_summary"):
-                lines.append(f"  - 父代 Git 变更统计：{pc['commit_summary']}")
-
-        for r_idx, ref_item in enumerate(refs, start=1):
-            r_str = str(ref_item)
-            if r_str in cands_map:
-                rc = cands_map[r_str]
-                cross = "跨谱系精英迁移" if rc.get("lane") != cand.get("lane") else "同谱系参考"
-                if use_wt and rc.get("last_code_task"):
-                    ref_loc = f"，变更补丁：`.grove/runs/$GROVE_RUN_ID/tasks/{rc['last_code_task']}/patch.diff`"
-                elif rc.get("file"):
-                    ref_loc = f"，代码路径：`{rc.get('file')}`"
-                else:
-                    ref_loc = ""
-                lines.append(
-                    f"- **参考候选 #{r_idx} `{r_str}`**（{cross}，评分 `{rc.get('fitness')}`{ref_loc}）"
-                )
-            else:
-                lines.append(f"- **起始参考程序**：`{r_str}`（可在宿主项目目录只读查阅）")
-
     anchor_for_notes = str(parent_id) if isinstance(parent_id, str) else str(cand.get("lane") or cid)
     picked_notes = notes.select_for_brief(s, anchor_id=anchor_for_notes, rng=eff_rng)
-    strat_notes = picked_notes.get("strategies", [])
-    err_notes = picked_notes.get("errors", [])
-
-    if strat_notes:
-        lines.extend(["", "## 历史蒸馏策略经验（Distilled Strategy Notes）"])
-        for sn in strat_notes:
-            cat_badge = "正向借鉴" if sn.get("category") == "positive" else "退步规避"
-            lines.append(
-                f"- **[{cat_badge}] {sn.get('title')}** (置信度 {sn.get('confidence')}): "
-                f"{sn.get('lesson')} → **行动建议**：{sn.get('actionable_guidance')}"
-            )
-
-    if err_notes:
-        lines.extend(["", "## 近期故障防呆清单（Recent Error Guardrails）"])
-        for en in err_notes:
-            lines.append(
-                f"- **[故障防呆] {en.get('title')}**: {en.get('lesson')} → **规避措施**：{en.get('actionable_guidance')}"
-            )
-
+    lines.extend(_brief_notes_lines(picked_notes))
     return "\n".join(lines)

@@ -5,15 +5,17 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from grove.plot import charts
+from grove.plot.charts import _lineage_cards as layout
 from grove.plot.charts import render_lineage, render_panel_svg, text_px_width
 from grove.plot.validator import PanelValidator
 
 SVG_NS = "{http://www.w3.org/2000/svg}"
-CARD_W = charts._CARD_W
+CARD_W = layout._CARD_W
 
 
-def _panel(nodes: list[dict[str, Any]], *, best: str | None = None, lanes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def _panel(
+    nodes: list[dict[str, Any]], *, best: str | None = None, lanes: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     return {
         "id": "p",
         "type": "lineage",
@@ -74,12 +76,12 @@ def _text_stays_inside(cards: list[dict[str, Any]]) -> None:
     for card in cards:
         # A card's contents are written in the group's own coordinates: adding the group's own offset again
         # would put every line a card or more below its box.
-        first_line = charts._CARD_LINE * 1.5 - 4.5
+        first_line = layout._CARD_LINE * 1.5 - 4.5
         assert abs(card["ring_cy"] - (first_line - 4.0)) < 0.01, (card["id"], card["ring_cy"])
         # The id ends the first line, or the last one when the name needed the whole first line; it is left out
         # altogether when it would cost a badge its place
         ids = [t for t in card["texts"] if t["anchor"] == "end"]
-        assert all(t["y"] >= first_line and abs((t["y"] - first_line) % charts._CARD_LINE) < 0.01 for t in ids), (
+        assert all(t["y"] >= first_line and abs((t["y"] - first_line) % layout._CARD_LINE) < 0.01 for t in ids), (
             card["id"], card["texts"]
         )
         # An id on the name line leaves the name its room: the two never run into each other
@@ -87,7 +89,9 @@ def _text_stays_inside(cards: list[dict[str, Any]]) -> None:
             for text in card["texts"]:
                 if text is not ident and text["y"] == ident["y"]:
                     room = ident["x"] - text_px_width(ident["text"], font_px=sizes[ident["cls"]]) - 4.0
-                    assert text["x"] + text_px_width(text["text"], font_px=sizes[text["cls"]]) <= room, (card["id"], text, ident)
+                    assert text["x"] + text_px_width(text["text"], font_px=sizes[text["cls"]]) <= room, (
+                        card["id"], text, ident
+                    )
         for text in card["texts"]:
             assert 2.0 <= text["y"] <= card["h"] - 3.0, (card["id"], text)
             width = text_px_width(text["text"], font_px=sizes[text["cls"]])
@@ -131,9 +135,23 @@ def test_a_node_with_a_name_or_a_summary_is_drawn_as_a_card_and_otherwise_stays_
 
 def test_cards_carry_name_summary_and_badges_and_keep_their_full_text_in_the_title() -> None:
     nodes = [
-        _node("a", name="参数校准", summary="把猜测从 50000 改成 46459", badges=["第1轮", "0.95965", "选中"], quality=1.0),
-        _node("b", parent="a", gen=1, name="启发式打分", summary="改了取值方式，返回类型写错", badges=["第2轮", "失败"], state="failed"),
-        _node("c", parent="a", gen=1, order=2, name="局部精修", summary="实现中", badges=["第2轮"], state="running", quality=None),
+        _node(
+            "a",
+            name="参数校准",
+            summary="把猜测从 50000 改成 46459",
+            badges=["第1轮", "0.95965", "选中"],
+            quality=1.0,
+        ),
+        _node(
+            "b",
+            parent="a", gen=1, name="启发式打分", summary="改了取值方式，返回类型写错",
+            badges=["第2轮", "失败"], state="failed",
+        ),
+        _node(
+            "c",
+            parent="a", gen=1, order=2, name="局部精修", summary="实现中",
+            badges=["第2轮"], state="running", quality=None,
+        ),
     ]
     svg, legend = render_panel_svg(_panel(nodes, best="a"), width=880, height=420)
     cards = {c["id"]: c for c in _cards(svg)}
@@ -178,9 +196,9 @@ def test_a_long_name_wraps_onto_a_second_line_and_the_id_moves_down_to_the_badge
     (card,) = _cards(render_panel_svg(_panel(nodes, best="c0002"))[0])
     names = [t["text"] for t in card["texts"] if t["cls"] == "cname"]
     # Shown in full, broken after the comma; the card grows by a line to hold it
-    assert names == [f"★ 一阶线性斜率与偏置联合校准，", "修正负偏置"]
-    assert card["h"] == 4 * charts._CARD_LINE + charts._CARD_LINE
-    step, first = charts._CARD_LINE, charts._CARD_LINE * 1.5 - 4.5
+    assert names == ["★ 一阶线性斜率与偏置联合校准，", "修正负偏置"]
+    assert card["h"] == 4 * layout._CARD_LINE + layout._CARD_LINE
+    step, first = layout._CARD_LINE, layout._CARD_LINE * 1.5 - 4.5
     by_class = {cls: [t for t in card["texts"] if t["cls"] == cls] for cls in ("cname", "csum", "cmeta")}
     # Name, second name line, summary, then the badges with the id at their end: one line each
     assert [t["y"] for t in by_class["cname"]] == [first, first + step]
@@ -188,7 +206,8 @@ def test_a_long_name_wraps_onto_a_second_line_and_the_id_moves_down_to_the_badge
     ident, badges = sorted(by_class["cmeta"], key=lambda t: t["anchor"])[:2]  # "end" sorts before "start"
     assert (ident["text"], ident["anchor"], ident["y"]) == ("c0002", "end", first + 3 * step)
     assert (badges["text"], badges["anchor"], badges["y"]) == ("第1轮 · 0.99", "start", first + 3 * step)
-    assert badges["x"] + text_px_width(badges["text"], font_px=10.5) <= ident["x"] - text_px_width("c0002", font_px=10.5) - 9.0
+    badge_end = badges["x"] + text_px_width(badges["text"], font_px=10.5)
+    assert badge_end <= ident["x"] - text_px_width("c0002", font_px=10.5) - 9.0
     _text_stays_inside([card])
 
 
@@ -196,10 +215,16 @@ def test_the_id_is_left_out_when_it_would_cost_a_badge_its_place() -> None:
     badges = ["0.99976", "+0.0142", "选中", "人工"]
     whole = " · ".join(badges)
     # The badges fit on the last line, but not next to the id
-    assert charts._join_fitting(badges, CARD_W - 24.0, font_px=10.5) == whole
-    assert charts._join_fitting(badges, CARD_W - 24.0 - text_px_width("c0007", font_px=10.5) - 10.0, font_px=10.5) != whole
+    assert layout._join_fitting(badges, CARD_W - 24.0, font_px=10.5) == whole
+    assert layout._join_fitting(
+        badges, CARD_W - 24.0 - text_px_width("c0007", font_px=10.5) - 10.0, font_px=10.5
+    ) != whole
 
-    nodes = [_node("c0007", name="按用户的提示把猜测直接放到它说的位置", summary="把 GUESS 从 41000 改成 42420", badges=badges)]
+    nodes = [
+        _node(
+            "c0007", name="按用户的提示把猜测直接放到它说的位置", summary="把 GUESS 从 41000 改成 42420", badges=badges
+        )
+    ]
     (card,) = _cards(render_panel_svg(_panel(nodes))[0])
     # Badges are shown whole, "人工" included; the id gives up the line and stays in the tooltip
     assert [t["text"] for t in card["texts"] if t["cls"] == "cmeta"] == [whole]
@@ -211,12 +236,14 @@ def test_the_id_is_left_out_when_it_would_cost_a_badge_its_place() -> None:
 def test_two_line_names_keep_their_rows_apart() -> None:
     long_name = "把二分查找的上界收窄之后，再根据每一步的距离提示修正下一个取值"
     nodes = [
-        _node(f"n{i}", name=long_name, summary="把 GUESS 从 50000 改成 46459", badges=["第1轮", "0.96", "落选"], order=i)
+        _node(
+            f"n{i}", name=long_name, summary="把 GUESS 从 50000 改成 46459", badges=["第1轮", "0.96", "落选"], order=i
+        )
         for i in range(4)
     ]
     cards = _cards(render_panel_svg(_panel(nodes))[0])
-    tallest = 4 * charts._CARD_LINE + charts._CARD_LINE  # two name lines, a summary, badges
-    assert [c["h"] for c in cards] == [tallest] * 4 and charts._CARD_ROW > tallest
+    tallest = 4 * layout._CARD_LINE + layout._CARD_LINE  # two name lines, a summary, badges
+    assert [c["h"] for c in cards] == [tallest] * 4 and tallest < layout._CARD_ROW
     _boxes_do_not_overlap(cards)
     _text_stays_inside(cards)
     assert all("".join(t["text"] for t in c["texts"] if t["cls"] == "cname").endswith("…") for c in cards)
@@ -239,8 +266,9 @@ def test_cards_never_overlap_on_a_wide_tree_and_parents_sit_between_their_childr
     nodes: list[dict[str, Any]] = [_node("root", name="根", order=1)]
     for i in range(1, 7):
         nodes.append(_node(f"c{i}", parent="root", gen=1, order=i, name=f"子{i}"))
-        for j in (1, 2):
-            nodes.append(_node(f"g{i}{j}", parent=f"c{i}", gen=2, order=j, name=f"孙{i}{j}"))
+        nodes.extend(
+            _node(f"g{i}{j}", parent=f"c{i}", gen=2, order=j, name=f"孙{i}{j}") for j in (1, 2)
+        )
     svg, _ = render_panel_svg(_panel(nodes, best="root"))
     cards = _cards(svg)
     assert len(cards) == 19
@@ -274,14 +302,14 @@ def test_lanes_are_stacked_and_the_canvas_grows_with_the_rows() -> None:
     tall = [_node(f"n{i}", name=f"叶{i}", order=i) for i in range(12)]
     tall_svg, _ = render_panel_svg(_panel(tall))
     height = float(ET.fromstring(tall_svg).attrib["height"])
-    assert height > 12 * charts._CARD_ROW
+    assert height > 12 * layout._CARD_ROW
 
 
 def test_too_many_nodes_keep_the_circles() -> None:
-    nodes = [_node(f"n{i}", name="x", order=i) for i in range(charts._CARD_NODE_CAP + 1)]
+    nodes = [_node(f"n{i}", name="x", order=i) for i in range(layout.CARD_NODE_CAP + 1)]
     assert 'data-card="1"' not in render_lineage(_panel(nodes)["data"])[0]
-    nodes = [_node(f"n{i}", name="x", order=i) for i in range(charts._CARD_NODE_CAP)]
-    assert render_lineage(_panel(nodes)["data"])[0].count('data-card="1"') == charts._CARD_NODE_CAP
+    nodes = [_node(f"n{i}", name="x", order=i) for i in range(layout.CARD_NODE_CAP)]
+    assert render_lineage(_panel(nodes)["data"])[0].count('data-card="1"') == layout.CARD_NODE_CAP
 
 
 def test_the_validator_accepts_the_two_new_node_fields() -> None:
@@ -310,9 +338,9 @@ def test_an_unclickable_node_has_no_ref_and_no_hand_in_both_renderers() -> None:
     card_groups = _groups_by_node(render_panel_svg(_panel(named, best="a"))[0])
     assert set(card_groups) == {"start", "a"}
     assert "data-ref" not in card_groups["start"].attrib
-    assert card_groups["start"].attrib["style"] == "cursor:default"
+    assert "cursor:default" in card_groups["start"].attrib["style"]
     assert "data-ref" in card_groups["a"].attrib
-    assert card_groups["a"].attrib["style"] == "cursor:pointer"
+    assert "cursor:pointer" in card_groups["a"].attrib["style"]
     # The start card still carries its texts, so the reader can tell what it is
     assert any(t.attrib.get("class") == "cname" for t in card_groups["start"].iter(f"{SVG_NS}text"))
 

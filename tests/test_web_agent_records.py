@@ -11,21 +11,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-from grove.host.transcripts import project_key
-from grove.plot.export import WebExporter
-from grove.web.server import (
-    build_run_payload,
-    build_task_detail,
-    create_server,
-    match_tasks_by_ref,
-    name_nodes_after_their_plans,
-    read_agent_transcript,
-    read_task_file,
-    transcript_summary,
-)
 from test_host_transcripts import _conversation, _write_lines
 from test_web_server import _init_sqlite_run_db
+
+from grove.host.transcripts import project_key
+from grove.web.detail import (
+    build_task_detail,
+    read_agent_transcript,
+    read_full_task_log,
+    transcript_summary,
+)
+from grove.web.diffs import read_task_file
+from grove.web.export import WebExporter
+from grove.web.payload import build_run_payload
+from grove.web.server import create_server
+from grove.web.views import match_tasks_by_ref, name_nodes_after_their_plans
 
 RUN = "r-rec-01"
 
@@ -99,9 +99,14 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     (run_dir / "tasks" / "t-0101" / "plan.md").write_text("# 计划\n把猜测从 50000 改成 46000\n", encoding="utf-8")
 
     key = project_key(proj)
-    _write_lines(claude_home / "projects" / key / "s-1" / "subagents" / "agent-a1.jsonl", _conversation("t-0101", run_id=RUN))
-    # t-0102 has no agent id on its dispatch; its transcript is found by the work order in its prompt, in the CAC directory
-    _write_lines(cac_home / "projects" / key / "s-2" / "subagents" / "agent-cac2.jsonl", _conversation("t-0102", run_id=RUN))
+    _write_lines(
+        claude_home / "projects" / key / "s-1" / "subagents" / "agent-a1.jsonl", _conversation("t-0101", run_id=RUN)
+    )
+    # t-0102 has no agent id on its dispatch;
+    # its transcript is found by the work order in its prompt, in the CAC directory
+    _write_lines(
+        cac_home / "projects" / key / "s-2" / "subagents" / "agent-cac2.jsonl", _conversation("t-0102", run_id=RUN)
+    )
     # t-0103 names an agent id that has no transcript anywhere
 
     (run_dir / "views.json").write_text(
@@ -215,21 +220,33 @@ def test_a_repair_does_not_rename_the_candidate(run: dict[str, Any]) -> None:
     repair_dir = run["run_dir"] / "tasks" / "t-0104"
     repair_dir.mkdir(parents=True)
     (repair_dir / "plan.md").write_text("## 目的\n修好上一版把猜测写成字符串的问题\n", encoding="utf-8")
-    implement = {"task_id": "t-0101", "name": "implement", "kind": "agent", "meta": {"cand": "c0001"}, "created_at": 1700000100.0}
-    repair = {"task_id": "t-0104", "name": "debug", "kind": "agent", "meta": {"cand": "c0001"}, "created_at": 1700000400.0}
-    panel = {"type": "lineage", "data": {"nodes": [{"id": "c0001", "name": "参数校准", "ref": {"meta": {"cand": "c0001"}}}]}}
+    implement = {
+        "task_id": "t-0101", "name": "implement", "kind": "agent",
+        "meta": {"cand": "c0001"}, "created_at": 1700000100.0,
+    }
+    repair = {
+        "task_id": "t-0104", "name": "debug", "kind": "agent",
+        "meta": {"cand": "c0001"}, "created_at": 1700000400.0,
+    }
+    panel = {
+        "type": "lineage",
+        "data": {"nodes": [{"id": "c0001", "name": "参数校准", "ref": {"meta": {"cand": "c0001"}}}]},
+    }
     for tasks in ([implement, repair], [repair, implement]):
         assert name_nodes_after_their_plans(panel, run["run_dir"], tasks) == 1
         assert panel["data"]["nodes"][0]["name"] == "把猜测从 50000 改成 46000"
 
     # When only the repair said something, that is better than the method's label
-    panel = {"type": "lineage", "data": {"nodes": [{"id": "c0001", "name": "参数校准", "ref": {"meta": {"cand": "c0001"}}}]}}
+    panel = {
+        "type": "lineage",
+        "data": {"nodes": [{"id": "c0001", "name": "参数校准", "ref": {"meta": {"cand": "c0001"}}}]},
+    }
     assert name_nodes_after_their_plans(panel, run["run_dir"], [repair]) == 1
     assert panel["data"]["nodes"][0]["name"] == "修好上一版把猜测写成字符串的问题"
 
 
 def test_read_task_plan_takes_the_sentence_under_a_heading(tmp_path: Path) -> None:
-    from grove.web.server import read_task_plan
+    from grove.web.views import read_task_plan
 
     def plan(body: str) -> str:
         task_dir = tmp_path / "tasks" / "t-1"
@@ -340,3 +357,14 @@ def test_offline_archive_carries_the_conversations_and_the_delivered_files(run: 
     # A task without a Git diff still has its delivered file offline
     assert bundle["files"]["t-0103"]["guess.py"] == "def guess():\n    return 46000\n"
     assert 'data-node-name="把猜测从 50000 改成 46000"' in bundle["run"]["process_canvas"]["svg_html"]
+
+
+def test_a_log_is_shown_without_the_codes_a_terminal_understands(run: dict[str, Any]) -> None:
+    """A tool that wrote colours or a window title for a terminal: the page gets the words, not the codes."""
+    log = run["run_dir"] / "tasks" / "t-0101" / "job.log"
+    log.write_bytes(
+        b"\x1b[32mPASS\x1b[0m step 1\n\x1b]0;window title\x07plain\nliteral [32m stays\n"
+    )
+    result = read_full_task_log(run["run_dir"], "t-0101")
+    assert result["log"] == "PASS step 1\nplain\nliteral [32m stays"
+    assert result["total_lines"] == 3 and result["start_line"] == 1 and result["truncated"] is False

@@ -67,7 +67,9 @@ def _make_project(root: Path) -> Path:
         encoding="utf-8",
     )
     (root / "README.md").write_text("# probe\n", encoding="utf-8")
-    (root / "grove.yml").write_text("method: probe_method\nrun:\n  max_parallel: 1\ninputs:\n  objective: probe\n", encoding="utf-8")
+    (root / "grove.yml").write_text(
+        "method: probe_method\nrun:\n  max_parallel: 1\ninputs:\n  objective: probe\n", encoding="utf-8"
+    )
     return root
 
 
@@ -97,7 +99,9 @@ def _probe_file(project: Path, run_id: str) -> dict:
 
 
 class TestScriptTaskEnvironment:
-    def test_a_script_task_is_told_which_interpreter_runs_grove(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_script_task_is_told_which_interpreter_runs_grove(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
         project = _make_project(tmp_path / "project")
 

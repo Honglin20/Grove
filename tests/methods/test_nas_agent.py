@@ -1,15 +1,25 @@
 """Red-Green-Refactor TDD test suite for ``methods/nas_agent`` and ``examples/nas-agent``.
 
 Covers:
-1. Manifest schema validation (`method.yml`), AST stdlib+`grove.api` plugin purity, and host-neutral `agents/*.md` compilation (`install_host`).
-2. 2D non-dominated Pareto frontier math (`pareto.py`) across all 4 objective direction pairs, ties, non-finite values, infeasible filtering, and quality normalization.
-3. Structural attribution memory (`memory.py`) recording `reflection.json`, motif statistics, commit-diff credit assignment, and malformed/failed fallback synthesis.
+1. Manifest schema validation (`method.yml`), AST stdlib+`grove.api` plugin purity, and host-neutral
+   `agents/*.md` compilation (`install_host`).
+2. 2D non-dominated Pareto frontier math (`pareto.py`) across all 4 objective direction pairs, ties,
+   non-finite values, infeasible filtering, and quality normalization.
+3. Structural attribution memory (`memory.py`) recording `reflection.json`, motif statistics, commit-diff
+   credit assignment, and malformed/failed fallback synthesis.
 4. Multi-agent pipeline state machine (`NasAgent` in `flow.py`):
-   - `architect` -> `coder` (isolated Git worktree from `"HEAD"` or `task:<base_coder_task>`) -> `probe` (with mandatory `watch` OOM/NaN/NCCL `abort_regex` + `idle_timeout`) -> hardware constraint & proxy gate -> non-blocking async `train` + `reflector`.
-   - `probe` `matched_abort` (NaN/OOM) & invalid output -> `coder` debug repair loop (`workdir={"from": "task:<last_coder_task>", "parents": [last_coder_task]}`) & retry exhaustion.
-   - Probe-only mode (`train_cmd=[]`), malformed `proposal.json` graceful fallback, `architect` failure retry, user `Note` steering, and deterministic seed replay.
-   - Async `train` non-blocking next `architect` round + clean drain barrier waiting for all in-flight pipeline stages, `train` jobs, and `reflector` tasks.
-5. 5 Web panels (`nas-stats`, `nas-progress`, `nas-pareto`, `nas-lineage`, `nas-table`) validated with 0 `PanelValidator` issues on every transition (including `<1` 2D point guard on `nas-pareto` and `constraint` rendering) + SVG rendering.
+   - `architect` -> `coder` (isolated Git worktree from `"HEAD"` or `task:<base_coder_task>`) -> `probe`
+     (with mandatory `watch` OOM/NaN/NCCL `abort_regex` + `idle_timeout`) -> hardware constraint & proxy gate
+     -> non-blocking async `train` + `reflector`.
+   - `probe` `matched_abort` (NaN/OOM) & invalid output -> `coder` debug repair loop
+     (`workdir={"from": "task:<last_coder_task>", "parents": [last_coder_task]}`) & retry exhaustion.
+   - Probe-only mode (`train_cmd=[]`), malformed `proposal.json` graceful fallback, `architect` failure retry,
+     user `Note` steering, and deterministic seed replay.
+   - Async `train` non-blocking next `architect` round + clean drain barrier waiting for all in-flight
+     pipeline stages, `train` jobs, and `reflector` tasks.
+5. 5 Web panels (`nas-stats`, `nas-progress`, `nas-pareto`, `nas-lineage`, `nas-table`) validated with
+   0 `PanelValidator` issues on every transition (including `<1` 2D point guard on `nas-pareto` and
+   `constraint` rendering) + SVG rendering.
 6. Real `RuntimeEngine` + real Git worktree + GPU token resource queuing E2E execution on `examples/nas-agent/`.
 """
 
@@ -26,9 +36,10 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 import pytest
 
@@ -122,10 +133,7 @@ class _HarnessTaskQuery(TaskQueryProtocol):
     ) -> list[TaskView]:
         statuses: set[str] | None = None
         if status is not None:
-            if isinstance(status, (str, TaskStatus)):
-                statuses = {str(status)}
-            else:
-                statuses = {str(s) for s in status}
+            statuses = {str(status)} if isinstance(status, (str, TaskStatus)) else {str(s) for s in status}
         names: set[str] | None = None
         if name is not None:
             names = {name} if isinstance(name, str) else {str(n) for n in name}
@@ -490,7 +498,8 @@ class TestParetoFrontierMath:
             {"id": "a0001", "secondary_val": 2000.0, "primary_val": 0.80, "feasible": True},
             {"id": "a0002", "secondary_val": 1000.0, "primary_val": 0.85, "feasible": True},  # dominates a0001
             {"id": "a0003", "secondary_val": 1600.0, "primary_val": 0.93, "feasible": True},  # trade-off front
-            {"id": "a0004", "secondary_val": 1000.0, "primary_val": 0.85, "feasible": True},  # tie with a0002 -> both front
+            # tie with a0002 -> both front
+            {"id": "a0004", "secondary_val": 1000.0, "primary_val": 0.85, "feasible": True},
             {"id": "a0005", "secondary_val": 500.0, "primary_val": 0.99, "feasible": False},  # infeasible -> excluded!
             {"id": "a0006", "secondary_val": None, "primary_val": 0.98, "feasible": True},  # missing x -> excluded
             {"id": "a0007", "secondary_val": 900.0, "primary_val": float("nan"), "feasible": True},  # NaN -> excluded
@@ -727,7 +736,9 @@ class TestNasAgentStateMachine:
                     "arch_id": "a0001",
                     "outcome": "pareto_advance",
                     "motif_tags": ["gated_bottleneck"],
-                    "structural_attribution": "Clamped gated bottleneck prevented NaN and reached 0.91 acc at 840 params.",
+                    "structural_attribution": (
+                        "Clamped gated bottleneck prevented NaN and reached 0.91 acc at 840 params."
+                    ),
                     "actionable_rule": "Use pre-norm before gating.",
                     "confidence": "high",
                 }
@@ -1192,9 +1203,13 @@ inputs:
                             "arch_name": "GatedBottleneck_h20",
                             "base_arch_id": None,
                             "structural_changes": [
-                                "Replace wide single-layer MLP with 2-stage GatedBottleneckBlock (hidden=20, bottleneck=10)"
+                                "Replace wide single-layer MLP with 2-stage GatedBottleneckBlock "
+                                "(hidden=20, bottleneck=10)"
                             ],
-                            "hypothesis": "Multiplicative gating + residual bottleneck cuts parameters while modeling spiral curvature",
+                            "hypothesis": (
+                                "Multiplicative gating + residual bottleneck cuts parameters "
+                                "while modeling spiral curvature"
+                            ),
                             "expected_tradeoff": "~700 params, higher accuracy",
                         }
                     else:
@@ -1202,7 +1217,8 @@ inputs:
                             "arch_name": "DeepGatedSE_h24",
                             "base_arch_id": "a0001" if "a0001" in order_text else None,
                             "structural_changes": [
-                                "Stack two GatedBottleneckBlocks with SqueezeExciteGate channel recalibration (hidden=24, bottleneck=12)"
+                                "Stack two GatedBottleneckBlocks with SqueezeExciteGate channel recalibration "
+                                "(hidden=24, bottleneck=12)"
                             ],
                             "hypothesis": "Channel recalibration sharpens radial+angular feature interactions",
                             "expected_tradeoff": "~1100 params, top accuracy",
@@ -1310,7 +1326,9 @@ def build_model(in_dim: int = 8, num_classes: int = 4) -> TinyNet:
                         ),
                         encoding="utf-8",
                     )
-                    res = engine.complete_task(run_id, tid, 1, status="ok", summary="Implemented architecture in worktree")
+                    res = engine.complete_task(
+                        run_id, tid, 1, status="ok", summary="Implemented architecture in worktree"
+                    )
                     assert res["ok"] is True
 
                 elif role == "reflector":
@@ -1321,7 +1339,9 @@ def build_model(in_dim: int = 8, num_classes: int = 4) -> TinyNet:
                             {
                                 "outcome": "pareto_advance",
                                 "motif_tags": ["gated_bottleneck"],
-                                "structural_attribution": "Gated bottleneck blocks cut params under 1400 while boosting spiral accuracy.",
+                                "structural_attribution": (
+                                    "Gated bottleneck blocks cut params under 1400 while boosting spiral accuracy."
+                                ),
                                 "actionable_rule": "Combine pre-norm with low-rank gated residual blocks.",
                                 "confidence": "high",
                             }
@@ -1368,7 +1388,8 @@ def build_model(in_dim: int = 8, num_classes: int = 4) -> TinyNet:
         assert (rdir / "summary.json").is_file()
 
     def test_real_runtime_probe_nan_abort_triggers_coder_debug_repair(self, tmp_path: Path) -> None:
-        """Real `jobrun.py` streaming `watch.abort_regex` catches `loss = NaN` from `probe.py` and repairs in worktree."""
+        """Real `jobrun.py` streaming `watch.abort_regex` catches `loss = NaN` from `probe.py`
+        and repairs in worktree."""
         proj = _init_git_copy_of_example(tmp_path / "nan_repair_nas")
         (proj / "grove.yml").write_text(
             f"""method: nas_agent
