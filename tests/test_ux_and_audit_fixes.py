@@ -67,7 +67,7 @@ def _init_git_repo(root: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_method_discovery_catalog_four_builtins_and_cli_prepare_no_args(
+def test_method_discovery_catalog_builtins_and_cli_prepare_no_args(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert len(MCP_TOOL_NAMES) == 9
@@ -106,7 +106,7 @@ def test_method_discovery_catalog_four_builtins_and_cli_prepare_no_args(
     by_name = {m["name"]: m for m in cat["methods"]}
 
     assert "prof_opt" not in by_name
-    for builtin_name in ("evotrias", "greedy", "mcts", "nas_agent"):
+    for builtin_name in ("evoresearch", "evotrias", "greedy", "mcts", "nas_agent"):
         assert builtin_name in by_name
         entry = by_name[builtin_name]
         assert entry["source"] == "builtin"
@@ -129,6 +129,7 @@ def test_method_discovery_catalog_four_builtins_and_cli_prepare_no_args(
         "greedy",
         "mcts",
         "nas_agent",
+        "evoresearch",
         "custom_local",
     }
 
