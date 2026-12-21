@@ -21,28 +21,13 @@ _META_PX: Final[float] = 11.0
 # A card is as wide as two lines of a 40-character purpose need; a row is taller than the tallest card (a
 # two-line name, a summary and badges are four lines), so two cards of one column never touch.
 _CARD_W: float = 260.0
-
-
 _CARD_COL_GAP: float = 48.0
-
-
 _CARD_ROW: float = 100.0
-
-
 _CARD_LINE: float = 18.0
-
-
 _CARD_MARGIN: float = 16.0
-
-
 _CARD_NAME_X: float = 30.0  # where a card's name starts, right of its dot
-
-
 _CARD_DOT_X: float = 18.0
-
-
 _CARD_TOP: float = 14.0
-
 
 # Beyond this many nodes a card per node is no longer readable or cheap to draw; the circles stay.
 CARD_NODE_CAP: int = 240
@@ -108,6 +93,26 @@ def _assign_rows(
     for node in sorted((q for q in nodes if str(q["id"]) not in rows), key=lambda q: -int(q.get("gen") or 0)):
         rows[str(node["id"])] = counter
         counter += 1.0
+
+    # Center a single-origin tree root vertically across its cross-lane children instead of leaving it at the bottom.
+    for node in nodes:
+        nid = str(node["id"])
+        if node.get("parent") is not None:
+            continue
+        same_lane_kids = [c for c in kids.get(nid, ()) if str(c.get("lane")) == str(node.get("lane"))]
+        all_kids = [c for c in kids.get(nid, ()) if str(c["id"]) in rows]
+        if not same_lane_kids and all_kids:
+            g_col = int(node.get("gen") or 0)
+            col_peers = [m for m in nodes if str(m["id"]) != nid and int(m.get("gen") or 0) == g_col]
+            if not col_peers:
+                child_rows = [rows[str(c["id"])] for c in all_kids]
+                rows[nid] = (min(child_rows) + max(child_rows)) / 2.0
+
+    if rows:
+        min_row = min(rows.values())
+        if min_row > 0.0:
+            for key in list(rows.keys()):
+                rows[key] -= min_row
     return rows
 
 
@@ -330,6 +335,8 @@ def _cards_legend(
     by_id: dict[str, dict[str, Any]],
     best_id: str | None,
     lane_tone: Mapping[str, str],
+    *,
+    has_insp: bool = False,
 ) -> list[tuple[str, str, str, str | None]]:
     """What the rings and dots of the cards mean: an entry for each thing the drawing shows."""
 
@@ -349,9 +356,35 @@ def _cards_legend(
         items.append(("dot", "dim", "被淘汰", None))
     if shows("state", "failed"):
         items.append(("dot", "bad", "失败", None))
+    if has_insp:
+        items.append(("dash", "dim", "跨分支参考", None))
     if any("user" in (n.get("badges") or ()) for n in nodes):
         items.append(("dot", "amber", "人工插入", None))
     return items
+
+
+def _render_insp_edges(
+    nodes: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    card_box: Any,
+) -> tuple[list[str], bool]:
+    edges: list[str] = []
+    has_insp = False
+    for node in nodes:
+        parent_id_str = str(node.get("parent") or "")
+        for src_id in node.get("insp") or ():
+            src = by_id.get(str(src_id))
+            if src is None or str(src_id) == parent_id_str:
+                continue
+            has_insp = True
+            sx, sy = card_box(src)
+            cx, cy = card_box(node)
+            start_x = sx + _CARD_W if sx <= cx else sx
+            mx = (start_x + cx) / 2.0
+            my = (sy + cy) / 2.0 - 18.0
+            d_ref = f"M{start_x:.1f},{sy:.1f} Q{mx:.1f},{my:.1f} {cx:.1f},{cy:.1f}"
+            edges.append(svg_path(d_ref, "ref", role="dim", dash="4 4", sw=1.3, op=0.55))
+    return edges, has_insp
 
 
 def render_lineage_cards(
@@ -388,6 +421,8 @@ def render_lineage_cards(
     out.extend(
         svg_text(col_x(gen) + _CARD_W / 2.0, h - 10.0, column_label(data, gen), "tk") for gen in range(max_gen + 1)
     )
+    insp_edges, has_insp = _render_insp_edges(nodes, by_id, card_box)
+    out.extend(insp_edges)
 
     for node in nodes:
         parent = by_id.get(str(node.get("parent") or ""))
@@ -416,7 +451,7 @@ def render_lineage_cards(
         out.extend(_lineage_card(node, content, x=col_x(int(node.get("gen") or 0)), y=y, ring=ring))
 
     out.append("</svg>")
-    return "".join(out), render_legend(_cards_legend(raw_lanes, nodes, by_id, best_id, lane_tone))
+    return "".join(out), render_legend(_cards_legend(raw_lanes, nodes, by_id, best_id, lane_tone, has_insp=has_insp))
 
 
 __all__ = [

@@ -550,11 +550,11 @@ class WorkspaceManager:
         task_id: str,
         branch: str | None = None,
         patch_out: Path | None = None,
+        in_place: bool = False,
+        force: bool = False,
+        checkout: bool = False,
     ) -> Path | str:
-        """Export unified diff patch to ``patch_out`` and/or create Git ``branch``.
-
-        The branch is created at ``refs/grove/<run_id>/<task_id>``.
-        """
+        """Export unified diff patch, create/checkout a Git branch, or apply snapshot files in-place."""
         proj = Path(project_dir).resolve()
         clean_run_id = validate_ref_segment(run_id, field_name="run_id")
         raw_tid = task_id.strip() if isinstance(task_id, str) else ""
@@ -562,35 +562,131 @@ class WorkspaceManager:
             raw_tid = raw_tid[len("task:") :].strip()
         clean_task_id = validate_ref_segment(raw_tid, field_name="task_id")
 
+        if checkout and branch is None:
+            raise ValueError("--checkout requires --branch <name>")
+
         target_ref = f"refs/grove/{clean_run_id}/{clean_task_id}"
         head_proc = run_git(proj, ("rev-parse", "--verify", f"{target_ref}^{{commit}}"), check=False)
         if head_proc.returncode != 0:
             raise WorkspaceError(f"Snapshot ref {target_ref!r} not found in {proj}")
         head_sha = head_proc.stdout.strip()
-
         base_sha = snapshot_base_commit(SnapshotRef(proj=proj, run_id=clean_run_id), head_sha=head_sha)
 
-        clean_branch: str | None = None
-        if branch is not None:
-            if not isinstance(branch, str) or not branch.strip() or branch.strip().startswith("-"):
-                raise ValueError(f"Invalid branch name: {branch!r}")
-            clean_branch = branch.strip()
-            chk = run_git(proj, ("check-ref-format", "--branch", clean_branch), check=False)
-            if chk.returncode != 0:
-                raise ValueError(f"Invalid Git branch name: {branch!r}")
-            run_git(proj, ("branch", clean_branch, head_sha))
+        clean_branch = _create_snapshot_branch(proj, branch, head_sha, force=force, checkout=checkout)
+        applied_paths = (
+            _apply_snapshot_files_in_place(proj, base_sha=base_sha, head_sha=head_sha, force=force)
+            if in_place
+            else []
+        )
 
         if patch_out is not None:
             out_path = Path(patch_out).resolve()
             diff_bytes = run_git_bytes(proj, ("diff", "--binary", base_sha, head_sha)).stdout
             _atomic_write_bytes(out_path, diff_bytes)
             return out_path
-
+        if in_place:
+            if not applied_paths:
+                return f"No file changes to apply from {clean_run_id}/{clean_task_id}"
+            return (
+                f"Applied {len(applied_paths)} file(s) in-place from {clean_run_id}/{clean_task_id}: "
+                f"{', '.join(applied_paths)}"
+            )
         if clean_branch is not None:
             return clean_branch
 
         diff_bytes = run_git_bytes(proj, ("diff", "--binary", base_sha, head_sha)).stdout
         return diff_bytes.decode("utf-8", errors="replace")
+
+
+def _create_snapshot_branch(
+    proj: Path,
+    branch: str | None,
+    head_sha: str,
+    *,
+    force: bool,
+    checkout: bool,
+) -> str | None:
+    if branch is None:
+        return None
+    if not isinstance(branch, str) or not branch.strip() or branch.strip().startswith("-"):
+        raise ValueError(f"Invalid branch name: {branch!r}")
+    clean_branch = branch.strip()
+    chk = run_git(proj, ("check-ref-format", "--branch", clean_branch), check=False)
+    if chk.returncode != 0:
+        raise ValueError(f"Invalid Git branch name: {branch!r}")
+    branch_args = ("branch", "-f", clean_branch, head_sha) if force else ("branch", clean_branch, head_sha)
+    run_git(proj, branch_args)
+    if checkout:
+        co_args = ("checkout", "-f", clean_branch) if force else ("checkout", clean_branch)
+        run_git(proj, co_args)
+    return clean_branch
+
+
+def _diff_snapshot_entries(proj: Path, base_sha: str, head_sha: str) -> list[tuple[str, str]]:
+    ns_bytes = run_git_bytes(proj, ("diff", "--name-status", "-z", "--no-renames", base_sha, head_sha)).stdout
+    tokens = [tok.decode("utf-8", errors="surrogateescape") for tok in ns_bytes.split(b"\x00") if tok]
+    entries: list[tuple[str, str]] = []
+    for idx in range(0, len(tokens) - 1, 2):
+        st_code, rel_p = tokens[idx][:1], tokens[idx + 1]
+        if not (proj / rel_p).resolve().is_relative_to(proj):
+            raise WorkspaceError(f"Snapshot path escapes project root: {rel_p!r}")
+        rel_parts = Path(rel_p).parts
+        if rel_parts and rel_parts[0] in (".git", ".grove", PYSHIM_DIRNAME):
+            continue
+        entries.append((st_code, rel_p))
+    return entries
+
+
+def _verify_in_place_clean(
+    proj: Path,
+    entries: Sequence[tuple[str, str]],
+    *,
+    base_sha: str,
+    head_sha: str,
+) -> None:
+    for st_code, rel_p in entries:
+        target_p = proj / rel_p
+        if not target_p.exists():
+            continue
+        if st_code == "A":
+            head_blob = run_git_bytes(proj, ("show", f"{head_sha}:{rel_p}")).stdout
+            if not target_p.is_file() or target_p.read_bytes() != head_blob:
+                raise WorkspaceError(
+                    f"Refusing to overwrite existing local file {rel_p!r}; pass --force to overwrite"
+                )
+        else:
+            base_res = run_git_bytes(proj, ("show", f"{base_sha}:{rel_p}"), check=False)
+            if base_res.returncode == 0 and (not target_p.is_file() or target_p.read_bytes() != base_res.stdout):
+                raise WorkspaceError(
+                    f"Refusing to overwrite locally modified file {rel_p!r}; pass --force to overwrite"
+                )
+
+
+def _apply_snapshot_files_in_place(
+    proj: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    force: bool,
+) -> list[str]:
+    entries = _diff_snapshot_entries(proj, base_sha, head_sha)
+    if not force:
+        _verify_in_place_clean(proj, entries, base_sha=base_sha, head_sha=head_sha)
+    applied_paths: list[str] = []
+    for st_code, rel_p in entries:
+        target_p = proj / rel_p
+        if st_code == "D":
+            target_p.unlink(missing_ok=True)
+            applied_paths.append(f"-{rel_p}")
+        else:
+            blob = run_git_bytes(proj, ("show", f"{head_sha}:{rel_p}")).stdout
+            _atomic_write_bytes(target_p, blob)
+            ls_line = run_git(proj, ("ls-tree", head_sha, "--", rel_p), check=False).stdout.strip()
+            if ls_line.startswith("100755") and os.name != "nt":
+                os.chmod(target_p, 0o755)
+            applied_paths.append(rel_p)
+    return applied_paths
+
 
 __all__ = [
     "WorkspaceError",

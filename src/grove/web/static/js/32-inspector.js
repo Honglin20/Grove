@@ -146,9 +146,10 @@
   // The files the task changed, each with how much was added and removed; one opens its diff
   function changedFilesList(d, deliverables) {
     const changed = d.changed_files || [];
+    const applyHint = d.apply_command ? `<div class="sec-empty mono">${esc(d.apply_command)}</div>` : "";
     if (!changed.length) {
       const singleFile = d.kind === "agent" && deliverables.some((x) => x.exists);
-      return `<div class="sec-empty">${singleFile ? "单文件模式没有 Git 差异：这一步的改动就是上面的交付文件。" : "没有记录到代码改动。"}</div>`;
+      return `<div class="sec-empty">${singleFile ? "单文件模式没有 Git 差异：这一步的改动就是上面的交付文件。" : "没有记录到代码改动。"}</div>${applyHint}`;
     }
     return `<div class="file-list">${changed
       .map((f) =>
@@ -158,7 +159,7 @@
           `data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}"`,
         ),
       )
-      .join("")}</div>`;
+      .join("")}</div>${applyHint}`;
   }
 
   // The last lines of a script's log; the entry opens the whole of it in the reading view

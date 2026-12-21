@@ -100,12 +100,53 @@ def handle_install(args: argparse.Namespace) -> int:
     return _run_guarded(args, "install", _do)
 
 
+def _format_method_catalog(d: dict[str, Any]) -> str:
+    lines: list[str] = ["Available Grove methods:"]
+    for item in d["methods"]:
+        src = item.get("source", "builtin")
+        lines.append(f"\n  {item['name']} [{src}]")
+        lines.append(f"    {item.get('description', '')}")
+        lines.extend(f"    + {use}" for use in (item.get("when_to_use") or ()))
+        lines.extend(f"    ! {cons}" for cons in (item.get("constraints") or ()))
+        if item.get("recommended_max_parallel"):
+            lines.append(f"    * {item['recommended_max_parallel']}")
+    if ar := d.get("active_run"):
+        lines.append(f"\nActive run: {ar['run_id']} (method={ar['method']}, status={ar['status']})")
+    return "\n".join(lines)
+
+
+def _format_prepare_human(d: dict[str, Any]) -> str:
+    if isinstance(d.get("methods"), list):
+        return _format_method_catalog(d)
+    lines = [f"Method: {d['method']} (notes={d.get('notes_policy', 'accept')})"]
+    if d.get("description"):
+        lines.append(f"  {d['description']}")
+    lines.extend(f"  + {use}" for use in (d.get("when_to_use") or ()))
+    lines.extend(f"  ! {cons}" for cons in (d.get("constraints") or ()))
+    if d.get("recommended_max_parallel"):
+        lines.append(f"  * {d['recommended_max_parallel']}")
+    if d.get("concurrency_hint"):
+        lines.append(f"  Warning: {d['concurrency_hint']}")
+    if d.get("existing_config_error"):
+        lines.append(f"  Existing grove.yml error: {d['existing_config_error']}")
+    agent_state = "refreshed" if d.get("agents_refreshed") else "up-to-date"
+    lines.append(f"Agents ({agent_state}): {', '.join(d.get('agents') or ()) or 'none'}")
+    if schema := (d.get("inputs_schema") or {}):
+        lines.append("Inputs:")
+        for k, spec in schema.items():
+            has_ask = "ask" in spec and "default" not in spec
+            req = f"required ({spec['ask']})" if has_ask else f"default={spec.get('default')!r}"
+            desc = spec.get("description") or spec.get("ask") or ""
+            lines.append(f"  - {k} ({spec.get('type', 'string')}, {req}){': ' + desc if desc else ''}")
+    return "\n".join(lines)
+
+
 def handle_prepare(args: argparse.Namespace) -> int:
     def _do() -> int:
         from grove.runtime.run import RuntimeEngine
 
         res = RuntimeEngine(args.project_dir).prepare(args.method)
-        return _emit_result(args, res, lambda d: json.dumps(d, ensure_ascii=False, indent=2))
+        return _emit_result(args, res, _format_prepare_human)
 
     return _run_guarded(args, "prepare", _do)
 
@@ -115,14 +156,16 @@ def handle_start(args: argparse.Namespace) -> int:
         from grove.runtime.run import RuntimeEngine
 
         res = RuntimeEngine(args.project_dir).start_or_resume(args.run_id)
-        return _emit_result(
-            args,
-            res,
-            lambda d: (
+
+        def _fmt(d: dict[str, Any]) -> str:
+            head = (
                 f"run_id={d['run_id']} method={d['method']} status={d['status']}"
                 + (f" dashboard={d['dashboard_url']}" if d.get("dashboard_url") else "")
-            ),
-        )
+            )
+            extra = [f"note: {n}" for n in (d.get("notes") or ())]
+            return "\n".join([head, *extra])
+
+        return _emit_result(args, res, _fmt)
 
     return _run_guarded(args, "start", _do)
 
@@ -241,11 +284,21 @@ def handle_status(args: argparse.Namespace) -> int:
 
         def _fmt(d: dict[str, Any]) -> str:
             m = d.get("metrics") or {}
-            return (
+            counts = d.get("task_counts") or {}
+            lines = [
                 f"run_id={d['run_id']} method={d['method']} status={d['status']} "
                 f"wall={m.get('wall_seconds', 0.0):.2f}s active={m.get('active_seconds', 0.0):.2f}s "
                 f"agent={m.get('agent_seconds', 0.0):.2f}s"
-            )
+                + (f" tasks={counts.get('done', 0)}/{counts.get('total', 0)}" if counts else "")
+                + (f" dashboard={d['dashboard_url']}" if d.get("dashboard_url") else "")
+            ]
+            if d.get("headline"):
+                lines.append(f"headline: {d['headline']}")
+            if d.get("attention_message"):
+                lines.append(f"attention: {d['attention_message']}")
+            if d.get("finish_task_id"):
+                lines.append(f"selected_task={d['finish_task_id']} ({d.get('apply_command', '')})")
+            return "\n".join(lines)
 
         return _emit_result(args, res, _fmt)
 
@@ -294,6 +347,9 @@ def handle_apply(args: argparse.Namespace) -> int:
             args.task_id,
             branch=args.branch,
             patch_out=args.patch_out,
+            in_place=bool(getattr(args, "in_place", False)),
+            force=bool(getattr(args, "force", False)),
+            checkout=bool(getattr(args, "checkout", False)),
         )
         return _emit_result(
             args,

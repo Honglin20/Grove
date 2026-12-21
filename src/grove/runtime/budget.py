@@ -37,9 +37,7 @@ def merge_intervals(intervals: Iterable[tuple[float, float]]) -> list[tuple[floa
     for start, end in intervals:
         s = float(start)
         e = float(end)
-        if not (math.isfinite(s) and math.isfinite(e)):
-            continue
-        if e > s:
+        if math.isfinite(s) and math.isfinite(e) and e > s:
             valid.append((s, e))
 
     if not valid:
@@ -104,6 +102,67 @@ def _overlap_duration(a: tuple[float, float], b: tuple[float, float]) -> float:
     return (hi - lo) if hi > lo else 0.0
 
 
+def _accumulate_lease_seconds(
+    leases: Sequence[LeaseRow],
+    jobs: Sequence[JobRow],
+    job_intervals_by_id: Mapping[str, tuple[float, float]],
+    base_created: float,
+    eval_now: float,
+) -> tuple[dict[str, float], set[str]]:
+    resource_totals: dict[str, float] = {}
+    jobs_covered: set[str] = set()
+    known_job_ids = {j.job_id for j in jobs}
+
+    for lease in leases:
+        if lease.holder_kind in _NON_RESOURCE_HOLDER_KINDS or lease.pool_name.startswith("__"):
+            continue
+        l_start = max(base_created, float(lease.acquired_at))
+        l_end = min(eval_now, float(lease.released_at)) if lease.released_at is not None else eval_now
+        if l_end <= l_start:
+            if lease.holder_kind == "job":
+                jobs_covered.add(lease.holder_id)
+            continue
+
+        if lease.holder_kind == "job" and lease.holder_id in job_intervals_by_id:
+            jobs_covered.add(lease.holder_id)
+            dur = _overlap_duration((l_start, l_end), job_intervals_by_id[lease.holder_id])
+        elif lease.holder_kind == "job" and lease.holder_id in known_job_ids:
+            jobs_covered.add(lease.holder_id)
+            dur = 0.0
+        else:
+            dur = l_end - l_start
+
+        if dur > 0.0:
+            resource_totals[lease.pool_name] = resource_totals.get(lease.pool_name, 0.0) + dur
+    return resource_totals, jobs_covered
+
+
+def _accumulate_unleased_job_seconds(
+    jobs: Sequence[JobRow],
+    job_intervals_by_id: Mapping[str, tuple[float, float]],
+    jobs_covered: set[str],
+    resource_totals: dict[str, float],
+) -> None:
+    """Fallback for jobs carrying `resources_json` without explicit LeaseRow entries."""
+    for job in jobs:
+        if job.job_id in jobs_covered or not job.resources_json:
+            continue
+        j_iv = job_intervals_by_id.get(job.job_id)
+        if j_iv is None or (j_iv[1] - j_iv[0]) <= 0.0:
+            continue
+        try:
+            parsed_res = json.loads(job.resources_json)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(parsed_res, Mapping):
+            continue
+        job_dur = j_iv[1] - j_iv[0]
+        for pool_name, count in parsed_res.items():
+            p_str = str(pool_name).strip()
+            if p_str and not isinstance(count, bool) and isinstance(count, (int, float)) and count > 0:
+                resource_totals[p_str] = resource_totals.get(p_str, 0.0) + (float(count) * job_dur)
+
+
 class BudgetTracker:
     """Domain-neutral 4D runtime accounting and base guardrail evaluator."""
 
@@ -139,54 +198,10 @@ class BudgetTracker:
         merged_active = merge_intervals(active_raw_intervals)
         active_seconds = min(wall_seconds, sum(end - start for start, end in merged_active))
 
-        resource_totals: dict[str, float] = {}
-        jobs_covered_by_leases: set[str] = set()
-
-        for lease in leases:
-            if lease.holder_kind in _NON_RESOURCE_HOLDER_KINDS or lease.pool_name.startswith("__"):
-                continue
-            l_start = max(base_created, float(lease.acquired_at))
-            l_end = min(eval_now, float(lease.released_at)) if lease.released_at is not None else eval_now
-            if l_end <= l_start:
-                if lease.holder_kind == "job":
-                    jobs_covered_by_leases.add(lease.holder_id)
-                continue
-
-            lease_iv = (l_start, l_end)
-            if lease.holder_kind == "job" and lease.holder_id in job_intervals_by_id:
-                jobs_covered_by_leases.add(lease.holder_id)
-                dur = _overlap_duration(lease_iv, job_intervals_by_id[lease.holder_id])
-            elif lease.holder_kind == "job" and any(j.job_id == lease.holder_id for j in jobs):
-                jobs_covered_by_leases.add(lease.holder_id)
-                dur = 0.0
-            else:
-                dur = l_end - l_start
-
-            if dur > 0.0:
-                resource_totals[lease.pool_name] = resource_totals.get(lease.pool_name, 0.0) + dur
-
-        # Fallback for jobs carrying `resources_json` without explicit LeaseRow entries
-        for job in jobs:
-            if job.job_id in jobs_covered_by_leases:
-                continue
-            j_iv = job_intervals_by_id.get(job.job_id)
-            if j_iv is None or not job.resources_json:
-                continue
-            try:
-                parsed_res = json.loads(job.resources_json)
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(parsed_res, Mapping):
-                continue
-            job_dur = j_iv[1] - j_iv[0]
-            if job_dur <= 0.0:
-                continue
-            for pool_name, count in parsed_res.items():
-                p_str = str(pool_name).strip()
-                if not p_str or isinstance(count, bool) or not isinstance(count, (int, float)):
-                    continue
-                if count > 0:
-                    resource_totals[p_str] = resource_totals.get(p_str, 0.0) + (float(count) * job_dur)
+        resource_totals, jobs_covered = _accumulate_lease_seconds(
+            leases, jobs, job_intervals_by_id, base_created, eval_now
+        )
+        _accumulate_unleased_job_seconds(jobs, job_intervals_by_id, jobs_covered, resource_totals)
 
         return FourDimMetrics(
             wall_seconds=wall_seconds,

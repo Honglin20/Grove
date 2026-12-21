@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from grove._cli_args import (
     cfg_apply,
@@ -215,6 +216,15 @@ def build_parser(registry: CommandRegistry | None = None) -> argparse.ArgumentPa
     return parser
 
 
+def _default_cli_project_dir() -> Path:
+    cwd = Path.cwd()
+    parts = cwd.parts
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".grove" and parts[idx + 1] == "wt" and idx > 0:
+            return Path(*parts[:idx])
+    return cwd
+
+
 def main(argv: Sequence[str] | None = None, *, registry: CommandRegistry | None = None) -> int:
     """CLI entry point invoked by ``grove`` and ``python -m grove``."""
     active_registry = registry if registry is not None else DEFAULT_REGISTRY
@@ -223,6 +233,9 @@ def main(argv: Sequence[str] | None = None, *, registry: CommandRegistry | None 
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command not in ("hook", "mcp") and getattr(args, "project_dir", None) is None:
+        args.project_dir = _default_cli_project_dir()
 
     entry = active_registry.get(args.command)
     return int(entry.handler(args))

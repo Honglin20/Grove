@@ -1,9 +1,18 @@
 name: mcts
 spec: "3.1"
 description: >-
-  带虚拟损失（Virtual Loss）的并行蒙特卡洛树搜索（MCTS + UCT）。
-  对观测到的有效得分做动态 Min-Max 尺度无关归一化，通过 UCT 平衡高回报分支深度利用与欠探索分支广度扩展，
-  并在派发并发扩展瞬间沿祖先链施加虚拟损失，驱使多路并行子代理自动分散探索不同子树。
+  并行蒙特卡洛树搜索（MCTS + UCT + 虚拟损失）：在利用高分分支与回溯探索潜力分支之间自动平衡，
+  支持多路并行子代理同时展开不同子树而不重复扎堆。
+
+when_to_use:
+  - "需要多步结构重构或跨模块先铺垫再收益、单步贪心（greedy）容易卡死在局部最优的非凸代码搜索"
+  - "中等预算（20～50 次尝试）下希望保留多条候选分支并支持自动回溯探索"
+
+constraints:
+  - "支持任意指标键名（score_key）与最大化/最小化（direction: max | min）"
+  - "支持单文件模式（默认）与多文件 Git Worktree 模式（use_worktree: true，需 Git 仓库）"
+
+recommended_max_parallel: "建议 run.max_parallel 与 max_concurrent_tasks 一致（默认 4）"
 
 notes: accept
 

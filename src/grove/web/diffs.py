@@ -23,6 +23,29 @@ def _patch_file(files: list[dict[str, Any]], path: str) -> dict[str, Any]:
     return entry
 
 
+def _append_hunk_line(
+    cur_file: dict[str, Any],
+    cur_hunk: dict[str, Any],
+    line: str,
+    old_ln: int,
+    new_ln: int,
+) -> tuple[int, int]:
+    """Append one unified-diff body line to ``cur_hunk`` and return updated ``(old_ln, new_ln)``."""
+    if line.startswith("+"):
+        cur_file["additions"] += 1
+        cur_hunk["lines"].append({"kind": "add", "old_no": None, "new_no": new_ln, "text": line[1:]})
+        return old_ln, new_ln + 1
+    if line.startswith("-"):
+        cur_file["deletions"] += 1
+        cur_hunk["lines"].append({"kind": "del", "old_no": old_ln, "new_no": None, "text": line[1:]})
+        return old_ln + 1, new_ln
+    if line.startswith("\\"):
+        return old_ln, new_ln
+    txt = line[1:] if line.startswith(" ") else line
+    cur_hunk["lines"].append({"kind": "ctx", "old_no": old_ln, "new_no": new_ln, "text": txt})
+    return old_ln + 1, new_ln + 1
+
+
 def parse_unified_diff(raw_diff: str) -> list[dict[str, Any]]:
     """Parse a unified Git patch into structured per-file hunks for Unified & Side-by-Side views."""
     if not raw_diff or not raw_diff.strip():
@@ -64,21 +87,7 @@ def parse_unified_diff(raw_diff: str) -> list[dict[str, Any]]:
             continue
 
         if cur_hunk is not None and cur_file is not None:
-            if line.startswith("+"):
-                cur_file["additions"] += 1
-                cur_hunk["lines"].append({"kind": "add", "old_no": None, "new_no": new_ln, "text": line[1:]})
-                new_ln += 1
-            elif line.startswith("-"):
-                cur_file["deletions"] += 1
-                cur_hunk["lines"].append({"kind": "del", "old_no": old_ln, "new_no": None, "text": line[1:]})
-                old_ln += 1
-            elif line.startswith("\\"):
-                continue
-            else:
-                txt = line[1:] if line.startswith(" ") else line
-                cur_hunk["lines"].append({"kind": "ctx", "old_no": old_ln, "new_no": new_ln, "text": txt})
-                old_ln += 1
-                new_ln += 1
+            old_ln, new_ln = _append_hunk_line(cur_file, cur_hunk, line, old_ln, new_ln)
 
     for parsed in files:
         _mark_intra_line_changes(parsed["hunks"])

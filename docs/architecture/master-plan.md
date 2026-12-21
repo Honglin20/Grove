@@ -1,7 +1,7 @@
-# Grove v0.3.1 (Spec 3.1) — Master Architecture Blueprint & Engineering Plan
+# Grove v0.3.1 (Spec 3.2) — Master Architecture Blueprint & Engineering Plan
 
-**Status**: Frozen at CP0 (2026-12-11)
-**Package / Spec Version**: `grove` `0.3.1` / Spec `3.1`
+**Status**: Frozen at CP0 (2026-12-11); updated 2026-12-21 for Spec `3.2`, `main` alignment, and Stage 2 modular architecture & complexity gates
+**Package / Spec Version**: `grove` `0.3.1` / Spec `3.2`
 **Authoritative Upstream References**: [`docs/spec/grove-v3.md`](../spec/grove-v3.md), [`docs/spec/methods.md`](../spec/methods.md), [`docs/web/README.md`](../web/README.md), [`docs/web/pages.md`](../web/pages.md), [`docs/web/chart-style.md`](../web/chart-style.md), [`docs/web/panel-contract.md`](../web/panel-contract.md), [`docs/research/2026-12-10-references.md`](../research/2026-12-10-references.md)
 
 ---
@@ -31,11 +31,19 @@ Every subsystem obeys five non-negotiable invariants:
 
 ## 2. SOLID Engineering Standards, Strict Typing & TDD Discipline
 
-### 2.1 Software Architecture & SOLID Principles
-- **Single Responsibility (SRP)**: Each module in `src/grove/runtime/` owns one orthogonal systems concern (`store.py` persistence, `loader.py` method discovery/schema validation, `run.py` Reconcile-Deliver-Launch transaction coordinator, `schedule.py` dispatch & waiter leases, `jobs*.py`/`jobrun.py` detached OS supervision, `watch.py` byte-cursor blocking monitor, `resources.py` token/port pools, `budget.py` union-interval 4D accounting, `workspace.py` Git worktree/DAG, `guard.py` dual-layer anti-cheating).
-- **Open/Closed (OCP)**: Adding a 6th or 20th optimization method or adding a new host adapter extends `Method` (`grove.api`) or `HostAdapter` (`grove.host.base`) without modifying existing runtime or host logic.
+### 2.1 Software Architecture, Layering & Complexity Gates
+- **Single Responsibility (SRP) & Stage 2 Modular Decomposition**:
+  - `src/grove/runtime/`: `store.py` (`_store_schema`, `_store_rows`, `_store_jobs`), `loader.py` (`_loader_config`, `_loader_manifest`), `run.py` (`_engine_context`, `_engine_reconcile`, `_engine_deliver`, `_engine_launch`, `_engine_lifecycle`, `_engine_watch`, `_engine_control`, `_engine_apply`), `schedule.py` (`_schedule_done`), `orders.py`, `notes.py`, `locks.py`, `_atomic.py`, `_proc.py`, `jobs.py` / `jobs_posix.py` / `jobs_windows.py`, `jobrun.py` (`_jobrun_stream`), `watch.py`, `resources.py`, `budget.py`, `workspace.py` (`_workspace_git`, `_workspace_links`, `_workspace_python`, `_workspace_snapshot`), `guard.py` (`_guard_policy`, `_guard_context`, `_guard_code`, `_guard_shell`, `_guard_commands`, `_guard_verify`), and `_wiring.py` (sole upward factory bridge from `runtime` to `host`/`plot`/`web`).
+  - `src/grove/host/`: `base.py`, `registry.py`, `claude.py`, `cac.py`, `codex.py`, `opencode.py`, `files.py`, `project.py`, `hooks.py`, `transcripts.py`, `templates.py`, and `templates/`.
+  - `src/grove/plot/`: `tokens.py`, `markdown.py` (`markdown-it-py`), `validator.py` (`_validate_shapes.py`), and `charts/` (22-module collision-checked SVG ChartKit).
+  - `src/grove/web/`: `server.py`, `daemon.py`, `registry.py`, `payload.py`, `views.py`, `status.py`, `canvas.py`, `detail.py`, `diffs.py`, `files.py`, `archive.py`, `export.py`, `static/vendor/`, and `static/js/` (22 view scripts).
+  - Top-level entrypoints: `spec.py`, `api.py` (`_api_checks.py`), `cli.py` (`_cli_args.py`, `_cli_handlers.py`), `mcp.py`, `doctor.py`.
+- **Enforced Layering & Complexity Gates**:
+  - `tests/test_architecture_layers.py` locks acyclic one-way package layering (`grove.spec -> grove.api -> grove.runtime -> {grove.host, grove.plot} -> grove.web -> {cli, mcp, doctor}`) and private-module (`_name`) encapsulation.
+  - `pyproject.toml` enforces Ruff complexity & size gates across `src/` and `methods/` (`C901 <= 15`, `PLR0911 <= 8`, `PLR0912 <= 15`, `PLR0915 <= 60`); `eslint.config.mjs` enforces `complexity <= 15`, `max-lines-per-function <= 60`, `max-params <= 6`, and `max-lines <= 500` across `src/grove/web/static/js/*.js`.
+- **Open/Closed (OCP)**: Adding a new optimization method or host adapter extends `Method` (`grove.api`) or `HostAdapter` (`grove.host.base`) without modifying existing runtime or host logic.
 - **Liskov Substitution (LSP) & Interface Segregation (ISP)**: Subsystem boundaries are defined via narrow `@runtime_checkable` `Protocol` interfaces (`TaskQueryProtocol`, `CommitQueryProtocol`, `ContextProtocol` in `grove.api`; `ProcessSupervisorProtocol`, `ResourcePoolProtocol`, `BudgetTrackerProtocol`, `WorkspaceManagerProtocol`, `GuardProtocol`, `PanelValidatorProtocol`, `WebExporterProtocol` in `grove.runtime._contracts`).
-- **Dependency Inversion (DIP)**: High-level transaction orchestration (`run.py`) depends on frozen contracts (`_contracts.py`, `api.py`, `spec.py`), never on concrete host or OS internals.
+- **Dependency Inversion (DIP)**: High-level transaction orchestration (`run.py` + `_engine_*.py`) depends on frozen contracts (`_contracts.py`, `api.py`, `spec.py`), never on concrete host or OS internals.
 
 ### 2.2 Strict Typing, Validation & Failure Containment
 - Python `>=3.11` (runtime target `3.12.16`), `from __future__ import annotations`, PEP 561 `py.typed`, complete type annotations on all public and internal functions/dataclasses.
@@ -106,28 +114,28 @@ To eliminate merge conflicts and race conditions, every worker operates within *
 2. **`src/grove/api.py`**: The **sole** module importable by `methods/<name>/*.py`:
    - `Method` (ABC with `@abstractmethod on_event(ctx, event) -> list[Action]` and optional hook `on_finish(ctx, reason) -> None`).
    - `Task` (frozen, strictly validated descriptor supporting `kind="agent"` and `kind="script"`, `workdir` on **both** `agent` and `script`, `cwd` and `watch` (`abort_regex`, `idle_timeout`, named-group `output_regex`) on `script`, positive integer `resources` on `script`, case-insensitive forbidden deliverable prefix blocking `report*`/`summary*`/`findings*`/`analysis*`, segment-whitespace & path-traversal blocking, and JSON-serializable `meta`).
-   - `Finish(reason, summary="")` and `Attention(message)`.
+   - `Finish(reason, summary="", *, task_id=None)` (recording the winning task ID into `runs.best_task_id` for polymorphic `grove apply`) and `Attention(message)`.
    - Events: `Started`, `TaskDone` (with safe `.json(rel_path, default=None, *, strict=False)` & `CommitInfo`), `TaskFailed` (with `TaskError(reason: FailReason, message, matched_line, detail)`), `Note(text)`, `Resumed(after)`.
    - Read-only views & Protocols: `RunPaths`, `TaskView`, `CommitInfo`, `TaskQueryProtocol`, `CommitQueryProtocol`, `ContextProtocol`.
 3. **`src/grove/runtime/_contracts.py`**: Shared internal typed rows, wire schemas, specs, and subsystem Protocols:
-   - SQLite 6-table row models: `RunRow`, `EventRow`, `TaskRow`, `DispatchRow`, `JobRow`, `LeaseRow`.
-   - Subsystem value & wire specs: `WatchSpec`, `WatchOutcome` and `WaitOutcome` (both enforcing `must_continue=True` + in-band `instruction` whenever `terminal=False`), `JobHeartbeat` (`.hb` wire schema), `JobExitReceipt` (`.exit.json` atomic wire schema), `WorkdirSpec`, `CommitSnapshot`, `FourDimMetrics` (with immutable `resource_seconds: Mapping[str, float]`), `PanelValidationIssue`, `HostInstallReceipt`.
-   - Subsystem Protocols: `ProcessSupervisorProtocol`, `ResourcePoolProtocol`, `BudgetTrackerProtocol`, `WorkspaceManagerProtocol` (including `apply_snapshot` for `grove apply`), `GuardProtocol` (with explicit `(allowed, deny_reason)` and `(intact, tampered_paths)` boolean polarity + `mounts`), `PanelValidatorProtocol`, `WebExporterProtocol` (writing `run-page.html`, `summary.md`, `summary.json`).
+   - SQLite 6-table row models: `RunRow` (including `best_task_id`), `EventRow`, `TaskRow`, `DispatchRow`, `JobRow`, `LeaseRow`.
+   - Subsystem value & wire specs: `WatchSpec` (with non-latching per-call `until_regex`), `WatchOutcome` and `WaitOutcome` (both enforcing `must_continue=True` + in-band `instruction` whenever `terminal=False`), `JobHeartbeat` (`.hb` wire schema), `JobExitReceipt` (`.exit.json` atomic wire schema), `WorkdirSpec`, `CommitSnapshot`, `FourDimMetrics` (with immutable `resource_seconds: Mapping[str, float]`), `PanelValidationIssue`, `HostInstallReceipt`.
+   - Subsystem Protocols: `ProcessSupervisorProtocol`, `ResourcePoolProtocol`, `BudgetTrackerProtocol`, `WorkspaceManagerProtocol` (including `apply_snapshot` for `grove apply`), `GuardProtocol` (with explicit `(allowed, deny_reason)` and `(intact, tampered_paths)` boolean polarity + `mounts`), `PanelValidatorProtocol`, `WebExporterProtocol` (writing `run-page.html`, `summary.md`, `summary.json` via `grove.web.export`).
 
 ### 4.1 Frozen Canonical Concrete Class & Factory Names Across Wave 1 Slices
-To guarantee zero `ImportError` or constructor mismatch when `core-engine` wires default runtime dependencies across the 4 parallel Wave 1 slices, every slice MUST export the exact canonical symbol below:
+To guarantee zero `ImportError` or constructor mismatch when `core-engine` wires default runtime dependencies across the 4 parallel Wave 1 slices (isolated through `src/grove/runtime/_wiring.py`), every slice MUST export the exact canonical symbol below:
 
 | Slice | Module | Exported Symbol & Default Constructor Signature | Implemented Protocol |
 |---|---|---|---|
-| `core-engine` | `grove.runtime.store` | `SQLiteStore(db_path: Path)` | Persistence layer (`BEGIN IMMEDIATE`, WAL) |
-| `core-engine` | `grove.runtime.loader` | `LoadedMethod`, `load_method(project_dir: Path, method_ref: str) -> LoadedMethod` | Method discovery & input validation |
-| `core-engine` | `grove.runtime.run` | `RuntimeEngine(project_dir: Path, *, supervisor=None, budget=None, workspace=None, guard=None, panel_validator=None, exporter=None)` | 3-phase `Reconcile -> Deliver -> Launch` coordinator (lazily instantiating canonical defaults below when `None`) |
-| `proc-watch` | `grove.runtime.jobs` | `ProcessSupervisor()` | `ProcessSupervisorProtocol` |
+| `core-engine` | `grove.runtime.store` | `SQLiteStore(db_path: Path)` *(backed by `_store_schema`, `_store_rows`, `_store_jobs`)* | Persistence layer (`BEGIN IMMEDIATE`, WAL) |
+| `core-engine` | `grove.runtime.loader` | `LoadedMethod`, `load_method(project_dir: Path, method_ref: str) -> LoadedMethod`, `discover_available_methods` *(backed by `_loader_config`, `_loader_manifest`)* | Method discovery & input validation |
+| `core-engine` | `grove.runtime.run` | `RuntimeEngine(project_dir: Path, *, supervisor=None, budget=None, workspace=None, guard=None, panel_validator=None, exporter=None)` *(backed by `_engine_*` & `_wiring`)* | 3-phase `Reconcile -> Deliver -> Launch` coordinator (lazily instantiating canonical defaults below when `None`) |
+| `proc-watch` | `grove.runtime.jobs` | `ProcessSupervisor()` *(with `jobrun` / `_jobrun_stream`)* | `ProcessSupervisorProtocol` |
 | `proc-watch` | `grove.runtime.resources` | `ResourcePool(conn_or_store: Any, pool_configs: Mapping[str, Any] = {})` | `ResourcePoolProtocol` |
 | `proc-watch` | `grove.runtime.budget` | `BudgetTracker()` | `BudgetTrackerProtocol` |
-| `wt-guard` | `grove.runtime.workspace` | `WorkspaceManager()` | `WorkspaceManagerProtocol` |
-| `wt-guard` | `grove.runtime.guard` | `WorkspaceGuard()` | `GuardProtocol` |
-| `web-plot` | `grove.plot.validator` | `PanelValidator()` | `PanelValidatorProtocol` |
+| `wt-guard` | `grove.runtime.workspace` | `WorkspaceManager()` *(backed by `_workspace_*`)* | `WorkspaceManagerProtocol` |
+| `wt-guard` | `grove.runtime.guard` | `WorkspaceGuard()` *(backed by `_guard_*`)* | `GuardProtocol` |
+| `web-plot` | `grove.plot.validator` | `PanelValidator()` *(backed by `_validate_shapes`)* | `PanelValidatorProtocol` |
 | `web-plot` | `grove.web.export` | `WebExporter()` | `WebExporterProtocol` |
 
 ### 4.2 Global Multi-Project Registry & `GROVE_HOME` Hermetic Test Isolation
@@ -138,19 +146,22 @@ To guarantee zero `ImportError` or constructor mismatch when `core-engine` wires
 
 ---
 
-## 5. Exact Specifications & Contracts for All 5 Built-in Preset Methods
+## 5. Exact Specifications & Contracts for All 4 Built-in Preset Methods
 
-Every built-in method lives strictly under `methods/<name>/`, imports **only** Python stdlib and `grove.api`, uses `ctx.rng` exclusively for randomness, executes zero external I/O inside `flow.py`, and ships complete host-neutral `agents/*.md` files (YAML frontmatter `name`, `description`, `tools: [read, write, edit, bash, glob, grep]` with zero host-specific tool names or template variables in body text).
+Every built-in method lives strictly under `methods/<name>/` (shipped in wheels as `grove.builtin_methods.<name>`), imports **only** Python stdlib and `grove.api`, uses `ctx.rng` exclusively for randomness, executes zero external I/O inside its state machine, populates `Finish(..., task_id=...)` with the winning code task ID, and ships complete host-neutral `agents/*.md` files (YAML frontmatter `name`, `description`, `tools: [read, write, edit, bash, glob, grep]` with zero host-specific tool names or template variables in body text).
+
+> **Note (2026-12-20 `main` `4a94942`)**: The legacy prototype method `prof_opt` (`methods/prof_opt/`, `examples/prof-opt/`) was retired; the `steps` panel type in `grove.plot` remains fully supported and covered by `tests/test_plot_panels.py` and `docs/spec/methods.md`.
 
 ---
 
 ### 5.1 Method 1: `evotrias` (`methods/evotrias/`) — 100% FAST-Evolve Behavioral Parity
 
-- **Declaration**: Existing [`methods/evotrias/method.yml`](../../methods/evotrias/method.yml) (MUST NOT be modified; `notes: accept`, `entry: flow.py:Evotrias`).
+- **Declaration**: [`methods/evotrias/method.yml`](../../methods/evotrias/method.yml) (`notes: accept`, `entry: flow.py:Evotrias`).
 - **Package Structure**:
   - `flow.py`: Pure state machine `Evotrias(Method)` matching `docs/spec/methods.md` §3.3.
-  - `lineage.py`: Candidate pool, multi-lineage DAG state, attempt history, root barrier accounting, quality normalization, Note distillation trigger generation, and 6-panel publisher.
-  - `selection.py`: Lineage-aware parent selector, `p_migrate = 0.1` cross-lineage elite inspiration selector, `Note` candidate mention parser (`c0001` regex), work-order brief builder (injecting parent code/diff, inspiration refs, distilled Notes, assigned meta-guidance, and debug traceback), and `$ARTIFACT` / `$OUTPUT_JSON` argv substitution.
+  - `lineage.py`: Candidate pool, multi-lineage DAG state, attempt history, root barrier accounting, and 5-trigger Note distillation request generation (re-exporting `panels`).
+  - `panels.py`: Six canonical EvoTrias ChartKit panel builders and node title/summary formatters.
+  - `selection.py`: Lineage-aware parent selector, `p_migrate = 0.1` cross-lineage elite inspiration selector, `Note` candidate mention parser (`c0001` regex), work-order brief builder, and `$ARTIFACT` / `$OUTPUT_JSON` argv substitution.
   - `notes.py`: 5-trigger distillation request queue, `notes.json` schema validation & drop/retry handling, retrieval of top-5 relevant positive/negative notes + 10 most recent error notes.
   - `plateau.py`: Rolling plateau detector (`window = 5`, `threshold = 0.0`, `patience = 4`).
   - `meta.py`: Meta-guidance request lifecycle, candidate assignment anchored on global best, and outcome tracking (`improved`, `no_gain`, `failed`).
@@ -172,7 +183,7 @@ Every built-in method lives strictly under `methods/<name>/`, imports **only** P
 13. **Dual Workspace Modes (`use_worktree: false` & `use_worktree: true`)**: Single-file mode passes `[artifact]` in `deliverables` and evaluates `<task_dir>/<artifact>`; `use_worktree: true` sets `deliverables=[]`, checks out `workdir={"from": "task:<parent_code_task>" | "HEAD", "parents": [parent_task, *ref_tasks]}` (and `from_last_attempt=True` on `debug`), and runs `evaluate` with `cwd="task:<last_code_task>"`.
 14. **Throttled Terminal Heartbeat**: Calls `ctx.headline(..., notify=True)` **only** on new global best, every 5 completed candidates (`completed % 5 == 0`), or meta-guidance commit.
 15. **6 Canonical Web Panels (`panel-contract.md` §8)**: Publishes `evo-stats` (`stats` with `pin: true` on best fitness & candidate progress), `evo-progress` (`progress` best step line + attempts + root-phase band + guidance/user marks), `evo-lineage` (`lineage` multi-lane tree with `best`, `insp` dashed edges, `user` badges, `ref`), `evo-attempts` (`table`), `evo-guidance` (`table`), and `evo-notes` (`markdown`).
-16. **Deterministic Idempotent Replay & Clean Termination**: Zero wall-clock or global-RNG branching; returns `[Finish("budget_spent", summary=...)]` strictly when `minted >= max_total_tasks`, `inserts` is empty, `in_flight == 0`, and `aux` is empty.
+16. **Deterministic Idempotent Replay & Clean Termination**: Zero wall-clock or global-RNG branching; returns `[Finish("budget_spent", summary=..., task_id=...)]` strictly when `minted >= max_total_tasks`, `inserts` is empty, `in_flight == 0`, and `aux` is empty.
 
 ---
 
@@ -182,13 +193,13 @@ Every built-in method lives strictly under `methods/<name>/`, imports **only** P
 - **`method.yml` Contract**:
   - `name: greedy`, `spec: "3.1"`, `notes: accept`, `entry: flow.py:Greedy`.
   - `inputs`: `goal` (string, `ask`), `evaluator` (array, `ask`), `artifact` (string, default `"solution.py"`), `initial_program` (string, default `""`), `use_worktree` (boolean, default `false`), `eval_resources` (object, default `{}`), `max_total_tasks` (integer, default `30`), `max_concurrent_tasks` (integer, default `2`), `max_debug_attempts` (integer, default `2`), `direction` (string, enum `["max", "min"]`, default `"max"`), `eval_timeout` (string, default `"10m"`), `score_key` (string, default `"fitness"`).
-- **State Machine & Algorithm (`flow.py`)**:
+- **Package Structure (`flow.py`, `state.py`, `prompts.py`, `panels.py`)**:
   - Tracks `best_cand_id`, `best_score`, `candidates`, `minted`, `completed`, `improvements`, `inserts`, `recent_failures_on_anchor`, and the round bookkeeping `round_no`, `round_members`, `rounds`.
   - **Rounds (best of k)**: A round proposes `max_concurrent_tasks` mutations of the same anchor (`best_cand_id`, or `initial_program` / `"HEAD"` before the first accepted score) at once, waits until every one of them is accepted, rejected or has failed, and only then opens the next round. Nothing is dispatched from an anchor while its round is open. Changed on 2026-12-16: until then a new candidate was minted from whatever was the best the moment a slot freed, so the anchor moved inside a batch and the run grew several chains (the same rolling refill as `evotrias`).
   - **Parallel Greedy Diversification**: When `max_concurrent_tasks > 1`, the members of a round get distinct deterministic mutation focus indices (e.g., algorithmic/structural vs parameterization/edge-case refinement). A member's order names the other members as active siblings, and lists the mutations already rejected or lost from the same starting code: on this anchor, and in the round the anchor itself won.
   - **Debug Retry Loop**: `implement` (`role="mutator"`) -> `evaluate` (`kind="script"`) -> on failure while `attempt < max_debug_attempts`, dispatches `debug` (`role="mutator"`) -> `evaluate`. A member in debug keeps its round open.
   - **Strict Monotonic Acceptance**: When a round closes, the best of its scored members becomes `(best_cand_id, best_score)` iff it is strictly better than the current best (`>` for `direction == "max"`, `<` for `"min"`); every other member is rejected and stays on the panels as a side leaf. A round without an improvement leaves the anchor unchanged. A user Note does not wait for a round: it takes the first free slot, is judged on its own as soon as it is scored, and never spends planned budget; the next round opens only once nothing is in flight. Supports both single-file and `use_worktree: true` modes.
-  - **4 Web Panels**: `greedy-stats` (`stats` with `pin: true` on best score & progress, plus improvement count & acceptance rate), `greedy-progress` (`progress` monotonic best step curve + attempt markers), `greedy-lineage` (`lineage` with the code the first round starts from as its root node `start` (`clickable: false`, labelled with the initial program's name or `HEAD`), one column per round after it, the anchor as parent of each member, `name` = the assigned focus, `summary` = the agent's own sign-off line, `ref`; changed on 2026-12-17, until then the first round's candidates were drawn as one root each), `greedy-table` (`table` of round, candidate, purpose, anchor parent, score, delta vs anchor, attempts, outcome, summary). A member's order states the size of its round; a candidate carries `round_size`, because its order is written while the round is still being minted.
+  - **4 Web Panels (`panels.py`)**: `greedy-stats`, `greedy-progress`, `greedy-lineage`, `greedy-table`.
 - **Agents**: `agents/mutator.md`.
 
 ---
@@ -199,16 +210,16 @@ Every built-in method lives strictly under `methods/<name>/`, imports **only** P
 - **`method.yml` Contract**:
   - `name: mcts`, `spec: "3.1"`, `notes: accept`, `entry: flow.py:MCTS`.
   - `inputs`: `goal` (string, `ask`), `evaluator` (array, `ask`), `artifact` (string, default `"solution.py"`), `initial_program` (string, default `""`), `use_worktree` (boolean, default `false`), `eval_resources` (object, default `{}`), `max_total_tasks` (integer, default `40`), `max_concurrent_tasks` (integer, default `4`), `exploration_c` (number, default `1.41421356`), `virtual_loss` (number, default `1.0`), `max_children_per_node` (integer, default `4`), `max_debug_attempts` (integer, default `2`), `direction` (string, enum `["max", "min"]`, default `"max"`), `eval_timeout` (string, default `"10m"`), `score_key` (string, default `"fitness"`).
-- **Mathematical & State Machine Contract (`flow.py`, `tree.py`)**:
+- **Mathematical & State Machine Contract (`flow.py`, `tree.py`, `prompts.py`, `panels.py`)**:
   1. **Search Tree Node State**: Each node $i$ stores `id`, `parent`, `children`, `visits` ($n_i \ge 0$), `value_sum` ($W_i \in \mathbb{R}$), `virtual_inflight` ($v_i \ge 0$), `raw_score`, `state`, `code_task_id`, and `action_summary`. Raw objective scores are dynamically min-max normalized across observed valid scores into $q \in [0, 1]$ (`1.0` = current global best, `0.0` = worst or failed rollout) so exploration constant $c$ remains scale-invariant across arbitrary tasks.
   2. **Selection (`UCT` + Virtual Loss)**:
      For parent node $p$ with effective visits $N_{\text{eff}}(p) = n_p + v_p$ and child $i$ with effective visits $n_{\text{eff}}(i) = n_i + v_i$:
      $$Q_{\text{eff}}(i) = \frac{W_i - \text{virtual\_loss} \cdot v_i}{n_i + v_i}, \qquad \text{UCT}(i) = Q_{\text{eff}}(i) + c \cdot \sqrt{\frac{\ln(\max(1,\ N_{\text{eff}}(p)))}{n_{\text{eff}}(i)}}$$
-     (with $\text{UCT}(i) = +\infty$ if $n_{\text{eff}}(i) == 0$). Selection descends from the root: at any scored node $u$, if $|children(u)| < \text{max\_children\_per\_node}$ and $u$'s expansion UCT beats descending into fully-tried children (progressive widening / unexpanded slot priority), $u$ is chosen for expansion; otherwise traversal descends to $\arg\max_{i \in children(u)} \text{UCT}(i)$.
-  3. **Parallel Expansion with Virtual Loss**: Immediately upon minting a child expansion under selected parent $p$, increments $v_a \leftarrow v_a + 1$ for every ancestor $a$ on `path(p -> root)`. Consequently, the very next selection call within the same `refill()` loop sees reduced $Q_{\text{eff}}$ and increased $N_{\text{eff}}$, steering concurrent workers onto distinct branches. Brief to `expander` includes ancestor modification path and all existing sibling `action_summary` entries under $p$ to guarantee semantic branch diversity.
+     (with $\text{UCT}(i) = +\infty$ if $n_{\text{eff}}(i) == 0$). Dead (`all_failed`) children without code snapshots cannot block parent widening, and user `Note` expansions do not consume planned child slots.
+  3. **Parallel Expansion with Virtual Loss**: Immediately upon minting a child expansion under selected parent $p$, increments $v_a \leftarrow v_a + 1$ for every ancestor $a$ on `path(p -> root)`.
   4. **Simulation & Debug Retry**: Runs objective `script` task `evaluate`. If evaluation fails and `attempt < max_debug_attempts`, runs `debug` (`role="expander"`) -> `evaluate`.
   5. **Backpropagation**: When rollout terminates (valid score -> normalized $q \in [0, 1]$, or `all_failed` -> $q = 0.0$), decrements $v_a \leftarrow \max(0, v_a - 1)$ along `path(node -> root)` and updates every node $a \in \text{path}(node \to root)$: $n_a \leftarrow n_a + 1$, $W_a \leftarrow W_a + q$.
-  6. **4 Web Panels**: `mcts-stats` (`stats` with `pin: true` on best score & rollout progress, max tree depth, most-visited branch), `mcts-progress` (`progress` best curve + rollout attempts), `mcts-lineage` (`lineage` MCTS tree with the root as its first node (`clickable: false`, its own lane "起点"; since 2026-12-17, until then every depth-1 node was drawn as a root), `visits`/`Q` badges and `ref`), `mcts-table` (`table` ranking nodes by score, $Q$, visits $n$, depth).
+  6. **4 Web Panels (`panels.py`)**: `mcts-stats`, `mcts-progress`, `mcts-lineage`, `mcts-table`.
 - **Agents**: `agents/expander.md`.
 
 ---
@@ -229,44 +240,14 @@ Every built-in method lives strictly under `methods/<name>/`, imports **only** P
     - `primary_metric` (string, default `"accuracy"`), `primary_direction` (string, enum `["max", "min"]`, default `"max"`).
     - `secondary_metric` (string, default `"params"`), `secondary_direction` (string, enum `["min", "max"]`, default `"min"`).
     - `train_output_regex` (string, default `""`).
-- **Multi-Agent Pipeline & State Machine (`flow.py`, `pareto.py`, `memory.py`)**:
+- **Multi-Agent Pipeline & State Machine (`flow.py`, `decisions.py`, `prompts.py`, `panels.py`, `pareto.py`, `memory.py`)**:
   1. **`architect` (`kind="agent"`, `role="architect"`, `deliverables=["proposal.json"]`)**: Inspects current 2D Pareto frontier, structural attribution lessons from `memory`, explored motif history, and any queued user `Note`, proposing `{arch_name, base_arch_id, structural_changes, hypothesis, expected_tradeoff}`.
   2. **`coder` (`kind="agent"`, `role="coder"`, `workdir={"from": base_ref, "parents": parent_tasks}`, `deliverables=["impl.json"]`)**: Always executes inside an **isolated Git worktree** branched from `base_arch_id`'s committed worktree (`task:<coder_task_id>`) or `"HEAD"`, implementing the structural motif edits cleanly.
-  3. **`probe` (`kind="script"`, `cwd="task:<coder_task_id>"`)**: Executes `probe_cmd` with **mandatory `watch` stream guard**:
-     - `abort_regex`: `[r"CUDA out of memory", r"OutOfMemoryError", r"(?:loss|grad)[\s:=]+(?:nan|NaN|inf)", r"RuntimeError: NCCL"]`
-     - `idle_timeout`: `ctx.inputs["idle_timeout"]`
-     Checks validity (`exit_code == 0` and finite `proxy_score`). On failure (`TaskFailed`, `matched_abort`, shape error) while `retry < max_coder_retries`, dispatches `coder` in `debug` mode (`workdir={"from": "task:<last_coder_task>"}`) to repair the defect.
-  4. **Constraint & Proxy Gate -> Async `train` (`script`) + `reflector` (`agent`)**:
-     - Checks `max_params` and `max_latency_ms` constraints and `proxy_score >= proxy_threshold`.
-     - If qualifying and `train_cmd` is non-empty: immediately spawns detached async `train` `script` task (`cwd="task:<coder_task_id>"`, `resources=ctx.inputs["train_resources"]`, `watch` OOM/NaN/idle guard + optional `output_regex`) **without blocking** the next `architect` proposal round!
-     - Once an architecture reaches terminal evaluation (either `train` finishes, `train_cmd` is empty after `probe`, or `probe` fails/violates constraints after retries), dispatches **`reflector` (`kind="agent"`, `role="reflector"`, `deliverables=["reflection.json"]`)** which performs **structural attribution** (mapping exact architectural motif diffs from `ctx.commits.get(coder_task_id)` to metric deltas / failure root causes) and updates `ctx.state["memory"]`.
-  5. **2D Pareto Frontier & Drain Barrier**: `pareto.py` computes exact non-dominated Pareto front membership (`front: bool`) over `(secondary_metric, primary_metric)`. Once `minted >= max_architectures`, drains all in-flight pipeline stages, async `train` jobs, and `reflector` tasks before `[Finish("completed", summary=...)]`.
-  6. **5 Web Panels**:
-     - `nas-stats` (`stats` with `pin: true` on best primary metric & architecture progress, Pareto front count, probe pass rate, active train count);
-     - `nas-progress` (`progress` best primary metric step curve + evaluated architecture points);
-     - `nas-pareto` (`scatter` 2D Pareto trade-off chart with `x = secondary_metric`, `y = primary_metric`, `front: true` on non-dominated frontier architectures, optional `constraint`);
-     - `nas-lineage` (`lineage` worktree architecture evolution DAG with `ref`);
-     - `nas-table` (`table` of all architectures with parent, params, latency, proxy score, final metric, Pareto status).
-- **Agents**: `agents/{architect.md, coder.md, reflector.md}`.
-
----
-
-### 5.5 Method 5: `prof_opt` (`methods/prof_opt/`) — 8-Node Profiling-Driven Sequential Loop
-
-- **Declaration**: Existing [`methods/prof_opt/method.yml`](../../methods/prof_opt/method.yml) (MUST NOT be modified; `notes: reject`, `entry: flow.py:ProfOpt`).
-- **State Machine & Topology (`flow.py`)**:
-  - Exact 8-node state machine defined in `docs/spec/methods.md` §2.1–2.3:
-    1. `po_flatten` (`agent`) -> pass: `po_contract` | fail: `po_repair`
-    2. `po_contract` (`agent`) -> pass: `po_baseline` | fail: `po_repair`
-    3. `po_baseline` (`agent`) -> pass: `po_propose` + async `train` (`script`) | fail: `po_repair`
-    4. `po_propose` (`agent`) -> pass: `po_probe` | fail: `po_repair`
-    5. `po_probe` (`agent`) -> pass: `po_gate` + async `train` (`script`) | fail: `po_repair`
-    6. `po_gate` (`script`, `gate_node.sh`) -> `decision == "loop"`: increment `round`, emit headline, enter `po_propose` | `decision != "loop"` or fail: `close(closing=True)`
-    7. `po_repair` (`agent`) -> `action == "rerun"` and `target in PASSED`: enter `target` | otherwise or fail: `close(closing=True)`
-    8. `po_report` (`agent`) -> `TaskDone`: `[Finish("completed", summary=...)]` | `TaskFailed`: set `retry=True` and return `[Attention(failure)]` (on `Resumed`, re-enters `po_report`).
-  - **Async `train` Jobs & `close()` Drain Barrier**: `jobs(o)` spawns detached `Task(kind="script", name="train", resources=..., watch={"abort_regex": [...], "idle_timeout": "30m"})`. `close(ctx, closing=...)` never kills in-flight `train` tasks; waits until `ctx.tasks.list(name="train", status=("ready", "running"))` is empty and no `po_report` is active before dispatching `po_report` exactly once.
-  - **Web Panels**: Publishes `po-flow` (`steps` panel with all 8 nodes `po_flatten`, `po_contract`, `po_baseline`, `po_propose`, `po_probe`, `po_gate`, `po_repair`, `po_report`, live `status` in `VALID_NODE_STATES`, conditional `exit`/`loop`/`on_error` edges matching `panel-contract.md` §4, and `ref` linking each step to its task history) plus `po-stats` (`stats` with `pin: true` on current round & active/completed train count) and `po-trains` (`table` of baseline/variant training jobs).
-- **Agents & Scripts**: Host-neutral `agents/{po_flatten,po_contract,po_baseline,po_propose,po_probe,po_repair,po_report}.md` + helper `scripts/gate_node.sh` fallback/template for standalone shadow-workspace initialization.
+  3. **`probe` (`kind="script"`, `cwd="task:<coder_task_id>"`)**: Executes `probe_cmd` with **mandatory `watch` stream guard** (`abort_regex` + `idle_timeout`) and repairs failures via `coder` `debug` retries up to `max_coder_retries`.
+  4. **Constraint & Proxy Gate -> Async `train` (`script`) + `reflector` (`agent`)**: Spawns non-blocking detached `train` tasks when `train_cmd` is configured, and dispatches `reflector` (`reflection.json`) performing commit-diff structural attribution into `ctx.state["memory"]`.
+  5. **2D Pareto Frontier & Drain Barrier**: `pareto.py` computes exact non-dominated Pareto front membership (`front: bool`) over `(secondary_metric, primary_metric)`.
+  6. **5 Web Panels (`panels.py`)**: `nas-stats`, `nas-progress`, `nas-pareto`, `nas-lineage`, `nas-table`.
+- **Agents**: `agents/{architect.md, coder.md, reflector.md}` + runnable micro-repository generator [`examples/nas-agent/make_repo.py`](../../examples/nas-agent/make_repo.py).
 
 ---
 

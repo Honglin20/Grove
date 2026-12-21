@@ -11,9 +11,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from grove.runtime._contracts import (
-    CommitSnapshot,
     DispatchRow,
-    JobRow,
     ProcessSupervisorProtocol,
     ResourcePoolProtocol,
     RunRow,
@@ -21,10 +19,15 @@ from grove.runtime._contracts import (
     WorkspaceManagerProtocol,
 )
 from grove.runtime._proc import NO_WINDOW
+from grove.runtime._schedule_done import (
+    SUBAGENT_WATCH_ORIGIN,
+    GroveDoneValidationError,
+    reconcile_task_watch_jobs,
+    validate_and_record_done,
+)
 from grove.runtime.orders import build_dispatch_prompt, write_work_order
 from grove.runtime.store import SQLiteStore
 from grove.spec import (
-    ACTIVE_JOB_STATUSES,
     MAX_WAIT_SECONDS,
     DispatchStatus,
     EventKind,
@@ -37,16 +40,6 @@ from grove.spec import (
 
 MAX_ABNORMAL_EXIT_RETRIES: Final[int] = 2
 WAITER_LEASE_MARGIN_SECONDS: Final[float] = 60.0
-SUBAGENT_WATCH_ORIGIN: Final[str] = "subagent_watch"
-
-
-class GroveDoneValidationError(ValueError):
-    """Recoverable ``grove_done`` verification rejection so the subagent remedies the issue immediately."""
-
-    def __init__(self, code: str, message: str, *, details: Mapping[str, Any] | None = None) -> None:
-        self.code = code
-        self.details = dict(details or {})
-        super().__init__(message)
 
 
 def resolve_git_ref_sha(project_dir: Path, ref_expr: str) -> str | None:
@@ -88,34 +81,6 @@ def resolve_task_base_commit(
     if resolved:
         return resolved
     return run.root_commit or "HEAD"
-
-
-def reconcile_task_watch_jobs(
-    *,
-    store: SQLiteStore,
-    supervisor: ProcessSupervisorProtocol,
-    resource_pool: ResourcePoolProtocol | None,
-    run_id: str,
-    task_id: str,
-    now: float | None = None,
-) -> list[JobRow]:
-    """Reconcile any ``subagent_watch`` jobs owned by ``task_id`` and return those still active."""
-    ts = time.time() if now is None else float(now)
-    watch_jobs = store.list_jobs(run_id, task_id=task_id, origin=SUBAGENT_WATCH_ORIGIN)
-    still_active: list[JobRow] = []
-    for job in watch_jobs:
-        if job.status not in ACTIVE_JOB_STATUSES:
-            continue
-        inspected = supervisor.inspect_job(job)
-        if inspected != job:
-            store.update_job(inspected)
-        if inspected.status in ACTIVE_JOB_STATUSES:
-            still_active.append(inspected)
-        else:
-            if resource_pool is not None:
-                resource_pool.release_for_holder(run_id=run_id, holder_id=inspected.job_id)
-            store.release_leases_for_holder(run_id, inspected.job_id, released_at=ts)
-    return still_active
 
 
 def reclaim_exited_agents(
@@ -162,7 +127,6 @@ def reclaim_exited_agents(
 
         reclaimed.append(tid)
         with store.transaction():
-            # Mark running dispatches as ABORTED
             for disp in store.list_dispatches(run_id, task_id=tid):
                 if disp.status is DispatchStatus.RUNNING:
                     dur = max(0.0, ts - disp.started_at)
@@ -178,7 +142,6 @@ def reclaim_exited_agents(
                     )
 
             if task.retry_count < MAX_ABNORMAL_EXIT_RETRIES:
-                # Re-queue cleanly (preserving active watch jobs for crash re-attach!)
                 store.update_task(
                     replace(
                         task,
@@ -187,7 +150,6 @@ def reclaim_exited_agents(
                     )
                 )
             else:
-                # Retry budget exhausted -> terminate any leftover watch jobs and enqueue TaskFailed(AGENT_ABORTED)
                 active_watches = reconcile_task_watch_jobs(
                     store=store,
                     supervisor=supervisor,
@@ -248,13 +210,7 @@ def claim_agent_dispatches(
     workspace_cfg: Mapping[str, Any],
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Claim up to ``max_parallel`` ready business ``agent`` tasks and write their ``order.md`` files.
-
-    Selection and the ``READY -> RUNNING`` flip happen inside one ``BEGIN IMMEDIATE`` transaction per
-    task, so two callers can never claim the same task: the loser re-reads inside its own transaction,
-    sees the task ``RUNNING``, and moves on. The work-order file is written after the claim commits; if
-    that write fails the claim is rolled back (task back to ``READY``, dispatch row removed).
-    """
+    """Claim up to ``max_parallel`` ready business ``agent`` tasks and write their ``order.md`` files."""
     if run.status is not RunStatus.RUNNING:
         return []
 
@@ -265,8 +221,6 @@ def claim_agent_dispatches(
 
     claimed: list[dict[str, Any]] = []
     while True:
-        # 1. Claim ONE task atomically: re-count in-flight agents, take the first READY task, flip it
-        #    RUNNING and record its dispatch number.
         with store.transaction():
             running_agents = store.list_tasks(run.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,))
             if len(running_agents) >= int(max_parallel):
@@ -293,7 +247,6 @@ def claim_agent_dispatches(
             store.update_task(updated_task)
             store.insert_dispatch(disp_row)
 
-        # 2. Outside the transaction: prepare the worktree, reconcile watched children, write order.md.
         task_dir = run_dir / "tasks" / task.task_id
         task_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -362,7 +315,6 @@ def claim_agent_dispatches(
                 else order_abs.as_posix()
             )
         except BaseException:
-            # Roll the claim back so the task is picked up by a later grove_next instead of hanging RUNNING.
             with store.transaction():
                 current = store.get_task(run.run_id, task.task_id)
                 if current is not None and current.dispatch_count == dispatch_num:
@@ -377,7 +329,6 @@ def claim_agent_dispatches(
                 store.delete_dispatch(run.run_id, task.task_id, dispatch_num)
             raise
 
-        # 3. Persist the resolved worktree metadata and the order path now that order.md exists.
         with store.transaction():
             store.update_task(updated_task)
             store.update_dispatch(replace(disp_row, order_path=order_rel))
@@ -429,177 +380,6 @@ def acquire_waiter_lease_if_needed(
         run.updated_at = ts
         store.update_run(run)
         return True
-
-
-def validate_and_record_done(
-    *,
-    store: SQLiteStore,
-    workspace: WorkspaceManagerProtocol,
-    supervisor: ProcessSupervisorProtocol,
-    resource_pool: ResourcePoolProtocol | None,
-    project_dir: Path,
-    run_dir: Path,
-    run: RunRow,
-    task_id: str,
-    dispatch: int,
-    status: str,
-    summary: str,
-    mounts: Sequence[str] = (),
-    now: float | None = None,
-) -> CommitSnapshot | None:
-    """Validate deliverables & active watch jobs for ``grove_done``, snapshot worktree, and enqueue terminal event."""
-    if status not in ("ok", "failed"):
-        raise GroveDoneValidationError("invalid_status", f"status must be 'ok' or 'failed', got {status!r}")
-
-    task = store.get_task(run.run_id, task_id)
-    if task is None:
-        raise GroveDoneValidationError("unknown_task", f"Task {task_id!r} does not exist in run {run.run_id!r}")
-    if task.kind is not TaskKind.AGENT:
-        raise GroveDoneValidationError("invalid_task_kind", f"Task {task_id!r} is a script task, not an agent task")
-    if task.status is not TaskStatus.RUNNING:
-        raise GroveDoneValidationError(
-            "task_not_running",
-            f"Task {task_id!r} is in status {str(task.status)!r}, expected 'running'",
-        )
-    if dispatch != task.dispatch_count:
-        raise GroveDoneValidationError(
-            "stale_dispatch",
-            f"Dispatch mismatch for task {task_id!r}: got dispatch={dispatch}, active dispatch={task.dispatch_count}",
-        )
-
-    disp_row = store.get_dispatch(run.run_id, task_id, dispatch)
-    if disp_row is None or disp_row.status is not DispatchStatus.RUNNING:
-        raise GroveDoneValidationError(
-            "invalid_dispatch",
-            f"Dispatch #{dispatch} for task {task_id!r} is not currently active",
-        )
-
-    ts = time.time() if now is None else float(now)
-
-    # Physical anti-drop gate #3 (Spec 4.2): block grove_done while any subagent_watch job is still running!
-    active_watches = reconcile_task_watch_jobs(
-        store=store,
-        supervisor=supervisor,
-        resource_pool=resource_pool,
-        run_id=run.run_id,
-        task_id=task_id,
-        now=ts,
-    )
-    if active_watches:
-        active_desc = ", ".join(f"{j.job_id} (from_offset={j.last_offset})" for j in active_watches)
-        raise GroveDoneValidationError(
-            "active_watch_job",
-            (
-                f"Cannot complete task {task_id!r} while managed grove_watch child process(es) are still running: "
-                f"{active_desc}. Continue monitoring with grove_watch until exit, or pass kill=True to terminate first."
-            ),
-            details={"active_job_ids": [j.job_id for j in active_watches]},
-        )
-
-    task_dir = (run_dir / "tasks" / task_id).resolve()
-    task_dir.mkdir(parents=True, exist_ok=True)
-
-    # Deliverable presence & non-empty verification when status == "ok"
-    if status == "ok":
-        deliverables: list[str] = json.loads(task.deliverables_json or "[]")
-        missing_or_empty: list[str] = []
-        for rel in deliverables:
-            candidate = (task_dir / rel).resolve()
-            if not candidate.is_relative_to(task_dir) or not candidate.is_file():
-                missing_or_empty.append(f"{rel} (missing at {task_dir / rel})")
-            elif candidate.stat().st_size == 0:
-                missing_or_empty.append(f"{rel} (empty 0-byte file at {task_dir / rel})")
-
-        if missing_or_empty:
-            raise GroveDoneValidationError(
-                "deliverable_missing",
-                (
-                    f"Deliverable validation failed for task {task_id!r}: "
-                    f"{'; '.join(missing_or_empty)}. Write non-empty file(s) and call grove_done again."
-                ),
-                details={"missing_deliverables": missing_or_empty},
-            )
-
-    # Finalize Git worktree snapshot if present
-    snapshot: CommitSnapshot | None = None
-    if task.worktree_path and Path(task.worktree_path).exists():
-        patch_out = task_dir / "patch.diff"
-        snapshot = workspace.finalize_worktree(
-            project_dir=project_dir,
-            run_id=run.run_id,
-            task_id=task_id,
-            worktree_path=Path(task.worktree_path),
-            base_commit=task.base_commit or run.root_commit or "HEAD",
-            patch_out_path=patch_out,
-            parent_task_id=task.parent_task_id,
-            ref_task_ids=tuple(json.loads(task.ref_task_ids_json or "[]")),
-            mounts=mounts,
-        )
-
-    dur = max(0.0, ts - disp_row.started_at)
-    commit_payload = snapshot.to_commit_info().to_dict() if snapshot is not None else None
-
-    with store.transaction():
-        store.update_dispatch(
-            replace(
-                disp_row,
-                status=DispatchStatus.OK if status == "ok" else DispatchStatus.FAILED,
-                summary=summary,
-                error_reason=None if status == "ok" else FailReason.AGENT_FAILED,
-                error_message=None if status == "ok" else summary,
-                finished_at=ts,
-                duration_seconds=dur,
-            )
-        )
-        # Keep TaskRow.status == RUNNING here; Phase 2 Deliver flips TaskRow.status FIRST inside BEGIN IMMEDIATE!
-        store.update_task(
-            replace(
-                task,
-                summary=summary,
-                base_commit=snapshot.base_commit if snapshot is not None else task.base_commit,
-                head_commit=snapshot.head_commit if snapshot is not None else task.head_commit,
-                diff_stat=snapshot.diff_stat if snapshot is not None else task.diff_stat,
-                patch_path=(
-                    str(snapshot.patch_path)
-                    if (snapshot is not None and snapshot.patch_path is not None)
-                    else task.patch_path
-                ),
-            )
-        )
-        if status == "ok":
-            store.enqueue_event(
-                run.run_id,
-                EventKind.TASK_DONE,
-                task_id=task_id,
-                created_at=ts,
-                idempotency_key=f"task_term:{task_id}",
-                payload={
-                    "summary": summary,
-                    "output_json": {},
-                    "exit_code": 0,
-                    "duration": dur,
-                    "finished_at": ts,
-                    "commit": commit_payload,
-                },
-            )
-        else:
-            store.enqueue_event(
-                run.run_id,
-                EventKind.TASK_FAILED,
-                task_id=task_id,
-                created_at=ts,
-                idempotency_key=f"task_term:{task_id}",
-                payload={
-                    "reason": str(FailReason.AGENT_FAILED),
-                    "message": summary or "Subagent reported status='failed'",
-                    "output_json": {},
-                    "duration": dur,
-                    "finished_at": ts,
-                    "commit": commit_payload,
-                },
-            )
-
-    return snapshot
 
 
 __all__ = [

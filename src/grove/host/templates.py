@@ -45,7 +45,10 @@ def split_agent_frontmatter(source_text: str, *, fallback_name: str) -> ParsedAg
 
     import yaml
 
-    fm_raw = yaml.safe_load(match.group(1)) or {}
+    try:
+        fm_raw = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML frontmatter in role {fallback_name!r}: {exc}") from exc
     if not isinstance(fm_raw, Mapping):
         raise ValueError(f"Agent frontmatter for {fallback_name!r} must be a YAML mapping")
     body = source_text[match.end() :]

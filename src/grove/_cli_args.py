@@ -21,8 +21,8 @@ def add_common_project_args(parser: argparse.ArgumentParser, *, with_json: bool 
     parser.add_argument(
         "--project-dir",
         type=Path,
-        default=Path.cwd(),
-        help="Target project directory containing grove.yml (default: current working directory)",
+        default=None,
+        help="Target project directory containing grove.yml (default: current project directory)",
     )
     if with_json:
         parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
@@ -159,7 +159,12 @@ def cfg_install(p: argparse.ArgumentParser) -> None:
 
 def cfg_prepare(p: argparse.ArgumentParser) -> None:
     add_common_project_args(p)
-    p.add_argument("method", help="Method name or path to prepare")
+    p.add_argument(
+        "method",
+        nargs="?",
+        default=None,
+        help="Method name or path to prepare (omit to list all available methods and recommended scenarios)",
+    )
 
 
 def cfg_start(p: argparse.ArgumentParser) -> None:
@@ -256,8 +261,8 @@ def cfg_control(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--jobs",
         choices=["wait", "kill"],
-        default="wait",
-        help="How to handle active background jobs when stopping",
+        default="kill",
+        help="How to handle active background jobs when stopping (default: kill)",
     )
 
 
@@ -270,9 +275,25 @@ def cfg_serve(p: argparse.ArgumentParser) -> None:
 
 def cfg_apply(p: argparse.ArgumentParser) -> None:
     add_common_project_args(p)
-    p.add_argument("run_id", help="Run identifier")
-    p.add_argument("task_id", help="Task identifier whose worktree snapshot should be exported")
+    p.add_argument("run_id", nargs="?", default=None, help="Run identifier (default: latest run)")
+    p.add_argument(
+        "task_id",
+        nargs="?",
+        default=None,
+        help="Task identifier or metadata alias (default: run's selected output task)",
+    )
+    p.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Apply the task's output files directly into the project working tree",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow --in-place overwrite when target files have uncommitted local changes",
+    )
     p.add_argument("--branch", default=None, help="Optional git branch name to create from the snapshot")
+    p.add_argument("--checkout", action="store_true", help="Switch working tree to --branch after creating it")
     p.add_argument("--patch-out", type=Path, default=None, help="Optional file path to write unified diff patch")
 
 

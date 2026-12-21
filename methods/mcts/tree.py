@@ -168,6 +168,15 @@ def _compute_expansion_uct(
     return q_expand + explore
 
 
+def _planned_child_count(tree: Mapping[str, Any], node_id: str) -> int:
+    nodes = tree["nodes"]
+    return sum(
+        1
+        for cid in nodes[node_id]["children"]
+        if cid in nodes and nodes[cid].get("tag") != "user"
+    )
+
+
 def _is_scored_node(node: Mapping[str, Any]) -> bool:
     if node["id"] == "root":
         return True
@@ -184,7 +193,7 @@ def _has_expandable_slot(
     node = nodes[node_id]
     if not _is_scored_node(node):
         return False
-    if len(node["children"]) < max_children_per_node:
+    if _planned_child_count(tree, node_id) < max_children_per_node:
         return True
     return any(
         _has_expandable_slot(tree, cid, max_children_per_node)
@@ -205,7 +214,7 @@ def select_expansion_parent(
 
     At each scored node ``u``:
     - Unopened top-level arms under ``"root"`` have ``n_eff == 0`` (``UCT == +inf``) and open first.
-    - At any non-root scored node ``u``, if ``len(children(u)) < max_children_per_node`` and either
+    - At any non-root scored node ``u``, if ``_planned_child_count(u) < max_children_per_node`` and either
       no scored child subtree has capacity OR ``u``'s progressive-widening UCT beats the best
       expandable child's UCT, ``u`` itself is chosen to spawn a new child.
     - Otherwise traversal descends into ``argmax_{i in expandable_children(u)} UCT(u, i)``.
@@ -213,17 +222,32 @@ def select_expansion_parent(
     max_k = max(1, int(max_children_per_node))
     nodes = tree["nodes"]
     if not _has_expandable_slot(tree, "root", max_k):
-        # Emergency recovery only if every initial root child terminally failed with 0 survivors
-        if in_flight_count(tree) == 0 and all(
-            nodes[cid].get("state") == "failed" for cid in nodes["root"]["children"]
-        ):
-            return "root"
+        # Emergency recovery when every surviving branch filled its planned slots with failed children
+        # while 0 rollouts remain in-flight, so remaining rollout budget is never stranded early.
+        if in_flight_count(tree) == 0:
+            scored_survivors = [
+                node
+                for nid, node in nodes.items()
+                if nid != "root" and _is_scored_node(node)
+            ]
+            if scored_survivors:
+                best_survivor = max(
+                    scored_survivors,
+                    key=lambda nd: (
+                        float(nd["self_q"]) if isinstance(nd.get("self_q"), (int, float)) else 0.0,
+                        int(nd["depth"]),
+                        -int(nd["order"]),
+                    ),
+                )
+                return str(best_survivor["id"])
+            if all(nodes[cid].get("state") == "failed" for cid in nodes["root"]["children"]):
+                return "root"
         return None
 
     cur_id = "root"
     while True:
         cur = nodes[cur_id]
-        can_widen_here = len(cur["children"]) < max_k
+        can_widen_here = _planned_child_count(tree, cur_id) < max_k
         if cur_id == "root" and can_widen_here:
             return "root"
 

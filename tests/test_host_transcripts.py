@@ -192,6 +192,8 @@ class TestFinding:
         )
         found = tx.find_transcript(tmp_path / "proj", RUN, "t-0001", homes=homes)
         assert found is not None and found.matched_by == "order_path"
+        alias_found = tx.find_transcript(tmp_path / "alias" / "proj", RUN, "t-0001", homes=homes)
+        assert alias_found is not None and alias_found.matched_by == "order_path"
 
     def test_no_host_directory_means_no_transcript(self, tmp_path: Path, homes) -> None:
         assert tx.find_transcript(tmp_path / "proj", RUN, "t-0001", homes=homes) is None

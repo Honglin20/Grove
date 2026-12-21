@@ -28,7 +28,7 @@
 
 〔主会话 2026-12-19 代码审查后定的〕页面脚本怎么写：
 
-- 一个文件管一层，按文件名顺序加载，共用 `window.Grove`：`00-core.js` 是转义、格式化、地址、取数和重画的机制；`10-shell.js` 是侧栏、顶栏、主页和对比页；`20-run.js` 是运行页的五个标签；`30-detail.js` 是检查器和三个阅读视图。`05-icons.js` 是图标表，由 `tools/gen_icons.py` 从 Lucide 的 `lucide-static` 包生成，不手改。
+- 一个文件管一层，按文件名顺序加载，共用 `window.Grove`（每文件 ≤ 500 行代码）：`00-core.js`～`03-data.js` 是转义与格式化（`00-core`）、morphdom 增量重画与点击分发（`01-draw`）、地址栏路由（`02-route`）、轮询取数与离线归档数据源（`03-data`）；`05-icons.js` 是图标表，由 `tools/gen_icons.py` 从 Lucide 的 `lucide-static` 包生成，不手改；`08-table.js` 是通用筛选/排序/分页/CSV 导出表格；`10-shell.js`～`12-compare.js` 是侧栏与顶栏外壳（`10-shell`）、多项目主页（`11-home`）和运行对比页（`12-compare`）；`20-run.js`～`25-records.js` 是运行页骨架（`20-run`）与五个页签（`21-overview`、`22-process`、`23-charts`、`24-tables`、`25-records`）；`30-detail.js`～`35-diff.js` 是详情状态与键盘导航（`30-detail`）、语法高亮（`31-code`）、右侧滑出检查器（`32-inspector`）、工单与会话阅读视图（`33-reading`）、作业日志视图（`34-log`）和代码差异视图（`35-diff`）；`90-boot.js` 是启动入口。
 - 点击只有一张分发表（`G.onClick`）：每个部件登记自己认的标记和处理函数，一次点击由第一个对得上的处理。不再各写一套判断。
 - 进标记的文字都过 `esc()`。两个数字格式化函数（`fmtScore`、`fmtNum`）只会给出数字或「—」，给不回传进来的文字，页面上所以可以不再转义。原样插进页面的 HTML 只有服务端画好的那几种（图、画布、图例、面板上的表格），它们在 Python 那边转义。
 - 工单的「排版」由页面用 markdown-it 排（和代理会话同一个引擎，同样过 DOMPurify），服务端只给工单原文 `order_md`。文件用什么语言高亮，问 highlight.js 自己的注册表；它不认识的几个扩展名补在 `EXTRA_LANG` 里。

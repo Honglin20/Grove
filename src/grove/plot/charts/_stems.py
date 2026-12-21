@@ -148,10 +148,7 @@ def _stem_pill(drw: _StemsDrawing, r: Mapping[str, Any], *, sx_pos: float, to_y:
         pw,
         22.0,
         prefer_up=bool(r.get("up", True)),
-        min_x=frame.x0 + 2.0,
-        max_x=frame.x1 - 2.0,
-        min_y=14.0,
-        max_y=frame.y0 - 12.0,
+        bounds=(frame.x0 + 2.0, frame.x1 - 2.0, 14.0, frame.y0 - 12.0),
     )
     y_s = to_y - 6.0 if py < to_y else to_y + 6.0
     y_e = py + 11.0 if py < to_y else py - 11.0

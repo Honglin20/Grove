@@ -197,6 +197,10 @@ def build_run_summary(
 def _task_record(task: Mapping[str, Any]) -> dict[str, Any]:
     """One task as the pages print it: its status in this version's words, and a failure a person can read."""
     started_at, finished_at = task.get("started_at"), task.get("finished_at")
+    delivs = safe_json_loads(task.get("deliverables_json"), [])
+    has_artifact = bool(task.get("head_commit")) or any(
+        isinstance(x, str) and not x.lower().endswith(".json") for x in (delivs if isinstance(delivs, list) else ())
+    )
     return {
         "task_id": task["task_id"],
         "name": task["name"],
@@ -213,6 +217,7 @@ def _task_record(task: Mapping[str, Any]) -> dict[str, Any]:
         "started_at": started_at,
         "finished_at": finished_at,
         "duration": seconds_between(started_at, finished_at),
+        "has_artifact": has_artifact,
         "meta": safe_json_loads(task.get("meta_json"), {}),
     }
 
@@ -358,6 +363,12 @@ def build_run_payload(
         "finished_at": run.get("finished_at"),
         "finish_reason": run.get("finish_reason"),
         "finish_summary": run.get("finish_summary"),
+        "finish_task_id": run.get("finish_task_id"),
+        "apply_command": (
+            f"grove apply {run_id} {str(run['finish_task_id']).strip()} --in-place"
+            if run.get("finish_task_id") and str(run.get("finish_task_id")).strip()
+            else None
+        ),
         "metrics": metrics,
         "budget": {"unset": not budget_items, "items": budget_items},
         "task_counts": counts,

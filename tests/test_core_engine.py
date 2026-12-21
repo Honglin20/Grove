@@ -416,8 +416,21 @@ class FakeWorkspaceManager(WorkspaceManagerProtocol):
         task_id: str,
         branch: str | None = None,
         patch_out: Path | None = None,
+        in_place: bool = False,
+        force: bool = False,
+        checkout: bool = False,
     ) -> Path | str:
-        self.applied.append({"run_id": run_id, "task_id": task_id, "branch": branch, "patch_out": patch_out})
+        self.applied.append(
+            {
+                "run_id": run_id,
+                "task_id": task_id,
+                "branch": branch,
+                "patch_out": patch_out,
+                "in_place": in_place,
+                "force": force,
+                "checkout": checkout,
+            }
+        )
         if patch_out is not None:
             patch_out.write_text("diff --git a/f b/f\n", encoding="utf-8")
             return patch_out

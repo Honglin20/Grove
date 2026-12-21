@@ -6,8 +6,8 @@ offline ``WebExporter`` ``run-page.html`` archives for:
 
 The browser is taken from ``GROVE_TEST_CHROME``, else from the usual install locations; the module
 is skipped when Playwright or Chrome is missing, so ``pytest`` runs on a machine without either.
-- All 5 built-in preset methods (``evotrias``, ``greedy``, ``mcts``, ``nas_agent``, ``prof_opt``)
-  driven through real ``RuntimeEngine`` transactions;
+- All 4 built-in preset methods (``evotrias``, ``greedy``, ``mcts``, ``nas_agent``) plus an 8-node
+  ``steps`` flow fixture driven through real ``RuntimeEngine`` transactions;
 - An active (``running``) exhaustive 13-panel showcase run covering every member of
   ``grove.spec.PANEL_TYPES`` plus unknown-type JSON fallback and non-fatal dropped-panel warning;
 - A bare public-layer run without custom panels or budget verifying ``"不限"`` budget display and
@@ -648,115 +648,103 @@ inputs:
     return proj, run_id
 
 
-def _build_prof_opt_run(work_root: Path) -> tuple[Path, str]:
-    proj = work_root / "prof-opt-kernel"
-    proj.mkdir(parents=True)
-    ws_dir = proj / "artifacts" / "prof-opt"
-    (proj / "model").mkdir()
-    (proj / "model" / "resnet.py").write_text("class Block:\n    pass\n", encoding="utf-8")
-    train_script = proj / "run_train.py"
-    train_script.write_text(
-        "import json, os, sys\n"
-        "vid, acc = sys.argv[1], float(sys.argv[2])\n"
-        "for ep in range(1, 46):\n"
-        "    print(f'[train:{vid}] step={ep:02d}/45 metric={acc - 0.05/(ep+1):.4f}', flush=True)\n"
-        "payload = {'vid': vid, 'val_acc': acc, 'status': 'ok'}\n"
-        "out_p = os.environ.get('GROVE_OUTPUT_JSON', '')\n"
-        "if out_p: json.dump(payload, open(out_p, 'w'))\n"
-        "print(json.dumps(payload), flush=True)\n",
+def _build_steps_flow_run(work_root: Path) -> tuple[Path, str]:
+    proj = work_root / "steps-flow-demo"
+    m_dir = proj / "methods" / "steps_flow"
+    (m_dir / "agents").mkdir(parents=True)
+    (m_dir / "agents" / "worker.md").write_text(
+        "---\nname: worker\ndescription: Step worker\ntools: [read, write]\n---\nExecute step.\n",
         encoding="utf-8",
     )
-    (proj / "grove.yml").write_text(
-        "method: prof_opt\n"
-        "run:\n"
-        "  max_parallel: 2\n"
-        "  resources:\n"
-        "    gpu:\n"
-        "      tokens: ['0', '1']\n"
-        "      env:\n"
-        "        CUDA_VISIBLE_DEVICES: '{token}'\n"
-        "inputs:\n"
-        f"  project_root: {json.dumps(str(proj))}\n"
-        "  model_path: model/resnet.py\n"
-        "  latency_reduction_min: 0.35\n"
-        "  accuracy_budget: 0.02\n"
-        "  profile_chip: '6613'\n"
-        "  max_rounds: 2\n"
-        "  idle_round_cap: 3\n",
+    (m_dir / "method.yml").write_text(
+        "name: steps_flow\n"
+        'spec: "3.2"\n'
+        "description: Eight-node sequential steps fixture\n"
+        "entry: flow.py:StepsFlow\n"
+        "notes: reject\n",
         encoding="utf-8",
     )
-    gate_src = REPO_ROOT / "methods" / "prof_opt" / "scripts" / "gate_node.sh"
+    (m_dir / "flow.py").write_text(
+        "from grove.api import Finish, Method, Started, Task, TaskDone\n\n"
+        "STEPS = [\n"
+        "    ('sf_scan', '环境勘察', [{'to': 'sf_check', 'kind': 'exit'},"
+        " {'to': 'sf_repair', 'kind': 'on_error'}]),\n"
+        "    ('sf_check', '契约核验', [{'to': 'sf_base', 'kind': 'exit'},"
+        " {'to': 'sf_repair', 'kind': 'on_error'}]),\n"
+        "    ('sf_base', '基线测量', [{'to': 'sf_propose', 'kind': 'exit'},"
+        " {'to': 'sf_repair', 'kind': 'on_error'}]),\n"
+        "    ('sf_propose', '方案生成', [{'to': 'sf_probe', 'kind': 'exit'},"
+        " {'to': 'sf_repair', 'kind': 'on_error'}]),\n"
+        "    ('sf_probe', '快速探针', [{'to': 'sf_gate', 'kind': 'exit'},"
+        " {'to': 'sf_repair', 'kind': 'on_error'}]),\n"
+        "    ('sf_gate', '门控裁决', [{'to': 'sf_propose', 'kind': 'loop', 'label': '继续'},"
+        " {'to': 'sf_report', 'kind': 'exit'}]),\n"
+        "    ('sf_repair', '异常自愈', [{'to': 'sf_propose', 'kind': 'loop', 'label': '重跑'},"
+        " {'to': 'sf_report', 'kind': 'exit'}]),\n"
+        "    ('sf_report', '结项归档', []),\n"
+        "]\n\n"
+        "class StepsFlow(Method):\n"
+        "    def _pub(self, ctx, done_ids):\n"
+        "        ctx.publish([\n"
+        "            {\n"
+        "                'id': 'sf-stats',\n"
+        "                'type': 'stats',\n"
+        "                'data': {'items': [\n"
+        "                    {'id': 'round', 'label': '当前轮次', 'value': '1/2', 'pin': True},\n"
+        "                    {'id': 'jobs', 'label': '后台作业', 'value': '3/3', 'pin': True},\n"
+        "                ]},\n"
+        "            },\n"
+        "            {\n"
+        "                'id': 'sf-flow',\n"
+        "                'type': 'steps',\n"
+        "                'title': '八步闭环流程',\n"
+        "                'data': {\n"
+        "                    'steps': [\n"
+        "                        {\n"
+        "                            'id': sid,\n"
+        "                            'label': label,\n"
+        "                            'status': 'done' if sid in done_ids else 'pending',\n"
+        "                            'next': nxt,\n"
+        "                            'ref': {'name': sid},\n"
+        "                        }\n"
+        "                        for sid, label, nxt in STEPS\n"
+        "                    ]\n"
+        "                },\n"
+        "            },\n"
+        "        ])\n\n"
+        "    def on_event(self, ctx, event):\n"
+        "        seq = ['sf_scan', 'sf_check', 'sf_base', 'sf_propose', 'sf_repair',"
+        " 'sf_propose', 'sf_probe', 'sf_gate', 'sf_report']\n"
+        "        idx = int(ctx.state.get('idx', 0))\n"
+        "        done = list(ctx.state.get('done', []))\n"
+        "        if isinstance(event, Started):\n"
+        "            self._pub(ctx, done)\n"
+        "            ctx.state['idx'] = 1\n"
+        "            return [Task(kind='agent', name=seq[0], role='worker', brief='step 0',"
+        " deliverables=['output.json'])]\n"
+        "        if isinstance(event, TaskDone):\n"
+        "            if event.task.name not in done:\n"
+        "                done.append(event.task.name)\n"
+        "            ctx.state['done'] = done\n"
+        "            self._pub(ctx, done)\n"
+        "            if idx >= len(seq):\n"
+        "                return [Finish('completed', summary='八步闭环完成')]\n"
+        "            nxt_name = seq[idx]\n"
+        "            ctx.state['idx'] = idx + 1\n"
+        "            return [Task(kind='agent', name=nxt_name, role='worker', brief=f'step {idx}',"
+        " deliverables=['output.json'])]\n"
+        "        return []\n",
+        encoding="utf-8",
+    )
+    (proj / "grove.yml").write_text("method: steps_flow\nrun:\n  max_parallel: 1\ninputs: {}\n", encoding="utf-8")
     engine = RuntimeEngine(proj)
     run_id = engine.start_or_resume()["run_id"]
-    propose_calls = [0]
-    probe_calls = [0]
 
     def handler(eng: RuntimeEngine, rid: str, rdir: Path, disp: Mapping[str, Any]) -> None:
-        role = disp["role"]
         tid = disp["task_id"]
         tdir = rdir / "tasks" / tid
-
-        def done_json(obj: Mapping[str, Any], summary: str) -> None:
-            (tdir / "output.json").write_text(json.dumps(dict(obj), ensure_ascii=False), encoding="utf-8")
-            eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary=summary)
-
-        if role == "po_flatten":
-            (ws_dir / "scripts").mkdir(parents=True, exist_ok=True)
-            dst = ws_dir / "scripts" / "gate_node.sh"
-            dst.write_bytes(gate_src.read_bytes())
-            dst.chmod(0o755)
-            (ws_dir / "state.json").write_text(
-                '{"completed_rounds":0,"idle_rounds":0,"winner_found":false}', encoding="utf-8"
-            )
-            done_json({"flatten_passed": True}, "工作区勘察通过")
-        elif role == "po_contract":
-            done_json({"viable": True}, "三项契约验证通过")
-        elif role == "po_baseline":
-            done_json(
-                {
-                    "status": "executed",
-                    "jobs": [
-                        {
-                            "vid": "baseline",
-                            "argv": [sys.executable, str(train_script), "baseline", "0.912"],
-                            "resources": {"gpu": 1},
-                        }
-                    ],
-                },
-                "基线剖析完成并启动后台训练",
-            )
-        elif role == "po_propose":
-            propose_calls[0] += 1
-            if propose_calls[0] == 1:
-                done_json({"status": "failed", "error": "算子融合形状不匹配"}, "首轮提案张量形状异常")
-            elif propose_calls[0] == 2:
-                done_json({"status": "executed", "vid": "v001"}, "修复形状并生成变体 v001")
-            else:
-                done_json({"status": "executed", "vid": "v002"}, "生成融合变体 v002")
-        elif role == "po_repair":
-            done_json({"action": "rerun", "target": "po_propose"}, "自愈重跑提案节点")
-        elif role == "po_probe":
-            probe_calls[0] += 1
-            (ws_dir / "state.json").write_text(
-                json.dumps({"completed_rounds": probe_calls[0], "idle_rounds": 0, "winner_found": probe_calls[0] >= 2}),
-                encoding="utf-8",
-            )
-            vid = f"v00{probe_calls[0]}"
-            done_json(
-                {
-                    "status": "executed",
-                    "jobs": [
-                        {
-                            "vid": vid,
-                            "argv": [sys.executable, str(train_script), vid, f"0.91{5 + probe_calls[0]}"],
-                            "resources": {"gpu": 1},
-                        }
-                    ],
-                },
-                f"变体 {vid} 时延实测达标",
-            )
-        elif role == "po_report":
-            done_json({"status": "succeeded", "winner": "v002", "reason": "时延降低 46.1%"}, "输出优胜总结报告")
+        (tdir / "output.json").write_text(json.dumps({"ok": True, "task": tid}), encoding="utf-8")
+        eng.complete_task(rid, tid, disp["dispatch"], status="ok", summary=f"完成 {tid}")
 
     final = _drive_to_finish(engine, proj, run_id, handler)
     assert final["status"] == "finished"
@@ -1235,7 +1223,7 @@ def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnviron
             "greedy": _build_greedy_run,
             "mcts": _build_mcts_run,
             "nas_agent": _build_nas_agent_run,
-            "prof_opt": _build_prof_opt_run,
+            "steps_flow": _build_steps_flow_run,
             "showcase_13": _build_showcase_13_run,
             "fallback_strip": _build_fallback_strip_run,
         }
@@ -1694,7 +1682,7 @@ def test_full_matrix_live_server_views_and_interactions(
                         other_nodes = [n for n in radii if "★" not in n["txt"]]
                         if best_nodes and other_nodes:
                             assert best_nodes[0]["r"] > max(n["r"] for n in other_nodes)
-                    elif key == "prof_opt":
+                    elif key == "steps_flow":
                         assert page.locator(".step-node").count() == 8
                         # Merged right-gutter on_error bus rail must terminate in a single amber arrowhead
                         err_arrows = page.evaluate(
@@ -1804,16 +1792,16 @@ def test_full_matrix_live_server_views_and_interactions(
         assert "def predict" in page.locator("#diff-overlay").inner_text()
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:fullfile:{tag}")
 
-        # 4. Interactive Task Inspector on `steps` node (`prof_opt` `po_propose`)
-        po = audit_env.runs["prof_opt"]
-        _open_ready(page, f"{audit_env.base_url}/#/run/{po.run_id}/process?project={po.project_id}", theme)
-        page.locator('.step-node[data-step-id="po_propose"]').click()
+        # 4. Interactive Task Inspector on `steps` node (`steps_flow` `sf_propose`)
+        sf = audit_env.runs["steps_flow"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{sf.run_id}/process?project={sf.project_id}", theme)
+        page.locator('.step-node[data-step-id="sf_propose"]').click()
         page.wait_for_selector("#inspector:not([hidden]) .insp-body")
         page.locator("#inspector").evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
         page.wait_for_function(
             "() => (document.querySelector('#inspector')?.innerText || '').includes('output.json')"
         )
-        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:prof_opt:steps:{tag}")
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:steps_flow:steps:{tag}")
         assert "output.json" in page.locator("#inspector").inner_text()
 
         # 5. Tables status filter, >10-row "看全部" toggle, empty table row, unified float decimals & Records config
@@ -1885,7 +1873,7 @@ def test_exported_offline_run_page_archives_matrix(
     tag = f"archive:{theme}:{vw}x{vh}"
 
     try:
-        for key in ("evotrias", "nas_agent", "prof_opt", "showcase_13"):
+        for key in ("evotrias", "nas_agent", "steps_flow", "showcase_13"):
             ar = audit_env.runs[key]
             html_text = ar.archive_html.read_text(encoding="utf-8")
             assert html_text.count("data:font/woff2;base64,") == 3
@@ -1984,12 +1972,12 @@ def test_ground_truth_numerical_recomputation_and_style_tokens(
             assert train_accs, "Expected finite trained accuracy scores on disk for nas_agent"
             assert float(payload["best_text"]) == pytest.approx(max(train_accs), abs=1e-4)
 
-        elif key == "prof_opt":
-            # prof_opt pins round ("1/2") and background trains ("3/3"),
+        elif key == "steps_flow":
+            # steps_flow pins round ("1/2") and background jobs ("3/3"),
             # neither of which is a best score;
             # per pages.md §2.1 ("当前最佳：方法钉上来的；没钉时留空"), best_text MUST be empty, NOT "3/3"!
             assert payload["best_text"] == "", (
-                f"Non-best train ratio leaked into Home best_text: {payload['best_text']!r}"
+                f"Non-best job ratio leaked into Home best_text: {payload['best_text']!r}"
             )
 
         elif key == "fallback_strip":

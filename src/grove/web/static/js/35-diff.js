@@ -199,7 +199,7 @@
       <div class="ov-top">
         <div class="ov-crumb"><b class="mono">${esc(taskId)}</b><span class="ov-name">${esc(d.name)}</span><span class="ov-sep" aria-hidden="true">›</span><h2 class="ov-title">${esc(title)}</h2><span class="ov-sub">${esc(sub)}</span></div>
         <div class="ov-ctl">
-          ${detail.choice("差异的显示方式", "统一", 'data-diff-mode="unified"', "并排", 'data-diff-mode="split"', split)}
+          ${opening.fileOnly ? "" : detail.choice("差异的显示方式", "统一", 'data-diff-mode="unified"', "并排", 'data-diff-mode="split"', split)}
           ${many ? `<button type="button" class="btn-ctl${opening.showAll ? " on" : ""}" data-diff-all="${opening.showAll ? "0" : "1"}" aria-pressed="${opening.showAll}">${opening.showAll ? "逐个文件" : "全部文件"}</button>` : ""}
           ${detail.copyLinkBtn()}
           <button type="button" class="btn-ctl" data-close-diff="1" title="回到页面（Esc）">${icon("collapse", 14)}收起</button>

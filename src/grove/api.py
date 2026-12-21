@@ -207,6 +207,7 @@ class Finish:
 
     reason: str = "completed"
     summary: str = ""
+    task_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.reason, str) or not self.reason.strip():
@@ -214,9 +215,16 @@ class Finish:
         if not isinstance(self.summary, str):
             raise TypeError("Finish.summary must be a string")
         object.__setattr__(self, "reason", self.reason.strip())
+        if self.task_id is not None:
+            if not isinstance(self.task_id, str) or not self.task_id.strip():
+                raise ValueError("Finish.task_id must be a non-empty string when provided")
+            object.__setattr__(self, "task_id", self.task_id.strip())
 
     def to_dict(self) -> dict[str, str]:
-        return {"reason": self.reason, "summary": self.summary}
+        payload: dict[str, str] = {"reason": self.reason, "summary": self.summary}
+        if self.task_id is not None:
+            payload["task_id"] = self.task_id
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

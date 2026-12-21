@@ -418,10 +418,7 @@ def _draw_marks(drw: _ProgressDrawing) -> None:
                 pw,
                 22.0,
                 prefer_up=bool(m.get("up", True)),
-                min_x=frame.x0 + 2.0,
-                max_x=frame.x1 - 2.0,
-                min_y=14.0,
-                max_y=frame.y0 - 12.0,
+                bounds=(frame.x0 + 2.0, frame.x1 - 2.0, 14.0, frame.y0 - 12.0),
             )
             y_start = my - 6.0 if py < my else my + 6.0
             y_end = py + 11.0 if py < my else py - 11.0

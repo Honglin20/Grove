@@ -98,9 +98,22 @@ def read_full_task_log(run_dir: Path, task_id: str, *, job_id: str | None = None
     }
 
 
-def transcript_summary(project_dir: Path, run_id: str, task_id: str, *, agent_id: str | None = None) -> dict[str, Any]:
+def transcript_summary(
+    project_dir: Path,
+    run_id: str,
+    task_id: str,
+    *,
+    agent_id: str | None = None,
+    exclude_agent_ids: Sequence[str] = (),
+) -> dict[str, Any]:
     """Where the conversation of the subagent behind one dispatch is, without reading it."""
-    location = find_transcript(project_dir, run_id, task_id, agent_id=agent_id)
+    location = find_transcript(
+        project_dir,
+        run_id,
+        task_id,
+        agent_id=agent_id,
+        exclude_agent_ids=exclude_agent_ids,
+    )
     if location is None:
         return {"found": False}
     try:
@@ -174,15 +187,27 @@ def locate_agent_transcript(
     db_path = run_dir / "grove.db"
     conn = open_db_readonly(db_path)
     try:
-        row = conn.execute(
-            "SELECT agent_session_id FROM dispatches WHERE run_id = ? AND task_id = ? AND dispatch = ?",
-            (run_id, task_id, int(dispatch)),
-        ).fetchone()
+        rows = conn.execute(
+            "SELECT dispatch, agent_session_id FROM dispatches WHERE run_id = ? AND task_id = ?",
+            (run_id, task_id),
+        ).fetchall()
     finally:
         conn.close()
-    if row is None:
+    target_row = next((dict(r) for r in rows if int(r["dispatch"]) == int(dispatch)), None)
+    if target_row is None:
         raise KeyError(f"No dispatch {dispatch} for task {task_id!r} in run {run_id!r}")
-    return find_transcript(project_dir, run_id, task_id, agent_id=dict(row).get("agent_session_id"))
+    sibling_agent_ids = [
+        str(r["agent_session_id"])
+        for r in rows
+        if int(r["dispatch"]) != int(dispatch) and r["agent_session_id"]
+    ]
+    return find_transcript(
+        project_dir,
+        run_id,
+        task_id,
+        agent_id=target_row.get("agent_session_id"),
+        exclude_agent_ids=sibling_agent_ids,
+    )
 
 
 def read_agent_transcript(run_dir: Path, project_dir: Path, run_id: str, task_id: str, dispatch: int) -> dict[str, Any]:
@@ -203,9 +228,9 @@ def _dispatch_history(
 ) -> list[dict[str, Any]]:
     """One entry per dispatch of a task: how it ended, its order and, for an agent's task, where its conversation is."""
     task_id = str(task["task_id"])
+    disp_dicts = [dict(row) for row in disp_rows]
     out: list[dict[str, Any]] = []
-    for row in disp_rows:
-        dd = dict(row)
+    for dd in disp_dicts:
         num = int(dd["dispatch"])
         archived = task_dir / "orders" / f"dispatch-{num}.md"
         named = Path(dd["order_path"]) if dd.get("order_path") else archived
@@ -225,7 +250,18 @@ def _dispatch_history(
             "order_lines": line_count(order_txt),
         }
         if str(task.get("kind")) == "agent":
-            info["transcript"] = transcript_summary(project_dir, run_id, task_id, agent_id=dd.get("agent_session_id"))
+            sib_ids = [
+                str(other["agent_session_id"])
+                for other in disp_dicts
+                if int(other["dispatch"]) != num and other.get("agent_session_id")
+            ]
+            info["transcript"] = transcript_summary(
+                project_dir,
+                run_id,
+                task_id,
+                agent_id=dd.get("agent_session_id"),
+                exclude_agent_ids=sib_ids,
+            )
         out.append(info)
     return out
 
@@ -282,6 +318,19 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
             head_commit=td.get("head_commit"),
         )
     )
+    deliverables = _deliverables_of(task_dir, safe_json_loads(td.get("deliverables_json"), []))
+    changed_files = [
+        {"path": f["path"], "additions": f["additions"], "deletions": f["deletions"]} for f in parsed_files
+    ]
+    has_apply_target = (
+        str(td.get("kind")) == "agent"
+        and str(td.get("status")) == "done"
+        and (
+            bool(td.get("head_commit"))
+            or bool(changed_files)
+            or any(d["exists"] and not str(d["path"]).lower().endswith(".json") for d in deliverables)
+        )
+    )
     log_tail, log_total = _tail_of_log(log_file)
     started_at, finished_at = td.get("started_at"), td.get("finished_at")
     return {
@@ -303,12 +352,11 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
         "order_md": latest_order_md,
         "order_lines": line_count(latest_order_md),
         "dispatches": _dispatch_history(task_dir, project_dir, run_id, td, disp_rows),
-        "deliverables": _deliverables_of(task_dir, safe_json_loads(td.get("deliverables_json"), [])),
-        "changed_files": [
-            {"path": f["path"], "additions": f["additions"], "deletions": f["deletions"]} for f in parsed_files
-        ],
+        "deliverables": deliverables,
+        "changed_files": changed_files,
         "parsed_diff": parsed_files,
         "diff_stat": td.get("diff_stat") or "",
+        "apply_command": f"grove apply {run_id} {task_id} --in-place" if has_apply_target else None,
         "log_tail": log_tail,
         "log_total_lines": log_total,
         "has_more_log": log_total > _LOG_TAIL_LINES,

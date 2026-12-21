@@ -29,16 +29,17 @@ def _format_frontmatter_and_body(frontmatter: Mapping[str, Any], verbatim_body: 
 
 
 def _build_codex_mcp_toml_section(project_dir: Path) -> str:
-    repo_src = str(Path(__file__).resolve().parents[2])
+    repo_src_path = Path(__file__).resolve().parents[2]
     cmd_lit = json.dumps(sys.executable)
     args_lit = json.dumps(["-m", "grove", "mcp", "--project-dir", str(project_dir)])
-    py_lit = json.dumps(repo_src)
-    return (
-        "[mcp_servers.grove]\n"
-        f"command = {cmd_lit}\n"
-        f"args = {args_lit}\n"
-        f"env = {{ PYTHONPATH = {py_lit} }}\n"
-    )
+    lines = [
+        "[mcp_servers.grove]",
+        f"command = {cmd_lit}",
+        f"args = {args_lit}",
+    ]
+    if repo_src_path.name not in ("site-packages", "dist-packages"):
+        lines.append(f"env = {{ PYTHONPATH = {json.dumps(str(repo_src_path))} }}")
+    return "\n".join(lines) + "\n"
 
 
 class CodexHostAdapter(HostAdapter):

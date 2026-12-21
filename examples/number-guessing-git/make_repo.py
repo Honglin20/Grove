@@ -37,7 +37,12 @@ def make_repo(target: Path, *, interpreter: str | None = None) -> Path:
         shutil.copy2(here / rel, dest)
 
     python = (interpreter or sys.executable).replace("\\", "/")
-    config = (here / "grove.yml").read_text(encoding="utf-8").replace('"python3"', f'"{python}"')
+    config = (
+        (here / "grove.yml")
+        .read_text(encoding="utf-8")
+        .replace('"$GROVE_PYTHON"', f'"{python}"')
+        .replace('"python3"', f'"{python}"')
+    )
     (target / "grove.yml").write_text(config, encoding="utf-8")
 
     env = {**os.environ, "GIT_AUTHOR_NAME": "grove-example", "GIT_AUTHOR_EMAIL": "grove-example@localhost",

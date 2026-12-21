@@ -82,12 +82,10 @@ class CollisionMap:
         pill_h: float = 22.0,
         *,
         prefer_up: bool = True,
-        min_x: float = 8.0,
-        max_x: float | None = None,
-        min_y: float = 14.0,
-        max_y: float | None = None,
+        bounds: tuple[float, float | None, float, float | None] | None = None,
     ) -> tuple[float, float]:
         """Find a collision-free center ``(px, py)`` for a rounded pill callout."""
+        min_x, max_x, min_y, max_y = bounds if bounds is not None else (8.0, None, 14.0, None)
         hi_x = (self.width - 8.0) if max_x is None else max_x
         hi_y = (self.height - 14.0) if max_y is None else max_y
         half_w, half_h = pill_w / 2.0, pill_h / 2.0
@@ -171,6 +169,9 @@ class CollisionMap:
         return best_choice
 
 
+_TAIL_PX = 42.0
+
+
 class PlotFrame:
     """Coordinate mapper and frameless axis grid renderer supporting broken-axis ``tail``."""
 
@@ -183,7 +184,6 @@ class PlotFrame:
         yr: tuple[float, float],
         *,
         tail: tuple[float, float] | None = None,
-        tail_px: float = 42.0,
     ) -> None:
         self.w = w
         self.h = h
@@ -195,8 +195,8 @@ class PlotFrame:
         self.xr = [float(xr[0]), float(xr[1]) if xr[1] > xr[0] else float(xr[0]) + 1.0]
         self.yr = [float(yr[0]), float(yr[1]) if yr[1] > yr[0] else float(yr[0]) + 1.0]
         self.tail = (float(tail[0]), float(tail[1])) if tail is not None else None
-        self.yb = self.y0 - (tail_px + 10.0 if self.tail else 0.0)
-        self.broken = (self.y0 - tail_px) if self.tail else None
+        self.yb = self.y0 - (_TAIL_PX + 10.0 if self.tail else 0.0)
+        self.broken = (self.y0 - _TAIL_PX) if self.tail else None
 
     def x(self, v: float) -> float:
         span = self.xr[1] - self.xr[0] or 1.0

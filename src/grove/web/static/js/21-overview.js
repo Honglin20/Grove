@@ -65,7 +65,7 @@
 
   // Four numbers or fewer stand in one row; more make two even rows, unless the column is wide enough for all
   function kpiColumns(count) {
-    return count <= 4 || G.layout.width >= 1180 ? count : 3;
+    return count <= 4 || G.layout.width >= 1180 ? count : Math.ceil(count / 2);
   }
 
   // The base's own numbers: how far the run is, how long it took, how much is under way, what is left of the budget

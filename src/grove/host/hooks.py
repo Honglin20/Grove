@@ -133,7 +133,14 @@ def _bind_to_order_task(project_dir: Path, host: HostName | str, tool_input: Map
     The order must be the one in the run's own directory: a copy of it elsewhere binds nothing. The dispatch
     remembers the agent's key, so that what the agent finishes is credited to that dispatch.
     """
-    raw_file = tool_input.get("file_path") or tool_input.get("path")
+    raw_file = (
+        tool_input.get("file_path")
+        or tool_input.get("filePath")
+        or tool_input.get("path")
+        or tool_input.get("filepath")
+        or tool_input.get("target_file")
+        or tool_input.get("targetFile")
+    )
     if not (isinstance(raw_file, str) and raw_file.strip()):
         return False
     order_file = Path(raw_file.strip())

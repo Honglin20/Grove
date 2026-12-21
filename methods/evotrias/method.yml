@@ -1,8 +1,19 @@
 name: evotrias
 spec: "3.1"
 description: >-
-  谱系感知的程序进化。从多个初始方向并行探索，围绕当前最优持续进化；
-  把有效的尝试蒸馏成 Notes 供后续任务复用，停滞时生成元指导跳出平台期；预算耗尽后写运行总结。
+  多谱系异步程序进化：从多个独立初始方向并行演化，支持跨谱系精英借鉴、
+  经验自动蒸馏（Notes）以及平台期元策略指导（Meta-Guidance）破局。
+
+when_to_use:
+  - "开放式算法设计、复杂启发式发现或长周期深度代码优化（建议预算 ≥ 20～50+ 个候选）"
+  - "希望自动沉淀成功/失败经验并在停滞期自动切换宏观突破方向的研究型任务"
+
+constraints:
+  - "评测输出 JSON 必须包含数值字段 fitness，且固定按最大化（越大越优）寻优（最小化指标请取负号或转换）"
+  - "包含 explorer / notes_writer / meta_writer 辅助代理，单候选 Token 开销高于 greedy 与 mcts"
+  - "支持单文件模式（默认）与多文件 Git Worktree 模式（use_worktree: true，需 Git 仓库）"
+
+recommended_max_parallel: "建议 run.max_parallel 设为 max_concurrent_tasks + 1（默认 5，为经验蒸馏预留 1 个槽位）"
 
 # 接收人工插入：说"基于 <候选> 试试 Y"，这一项排进下一次补位的最前面
 notes: accept

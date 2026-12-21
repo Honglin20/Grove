@@ -1,62 +1,48 @@
-"""Standalone detached job wrapper (`python -m grove.runtime.jobrun ...`).
-
-Lifecycle invariants (grove-v3.md §3.3, §5.3):
-1. First action: atomically write `.hb` (`JobHeartbeat`) via temp file + `os.replace`,
-   and keep refreshing `.hb` periodically while the child process runs.
-2. Spawn target `argv` (no shell) in `cwd` with merged `env` (`GROVE_OUTPUT_JSON`, etc.),
-   streaming stdout/stderr unbuffered into `log_path` (`jobs/<job_id>.log`).
-3. Enforce real-time streaming `WatchSpec` triggers:
-   - `abort_regex`: immediately terminate entire child process group and record
-     `term_reason = FailReason.MATCHED_ABORT` and `matched_line`. The 300 ms target is
-     POSIX-only: on Windows one `taskkill` call costs 0.3-0.6 s and the whole stop 0.6-0.8 s.
-   - `idle_timeout_seconds`: terminate process group when no stdout/stderr bytes arrive
-     for `idle_timeout_seconds`, recording `term_reason = FailReason.IDLE_TIMEOUT`.
-   - `timeout_seconds`: terminate process group on wall-clock timeout, recording
-     `term_reason = FailReason.TIMEOUT`.
-   - `output_regex`: extract latest named capture groups across lines, coercing finite
-     integer/float strings automatically.
-4. Output harvesting priority on exit:
-   `$GROVE_OUTPUT_JSON` file (valid JSON dict) > `output_regex` captured dict >
-   last valid JSON object line in stdout > `{}`.
-5. Final action: atomically write `.exit.json` (`JobExitReceipt`) via temp file + `os.replace`.
-"""
+"""Standalone detached job wrapper (``python -m grove.runtime.jobrun ...``)."""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
 import json
-import math
 import os
-import queue
-import re
-import selectors
 import signal
 import subprocess
-import tempfile
-import threading
 import time
 import traceback
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from grove.runtime import jobs_posix, jobs_windows
-from grove.runtime._atomic import replace_file
-from grove.runtime._contracts import JobExitReceipt, JobHeartbeat, WatchSpec
+from grove.runtime._contracts import JobExitReceipt, WatchSpec
+from grove.runtime._jobrun_stream import (
+    _HEARTBEAT_INTERVAL_SECONDS,
+    _INT_RE,
+    _LOOP_TICK_SECONDS,
+    HeartbeatContext,
+    StreamPipeContext,
+    _coerce_captured_scalar,
+    _current_process_identity,
+    _harvest_output_json,
+    _is_valid_finite_json_value,
+    _LineStreamEvaluator,
+    _parse_json_dict_safe,
+    atomic_write_json,
+    stream_posix_pipe,
+    stream_windows_pipe,
+    write_heartbeat_ctx,
+)
 from grove.runtime._proc import interpreter_for
 from grove.spec import FailReason
 
-_INT_RE: re.Pattern[str] = re.compile(r"^[+-]?[0-9]+$")
-_HEARTBEAT_INTERVAL_SECONDS: float = 0.5
-_LOOP_TICK_SECONDS: float = 0.02
 _ABORT_KILL_GRACE_SECONDS: float = 0.04
 
 
 @dataclass(frozen=True, slots=True)
 class JobRunConfig:
-    """Configuration payload consumed by `grove.runtime.jobrun`."""
+    """Configuration payload consumed by ``grove.runtime.jobrun``."""
 
     job_id: str
     argv: tuple[str, ...]
@@ -110,119 +96,8 @@ class JobRunConfig:
         }
 
 
-def atomic_write_json(target: Path, payload: Mapping[str, Any], *, fsync: bool = False) -> None:
-    """Atomically write JSON `payload` to `target` via same-directory temp file + `os.replace`."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(dict(payload), ensure_ascii=False)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent),
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.flush()
-            if fsync:
-                os.fsync(handle.fileno())
-        replace_file(tmp_path, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _is_valid_finite_json_value(value: Any) -> bool:
-    if value is None or isinstance(value, (bool, int, str)):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, dict):
-        return all(isinstance(k, str) and _is_valid_finite_json_value(v) for k, v in value.items())
-    if isinstance(value, (list, tuple)):
-        return all(_is_valid_finite_json_value(item) for item in value)
-    return False
-
-
-def _parse_json_dict_safe(raw_text: str) -> dict[str, Any] | None:
-    stripped = raw_text.strip()
-    if not (stripped.startswith("{") and stripped.endswith("}")):
-        return None
-    try:
-        parsed = json.loads(stripped)
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    if not _is_valid_finite_json_value(parsed):
-        return None
-    return parsed
-
-
-def _coerce_captured_scalar(raw: str) -> int | float | str:
-    stripped = raw.strip()
-    if not stripped:
-        return raw
-    if _INT_RE.match(stripped):
-        # Avoid turning multi-digit leading-zero identifiers like "007" into int 7, except "0"/"-0"/"+0"
-        digits = stripped.lstrip("+-")
-        if len(digits) == 1 or not digits.startswith("0"):
-            try:
-                return int(stripped)
-            except ValueError:
-                pass
-    try:
-        as_float = float(stripped)
-    except ValueError:
-        return raw
-    if math.isfinite(as_float):
-        return as_float
-    return raw
-
-
-def _current_process_identity() -> tuple[int, int, float]:
-    pid = os.getpid()
-    if os.name == "nt":
-        pgid = pid
-        ctime = jobs_windows.read_process_create_time(pid)
-    else:
-        try:
-            pgid = os.getpgrp()
-        except OSError:
-            pgid = pid
-        ctime = jobs_posix.read_process_create_time(pid)
-    if ctime is None:
-        ctime = time.time()
-    return (pid, max(1, pgid), max(0.0, float(ctime)))
-
-
-def _write_heartbeat(
-    hb_path: Path,
-    *,
-    job_id: str,
-    pid: int,
-    pgid: int,
-    create_time: float,
-    child_pid: int | None = None,
-    child_pgid: int | None = None,
-    child_create_time: float | None = None,
-) -> None:
-    hb = JobHeartbeat(
-        job_id=job_id,
-        pid=pid,
-        pgid=pgid,
-        create_time=create_time,
-        updated_at=time.time(),
-    )
-    payload = hb.to_dict()
-    if child_pid is not None:
-        payload["child_pid"] = child_pid
-    if child_pgid is not None:
-        payload["child_pgid"] = child_pgid
-    if child_create_time is not None:
-        payload["child_create_time"] = child_create_time
-    atomic_write_json(hb_path, payload, fsync=False)
+def _write_heartbeat(hb_path: Path, **kwargs: Any) -> None:
+    write_heartbeat_ctx(HeartbeatContext(hb_path=hb_path, **kwargs))
 
 
 def _terminate_child_tree(
@@ -250,292 +125,202 @@ def _terminate_child_tree(
     try:
         proc.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
-        try:
+        with contextlib.suppress(Exception):
             proc.kill()
             proc.wait(timeout=0.5)
-        except Exception:
-            pass
 
 
-def _harvest_output_json(
-    output_json_path: Path,
-    captured_regex_dict: Mapping[str, Any],
-    last_stdout_json_dict: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    """Harvest structured output strictly per Spec 3.2 §3.3 four-tier priority."""
-    # Priority 1: $GROVE_OUTPUT_JSON file (if valid JSON dict with finite values)
-    if output_json_path.is_file():
-        try:
-            file_text = output_json_path.read_text(encoding="utf-8")
-            parsed_file = _parse_json_dict_safe(file_text)
-            if parsed_file is not None:
-                return parsed_file
-        except (OSError, UnicodeDecodeError):
-            pass
+def _prepare_child_launch(config: JobRunConfig) -> tuple[list[str], dict[str, str]]:
+    """Build merged child environment and resolve Python launcher handover."""
+    config.log_path.parent.mkdir(parents=True, exist_ok=True)
+    config.output_json_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Priority 2: output_regex captured dictionary (if any named group matched)
-    if captured_regex_dict:
-        return dict(captured_regex_dict)
+    merged_env = dict(os.environ)
+    orig_py = merged_env.pop("_GROVE_ORIG_PYTHONPATH", None)
+    if orig_py is not None and "PYTHONPATH" not in config.env:
+        if orig_py:
+            merged_env["PYTHONPATH"] = orig_py
+        else:
+            merged_env.pop("PYTHONPATH", None)
+    merged_env.update(config.env)
+    merged_env["GROVE_OUTPUT_JSON"] = str(config.output_json_path)
+    merged_env.setdefault("PYTHONUNBUFFERED", "1")
 
-    # Priority 3: last valid JSON object line in stdout
-    if last_stdout_json_dict is not None:
-        return dict(last_stdout_json_dict)
-
-    # Priority 4: empty dict fallback
-    return {}
+    child_argv = list(config.argv)
+    if child_argv:
+        child_argv[0], handover_env = interpreter_for(child_argv[0], merged_env, str(config.cwd))
+        merged_env.update(handover_env)
+    return child_argv, merged_env
 
 
-class _LineStreamEvaluator:
-    """Incremental line parser enforcing `abort_regex`, `output_regex`, and JSON-line tracking."""
+def _spawn_target_process(
+    config: JobRunConfig,
+    child_argv: Sequence[str],
+    merged_env: Mapping[str, str],
+    log_file: BinaryIO,
+) -> tuple[subprocess.Popen[bytes] | None, int | None, float | None, int | None, FailReason | None]:
+    """Spawn target child process, recording 127/126 errors into ``log_file`` on launch failure."""
+    try:
+        if os.name == "nt":
+            proc = subprocess.Popen(
+                list(child_argv),
+                cwd=str(config.cwd),
+                env=dict(merged_env),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=jobs_windows.CREATE_NEW_PROCESS_GROUP | jobs_windows.CREATE_NO_WINDOW,
+                close_fds=True,
+            )
+            return proc, proc.pid, jobs_windows.read_process_create_time(proc.pid), None, None
 
-    def __init__(self, watch: WatchSpec) -> None:
-        self._abort_patterns = tuple(re.compile(p) for p in watch.abort_regex)
-        self._output_patterns = tuple(re.compile(p) for p in watch.output_regex)
-        self._pending = bytearray()
-        self.captured_regex: dict[str, Any] = {}
-        self.last_stdout_json: dict[str, Any] | None = None
-        self.abort_matched_line: str | None = None
+        proc = subprocess.Popen(
+            list(child_argv),
+            cwd=str(config.cwd),
+            env=dict(merged_env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return proc, proc.pid, jobs_posix.read_process_create_time(proc.pid), None, None
+    except FileNotFoundError as exc:
+        log_file.write(f"grove.jobrun: executable not found: {config.argv[0]!r} ({exc})\n".encode())
+        log_file.flush()
+        return None, None, None, 127, FailReason.EXIT
+    except OSError as exc:
+        log_file.write(f"grove.jobrun: failed to launch {config.argv[0]!r}: {exc}\n".encode())
+        log_file.flush()
+        return None, None, None, 126, FailReason.EXIT
 
-    def feed_bytes(self, chunk: bytes) -> bool:
-        """Process incoming raw bytes; return True immediately if `abort_regex` fired."""
-        if not chunk:
-            return self.abort_matched_line is not None
-        self._pending.extend(chunk)
-        while True:
-            nl_idx = self._pending.find(b"\n")
-            if nl_idx == -1:
-                break
-            raw_line = bytes(self._pending[:nl_idx])
-            del self._pending[: nl_idx + 1]
-            if self._inspect_line(raw_line):
-                return True
-        return False
 
-    def flush_trailing(self) -> bool:
-        """Inspect any trailing unterminated line at EOF; return True if `abort_regex` fired."""
-        if not self._pending:
-            return self.abort_matched_line is not None
-        raw_line = bytes(self._pending)
-        self._pending.clear()
-        return self._inspect_line(raw_line)
+def _run_streamed_child(
+    proc: subprocess.Popen[bytes],
+    log_file: BinaryIO,
+    evaluator: _LineStreamEvaluator,
+    config: JobRunConfig,
+    hb: HeartbeatContext,
+    is_stopped: Any,
+) -> tuple[int | None, FailReason | None, str | None]:
+    """Stream child output until termination and reap the child process group."""
+    assert proc.stdout is not None
+    write_heartbeat_ctx(hb)
+    streamer = _stream_windows_pipe if os.name == "nt" else _stream_posix_pipe
+    term_reason, matched_line = streamer(
+        proc=proc,
+        pipe=proc.stdout,
+        log_file=log_file,
+        evaluator=evaluator,
+        config=config,
+        pid=hb.pid,
+        pgid=hb.pgid,
+        create_time=hb.create_time,
+        child_pgid=hb.child_pgid,
+        child_ctime=hb.child_create_time,
+        is_stopped=is_stopped,
+    )
 
-    def _inspect_line(self, raw_line: bytes) -> bool:
-        text = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+    grace = _ABORT_KILL_GRACE_SECONDS if term_reason is not None else 0.05
+    _terminate_child_tree(
+        proc,
+        child_pgid=hb.child_pgid,
+        child_create_time=hb.child_create_time,
+        grace_seconds=grace,
+    )
+    if term_reason is None and evaluator.flush_trailing():
+        term_reason = FailReason.MATCHED_ABORT
+        matched_line = evaluator.abort_matched_line
 
-        parsed_json = _parse_json_dict_safe(text)
-        if parsed_json is not None:
-            self.last_stdout_json = parsed_json
+    raw_rc = proc.poll()
+    if raw_rc is None:
+        raw_rc = proc.wait(timeout=1.0)
+    with contextlib.suppress(OSError):
+        proc.stdout.close()
+    return raw_rc, term_reason, matched_line
 
-        for out_pat in self._output_patterns:
-            out_match = out_pat.search(text)
-            if out_match is not None:
-                for key, val in out_match.groupdict().items():
-                    if val is not None:
-                        self.captured_regex[key] = _coerce_captured_scalar(val)
 
-        if self.abort_matched_line is None:
-            for abort_pat in self._abort_patterns:
-                if abort_pat.search(text) is not None:
-                    self.abort_matched_line = text
-                    return True
-        return False
+def _resolve_exit_code_and_reason(
+    raw_returncode: int | None,
+    term_reason: FailReason | None,
+    stop_signal_received: bool,
+) -> tuple[int, FailReason | None]:
+    if stop_signal_received and term_reason is None:
+        term_reason = FailReason.KILLED
+    if term_reason is not None:
+        if raw_returncode is not None and raw_returncode != 0:
+            return int(raw_returncode), term_reason
+        return (-9 if term_reason == FailReason.KILLED else -15), term_reason
+    final_code = int(raw_returncode if raw_returncode is not None else 1)
+    return final_code, (FailReason.EXIT if final_code != 0 else None)
 
 
 def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
-    """Execute a managed job wrapper lifecycle from initial `.hb` through atomic `.exit.json`."""
+    """Execute a managed job wrapper lifecycle from initial ``.hb`` through atomic ``.exit.json``."""
     pid, pgid, create_time = _current_process_identity()
-
-    # 1. FIRST ACTION: Atomically write `.hb` before spawning target child
-    _write_heartbeat(
-        config.hb_path,
+    base_hb = HeartbeatContext(
+        hb_path=config.hb_path,
         job_id=config.job_id,
         pid=pid,
         pgid=pgid,
         create_time=create_time,
     )
+    write_heartbeat_ctx(base_hb)
 
     stop_signal_received = False
 
     def _handle_stop_signal(signum: int, frame: Any) -> None:
+        del signum, frame
         nonlocal stop_signal_received
         stop_signal_received = True
 
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
-    try:
+    with contextlib.suppress(ValueError, OSError):
         signal.signal(signal.SIGTERM, _handle_stop_signal)
         signal.signal(signal.SIGINT, _handle_stop_signal)
-    except (ValueError, OSError):
-        pass
 
-    config.log_path.parent.mkdir(parents=True, exist_ok=True)
-    config.output_json_path.parent.mkdir(parents=True, exist_ok=True)
-
-    merged_env = dict(os.environ)
-    merged_env.update(config.env)
-    merged_env["GROVE_OUTPUT_JSON"] = str(config.output_json_path)
-    merged_env.setdefault("PYTHONUNBUFFERED", "1")
-
-    # A task that names this venv's launcher for its interpreter gets the interpreter behind it
-    # (grove.runtime._proc), so that the flags this wrapper starts it with are the ones that apply.
-    child_argv = list(config.argv)
-    if child_argv:
-        child_argv[0], handover_env = interpreter_for(child_argv[0], merged_env, str(config.cwd))
-        merged_env.update(handover_env)
-
-    term_reason: FailReason | None = None
-    matched_line: str | None = None
-    raw_returncode: int | None = None
+    child_argv, merged_env = _prepare_child_launch(config)
     evaluator = _LineStreamEvaluator(config.watch)
+    matched_line: str | None = None
 
     try:
         with open(config.log_path, "wb") as log_file:
-            try:
-                if os.name == "nt":
-                    proc = subprocess.Popen(
-                        child_argv,
-                        cwd=str(config.cwd),
-                        env=merged_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        creationflags=jobs_windows.CREATE_NEW_PROCESS_GROUP | jobs_windows.CREATE_NO_WINDOW,
-                        close_fds=True,
-                    )
-                    child_pgid = proc.pid
-                    child_ctime = jobs_windows.read_process_create_time(proc.pid)
-                else:
-                    proc = subprocess.Popen(
-                        child_argv,
-                        cwd=str(config.cwd),
-                        env=merged_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                    child_pgid = proc.pid
-                    child_ctime = jobs_posix.read_process_create_time(proc.pid)
-            except FileNotFoundError as exc:
-                msg = f"grove.jobrun: executable not found: {config.argv[0]!r} ({exc})\n".encode()
-                log_file.write(msg)
-                log_file.flush()
-                raw_returncode = 127
-                term_reason = FailReason.EXIT
-                proc = None
-                child_pgid = None
-                child_ctime = None
-            except OSError as exc:
-                msg = f"grove.jobrun: failed to launch {config.argv[0]!r}: {exc}\n".encode()
-                log_file.write(msg)
-                log_file.flush()
-                raw_returncode = 126
-                term_reason = FailReason.EXIT
-                proc = None
-                child_pgid = None
-                child_ctime = None
-
+            proc, child_pgid, child_ctime, raw_rc, term_reason = _spawn_target_process(
+                config, child_argv, merged_env, log_file
+            )
             if proc is not None and proc.stdout is not None:
-                _write_heartbeat(
-                    config.hb_path,
-                    job_id=config.job_id,
-                    pid=pid,
-                    pgid=pgid,
-                    create_time=create_time,
+                child_hb = replace(
+                    base_hb,
                     child_pid=proc.pid,
                     child_pgid=child_pgid,
                     child_create_time=child_ctime,
                 )
-
-                if os.name == "nt":
-                    term_reason, matched_line = _stream_windows_pipe(
-                        proc=proc,
-                        pipe=proc.stdout,
-                        log_file=log_file,
-                        evaluator=evaluator,
-                        config=config,
-                        pid=pid,
-                        pgid=pgid,
-                        create_time=create_time,
-                        child_pgid=child_pgid,
-                        child_ctime=child_ctime,
-                        is_stopped=lambda: stop_signal_received,
-                    )
-                else:
-                    term_reason, matched_line = _stream_posix_pipe(
-                        proc=proc,
-                        pipe=proc.stdout,
-                        log_file=log_file,
-                        evaluator=evaluator,
-                        config=config,
-                        pid=pid,
-                        pgid=pgid,
-                        create_time=create_time,
-                        child_pgid=child_pgid,
-                        child_ctime=child_ctime,
-                        is_stopped=lambda: stop_signal_received,
-                    )
-
-                if term_reason is not None:
-                    _terminate_child_tree(
-                        proc,
-                        child_pgid=child_pgid,
-                        child_create_time=child_ctime,
-                        grace_seconds=_ABORT_KILL_GRACE_SECONDS,
-                    )
-                else:
-                    # Ensure any lingering background grandchildren in child_pgid are cleaned up
-                    _terminate_child_tree(
-                        proc,
-                        child_pgid=child_pgid,
-                        child_create_time=child_ctime,
-                        grace_seconds=0.05,
-                    )
-
-                    # Inspect any trailing line without newline at EOF
-                    if evaluator.flush_trailing():
-                        term_reason = FailReason.MATCHED_ABORT
-                        matched_line = evaluator.abort_matched_line
-
-                raw_returncode = proc.poll()
-                if raw_returncode is None:
-                    raw_returncode = proc.wait(timeout=1.0)
-                with contextlib.suppress(OSError):
-                    proc.stdout.close()
-
+                raw_rc, term_reason, matched_line = _run_streamed_child(
+                    proc,
+                    log_file,
+                    evaluator,
+                    config,
+                    child_hb,
+                    lambda: stop_signal_received,
+                )
             log_file.flush()
     finally:
-        try:
+        with contextlib.suppress(ValueError, OSError):
             signal.signal(signal.SIGTERM, prev_sigterm)
             signal.signal(signal.SIGINT, prev_sigint)
-        except (ValueError, OSError):
-            pass
 
     try:
         final_offset = config.log_path.stat().st_size if config.log_path.is_file() else 0
     except OSError:
         final_offset = 0
 
-    if stop_signal_received and term_reason is None:
-        term_reason = FailReason.KILLED
-
-    if term_reason is not None:
-        if raw_returncode is not None and raw_returncode != 0:
-            final_exit_code = int(raw_returncode)
-        else:
-            final_exit_code = -9 if term_reason == FailReason.KILLED else -15
-    else:
-        final_exit_code = int(raw_returncode if raw_returncode is not None else 1)
-        if final_exit_code != 0:
-            term_reason = FailReason.EXIT
-
+    final_exit_code, term_reason = _resolve_exit_code_and_reason(raw_rc, term_reason, stop_signal_received)
     harvested = _harvest_output_json(
         config.output_json_path,
         evaluator.captured_regex,
         evaluator.last_stdout_json,
     )
-
     receipt = JobExitReceipt(
         job_id=config.job_id,
         exit_code=final_exit_code,
@@ -545,199 +330,60 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
         output_json=harvested,
         final_offset=final_offset,
     )
-    # 5. FINAL ACTION: Atomically write `.exit.json`
     atomic_write_json(config.exit_path, receipt.to_dict(), fsync=True)
     return receipt
 
 
-def _stream_posix_pipe(
-    *,
-    proc: subprocess.Popen[bytes],
-    pipe: BinaryIO,
-    log_file: BinaryIO,
-    evaluator: _LineStreamEvaluator,
-    config: JobRunConfig,
-    pid: int,
-    pgid: int,
-    create_time: float,
-    child_pgid: int | None,
-    child_ctime: float | None,
-    is_stopped: Any,
-) -> tuple[FailReason | None, str | None]:
-    fd = pipe.fileno()
-    os.set_blocking(fd, False)
-    sel = selectors.DefaultSelector()
-    sel.register(fd, selectors.EVENT_READ)
-
-    start_mono = time.monotonic()
-    last_byte_mono = start_mono
-    last_hb_mono = start_mono
-    child_exited_mono: float | None = None
-
-    idle_limit = config.watch.idle_timeout_seconds
-    wall_limit = config.watch.timeout_seconds
-
-    try:
-        while True:
-            if is_stopped():
-                return (FailReason.KILLED, None)
-
-            events = sel.select(timeout=_LOOP_TICK_SECONDS)
-            now_mono = time.monotonic()
-            eof_seen = False
-
-            if events:
-                while True:
-                    try:
-                        chunk = os.read(fd, 16384)
-                    except BlockingIOError:
-                        break
-                    except OSError:
-                        eof_seen = True
-                        break
-                    if not chunk:
-                        eof_seen = True
-                        break
-                    log_file.write(chunk)
-                    log_file.flush()
-                    last_byte_mono = now_mono
-                    if evaluator.feed_bytes(chunk):
-                        return (FailReason.MATCHED_ABORT, evaluator.abort_matched_line)
-
-            if is_stopped():
-                return (FailReason.KILLED, None)
-
-            if eof_seen:
-                return (None, None)
-
-            if proc.poll() is not None:
-                if child_exited_mono is None:
-                    child_exited_mono = now_mono
-                elif (now_mono - child_exited_mono) >= 0.05:
-                    # Root child exited and pipe stayed open only due to a background descendant
-                    return (None, None)
-
-            if wall_limit is not None and (now_mono - start_mono) >= wall_limit:
-                return (FailReason.TIMEOUT, None)
-
-            if idle_limit is not None and (now_mono - last_byte_mono) >= idle_limit:
-                return (FailReason.IDLE_TIMEOUT, None)
-
-            if (now_mono - last_hb_mono) >= _HEARTBEAT_INTERVAL_SECONDS:
-                _write_heartbeat(
-                    config.hb_path,
-                    job_id=config.job_id,
-                    pid=pid,
-                    pgid=pgid,
-                    create_time=create_time,
-                    child_pid=proc.pid,
-                    child_pgid=child_pgid,
-                    child_create_time=child_ctime,
-                )
-                last_hb_mono = now_mono
-    finally:
-        sel.close()
+def _stream_posix_pipe(**kwargs: Any) -> tuple[FailReason | None, str | None]:
+    cfg: JobRunConfig = kwargs["config"]
+    hb = HeartbeatContext(
+        hb_path=cfg.hb_path,
+        job_id=cfg.job_id,
+        pid=kwargs["pid"],
+        pgid=kwargs["pgid"],
+        create_time=kwargs["create_time"],
+        child_pid=kwargs["proc"].pid,
+        child_pgid=kwargs["child_pgid"],
+        child_create_time=kwargs["child_ctime"],
+    )
+    return stream_posix_pipe(
+        StreamPipeContext(
+            proc=kwargs["proc"],
+            pipe=kwargs["pipe"],
+            log_file=kwargs["log_file"],
+            evaluator=kwargs["evaluator"],
+            hb=hb,
+            idle_limit=cfg.watch.idle_timeout_seconds,
+            wall_limit=cfg.watch.timeout_seconds,
+            is_stopped=kwargs["is_stopped"],
+        )
+    )
 
 
-def _stream_windows_pipe(
-    *,
-    proc: subprocess.Popen[bytes],
-    pipe: BinaryIO,
-    log_file: BinaryIO,
-    evaluator: _LineStreamEvaluator,
-    config: JobRunConfig,
-    pid: int,
-    pgid: int,
-    create_time: float,
-    child_pgid: int | None,
-    child_ctime: float | None,
-    is_stopped: Any,
-) -> tuple[FailReason | None, str | None]:
-    chunk_queue: queue.Queue[bytes | None] = queue.Queue()
-    fd = pipe.fileno()
-
-    def _reader() -> None:
-        while True:
-            try:
-                data = os.read(fd, 8192)
-            except OSError:
-                chunk_queue.put(None)
-                return
-            if not data:
-                chunk_queue.put(None)
-                return
-            chunk_queue.put(data)
-
-    reader_thread = threading.Thread(target=_reader, daemon=True)
-    reader_thread.start()
-
-    start_mono = time.monotonic()
-    last_byte_mono = start_mono
-    last_hb_mono = start_mono
-    child_exited_mono: float | None = None
-
-    idle_limit = config.watch.idle_timeout_seconds
-    wall_limit = config.watch.timeout_seconds
-
-    while True:
-        if is_stopped():
-            return (FailReason.KILLED, None)
-
-        try:
-            item = chunk_queue.get(timeout=_LOOP_TICK_SECONDS)
-            got_item = True
-        except queue.Empty:
-            item = None
-            got_item = False
-
-        now_mono = time.monotonic()
-        if got_item:
-            if item is None:
-                return (FailReason.KILLED, None) if is_stopped() else (None, None)
-            log_file.write(item)
-            log_file.flush()
-            last_byte_mono = now_mono
-            if evaluator.feed_bytes(item):
-                return (FailReason.MATCHED_ABORT, evaluator.abort_matched_line)
-
-            # Drain any immediately queued chunks without sleeping
-            while True:
-                try:
-                    extra = chunk_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if extra is None:
-                    return (FailReason.KILLED, None) if is_stopped() else (None, None)
-                log_file.write(extra)
-                log_file.flush()
-                last_byte_mono = now_mono
-                if evaluator.feed_bytes(extra):
-                    return (FailReason.MATCHED_ABORT, evaluator.abort_matched_line)
-
-        if proc.poll() is not None:
-            if child_exited_mono is None:
-                child_exited_mono = now_mono
-            elif (now_mono - child_exited_mono) >= 0.05 and chunk_queue.empty():
-                return (None, None)
-
-        if wall_limit is not None and (now_mono - start_mono) >= wall_limit:
-            return (FailReason.TIMEOUT, None)
-
-        if idle_limit is not None and (now_mono - last_byte_mono) >= idle_limit:
-            return (FailReason.IDLE_TIMEOUT, None)
-
-        if (now_mono - last_hb_mono) >= _HEARTBEAT_INTERVAL_SECONDS:
-            _write_heartbeat(
-                config.hb_path,
-                job_id=config.job_id,
-                pid=pid,
-                pgid=pgid,
-                create_time=create_time,
-                child_pid=proc.pid,
-                child_pgid=child_pgid,
-                child_create_time=child_ctime,
-            )
-            last_hb_mono = now_mono
+def _stream_windows_pipe(**kwargs: Any) -> tuple[FailReason | None, str | None]:
+    cfg: JobRunConfig = kwargs["config"]
+    hb = HeartbeatContext(
+        hb_path=cfg.hb_path,
+        job_id=cfg.job_id,
+        pid=kwargs["pid"],
+        pgid=kwargs["pgid"],
+        create_time=kwargs["create_time"],
+        child_pid=kwargs["proc"].pid,
+        child_pgid=kwargs["child_pgid"],
+        child_create_time=kwargs["child_ctime"],
+    )
+    return stream_windows_pipe(
+        StreamPipeContext(
+            proc=kwargs["proc"],
+            pipe=kwargs["pipe"],
+            log_file=kwargs["log_file"],
+            evaluator=kwargs["evaluator"],
+            hb=hb,
+            idle_limit=cfg.watch.idle_timeout_seconds,
+            wall_limit=cfg.watch.timeout_seconds,
+            is_stopped=kwargs["is_stopped"],
+        )
+    )
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -761,29 +407,25 @@ def main(cli_args: Sequence[str] | None = None) -> int:
     ns = parser.parse_args(list(cli_args) if cli_args is not None else None)
 
     if ns.spec:
-        spec_payload = json.loads(Path(ns.spec).read_text(encoding="utf-8"))
-        config = JobRunConfig.from_dict(spec_payload)
+        config = JobRunConfig.from_dict(json.loads(Path(ns.spec).read_text(encoding="utf-8")))
     else:
         rem = list(ns.argv or ())
         if rem and rem[0] == "--":
             rem = rem[1:]
         if not ns.job_id or not rem:
             parser.error("Either --spec <path> or (--job-id <id> ... -- <argv...>) is required")
-        watch_dict = json.loads(ns.watch_json) if ns.watch_json else {}
-        env_dict = json.loads(ns.env_json) if ns.env_json else {}
         cwd_path = Path(ns.cwd) if ns.cwd else Path.cwd()
-        base_jobs = cwd_path
         config = JobRunConfig.from_dict(
             {
                 "job_id": ns.job_id,
                 "argv": rem,
                 "cwd": str(cwd_path),
-                "env": env_dict,
-                "log_path": ns.log_path or str(base_jobs / f"{ns.job_id}.log"),
-                "hb_path": ns.hb_path or str(base_jobs / f"{ns.job_id}.hb"),
-                "exit_path": ns.exit_path or str(base_jobs / f"{ns.job_id}.exit.json"),
-                "output_json_path": ns.output_json_path or str(base_jobs / f"{ns.job_id}.out.json"),
-                "watch": watch_dict,
+                "env": json.loads(ns.env_json) if ns.env_json else {},
+                "log_path": ns.log_path or str(cwd_path / f"{ns.job_id}.log"),
+                "hb_path": ns.hb_path or str(cwd_path / f"{ns.job_id}.hb"),
+                "exit_path": ns.exit_path or str(cwd_path / f"{ns.job_id}.exit.json"),
+                "output_json_path": ns.output_json_path or str(cwd_path / f"{ns.job_id}.out.json"),
+                "watch": json.loads(ns.watch_json) if ns.watch_json else {},
                 "timeout_seconds": ns.timeout_seconds,
             }
         )
@@ -800,14 +442,15 @@ def main(cli_args: Sequence[str] | None = None) -> int:
 def _record_wrapper_crash(config: JobRunConfig, exc: BaseException) -> int:
     """Append the traceback to the job log and write a ``lost`` receipt for a wrapper that died itself."""
     detail = f"grove.jobrun wrapper crashed: {type(exc).__name__}: {exc}"
-    try:
+    with contextlib.suppress(OSError):
         config.log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(config.log_path, "ab") as log_file:
             log_file.write(f"\n{detail}\n{traceback.format_exc()}\n".encode())
-    except OSError:
-        pass
 
-    final_offset = config.log_path.stat().st_size if config.log_path.is_file() else 0
+    try:
+        final_offset = config.log_path.stat().st_size if config.log_path.is_file() else 0
+    except OSError:
+        final_offset = 0
     receipt = JobExitReceipt(
         job_id=config.job_id,
         exit_code=-1,
@@ -820,6 +463,24 @@ def _record_wrapper_crash(config: JobRunConfig, exc: BaseException) -> int:
     with contextlib.suppress(OSError):
         atomic_write_json(config.exit_path, receipt.to_dict(), fsync=True)
     return 1
+
+
+__all__ = [
+    "_ABORT_KILL_GRACE_SECONDS",
+    "_HEARTBEAT_INTERVAL_SECONDS",
+    "_INT_RE",
+    "_LOOP_TICK_SECONDS",
+    "JobRunConfig",
+    "_LineStreamEvaluator",
+    "_coerce_captured_scalar",
+    "_current_process_identity",
+    "_harvest_output_json",
+    "_is_valid_finite_json_value",
+    "_parse_json_dict_safe",
+    "atomic_write_json",
+    "execute_jobrun",
+    "main",
+]
 
 
 if __name__ == "__main__":

@@ -128,14 +128,60 @@ def _points_at(path: Path, run_id: str, task_id: str) -> bool:
     return f"tasks/{task_id}/" in text and run_id in text
 
 
-def _transcript_files(projects: Path, project_dir: Path | str) -> list[Path]:
-    """Subagent transcripts of ``project_dir``; every project's when none is filed under the expected key."""
+def _transcript_file_groups(projects: Path, project_dir: Path | str) -> tuple[list[Path], list[Path]]:
+    """Return ``(own_project_files, fallback_other_project_files)`` so ``own`` is searched before fallback."""
     key_dir = projects / project_key(project_dir)
-    if key_dir.is_dir():
-        own = sorted(key_dir.glob("*/subagents/agent-*.jsonl"))
-        if own:
-            return own
-    return sorted(projects.glob("*/subagents/agent-*.jsonl"))
+    own = sorted(key_dir.glob("*/subagents/agent-*.jsonl")) if key_dir.is_dir() else []
+    own_set = set(own)
+    others = [p for p in sorted(projects.glob("*/*/subagents/agent-*.jsonl")) if p not in own_set]
+    return own, others
+
+
+def _collect_host_listings(
+    project_dir: Path | str,
+    homes: Sequence[tuple[str, Path]] | None,
+) -> tuple[list[tuple[str, list[Path]]], ...]:
+    own_listings: list[tuple[str, list[Path]]] = []
+    other_listings: list[tuple[str, list[Path]]] = []
+    for host, root in config_dirs(homes):
+        projects = root / "projects"
+        if projects.is_dir():
+            own, others = _transcript_file_groups(projects, project_dir)
+            if own:
+                own_listings.append((host, own))
+            if others:
+                other_listings.append((host, others))
+    return (own_listings, other_listings)
+
+
+def _find_by_bound_agent_id(
+    listing_tiers: Sequence[Sequence[tuple[str, list[Path]]]],
+    safe_agent: str,
+    run_id: str,
+    task_id: str,
+) -> TranscriptLocation | None:
+    wanted = f"agent-{safe_agent}.jsonl"
+    for listings in listing_tiers:
+        for host, files in listings:
+            for path in files:
+                if path.name == wanted and _points_at(path, run_id, task_id):
+                    return TranscriptLocation(host, path, "agent_id")
+    return None
+
+
+def _find_by_order_prompt(
+    listing_tiers: Sequence[Sequence[tuple[str, list[Path]]]],
+    excluded_names: set[str],
+    run_id: str,
+    task_id: str,
+) -> TranscriptLocation | None:
+    for listings in listing_tiers:
+        for host, files in listings:
+            newest = sorted(files, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0, reverse=True)
+            for path in newest[:_SCAN_LIMIT]:
+                if path.name not in excluded_names and _points_at(path, run_id, task_id):
+                    return TranscriptLocation(host, path, "order_path")
+    return None
 
 
 def find_transcript(
@@ -144,12 +190,14 @@ def find_transcript(
     task_id: str,
     *,
     agent_id: str | None = None,
+    exclude_agent_ids: Sequence[str] = (),
     homes: Sequence[tuple[str, Path]] | None = None,
 ) -> TranscriptLocation | None:
     """The transcript of the subagent that worked on ``task_id`` of ``run_id``, or ``None``.
 
     The agent id the hook bound to the dispatch is tried first; failing that, the transcripts of the
-    project are searched, newest first, for one that was started with this task's work order.
+    project are searched, newest first, for one that was started with this task's work order (skipping
+    transcripts already bound to sibling dispatches of the same task).
     """
     run_id = str(run_id or "").strip()
     task_id = str(task_id or "").strip()
@@ -159,26 +207,17 @@ def find_transcript(
     if safe_agent and not _AGENT_ID_RE.fullmatch(safe_agent):
         safe_agent = ""
 
-    listings: list[tuple[str, list[Path]]] = []
-    for host, root in config_dirs(homes):
-        projects = root / "projects"
-        if projects.is_dir():
-            listings.append((host, _transcript_files(projects, project_dir)))
-
-    # The bound agent id is exact, so it is looked for in every host's directory before any search by prompt.
+    excluded_names = {
+        f"agent-{str(aid).strip()}.jsonl"
+        for aid in exclude_agent_ids
+        if isinstance(aid, str) and aid.strip() and str(aid).strip() != safe_agent
+    }
+    listing_tiers = _collect_host_listings(project_dir, homes)
     if safe_agent:
-        wanted = f"agent-{safe_agent}.jsonl"
-        for host, files in listings:
-            for path in files:
-                if path.name == wanted and _points_at(path, run_id, task_id):
-                    return TranscriptLocation(host, path, "agent_id")
-
-    for host, files in listings:
-        newest = sorted(files, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0, reverse=True)
-        for path in newest[:_SCAN_LIMIT]:
-            if _points_at(path, run_id, task_id):
-                return TranscriptLocation(host, path, "order_path")
-    return None
+        bound = _find_by_bound_agent_id(listing_tiers, safe_agent, run_id, task_id)
+        if bound is not None:
+            return bound
+    return _find_by_order_prompt(listing_tiers, excluded_names, run_id, task_id)
 
 
 def _clamp(text: str, limit: int) -> str:
@@ -187,6 +226,7 @@ def _clamp(text: str, limit: int) -> str:
 
 def _brief(name: str, raw_input: Any) -> str:
     """One line naming what a tool call is about: the file, the command, the pattern, else the raw input."""
+    del name
     if not isinstance(raw_input, dict):
         return _clamp(json.dumps(raw_input, ensure_ascii=False), 160) if raw_input is not None else ""
     lowered = {str(k).lower(): v for k, v in raw_input.items()}
@@ -268,6 +308,7 @@ def _read_response(message: Mapping[str, Any], at: str, items: _Items) -> str:
     if usage is not None and first is not None:
         items.messages[first]["usage"] = usage
     return str(message["model"]) if message.get("model") else ""
+
 
 def _read_user_turn(message: Mapping[str, Any], at: str, items: _Items) -> None:
     """The items of one user turn: what was said, and what a tool answered."""

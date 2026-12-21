@@ -86,22 +86,30 @@ BASH_TOOLS: frozenset[str] = frozenset(
 
 WRITE_PATH_KEYS: tuple[str, ...] = (
     "file_path",
+    "filePath",
     "path",
     "notebook_path",
+    "notebookPath",
     "target_file",
+    "targetFile",
     "filepath",
     "file",
     "destination",
     "to_path",
+    "toPath",
     "source_path",
+    "sourcePath",
 )
 
 
 READ_PATH_KEYS: tuple[str, ...] = (
     "file_path",
+    "filePath",
     "path",
     "notebook_path",
+    "notebookPath",
     "target_file",
+    "targetFile",
     "filepath",
     "file",
 )

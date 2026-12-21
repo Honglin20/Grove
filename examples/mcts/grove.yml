@@ -7,8 +7,8 @@ run:
 # 方法输入段：含义见 methods/mcts/method.yml
 # $ARTIFACT 由 mcts 替换为当前候选程序路径；$OUTPUT_JSON 由基座替换为评测任务下的 output.json
 inputs:
-  goal: 猜一个 1 到 100000 之间的秘密整数（由 ../number-guessing/evaluator.py 评分）。越接近秘密整数得分越高，猜中得 1.0
-  evaluator: ["python", "../number-guessing/evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
+  goal: 猜一个 1 到 100000 之间的秘密整数（由客观评测器打分）。越接近秘密整数得分越高，猜中得 1.0
+  evaluator: ["$GROVE_PYTHON", "../number-guessing/evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
   artifact: guess.py
   initial_program: ../number-guessing/initial_program.py
   max_total_tasks: 12

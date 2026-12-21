@@ -6,12 +6,13 @@ run:
   max_parallel: 3
   workspace:
     protected_paths: ["evaluator.py"]
+    hidden_paths: ["evaluator.py"]
 
 # 方法段：greedy 自己的输入，含义见 methods/greedy/method.yml
-# $ARTIFACT 由 greedy 换成候选程序的路径；$OUTPUT_JSON 由基座换成本次评测任务目录下的 output.json
+# $GROVE_PYTHON 由基座换成当前解释器；$ARTIFACT 由 greedy 换成候选程序的路径；$OUTPUT_JSON 由基座换成 output.json
 inputs:
-  goal: 猜一个 1 到 100000 之间的秘密整数（在 evaluator.py 里）。越接近越好，猜中最好
-  evaluator: ["python3", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
+  goal: 猜一个 1 到 100000 之间的秘密整数（由评测器黑盒打分）。越接近越好，猜中最好
+  evaluator: ["$GROVE_PYTHON", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
   artifact: guess.py
   # 开启后每个候选在独立 Git Worktree 上变异；起点是仓库的 HEAD，所以不需要 initial_program
   use_worktree: true

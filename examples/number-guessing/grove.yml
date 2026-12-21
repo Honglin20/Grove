@@ -3,12 +3,15 @@ method: evotrias
 # 基座段：主会话同时派出多少个 agent 任务。候选并发是 2，再加 1 个名额给 Notes 和元指导任务
 run:
   max_parallel: 3
+  workspace:
+    protected_paths: ["evaluator.py"]
+    hidden_paths: ["evaluator.py"]
 
 # 方法段：evotrias 自己的输入，含义见 methods/evotrias/method.yml
-# $ARTIFACT 由 evotrias 换成候选程序的路径；$OUTPUT_JSON 由基座换成本次评测任务目录下的 output.json
+# $GROVE_PYTHON 由基座换成当前运行 Grove 的解释器；$ARTIFACT 由 evotrias 换成候选程序路径；$OUTPUT_JSON 由基座换成 output.json
 inputs:
-  goal: 猜一个 1 到 100000 之间的秘密整数（在 evaluator.py 里）。越接近越好，猜中最好
-  evaluator: ["python", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
+  goal: 猜一个 1 到 100000 之间的秘密整数（由评测器黑盒打分）。越接近越好，猜中最好
+  evaluator: ["$GROVE_PYTHON", "evaluator.py", "--artifact", "$ARTIFACT", "--out", "$OUTPUT_JSON"]
   artifact: guess.py
   initial_program: initial_program.py
   max_total_tasks: 10

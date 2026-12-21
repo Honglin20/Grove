@@ -173,8 +173,10 @@ def build_archive_bundle(
         transcripts = _task_transcripts(tid, detail)
         if transcripts:
             transcripts_by_task[tid] = transcripts
-        # The files a task changed; without a Git snapshot, the ones it delivered (single-file mode)
-        changed = [str(entry["path"]) for entry in detail["parsed_diff"] or detail["deliverables"]]
+        # Both Git-changed files and task deliverables (deduplicated) stay readable offline
+        changed = list(
+            dict.fromkeys(str(entry["path"]) for entry in [*detail["parsed_diff"], *detail["deliverables"]])
+        )
         files = _read_files(run_dir, project_dir, run_id, tid, changed)
 
         if files:

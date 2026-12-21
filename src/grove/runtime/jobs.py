@@ -70,6 +70,49 @@ def _read_exit_receipt(exit_path: str) -> JobExitReceipt | None:
         return None
 
 
+def _build_wrapper_env(clean_env: Mapping[str, str], launch_env: Mapping[str, str]) -> dict[str, str]:
+    wrapper_env = dict(os.environ)
+    wrapper_env.update(clean_env)
+    wrapper_env.setdefault("PYTHONUNBUFFERED", "1")
+    pkg_root = Path(__file__).resolve().parents[2]
+    orig_py = wrapper_env.get("PYTHONPATH", "")
+    wrapper_env["_GROVE_ORIG_PYTHONPATH"] = orig_py
+    if pkg_root.name not in ("site-packages", "dist-packages"):
+        wrapper_env["PYTHONPATH"] = os.pathsep.join(part for part in (str(pkg_root), orig_py) if part)
+    wrapper_env.update(launch_env)
+    return wrapper_env
+
+
+def _await_initial_heartbeat(
+    hb_p: Path,
+    exit_p: Path,
+    wait_seconds: float,
+    default_identity: tuple[int, int, float | None],
+) -> tuple[int, int, float | None, float | None, JobStatus]:
+    """Confirm initial `.hb` so active jobs transition immediately to `RUNNING` (grove-v3.md §5.2)."""
+    wrapper_pid, wrapper_pgid, wrapper_ctime = default_identity
+    hb_deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < hb_deadline:
+        hb_raw = _read_heartbeat_raw(str(hb_p))
+        if hb_raw is not None:
+            try:
+                hb = JobHeartbeat.from_dict(hb_raw)
+                return hb.pid, hb.pgid, hb.create_time, hb.updated_at, JobStatus.RUNNING
+            except (KeyError, ValueError, TypeError):
+                pass
+        if exit_p.is_file():
+            return wrapper_pid, wrapper_pgid, wrapper_ctime, None, JobStatus.RUNNING
+        time.sleep(0.005)
+    return wrapper_pid, wrapper_pgid, wrapper_ctime, None, JobStatus.STARTING
+
+
+def _mark_job_lost(updated: JobRow, now: float) -> JobRow:
+    updated.status = JobStatus.LOST
+    updated.term_reason = FailReason.LOST
+    updated.finished_at = now
+    return updated
+
+
 class ProcessSupervisor:
     """Detached background job launcher, liveness reconciler, and streaming watcher."""
 
@@ -105,28 +148,16 @@ class ProcessSupervisor:
 
         cwd_path = Path(cwd)
         cwd_path.mkdir(parents=True, exist_ok=True)
-        log_p = Path(log_path)
-        hb_p = Path(hb_path)
-        exit_p = Path(exit_path)
-        out_p = Path(output_json_path)
-
+        log_p, hb_p, exit_p, out_p = Path(log_path), Path(hb_path), Path(exit_path), Path(output_json_path)
         for p in (log_p, hb_p, exit_p, out_p):
             p.parent.mkdir(parents=True, exist_ok=True)
-
-        # Clear any stale artifacts if re-spawning with same path
         for stale in (hb_p, exit_p):
             with contextlib.suppress(OSError):
                 stale.unlink(missing_ok=True)
 
         effective_watch = watch or WatchSpec()
         if timeout_seconds is not None and effective_watch.timeout_seconds is None:
-            effective_watch = WatchSpec(
-                abort_regex=effective_watch.abort_regex,
-                until_regex=effective_watch.until_regex,
-                output_regex=effective_watch.output_regex,
-                idle_timeout_seconds=effective_watch.idle_timeout_seconds,
-                timeout_seconds=float(timeout_seconds),
-            )
+            effective_watch = dataclasses.replace(effective_watch, timeout_seconds=float(timeout_seconds))
 
         clean_env = {str(k): str(v) for k, v in env.items()}
         run_cfg = JobRunConfig(
@@ -140,58 +171,21 @@ class ProcessSupervisor:
             output_json_path=out_p,
             watch=effective_watch,
         )
-
         spec_path = hb_p.parent / f".{job_id}.jobrun.json"
         atomic_write_json(spec_path, run_cfg.to_dict(), fsync=False)
 
-        # Without a venv's launcher, which would give the wrapper a console of its own
-        # (grove.runtime._proc).
+        # Without a venv's launcher, which would give the wrapper a console of its own (grove.runtime._proc).
         launch = interpreter_launch()
         wrapper_argv = [launch.executable, "-m", "grove.runtime.jobrun", "--spec", str(spec_path)]
-        wrapper_env = dict(os.environ)
-        wrapper_env.update(clean_env)
-        wrapper_env.setdefault("PYTHONUNBUFFERED", "1")
-        # The wrapper runs the Grove that spawned it. A job environment may name its own PYTHONPATH (an
-        # editable install redirected to a worktree); put this package's root first so that the wrapper
-        # does not end up importing a different Grove that happens to be installed.
-        wrapper_env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (str(Path(__file__).resolve().parents[2]), wrapper_env.get("PYTHONPATH", "")) if part
-        )
-        wrapper_env.update(launch.env)
+        wrapper_env = _build_wrapper_env(clean_env, launch.env)
 
         started_at = time.time()
-        if os.name == "nt":
-            proc = jobs_windows.spawn_detached_wrapper(wrapper_argv, cwd=cwd_path, env=wrapper_env)
-            wrapper_pid = proc.pid
-            wrapper_pgid = proc.pid
-        else:
-            proc = jobs_posix.spawn_detached_wrapper(wrapper_argv, cwd=cwd_path, env=wrapper_env)
-            wrapper_pid = proc.pid
-            wrapper_pgid = proc.pid
-
-        wrapper_ctime = _read_create_time_cross_platform(wrapper_pid)
-        status = JobStatus.STARTING
-        heartbeat_at: float | None = None
-
-        # Confirm initial `.hb` so active jobs transition immediately to `RUNNING` (grove-v3.md §5.2)
-        hb_deadline = time.monotonic() + self._initial_hb_wait_seconds
-        while time.monotonic() < hb_deadline:
-            hb_raw = _read_heartbeat_raw(str(hb_p))
-            if hb_raw is not None:
-                try:
-                    hb = JobHeartbeat.from_dict(hb_raw)
-                    wrapper_pid = hb.pid
-                    wrapper_pgid = hb.pgid
-                    wrapper_ctime = hb.create_time
-                    heartbeat_at = hb.updated_at
-                    status = JobStatus.RUNNING
-                    break
-                except (KeyError, ValueError, TypeError):
-                    pass
-            if exit_p.is_file():
-                status = JobStatus.RUNNING
-                break
-            time.sleep(0.005)
+        spawner = jobs_windows.spawn_detached_wrapper if os.name == "nt" else jobs_posix.spawn_detached_wrapper
+        proc = spawner(wrapper_argv, cwd=cwd_path, env=wrapper_env)
+        default_identity = (proc.pid, proc.pid, _read_create_time_cross_platform(proc.pid))
+        wrapper_pid, wrapper_pgid, wrapper_ctime, heartbeat_at, status = _await_initial_heartbeat(
+            hb_p, exit_p, self._initial_hb_wait_seconds, default_identity
+        )
 
         return JobRow(
             job_id=job_id,
@@ -235,11 +229,42 @@ class ProcessSupervisor:
         updated.finished_at = receipt.finished_at
         return updated
 
+    def _inspect_starting_job(self, updated: JobRow, now: float) -> JobRow:
+        """Reconcile a job that has neither `.hb` nor `.exit.json` yet (`STARTING` phase)."""
+        within_grace = updated.started_at <= 0 or (now - updated.started_at) <= self._startup_grace_seconds
+        if updated.pid is None:
+            if within_grace:
+                updated.status = JobStatus.STARTING
+                return updated
+            return _mark_job_lost(updated, now)
+
+        if _is_alive_cross_platform(updated.pid, updated.proc_create_time):
+            if not within_grace:
+                return _mark_job_lost(updated, now)
+            updated.status = JobStatus.STARTING
+            return updated
+
+        # Re-check `.hb` and `.exit.json` after observing wrapper PID exit
+        receipt_race = _read_exit_receipt(updated.exit_path)
+        if receipt_race is not None:
+            return self._apply_exit_receipt(updated, receipt_race)
+        hb_race_raw = _read_heartbeat_raw(updated.hb_path)
+        if hb_race_raw is not None:
+            with contextlib.suppress(KeyError, ValueError, TypeError):
+                hb_race = JobHeartbeat.from_dict(hb_race_raw)
+                if _is_alive_cross_platform(hb_race.pid, hb_race.create_time):
+                    updated.pid = hb_race.pid
+                    updated.pgid = hb_race.pgid
+                    updated.proc_create_time = hb_race.create_time
+                    updated.heartbeat_at = hb_race.updated_at
+                    updated.status = JobStatus.RUNNING
+                    return updated
+        return _mark_job_lost(updated, now)
+
     def inspect_job(self, job: JobRow) -> JobRow:
         """Reconcile `JobRow` against `.exit.json`, `.hb` OS identity liveness, and 60s startup grace."""
         updated = dataclasses.replace(job)
 
-        # Populate heartbeat metadata if available
         hb_raw = _read_heartbeat_raw(updated.hb_path)
         hb: JobHeartbeat | None = None
         if hb_raw is not None:
@@ -261,66 +286,19 @@ class ProcessSupervisor:
             return updated
 
         now = time.time()
+        if hb is None:
+            return self._inspect_starting_job(updated, now)
 
         # 2. Heartbeat exists: verify `(pid, create_time)` is still alive in the OS
-        if hb is not None:
-            if _is_alive_cross_platform(hb.pid, hb.create_time):
-                updated.status = JobStatus.RUNNING
-                return updated
-
-            # Double-check `.exit.json` to close the microsecond race between process exit and check
-            receipt_after = _read_exit_receipt(updated.exit_path)
-            if receipt_after is not None:
-                return self._apply_exit_receipt(updated, receipt_after)
-
-            updated.status = JobStatus.LOST
-            updated.term_reason = FailReason.LOST
-            updated.finished_at = now
+        if _is_alive_cross_platform(hb.pid, hb.create_time):
+            updated.status = JobStatus.RUNNING
             return updated
 
-        # 3. No `.hb` and no `.exit.json` yet (`STARTING` phase)
-        if updated.pid is not None:
-            if _is_alive_cross_platform(updated.pid, updated.proc_create_time):
-                if updated.started_at > 0 and (now - updated.started_at) > self._startup_grace_seconds:
-                    updated.status = JobStatus.LOST
-                    updated.term_reason = FailReason.LOST
-                    updated.finished_at = now
-                else:
-                    updated.status = JobStatus.STARTING
-                return updated
-
-            # Re-check `.hb` and `.exit.json` after observing wrapper PID exit
-            receipt_race = _read_exit_receipt(updated.exit_path)
-            if receipt_race is not None:
-                return self._apply_exit_receipt(updated, receipt_race)
-            hb_race_raw = _read_heartbeat_raw(updated.hb_path)
-            if hb_race_raw is not None:
-                try:
-                    hb_race = JobHeartbeat.from_dict(hb_race_raw)
-                    if _is_alive_cross_platform(hb_race.pid, hb_race.create_time):
-                        updated.pid = hb_race.pid
-                        updated.pgid = hb_race.pgid
-                        updated.proc_create_time = hb_race.create_time
-                        updated.heartbeat_at = hb_race.updated_at
-                        updated.status = JobStatus.RUNNING
-                        return updated
-                except (KeyError, ValueError, TypeError):
-                    pass
-
-            updated.status = JobStatus.LOST
-            updated.term_reason = FailReason.LOST
-            updated.finished_at = now
-            return updated
-
-        # `pid is None` (pre-heartbeat DB row): allow 60s startup grace before declaring `LOST`
-        if updated.started_at > 0 and (now - updated.started_at) <= self._startup_grace_seconds:
-            updated.status = JobStatus.STARTING
-            return updated
-
-        updated.status = JobStatus.LOST
-        updated.term_reason = FailReason.LOST
-        updated.finished_at = now
-        return updated
+        # Double-check `.exit.json` to close the microsecond race between process exit and check
+        receipt_after = _read_exit_receipt(updated.exit_path)
+        if receipt_after is not None:
+            return self._apply_exit_receipt(updated, receipt_after)
+        return _mark_job_lost(updated, now)
 
     def terminate_job(self, job: JobRow, *, grace_seconds: float = 3.0) -> None:
         """Terminate `job` and its entire descendant process tree cleanly."""
@@ -336,19 +314,15 @@ class ProcessSupervisor:
 
         hb_raw = _read_heartbeat_raw(job.hb_path)
         if hb_raw is not None:
-            try:
+            with contextlib.suppress(KeyError, ValueError, TypeError):
                 hb = JobHeartbeat.from_dict(hb_raw)
-                pid = hb.pid
-                pgid = hb.pgid
-                ctime = hb.create_time
+                pid, pgid, ctime = hb.pid, hb.pgid, hb.create_time
                 if hb_raw.get("child_pgid") is not None:
                     child_pgid = int(hb_raw["child_pgid"])
                 if hb_raw.get("child_pid") is not None:
                     child_pid = int(hb_raw["child_pid"])
                 if hb_raw.get("child_create_time") is not None:
                     child_ctime = float(hb_raw["child_create_time"])
-            except (KeyError, ValueError, TypeError):
-                pass
 
         if os.name == "nt":
             if child_pid is not None:
@@ -388,10 +362,8 @@ class ProcessSupervisor:
         if job.exit_path and not Path(job.exit_path).is_file():
             final_offset = 0
             if job.log_path and Path(job.log_path).is_file():
-                try:
+                with contextlib.suppress(OSError):
                     final_offset = Path(job.log_path).stat().st_size
-                except OSError:
-                    final_offset = 0
             receipt = JobExitReceipt(
                 job_id=job.job_id,
                 exit_code=-9,

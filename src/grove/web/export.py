@@ -41,6 +41,8 @@ def _summary_json(run_payload: Mapping[str, Any], run_id: str) -> str:
             "status_sentence": run_payload["status_sentence"],
             "finish_reason": run_payload["finish_reason"],
             "finish_summary": run_payload["finish_summary"],
+            "finish_task_id": run_payload.get("finish_task_id"),
+            "apply_command": run_payload.get("apply_command"),
             "headline": run_payload["headline"],
             "created_at": run_payload["created_at"],
             "updated_at": run_payload["updated_at"],
@@ -81,6 +83,12 @@ def _summary_markdown(run_payload: Mapping[str, Any], run_id: str) -> str:
     ]
     if run_payload["goal"]:
         lines.append(f"- **目标**：{run_payload['goal']}")
+    if run_payload.get("finish_summary"):
+        lines.append(f"- **完成结论**：{run_payload['finish_summary']}")
+    if run_payload.get("finish_task_id"):
+        lines.append(f"- **优选任务**：`{run_payload['finish_task_id']}`")
+    if run_payload.get("apply_command"):
+        lines.append(f"- **一键落地命令**：`{run_payload['apply_command']}`")
     lines.extend(
         [
             "",

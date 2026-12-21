@@ -89,6 +89,7 @@
           <dt>耗时</dt><dd><span class="kv-num">总时长 ${esc(fmtDuration(m.wall_seconds))}</span><span class="kv-num">活跃 ${esc(fmtDuration(m.active_seconds))}</span><span class="kv-num">子代理 ${esc(fmtDuration(m.agent_seconds))}</span>${res.map(([k, v]) => `<span class="kv-num">${esc(k)} ${esc(fmtDuration(v))}</span>`).join("")}</dd>
           <dt>任务</dt><dd>${fmtScore(tc.done || 0)} 完成，${fmtScore(tc.failed || 0)} 失败，${fmtScore(tc.cancelled || 0)} 作废，共 ${fmtScore(tc.total || 0)}</dd>
           ${run.finish_summary ? `<dt>结束原因</dt><dd>${esc(run.finish_summary)}</dd>` : ""}
+          ${run.apply_command ? `<dt>优选落地</dt><dd><code class="mono">${esc(run.apply_command)}</code>${run.finish_task_id ? `<button type="button" class="btn-ctl" data-open-task="${esc(run.finish_task_id)}">查看产物${icon("arrow-right", 13)}</button>` : ""}</dd>` : ""}
         </dl>
       </section>`;
   }

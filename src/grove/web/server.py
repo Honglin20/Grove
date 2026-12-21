@@ -410,8 +410,23 @@ def run_server(
     grove_home: Path | None = None,
 ) -> int:
     """Run the blocking read-only Grove Web server until SIGINT/SIGTERM."""
-    srv = create_server(project_dir=project_dir, host=host, port=port, grove_home=grove_home)
-    write_web_metadata(srv, grove_home=grove_home)
+    from grove.spec import resolve_grove_home
+    from grove.web.daemon import probe_live_server
+
+    resolved_gh = Path(grove_home).resolve() if grove_home is not None else resolve_grove_home()
+    live = probe_live_server(resolved_gh)
+    if live is not None and (port == 0 or live[1] == port):
+        print(f"Grove Web Dashboard already running at http://{live[0]}:{live[1]}/", flush=True)
+        return 0
+
+    srv = create_server(project_dir=project_dir, host=host, port=port, grove_home=resolved_gh)
+    wrote_meta = False
+    meta_path = resolved_gh / "web.json"
+    if live is None:
+        meta_path = write_web_metadata(srv, grove_home=resolved_gh)
+        wrote_meta = True
+    display_host = "127.0.0.1" if srv.host in ("0.0.0.0", "::", "") else srv.host
+    print(f"Grove Web Dashboard listening on http://{display_host}:{srv.port}/", flush=True)
 
     def _handle_stop(signum: int, frame: Any) -> None:
         raise KeyboardInterrupt
@@ -423,6 +438,11 @@ def run_server(
         pass
     finally:
         srv.server_close()
+        if wrote_meta and meta_path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(cur, dict) and cur.get("pid") == os.getpid():
+                    meta_path.unlink()
     return 0
 
 

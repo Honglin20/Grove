@@ -49,69 +49,72 @@
 
 ```text
 grove/
-├── pyproject.toml              # 包名 grove，CLI 入口 grove；核心第三方依赖为 mcp、PyYAML 与 markdown-it-py；Python >= 3.11
+├── pyproject.toml              # 包名 grove，CLI 入口 grove；核心第三方依赖为 mcp、PyYAML 与 markdown-it-py；Ruff 复杂度门禁；Python >= 3.11
 ├── setup.py                    # setuptools 的包配置写在这里；把 methods/ 装成 grove.builtin_methods.<name>
+├── package.json                # 前端静态检查与格式化工具声明（ESLint + Prettier；产品运行本身不依赖 Node）
 ├── README.md
 ├── docs/
 │   ├── spec/
 │   │   ├── grove-v3.md         # 基座核心规范（本文）
-│   │   └── methods.md          # 方法编写规范与两个代表性方法（prof_opt、evotrias）
+│   │   └── methods.md          # 方法编写规范与状态机拓扑范例
 │   ├── web/                    # Web 界面细则：pages.md、chart-style.md、panel-contract.md 与原型参考
 │   ├── research/               # 外部参考与宿主实测记录
-│   ├── architecture/           # ADR 与架构边界记录
+│   ├── architecture/           # 总体架构蓝图与分层边界记录（master-plan.md）
 │   └── status/
 ├── src/grove/                  # 基座源码（零算法耦合）
-├── methods/                    # 每个方法一个自包含目录；打包时装成 grove.builtin_methods.<name>
-│   ├── prof_opt/               # 顺序/有向图闭环示例
-│   └── evotrias/               # 滚动异步搜索示例
-├── examples/                   # 可直接运行的最小示例项目
-└── tests/                      # 单元、集成、崩溃恢复与架构边界守卫测试（禁止 runtime/host 出现领域词）
+├── methods/                    # 4 个内置自包含方法包；打包时装成 grove.builtin_methods.<name>
+│   ├── evotrias/               # 多谱系滚动异步演化（flow / lineage / panels / selection / notes / plateau / meta）
+│   ├── greedy/                 # 按轮 best-of-k 单调爬山基线（flow / state / prompts / panels）
+│   ├── mcts/                   # 动态归一化 UCT + Virtual Loss 并行树搜索（flow / tree / prompts / panels）
+│   └── nas_agent/              # 多代理 Git Worktree 架构搜索与 2D Pareto 前沿（flow / decisions / prompts / panels / pareto / memory）
+├── examples/                   # 可直接运行的最小示例项目（number-guessing / number-guessing-git / greedy / mcts / nas-agent）
+└── tests/                      # 单元、集成、分层/领域边界守卫、Node 前端单测与 Playwright DOM 几何测试
 ```
 
-基座内部模块划分：
+基座内部模块划分（单向分层 `spec → api → runtime → {host, plot} → web → cli/mcp/doctor`，由 `tests/test_architecture_layers.py` 锁住）：
 
 ```text
 src/grove/
 ├── __main__.py                 # python -m grove → cli.main
-├── api.py                      # 方法作者唯一可 import 的接口：Method, Task, Finish, Attention 及 5 种事件
-├── spec.py                     # 规范版本号（"3.2"）、任务/事件/状态枚举常量、Hook 输入与哨兵的解析
-├── cli.py                      # CLI 入口（install/start/next/done/wait/watch/note/status/control/serve/apply/doctor）
+├── api.py                      # 方法作者唯一可 import 的接口（参数校验拆分在 _api_checks.py）
+├── spec.py                     # 规范版本号（"3.2"）、任务/事件/状态枚举常量、13 类面板与语义令牌表
+├── cli.py                      # CLI 入口（参数构建在 _cli_args.py，13 个子命令处理器在 _cli_handlers.py）
 ├── mcp.py                      # 9 个原子 MCP 工具薄封装（与 CLI 共享同一 runtime 内核）
 ├── doctor.py                   # 环境自检：解释器、宿主落点、MCP、权限、残留作业与孤儿工作树
 ├── runtime/
-│   ├── store.py                # SQLite 原子存储（runs/events/tasks/dispatches/jobs/leases 6 张表）
-│   ├── loader.py               # 发现 methods/<name>（项目目录、内置方法、仓库）、校验 method.yml 与用户输入、按包加载 flow.py
-│   ├── run.py                  # 核心推进事务：对账(reconcile) → 交付(deliver) → 执行(launch)
+│   ├── _contracts.py           # 内部 6 表行模型、协议接口与跨子系统冻结契约
+│   ├── _wiring.py              # runtime 访问 host/plot/web 默认实现的唯一延迟装配出口
+│   ├── _atomic.py / _proc.py   # 原子文件替换与跨平台无弹窗 Python 解释器启动辅助
+│   ├── store.py                # SQLite 原子存储门面（拆分 _store_schema / _store_rows / _store_jobs）
+│   ├── loader.py               # 方法发现与动态包加载（拆分 _loader_config / _loader_manifest）
+│   ├── run.py                  # RuntimeEngine 门面（拆分 _engine_context / _engine_reconcile / _engine_deliver / _engine_launch / _engine_lifecycle / _engine_watch / _engine_control / _engine_apply）
 │   ├── locks.py                # 每个运行一把锁（advance.lock）、每个项目一把锁（start.lock）
-│   ├── _proc.py                # 起子进程时共用的东西：Windows 上的 CREATE_NO_WINDOW，绕开 venv 转发器的解释器启动方式
-│   ├── schedule.py             # 工单认领、派发号递增、grove_done 即时验货、waiter 单例租约、异常退出秒级回收
-│   ├── orders.py               # 生成 tasks/<id>/order.md 与极简派发提示
-│   ├── jobs.py                 # 跨平台脱离宿主进程监管统一接口（POSIX setsid/killpg + Windows Job/TaskTree）
-│   ├── jobs_posix.py           # Linux/macOS 后端：setsid 进程组、/proc/<pid>/stat 启动时间判活、整树清理
-│   ├── jobs_windows.py         # Windows 后端：CREATE_NEW_PROCESS_GROUP + 启动时间判活 + 任务树清理
-│   ├── jobrun.py               # 独立作业包装器：写心跳、流式截获输出、正则/静默监控触发、收割 JSON、原子写 .exit.json
+│   ├── schedule.py             # 工单认领、waiter 租约、异常退出秒级回收（grove_done 验货拆分在 _schedule_done.py）
+│   ├── orders.py               # 生成 tasks/<id>/order.md、不可变归档与极简派发提示
+│   ├── jobs.py                 # 跨平台脱离宿主进程监管统一接口（POSIX jobs_posix.py + Windows jobs_windows.py）
+│   ├── jobrun.py               # 独立作业包装器（流式管道、心跳与 JSON 收割拆分在 _jobrun_stream.py）
 │   ├── watch.py                # 服务端字节游标长轮询阻塞引擎（供 grove_watch 与 grove_wait 共用）
-│   ├── resources.py            # 通用资源令牌池（静态令牌集 + 动态空闲端口探测，多令牌原子租借与死锁预防）
-│   ├── budget.py               # 基座级护栏预算（墙钟、活跃时长、任务数）与四维学术计量统计
+│   ├── resources.py            # 通用资源令牌池（静态令牌集 + 动态空闲端口探测，字典序无死锁原子租借）
+│   ├── budget.py               # 基座级护栏预算与四维学术计量统计
 │   ├── notes.py                # 人工插入 Note 事件队列
-│   ├── workspace.py            # Git Worktree 无侵入快照（临时索引、私有 refs/grove/*、只读挂载、路径隔离）
-│   └── guard.py                # 双层物理防作弊守卫（PreToolUse 读写/命令拦截 + 评测前 Git 保护路径校验还原）
+│   ├── workspace.py            # Git Worktree 无侵入快照门面（拆分 _workspace_git / _workspace_links / _workspace_python / _workspace_snapshot）
+│   └── guard.py                # 双层物理防作弊守卫门面（拆分 _guard_policy / _guard_context / _guard_code / _guard_shell / _guard_commands / _guard_verify）
 ├── host/
-│   ├── base.py                 # 宿主适配器抽象：目录落点、安装作用域、角色文件刷新、Agent Frontmatter 编译、权限白名单、后台派发参数名、Hook 绑定
-│   ├── claude.py               # Claude Code（.claude/）
-│   ├── cac.py                  # CAC（.cac/，与 Claude 同构但无内置 Monitor，强依赖 grove_watch 原语）
-│   ├── codex.py                # Codex CLI（.codex/）
-│   ├── opencode.py             # OpenCode（.opencode/）
-│   └── templates/              # 主会话 SKILL.md、内置 grove-waiter.md、hook 垫片与配置片段
+│   ├── base.py / registry.py   # 宿主适配器抽象、自动探测与角色文件编译刷新
+│   ├── claude.py / cac.py / codex.py / opencode.py  # 四大宿主适配器
+│   ├── files.py / project.py / hooks.py / transcripts.py / templates.py
+│   └── templates/              # 主会话 SKILL.md、内置 grove-waiter.md 与配置模板
 ├── plot/
-│   ├── charts.py               # 13 种封闭图型的 Python 原生 SVG 渲染器（网页与导出共用，零外部图表库）
-│   └── export.py               # 静态自包含 run-page.html、summary.md、summary.json 导出
+│   ├── validator.py            # 13 类面板契约校验器（结构细分校验在 _validate_shapes.py）
+│   ├── tokens.py / markdown.py # 设计令牌与基于 markdown-it-py 的面板 Markdown 渲染
+│   └── charts/                 # 22 模块原生防碰撞 SVG ChartKit（_svg / _frame / _progress / _lineage / _lineage_cards / _steps / _scatter / _bars / _table 等）
 └── web/
-    ├── server.py               # 脱离 MCP 会话独立存活的只读本地 Web 服务
-    └── static/                 # 简洁三栏 + 五标签页面外壳与 SIL OFL 内嵌字体（详见 docs/web/）
+    ├── server.py / daemon.py   # 脱离 MCP 会话独立存活的只读本地 HTTP 服务与守护进程管理
+    ├── registry.py / payload.py / views.py / status.py / canvas.py / detail.py / diffs.py / files.py / archive.py / export.py
+    └── static/                 # index.html、styles.css、vendor/ 成熟前端库与 js/ 下 22 个分层脚本
 ```
 
-**架构红线**：`src/grove/runtime/`、`src/grove/host/`、`src/grove/web/` 不得 import 任何 `methods/*`，也不得出现特定方法或特定学科硬编码词汇；由 `tests/test_architecture_boundaries.py` 静态 AST 扫描强制守卫。
+**架构红线**：`src/grove/` 全树不得 import 任何 `methods/*`，也不得出现特定方法或特定学科硬编码词汇；由 `tests/test_architecture_boundaries.py` 与 `tests/test_architecture_layers.py` 静态 AST 扫描强制守卫。
 
 ---
 

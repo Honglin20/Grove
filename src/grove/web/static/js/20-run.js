@@ -83,11 +83,16 @@
     }).join("");
   }
 
+  function applyActionBtn(run) {
+    if (!run.finish_task_id || !run.apply_command) return "";
+    return `<button type="button" class="btn-ctl" style="margin-left:auto;align-self:center" data-open-task="${esc(run.finish_task_id)}" title="${esc(run.apply_command)}">优选结果落地${icon("arrow-right", 13)}</button>`;
+  }
+
   function columnShell(run, body) {
     const covered = G.detail.covered();
     return `<div class="col" data-key="col">
       ${shell.topHTML(run)}
-      <nav class="tabs" role="tablist" aria-label="这次运行的页面">${tabLinks(route.current, run, route.current.project || run.project_id || null)}</nav>
+      <nav class="tabs" role="tablist" aria-label="这次运行的页面">${tabLinks(route.current, run, route.current.project || run.project_id || null)}${applyActionBtn(run)}</nav>
       <div class="body-split${covered ? " is-covered" : ""}${G.detail.isOpen() ? " is-insp" : ""}">
         <main class="main" ${covered ? 'inert="inert"' : ""}>${body}</main>
         ${views.inspector()}

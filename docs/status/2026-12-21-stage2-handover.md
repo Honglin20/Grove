@@ -51,3 +51,15 @@
 
 仓库状态、本机环境的坑（长路径、符号链接、CRLF、venv 转发器开窗、Chrome 路径）在项目记忆里：
 `grove-windows-test-environment`、`grove-ui-evaluation-2026-12-19`、`grove-stage2-refactor-status`（记忆只在本机；另一台 PC 以本文和 `docs/status/CHANGELOG.md` 为准）。
+
+## 六、2026-12-21 接手完成记录（与 `main` 对齐 + 阶段 2 全量收尾）
+
+第二节所列 6 项待重做任务及与 `main`（`4a94942` + `d9a9296`）对齐已全部在 `refactor/stage2` 工作树完成并验证通过：
+
+1. **与 `main` 对齐**：退役 `prof_opt`，合入 `examples/nas-agent/`、`tests/test_ux_and_audit_fixes.py`、无参 `grove prepare`、`Finish.task_id` 与多态 `grove apply`、`control_run` 默认 `kill`、`$GROVE_PYTHON` 与非黏滞 `until_regex`、OpenCode `filePath` 驼峰兼容、MCTS 死子节点拓宽恢复、ChartKit 卡片居中与 `insp` 虚线边、离线归档交付物内嵌与看板「优选结果落地」交互、`exclude_agent_ids` 会话去重及 POSIX 测试兼容修复。
+2. **plot 第二轮 & `web/diffs.py`**：`CollisionMap.place_pill` 与 `PlotFrame.__init__` 参数收至 ≤ 6，`_lineage_cards.py` 收至 < 500 行，`web/diffs.py` 拆出 `_append_hunk_line`；1,950 项（150 seeds × 13 面板类型）黄金 SVG 渲染逐字节一致。
+3. **引擎 `run.py` 拆分**：拆分为 `run.py` 门面 + `_engine_{context,reconcile,deliver,launch,lifecycle,watch,control,apply}.py`（8 个实现模块全部 < 500 行，19 顶层符号与 69 个 `RuntimeEngine` 方法搬迁证明 100% 对齐）。
+4. **runtime / host 其余模块拆分与降复杂度**：`store.py` → `_store_{schema,rows,jobs}.py`；`jobrun.py` → `_jobrun_stream.py`；`loader.py` → `_loader_{config,manifest}.py`；`schedule.py` → `_schedule_done.py`；`watch.py`、`jobs.py`、`jobs_posix.py`、`budget.py`、`orders.py`、`resources.py`、`host/transcripts.py` 全部函数降到 Ruff 限额内，全树 108 个 `grove.*` 模块零循环依赖（含惰性导入）。
+5. **内置 `methods/` 拆分**：`evotrias`（拆出 `panels.py`）、`greedy`（拆为 `flow/state/prompts/panels.py`）、`mcts`（拆为 `flow/tree/prompts/panels.py`）、`nas_agent`（拆为 `flow/decisions/prompts/panels/pareto/memory.py`），每文件 ≤ 500 行，纯标准库 + `grove.api` 依赖，`ctx.rng` 序列不变。
+6. **门禁与前端工具链**：`pyproject.toml` 启用 `C901 ≤ 15, PLR0911 ≤ 8, PLR0912 ≤ 15, PLR0915 ≤ 60`（`tests/**` 豁免）；根 `package.json` 声明 `"type": "commonjs"`、`tests/front_end/package.json` 声明 `"type": "module"`，并基于 `https://registry.npmjs.org` 重生成 `package-lock.json`（`npm ci`、`npm run lint`、`npm run format:check`、`node --test` 零错误零警告）；架构与规范文档全部同步。
+

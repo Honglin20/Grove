@@ -194,9 +194,8 @@ def name_nodes_after_their_plans(
 ) -> int:
     """Rename tree nodes whose agent stated a purpose in ``plan.md``: the agent's own words outrank the method's label.
 
-    A node's ``ref`` names its tasks. The first purpose stated for it gives the name: every order asks for one, a
-    repair's included, and a repair does not change what the candidate set out to do. Returns how many nodes were
-    renamed.
+    A node's ``ref`` names its tasks. Primary code/artifact tasks are tried before JSON-only auxiliary tasks, and an
+    existing explicit node name is never overwritten by a JSON-only auxiliary task's ``plan.md``.
     """
     if process_panel.get("type") != PanelType.LINEAGE:
         return 0
@@ -213,7 +212,11 @@ def name_nodes_after_their_plans(
         if not isinstance(node, dict):
             continue
         matched = match_tasks_by_ref(agent_tasks, node.get("ref"))
-        for task in matched:
+        primary = [t for t in matched if t.get("has_artifact", True)]
+        auxiliary = [t for t in matched if not t.get("has_artifact", True)]
+        existing_name = str(node.get("name") or "").strip()
+        search_order = primary if existing_name else [*primary, *auxiliary]
+        for task in search_order:
             plan = read_task_plan(run_dir, str(task.get("task_id") or ""))
             if plan:
                 node["name"] = plan

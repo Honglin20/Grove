@@ -295,21 +295,44 @@ def assign(s: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _find_guidance_item(ms: Mapping[str, Any], gid: str) -> dict[str, Any] | None:
+    for item in ms.get("items", []):
+        if isinstance(item, dict) and item.get("id") == gid:
+            return item
+    return None
+
+
+def _update_guidance_outcome(ms: dict[str, Any], target: dict[str, Any], gid: str) -> None:
+    if target.get("hit_new_best"):
+        target["outcome"] = "new_best"
+    elif target.get("hit_improved_anchor"):
+        target["outcome"] = "improved_anchor"
+    elif int(target.get("completed_uses", 0)) >= int(target.get("max_uses", 1)):
+        target["outcome"] = "no_gain"
+        avoid_list: list[dict[str, Any]] = ms.setdefault("avoid", [])
+        if not any(isinstance(a, Mapping) and a.get("id") == gid for a in avoid_list):
+            avoid_list.append(
+                {
+                    "id": gid,
+                    "title": target["title"],
+                    "strategy_type": target["strategy_type"],
+                    "diagnosis": target["diagnosis"],
+                    "outcome": "no_gain",
+                }
+            )
+    else:
+        target["outcome"] = "active"
+
+
 def observe_candidate(s: dict[str, Any], cand: Mapping[str, Any]) -> None:
     """Record terminal candidate evaluation outcome against its assigned meta-guidance item."""
     g_ref = cand.get("guidance")
-    if not isinstance(g_ref, Mapping) or not g_ref.get("id"):
-        return
     ms = s.get("meta")
-    if not isinstance(ms, dict):
+    if not isinstance(g_ref, Mapping) or not g_ref.get("id") or not isinstance(ms, dict):
         return
 
     gid = str(g_ref["id"])
-    target: dict[str, Any] | None = None
-    for item in ms.get("items", []):
-        if isinstance(item, dict) and item.get("id") == gid:
-            target = item
-            break
+    target = _find_guidance_item(ms, gid)
     if target is None:
         return
 
@@ -330,27 +353,8 @@ def observe_candidate(s: dict[str, Any], cand: Mapping[str, Any]) -> None:
             target["hit_new_best"] = True
         else:
             pfit = cand.get("parent_fitness")
-            afit = target.get("anchor_fitness")
-            ref_fit = pfit if pfit is not None else afit
+            ref_fit = pfit if pfit is not None else target.get("anchor_fitness")
             if ref_fit is not None and fval > float(ref_fit):
                 target["hit_improved_anchor"] = True
 
-    if target.get("hit_new_best"):
-        target["outcome"] = "new_best"
-    elif target.get("hit_improved_anchor"):
-        target["outcome"] = "improved_anchor"
-    elif int(target.get("completed_uses", 0)) >= int(target.get("max_uses", 1)):
-        target["outcome"] = "no_gain"
-        avoid_list: list[dict[str, Any]] = ms.setdefault("avoid", [])
-        if not any(isinstance(a, Mapping) and a.get("id") == gid for a in avoid_list):
-            avoid_list.append(
-                {
-                    "id": gid,
-                    "title": target["title"],
-                    "strategy_type": target["strategy_type"],
-                    "diagnosis": target["diagnosis"],
-                    "outcome": "no_gain",
-                }
-            )
-    else:
-        target["outcome"] = "active"
+    _update_guidance_outcome(ms, target, gid)
