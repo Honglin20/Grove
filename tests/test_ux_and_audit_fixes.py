@@ -348,6 +348,7 @@ def test_polymorphic_apply_single_file_mode_alias_and_overwrite_protection(tmp_p
 
 def test_polymorphic_apply_git_worktree_in_place_and_branch_checkout(tmp_path: Path) -> None:
     proj = _init_git_repo(tmp_path / "git_apply_proj")
+    (proj / ".gitattributes").write_text("*.py text eol=crlf\n", encoding="utf-8")
     (proj / "app.py").write_text("X = 1\n", encoding="utf-8")
     (proj / "obsolete.py").write_text("OLD = True\n", encoding="utf-8")
     mdir = proj / "methods" / "wt_flow"
@@ -398,8 +399,8 @@ def test_polymorphic_apply_git_worktree_in_place_and_branch_checkout(tmp_path: P
     with pytest.raises(RuntimeError, match="--force"):
         eng.apply_task_snapshot(in_place=True)
 
-    # Restore clean working tree and apply --in-place
-    (proj / "app.py").write_text("X = 1\n", encoding="utf-8")
+    # Restore the clean CRLF checkout (the committed blob uses LF).
+    (proj / "app.py").write_bytes(b"X = 1\r\n")
     res = eng.apply_task_snapshot(in_place=True)
     assert res["in_place"] is True
     assert (proj / "app.py").read_text(encoding="utf-8") == "X = 100\n"

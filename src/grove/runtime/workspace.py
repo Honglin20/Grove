@@ -656,7 +656,14 @@ def _verify_in_place_clean(
                 )
         else:
             base_res = run_git_bytes(proj, ("show", f"{base_sha}:{rel_p}"), check=False)
-            if base_res.returncode == 0 and (not target_p.is_file() or target_p.read_bytes() != base_res.stdout):
+            if base_res.returncode != 0:
+                continue
+            # A clean Windows checkout may have CRLF where the stored blob has LF.
+            actual = target_p.read_bytes() if target_p.is_file() else None
+            if actual == base_res.stdout:
+                continue
+            checkout = run_git_bytes(proj, ("cat-file", "--filters", f"{base_sha}:{rel_p}")).stdout
+            if actual != checkout:
                 raise WorkspaceError(
                     f"Refusing to overwrite locally modified file {rel_p!r}; pass --force to overwrite"
                 )
