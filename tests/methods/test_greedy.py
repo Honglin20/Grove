@@ -155,6 +155,7 @@ class _Harness:
                 self.tasks = _FakeTaskQuery(harness.tasks_map)
                 self.commits = _FakeCommitQuery(harness.commits_map)
                 self.rng = rng
+                self.wall_seconds = 0.0
 
             def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[Any]:
                 valid, issues = harness.validator.validate_panels(panels)

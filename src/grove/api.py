@@ -599,6 +599,11 @@ class ContextProtocol(Protocol):
     commits: CommitQueryProtocol
     rng: random.Random
 
+    @property
+    def wall_seconds(self) -> float:
+        """Elapsed wall time at this delivery, including pauses and queueing."""
+        ...
+
     def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[Any]:
         """Atomically replace ``views.json`` with validated panels; return rejected issues."""
         ...

@@ -290,6 +290,7 @@ def _build_delivery_context(scope: DeliverScope, run: RunRow, seq: int) -> _Deli
     work_dir = scope.rdir / "work"
     state_dict: dict[str, Any] = json.loads(run.state_json or "{}")
     return _DeliveryContext(
+        wall_seconds=run.wall_seconds,
         state=state_dict,
         inputs=scope.cfg.get("inputs") or {},
         env=scope.cfg.get("env") or {},

@@ -180,6 +180,7 @@ class MyMethod(Method):
 | `ctx.paths` | `run_dir`、`work_dir`（运行共享工作区）、`method_dir`、`project_dir` |
 | `ctx.tasks` | 一致性只读查询：`get(task_id)`、`list(status=..., name=...)`（精确反映截至当前交付事件的状态） |
 | `ctx.commits` | 查询工作树 Git 快照：`get(task_id)` 返回 `{base_commit, head_commit, diff_stat, patch_path}` |
+| `ctx.wall_seconds` | 当前事件处理时固定的运行已用秒数，含等待和暂停。用于方法自己的准入判断，独立于全局硬预算。 |
 | `ctx.rng` | 确定性 `random.Random` 实例，种子由 `(run_seed, event_seq)` 唯一决定，保证异常重放绝对幂等 |
 | `ctx.publish(panels)` | 全量推送当前时刻的 Web 面板列表写入 `views.json`（详见 [panel-contract.md](../web/panel-contract.md)）：逐张校验，不合格面板丢弃并记录日志，**绝不中断研究运行** |
 | `ctx.headline(text, notify=False)` | 更新单行状态摘要；`notify=True` 时随下一次 `grove_next` 吐给主会话终端单行打印（对齐 FAST-Evolve 节流心跳纪律，主会话零上下文膨胀） |

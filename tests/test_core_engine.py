@@ -921,6 +921,7 @@ class TestRuntimeEngineLifecycle:
                 "class SampleFlow(Method):\n"
                 "    def on_event(self, ctx, event):\n"
                 "        if isinstance(event, Started):\n"
+                "            ctx.state['elapsed'] = ctx.wall_seconds\n"
                 "            ctx.state['rng_first'] = ctx.rng.randint(1, 1000000)\n"
                 "            ctx.headline('Started pipeline', notify=True)\n"
                 "            issues = ctx.publish([\n"
@@ -1066,6 +1067,11 @@ class TestRuntimeEngineLifecycle:
         status_info = engine.get_status(run_id)
         assert status_info["status"] == "finished"
         assert status_info["state"]["on_finish_called"] == "target_reached"
+        from grove.runtime.store import SQLiteStore
+
+        with SQLiteStore(run_dir / "grove.db") as store:
+            first = store.list_events(run_id)[0]
+            assert status_info["state"]["elapsed"] == pytest.approx(first.delivered_at - first.created_at)
         assert status_info["state"]["notes"] == ["try extra cache"]
         assert status_info["state"]["commit_head"] is not None
 
@@ -1418,6 +1424,7 @@ class TestRuntimeEngineLifecycle:
                 "            return [Task(kind='agent', name='step1', role='worker')]\n"
                 "        return []\n"
                 "    def on_finish(self, ctx, reason):\n"
+                "        ctx.state['elapsed'] = ctx.wall_seconds\n"
                 "        ctx.state['final_hook_reason'] = reason\n"
                 "        ctx.headline(f'Halted: {reason}', notify=True)\n"
                 "        ctx.log('on_finish stop hook flushed')\n"
@@ -1444,3 +1451,8 @@ class TestRuntimeEngineLifecycle:
         assert st["status"] == "stopped"
         assert st["headline"] == "Halted: stopped"
         assert st["state"]["final_hook_reason"] == "stopped"
+        from grove.runtime.store import SQLiteStore
+
+        with SQLiteStore(rdir / "grove.db") as store:
+            run = store.get_run(run_id)
+            assert st["state"]["elapsed"] == pytest.approx(run.finished_at - run.created_at)

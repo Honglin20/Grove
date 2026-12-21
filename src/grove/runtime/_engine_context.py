@@ -223,6 +223,7 @@ class _DeliveryContext(ContextProtocol):
     def __init__(
         self,
         *,
+        wall_seconds: float,
         state: dict[str, Any],
         inputs: Mapping[str, Any],
         env: Mapping[str, str],
@@ -232,6 +233,7 @@ class _DeliveryContext(ContextProtocol):
         rng: random.Random,
         panel_validator: PanelValidatorProtocol,
     ) -> None:
+        self._wall_seconds = wall_seconds
         self.state = state
         self.inputs = MappingProxyType(dict(inputs))
         self.env = MappingProxyType(dict(env))
@@ -244,6 +246,10 @@ class _DeliveryContext(ContextProtocol):
         self._latest_headline: str | None = None
         self._notified_headline: str | None = None
         self._logs: list[str] = []
+
+    @property
+    def wall_seconds(self) -> float:
+        return self._wall_seconds
 
     def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[PanelValidationIssue]:
         valid, issues = self._panel_validator.validate_panels(panels)
