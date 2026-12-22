@@ -1,0 +1,149 @@
+"""Grove script for verifiable composition and evaluation. Uses only private indexes and refs."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+if __package__:
+    from .contracts import chain, inside, overlap, path, require
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from contracts import chain, inside, overlap, path, require
+
+
+def git(*args, env=None, data=None):
+    return subprocess.run(["git", *args], env=env, input=data, stdout=subprocess.PIPE, check=True).stdout
+
+
+def revision(*args):
+    return git(*args).decode().strip()
+
+
+def paths(*args):
+    return [item.decode() for item in git(*args).split(b"\0") if item]
+
+
+def changes(base, commit):
+    return paths("diff", "--no-renames", "--name-only", "-z", base, commit, "--")
+
+
+def verify(base, commit, scope, frozen):
+    # With rename detection off, both the removal and the addition must be authorized.
+    raw = git("diff", "--raw", "--no-renames", "-z", base, commit, "--").split(b"\0")[:-1]
+    require(raw, "Empty change")
+    changed = []
+    for entry, filename in zip(raw[::2], raw[1::2], strict=True):
+        file = filename.decode()
+        require(inside(path(file), scope), f"Outside {scope}: {file}")
+        require(not any(overlap(file, p) for p in frozen), f"Frozen: {file}")
+        require(entry.split()[1] in (b"000000", b"100644", b"100755"), f"Non-regular file: {file}")
+        changed.append(file)
+    return changed
+
+
+def confirm_review(node):
+    if node.get("review_base"):
+        allowed = {node["scope"] + "/CONTEXT.md"}
+        require(set(changes(node["review_base"], node["commit"])) <= allowed, "Manager altered reviewed implementation")
+
+
+def compose(req):
+    base = req["base"]
+    parents = []
+    scopes = []
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        git("read-tree", base, env=env)
+        for child in req["children"]:
+            scope = path(child["scope"])
+            require(inside(scope, req["scope"]) and not any(overlap(scope, s) for s in scopes), "Invalid sibling scope")
+            scopes.append(scope)
+            confirm_review(child)
+            sha = child["commit"]
+            verify(base, sha, scope, req["fixed"])
+            patch = git(
+                "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", base, sha, "--"
+            )
+            git("apply", "--cached", "--whitespace=nowarn", "-", env=env, data=patch)
+            parents.extend(["-p", sha])
+        require(parents, "No child snapshots")
+        tree = git("write-tree", env=env).decode().strip()
+    sha = revision("commit-tree", tree, "-p", base, *parents, "-m", "Genesis NAS module integration")
+    changed = verify(base, sha, req["scope"], req["fixed"])
+    ref = f"refs/grove/{os.environ['GROVE_RUN_ID']}/integrations/{os.environ['GROVE_TASK_ID']}"
+    git("update-ref", ref, sha)
+    return {"commit": sha, "files": changed}
+
+
+def contexts(scope):
+    ancestors = set(chain(scope))
+    records = {}
+    for name in paths("ls-files", "-z", "--", "CONTEXT.md", ":(glob)**/CONTEXT.md"):
+        if name in ancestors or inside(name, scope):
+            source = Path(name)
+            require(source.is_file() and not source.is_symlink(), "Invalid context file")
+            body = source.read_text(encoding="utf-8")
+            records[name] = (
+                body if len(body) <= 4096 else body[:4096] + "\n[Excerpt. Read the full contract with git show.]"
+            )
+    return records
+
+
+def invoke(req, task):
+    out = task / "measurement.json"
+    env = {
+        **os.environ,
+        "GENESIS_SCOPE": req["scope"],
+        "OUTPUT_JSON": str(out),
+        "GROVE_OUTPUT_JSON": str(out),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    argv = [arg.replace("$GROVE_PYTHON", sys.executable).replace("$OUTPUT_JSON", str(out)) for arg in req["argv"]]
+    with (task / "command.json").open("w", encoding="utf-8") as trace:
+        json.dump(argv, trace)
+    subprocess.run(argv, env=env, check=True)
+    require(out.is_file() and not out.is_symlink(), "Expected measurement.json via $OUTPUT_JSON")
+    result = json.loads(out.read_text(encoding="utf-8-sig"))
+    require(isinstance(result, dict), "Expected measurement object")
+    return result
+
+
+def evaluate(req, task, head):
+    scope = req["scope"]
+    require(Path(scope).is_dir() and Path(scope).resolve().is_relative_to(Path.cwd()), f"Missing directory {scope}")
+    if req["base"] != head:
+        verify(req["base"], head, scope, req["fixed"])
+    confirm_review(req)
+    require(not git("diff", "--name-only", "HEAD", "--"), "Dirty evaluation checkout")
+    result = invoke(req, task)
+    require(
+        revision("rev-parse", "HEAD") == head and not git("diff", "--name-only", "HEAD", "--"),
+        "Evaluator changed the implementation",
+    )
+    response = {"commit": head, "metrics": result}
+    if req["stage"] == "probe":
+        response["contexts"] = contexts(scope)
+    return response
+
+
+def main():
+    task = Path(os.environ["GROVE_TASK_DIR"])
+    target = Path(os.environ["GROVE_OUTPUT_JSON"])
+    try:
+        req = json.loads(os.environ.pop("GENESIS_REQUEST"))
+        head = revision("rev-parse", "HEAD")
+        require(req["commit"] in ("HEAD", head), "Wrong checkout")
+        if req["base"] == "HEAD":
+            req["base"] = head
+        result = compose(req) if req["stage"] == "compose" else evaluate(req, task, head)
+        target.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+    except Exception as exc:
+        target.write_text(json.dumps({"error": str(exc)}), encoding="utf-8")
+        raise
+
+
+if __name__ == "__main__":
+    main()

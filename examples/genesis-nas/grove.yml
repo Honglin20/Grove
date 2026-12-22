@@ -1,0 +1,14 @@
+method: genesis_nas
+run:
+  max_parallel: 4
+  workspace:
+    protected_paths: ["evaluate.py", "grove.yml"]
+inputs:
+  goal: "Classify XOR on CPU. Investigate the feature bottleneck, then coordinate the encoder and head. Try an XOR feature in the first round and an ablation in the next."
+  module_root: model
+  max_rounds: 2
+  max_depth: 3
+  max_params: 8
+  check_cmd: ["$GROVE_PYTHON", "evaluate.py", "check"]
+  probe_cmd: ["$GROVE_PYTHON", "evaluate.py", "probe"]
+  train_cmd: ["$GROVE_PYTHON", "evaluate.py", "train"]

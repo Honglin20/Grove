@@ -106,7 +106,7 @@ def test_method_discovery_catalog_builtins_and_cli_prepare_no_args(
     by_name = {m["name"]: m for m in cat["methods"]}
 
     assert "prof_opt" not in by_name
-    for builtin_name in ("evoresearch", "evotrias", "greedy", "mcts", "nas_agent"):
+    for builtin_name in ("evoresearch", "evotrias", "genesis_nas", "greedy", "mcts", "nas_agent"):
         assert builtin_name in by_name
         entry = by_name[builtin_name]
         assert entry["source"] == "builtin"
@@ -130,6 +130,7 @@ def test_method_discovery_catalog_builtins_and_cli_prepare_no_args(
         "mcts",
         "nas_agent",
         "evoresearch",
+        "genesis_nas",
         "custom_local",
     }
 

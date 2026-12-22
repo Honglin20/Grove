@@ -1,0 +1,94 @@
+name: genesis_nas
+spec: "3.2"
+description: 按模块递归分工，合并同一父版本上的并行改动。经过局部检验、上级验收和整网测量后保留双目标 Pareto 前沿。
+when_to_use:
+  - 需要协同调整多个网络子模块，验证跨模块组合效果
+  - 可以提供低成本模块检查与整网代理评估，可选完整训练
+constraints:
+  - 项目需有 Git 提交。待改模块放在独立的 module_root 目录下，评测入口置于目录外
+  - 同一批子任务的修改范围必须互不重叠。参见 examples/genesis-nas
+recommended_max_parallel: "建议 run.max_parallel 设为 4 至 6，训练资源单独配置"
+notes: accept
+entry: flow.py:GenesisNAS
+inputs:
+  goal:
+    type: string
+    ask: 搜索目标、数据集、允许改动的架构和验收条件
+  module_root:
+    type: string
+    default: model
+    description: 允许改动的模型目录，相对项目根目录
+  check_cmd:
+    type: array
+    ask: 模块与集成检查命令，读取 GENESIS_SCOPE，向 $OUTPUT_JSON 写入 ok 和可选证据
+  probe_cmd:
+    type: array
+    ask: 整网快速评测命令，向 $OUTPUT_JSON 写入 proxy_score 及约束和成本指标
+  train_cmd:
+    type: array
+    default: []
+    description: 可选训练命令，向 $OUTPUT_JSON 写入主指标
+  fixed_paths:
+    type: array
+    default: []
+    description: 模型目录内另行冻结的文件或子目录，相对项目根目录
+  max_rounds:
+    type: integer
+    default: 3
+    description: 基线以外最多尝试多少轮整网候选，拒收也计入
+  max_depth:
+    type: integer
+    default: 3
+    description: 根 Manager 深度为 0，达到上限只能执行
+  max_children:
+    type: integer
+    default: 4
+  max_retries:
+    type: integer
+    default: 2
+    description: 每个节点失败后的再尝试次数
+  max_nodes:
+    type: integer
+    default: 40
+    description: 每轮最多分配的节点数，含根节点和返工创建的子节点
+  max_params:
+    type: number
+    default: 0
+  max_latency_ms:
+    type: number
+    default: 0
+  proxy_threshold:
+    type: number
+    default: 0
+  primary_metric:
+    type: string
+    default: accuracy
+  primary_direction:
+    type: string
+    enum: [max, min]
+    default: max
+  secondary_metric:
+    type: string
+    default: params
+  secondary_direction:
+    type: string
+    enum: [max, min]
+    default: min
+  check_resources:
+    type: object
+    default: {}
+  probe_resources:
+    type: object
+    default: {}
+  train_resources:
+    type: object
+    default: {}
+  check_timeout:
+    type: string
+    default: "5m"
+  probe_timeout:
+    type: string
+    default: "10m"
+  train_timeout:
+    type: string
+    default: "2h"

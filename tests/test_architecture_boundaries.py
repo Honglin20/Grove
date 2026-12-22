@@ -32,6 +32,9 @@ STRICT_TOP_LEVEL_FILES: frozenset[str] = frozenset({"mcp.py", "doctor.py"})
 FORBIDDEN_METHOD_NAMES: frozenset[str] = frozenset(
     {
         "evotrias",
+        "evoresearch",
+        "genesis_nas",
+        "genesisnas",
         "prof_opt",
         "profopt",
         "nas_agent",

@@ -160,6 +160,7 @@ inputs:
 > - [`examples/mcts/`](examples/mcts/)：`mcts` 蒙特卡洛树搜索样例
 > - [`examples/nas-agent/`](examples/nas-agent/)：`nas_agent` 纯 Python 可微神经网络（TinyNet）多指标 Pareto 架构搜索微仓库（含 `make_repo.py` 一键初始化目标项目）
 > - [`examples/evoresearch/`](examples/evoresearch/) 用 CPU 小实验演示并发提案、独立审查和重复测量。
+> - [`examples/genesis-nas/`](examples/genesis-nas/) 用 CPU 上的 XOR 分类器演示模块递归分工、并行集成和整网训练。
 
 ### 2. 安装宿主适配文件
 
@@ -210,11 +211,12 @@ grove install --scope project    # 只装进当前项目
 
 ## 内置生产级预置方法（Preset Methods）
 
-Grove 内置 **5 个预置方法**，全部严格通过 `grove.api` 纯状态机实现，覆盖主流自动科研与工程调优范式（可通过 `grove prepare` 查看完整目录与选型指引）：
+Grove 内置 **6 个预置方法**，全部严格通过 `grove.api` 纯状态机实现，覆盖主流自动科研与工程调优范式（可通过 `grove prepare` 查看完整目录与选型指引）：
 
 | 方法名 (`method`) | 算法范式 | 核心机制与状态机特性 | 可视化面板 | 典型适用场景 |
 |---|---|---|---|---|
 | **[`evoresearch`](methods/evoresearch/)** | 异步假设检验和多目标比较 | Researcher 选父并提出假设，Worker 实现后请求独立审查，在获批版本上测量、复测、修订或回退。按交付版本聚合证据 | `stats`, `lineage`, `table` | 需要比较失败原因、验证假设、做消融或复测的 Git 项目 |
+| **[`genesis_nas`](methods/genesis_nas/)** | 递归分解和模块集成 | Manager 按目录分工，Executor 并行实现。局部检查通过后合并改动，逐层验收，再对整网进行代理筛选和可选训练，保留双目标 Pareto 前沿 | `stats`, `lineage`, `table` | 编码器、特征提取模块和分类头协同优化 |
 | **[`evotrias`](methods/evotrias/)** | 多谱系滚动异步进化（100% 复现 FAST-Evolve 16 项行为） | `explore` 方向生成 → Root 阶段（10 次重试预算）与严格 **Root Barrier** → 谱系份额 + 局部 UCB + 退火温度父代采样 + `p_migrate=0.1` 跨谱系精英迁移 → 5 触发器 `notes_writer` 经验蒸馏（带 3 次校验重试） → 停滞检测（`window=5, patience=4`）触发 `meta_writer` 元策略指导 | `stats`, `progress`, `lineage`, `table` (×2), `markdown` | 复杂算法发现、启发式搜索、单文件或多文件仓库长周期进化 |
 | **[`greedy`](methods/greedy/)** | 并行多样化严格单调爬山（Hill-Climbing Baseline） | 始终锚定当前全局最优候选；严格单调接受准则（`max`/`min`）；并发槽位确定性分化变异视角 + 同锚点失败记忆防重；`implement → evaluate → debug` 闭环 | `stats`, `progress`, `lineage`, `table` | 快速局部调优、对照实验标准基线（Baseline） |
 | **[`mcts`](methods/mcts/)** | 动态归一化 UCT + 虚拟损失并行蒙特卡洛树搜索 | 动态 Min-Max 奖励归一化 $q \in [0, 1]$（严格尺度不变） → 闭式 UCT 选择 + **Virtual Loss**（展开时沿祖先链加虚拟在途计数、终态释放，确保并发 Worker 自动分流探索不同子树） → 渐进拓宽（Progressive Widening）与祖先轨迹回传 | `stats`, `progress`, `lineage` (含 `n=`/`Q=` 徽章), `table` | 深度多步结构改写、易陷入局部最优的非凸代码搜索空间 |
@@ -532,7 +534,7 @@ Grove/
 │   ├── host/                         # 四大宿主适配器 (base / registry / claude / cac / codex / opencode / hooks / transcripts / templates)
 │   ├── plot/                         # PanelValidator (_validate_shapes)、markdown-it-py 渲染器与 22 模块防碰撞 SVG ChartKit (charts/)
 │   └── web/                          # 12 模块只读多项目 HTTP 看板服务端、离线归档导出器与 static/js/ 22 个视图脚本
-├── methods/                          # 5 个内置方法 (evoresearch, evotrias, greedy, mcts, nas_agent；每包按 flow/prompts/panels/state 等职责拆分)
+├── methods/                          # 6 个内置方法 (evoresearch, evotrias, genesis_nas, greedy, mcts, nas_agent；每包按 flow/prompts/panels/state 等职责拆分)
 ├── examples/                         # 5 套最小可运行示例工程 (number-guessing, number-guessing-git, greedy, mcts, nas-agent)
 ├── docs/
 │   ├── spec/                         # 核心规范 (grove-v3.md, methods.md)
