@@ -69,13 +69,13 @@
     <circle cx="15" cy="14" r="3.5" fill="#10B981" />
     <text x="26" y="18" fill="#CBD5E1">Git Worktree Sandbox</text>
 
-    <rect x="196" y="0" width="186" height="28" rx="7" fill="#0D1526" stroke="#1E293B" />
+    <rect x="196" y="0" width="174" height="28" rx="7" fill="#0D1526" stroke="#1E293B" />
     <circle cx="211" cy="14" r="3.5" fill="#38BDF8" />
-    <text x="222" y="18" fill="#CBD5E1">6 Pluggable Methods</text>
+    <text x="222" y="18" fill="#CBD5E1">Pluggable Methods</text>
 
-    <rect x="394" y="0" width="212" height="28" rx="7" fill="#0D1526" stroke="#1E293B" />
-    <circle cx="409" cy="14" r="3.5" fill="#818CF8" />
-    <text x="420" y="18" fill="#CBD5E1">CAS + SQLite Data Pool</text>
+    <rect x="382" y="0" width="212" height="28" rx="7" fill="#0D1526" stroke="#1E293B" />
+    <circle cx="397" cy="14" r="3.5" fill="#818CF8" />
+    <text x="408" y="18" fill="#CBD5E1">CAS + SQLite Data Pool</text>
   </g>
 
   <!-- Right Column: Interactive Worktree Lineage & Pareto Card -->

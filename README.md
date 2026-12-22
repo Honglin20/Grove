@@ -20,7 +20,7 @@ Give Grove a repository and an objective—such as cutting model latency by 50% 
 ## Highlights
 
 - ⚡ **Native to your coding agent** — Launch directly inside your chat session with `/grove-prepare` and `/grove`. Steer live runs anytime in plain English without stopping active jobs.
-- 🧭 **6 pluggable search methods** — Switch between Evolutionary Research, Modular Multi-Fidelity NAS, Pareto NAS, MCTS, Multi-Lineage Evolution, and Hill Climbing by changing a single line in `grove.yml`.
+- 🧭 **Pluggable search strategies** — Strictly decouples search logic from execution primitives; swap built-in or custom state-machine methods with a single line in `grove.yml`.
 - 🛡️ **Isolated Git worktrees & anti-tampering** — Every candidate runs in its own Git sandbox without touching your branch, while evaluation scripts and private test sets stay write-protected and hidden.
 - 🎯 **Baseline calibration & fail-fast execution** — Probes baseline cost and noise before searching, schedules GPUs without deadlocks, and aborts diverging or OOM runs early.
 - 🗄️ **Unified research dataset pool** — Automatically records code diffs, latency/accuracy metrics, ONNX graphs, and training curves into a deduplicated SQLite + CAS store for training performance predictors or zero-cost proxies.
@@ -48,19 +48,6 @@ grove dataset stats      # Summarize archived architectures, metrics & artifacts
 grove apply --in-place   # Apply the best candidate (or use --branch feat/best)
 ```
 
-## Built-in Methods
-
-Switch search strategies anytime via `method: <name>` in `grove.yml`:
-
-| Method | Approach | Best For |
-|---|---|---|
-| **[`evoresearch`](methods/evoresearch/)** | Hypothesis proposal -> implementation -> independent review -> repeated measurement | Rigorous architecture research & noisy benchmarks |
-| **[`genesis_nas`](methods/genesis_nas/)** | Modular decomposition, parallel short-horizon screening & Pareto promotion | Co-designing backbones, necks, and task heads |
-| **[`nas_agent`](methods/nas_agent/)** | Architect–coder–reflector loop with fail-fast probing & 2D Pareto frontier | Latency, FLOPs, or parameter-constrained NAS |
-| **[`mcts`](methods/mcts/)** | Parallel UCT Monte Carlo Tree Search with virtual loss | Deep multi-step structural rewrites |
-| **[`evotrias`](methods/evotrias/)** | Multi-lineage evolution with elite migration & experience distillation | Long-horizon algorithm & heuristic discovery |
-| **[`greedy`](methods/greedy/)** | Parallel diversified hill climbing | Fast local tuning & ablation baselines |
-
 ## Minimal Configuration
 
 `/grove-prepare` generates `grove.yml` automatically, or you can write one by hand:
@@ -84,9 +71,9 @@ inputs:
   goal: "Cut inference latency by 40% while keeping validation accuracy within baseline noise"
 ```
 
-## Examples & Documentation
+## Documentation
 
-- **Runnable Examples** — Browse [`examples/`](examples/) for self-contained demos across [`evoresearch`](examples/evoresearch/), [`genesis-nas`](examples/genesis-nas/), [`nas-agent`](examples/nas-agent/), [`mcts`](examples/mcts/), [`greedy`](examples/greedy/), and [`number-guessing-git`](examples/number-guessing-git/).
-- **Architecture & Custom Method SDK** — [Grove v3.2 Specification](docs/spec/grove-v3.md) (CLI/MCP reference, Git worktree isolation, dataset schema, and writing custom `grove.api.Method` plugins).
-- **Search Methods Reference** — [Built-in Methods Guide](docs/spec/methods.md).
-- **Dashboard & Visualization** — [Web UI Guide](docs/web/pages.md) · [Panel Data Contract](docs/web/panel-contract.md).
+- **Runnable Examples** — Self-contained demo projects in [`examples/`](examples/).
+- **Architecture & Custom Method SDK** — [Grove v3.2 Specification](docs/spec/grove-v3.md).
+- **Search Methods Guide** — [Built-in Methods](docs/spec/methods.md) ([`methods/`](methods/)).
+- **Web Dashboard & Visualization** — [Web UI Guide](docs/web/pages.md) · [Panel Data Contract](docs/web/panel-contract.md).

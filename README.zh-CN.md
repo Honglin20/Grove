@@ -20,7 +20,7 @@
 ## 核心特性
 
 - ⚡ **宿主会话原生运行** — 直接在当前智能体对话中通过 `/grove-prepare` 与 `/grove` 启动；搜索期间可随时输入自然语言指导，无需中断在途训练。
-- 🧭 **6 种可插拔搜索方法** — 修改 `grove.yml` 中一行 `method:`，即可在演化科研、模块多保真 NAS、Pareto NAS、MCTS、多谱系进化与爬山基线间自由切换。
+- 🧭 **搜索策略与执行基座解耦** — 寻优算法以纯状态机插件独立演进，修改一行 `grove.yml` 即可切换内置或自定义搜索策略。
 - 🛡️ **隔离 Git 沙盒与防篡改评测** — 每个候选在独立 Git Worktree 中运行，零污染当前分支；评测脚本与私有测试集全程物理防写、防偷看。
 - 🎯 **基线自动校准与早停熔断** — 搜索前自动实测基线耗时与噪声水平，无死锁调度多卡 GPU，遇到发散或 OOM 自动提前止损。
 - 🗄️ **统一科研数据池** — 自动将每次实验的代码 Diff、时延/精度指标、ONNX 模型与训练曲线去重归档至 SQLite + CAS 存储，直接支撑性能预测器（Predictor）与 Zero-Cost NAS 研究。
@@ -48,19 +48,6 @@ grove dataset stats      # 查看已归档的模型结构、指标与产物统�
 grove apply --in-place   # 将最优候选写回工作区（或用 --branch feat/best 导出新分支）
 ```
 
-## 内置搜索方法
-
-通过 `grove.yml` 中的 `method: <name>` 一行切换搜索策略：
-
-| 方法 | 核心思路 | 适用场景 |
-|---|---|---|
-| **[`evoresearch`](methods/evoresearch/)** | 提出可证伪假设 -> 代码实现 -> 独立审查 -> 重复可信测量 | 严谨模型结构寻优与带噪基准评测 |
-| **[`genesis_nas`](methods/genesis_nas/)** | 模块递归拆解、同主干并行短训快筛与双目标 Pareto 晋升 | 骨干网络、Neck 与任务头联合演化设计 |
-| **[`nas_agent`](methods/nas_agent/)** | 架构师–编码–反思闭环、流式快筛自愈与 2D Pareto 前沿 | 受时延、FLOPs 或参数量约束的模型轻量化 |
-| **[`mcts`](methods/mcts/)** | 带虚拟损失（Virtual Loss）的并行 UCT 蒙特卡洛树搜索 | 需要多步深层结构改写的非凸搜索空间 |
-| **[`evotrias`](methods/evotrias/)** | 多谱系异步进化、跨谱系精英迁移与经验蒸馏 | 长周期算法发现与复杂启发式演化 |
-| **[`greedy`](methods/greedy/)** | 并行多样化严格单调爬山 | 快速局部调优与消融对照基线 |
-
 ## 极简配置示例
 
 `/grove-prepare` 会自动生成 `grove.yml`，你也可以手动编写：
@@ -84,9 +71,9 @@ inputs:
   goal: "在验证集指标退化不超过基线噪声的前提下，将推理时延降低 40%"
 ```
 
-## 示例与进阶文档
+## 文档与示例
 
-- **可运行示例** — 查看 [`examples/`](examples/) 获取自包含示例工程：[`evoresearch`](examples/evoresearch/)、[`genesis-nas`](examples/genesis-nas/)、[`nas-agent`](examples/nas-agent/)、[`mcts`](examples/mcts/)、[`greedy`](examples/greedy/) 与 [`number-guessing-git`](examples/number-guessing-git/)。
-- **系统架构与自定义方法 SDK** — [Grove v3.2 核心规范](docs/spec/grove-v3.md)（完整 CLI/MCP 工具表、Git Worktree 隔离机制、数据集 Schema 及自定义 `grove.api.Method` 开发指南）。
-- **内置方法详解** — [内置方法规范指南](docs/spec/methods.md)。
-- **看板与可视化契约** — [Web 看板规范](docs/web/pages.md) · [面板数据契约](docs/web/panel-contract.md)。
+- **示例工程** — 查看 [`examples/`](examples/) 获取自包含可运行示例。
+- **架构与自定义方法 SDK** — [Grove v3.2 核心规范](docs/spec/grove-v3.md)。
+- **搜索方法指南** — [内置方法说明](docs/spec/methods.md)（[`methods/`](methods/)）。
+- **Web 看板与可视化** — [Web 看板规范](docs/web/pages.md) · [面板数据契约](docs/web/panel-contract.md)。
