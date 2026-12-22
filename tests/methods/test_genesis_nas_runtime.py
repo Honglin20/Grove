@@ -191,6 +191,10 @@ def test_research_three_rounds_resume_promotion_and_apply(tmp_path):
     tree = next(p["data"] for p in panels if p["id"] == "tree")
     cards = {n["id"]: n for n in tree["nodes"]}
     assert len(cards) == len(s["history"]) and tree["best"] == de["id"]
+    assert [lane["id"] for lane in tree["lanes"]] == ["above", "main", "below"]
+    assert [key for key, card in cards.items() if card["lane"] == "main"] == [base["id"], b["id"], de["id"]]
+    assert cards[bc["id"]]["lane"] == cards[c["id"]]["lane"]
+    assert cards[d["id"]]["lane"] == cards[e["id"]]["lane"]
     for main, batch in [(base, [a, b, c, bc]), (b, [d, e, f, de]), (de, [g, h, i])]:
         assert sum(bool(x["train"]) for x in batch) == 1
         for x in batch:

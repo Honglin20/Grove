@@ -324,7 +324,7 @@ def test_research_combination_cannot_displace_better_single(tmp_path, mode):
     (finish,) = sim.done(train, {"commit": "b" * 40, "metrics": {"accuracy": 0.9}})
     assert finish.task_id == sim.state["current"]["task"]
     assert sim.state["contexts"]["model/CONTEXT.md"] == "b"
-    nodes = sim.panels["tree"]["nodes"]
+    nodes = sorted(sim.panels["tree"]["nodes"], key=lambda n: n["order"])
     assert [n["id"] for n in nodes[1:3]] == decision["sources"]
     assert nodes[1]["ref"] == {"meta": {"experiment": decision["sources"][0]}}
     assert nodes[2]["state"] == "done" and nodes[2]["outcome"] == "rejected"
@@ -344,6 +344,9 @@ def test_research_full_reversal_retains_main_and_archives_tradeoff(tmp_path):
     data = json.loads(next_round.brief)
     assert data["base"] == BASE and data["contracts"]["model/CONTEXT.md"] == "v1"
     assert [h["stage"] for h in sim.state["history"]] == ["accepted", "rejected", "archived"]
+    cards = sim.panels["tree"]["nodes"]
+    assert [n["id"] for n in cards if n["lane"] == "main"] == [sim.state["baseline"]]
+    assert {n["lane"] for n in cards} == {"above", "main", "below"}
     assert len(data["frontier"]) == 2
     (finish,) = sim.done(next_round, {"action": "stop", "reason": "done"})
     assert finish.task_id is None and sim.state["best"] == sim.state["baseline"]
@@ -359,7 +362,7 @@ def test_combination_compares_against_best_eligible_single_even_if_not_a_source(
     (combo,) = sim.done(select, {"action": "combine", "sources": pair, "reason": "A complements B"})
     (train,) = _screen(sim, combo, "e", 0.9)
     assert train.meta["node"] == c.meta["node"]
-    node = sim.panels["tree"]["nodes"][-1]
+    node = next(n for n in sim.panels["tree"]["nodes"] if n["id"] == combo.meta["node"])
     assert node["insp"] == pair and "比最佳单项 -0.05" in node["summary"]
     table = sim.panels["models"]
     row = dict(zip(table["columns"], table["rows"][-1], strict=True))
@@ -439,6 +442,10 @@ def test_three_branches_wait_for_last_short_and_restart_on_promoted_base(tmp_pat
     assert len(tasks) == 3
     assert all(json.loads(t.brief)["base"] == "b" * 40 for t in tasks)
     assert all(sim.state["nodes"][t.meta["node"]]["ancestor"] == ids[0] for t in tasks)
+    cards = {n["id"]: n for n in sim.panels["tree"]["nodes"]}
+    assert cards[ids[0]]["lane"] == "main"
+    assert cards[ids[1]]["lane"] == cards[combo.meta["node"]]["lane"] != "main"
+    assert {cards[t.meta["node"]]["lane"] for t in tasks} == {"above", "below"}
     for t in tasks[:2]:
         assert sim.done(t, {"action": "reject", "reason": "no change"}) == []
     (finish,) = sim.done(tasks[2], {"action": "reject", "reason": "no change"})

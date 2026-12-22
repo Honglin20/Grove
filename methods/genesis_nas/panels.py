@@ -67,7 +67,6 @@ def _research_node(s, n, gen, index, deltas):
     return {
         "id": key,
         "label": key,
-        "lane": "models",
         "gen": gen,
         "order": index,
         "name": "基线" if not parent else title,
@@ -80,6 +79,42 @@ def _research_node(s, n, gen, index, deltas):
         "clickable": True,
         "ref": {"meta": ref},
     }
+
+
+def _research_layout(s, nodes):
+    """The card renderer stacks lane roots in list order. Keep the accepted path in one lane."""
+    path = set()
+    key = s["current"].get("id") or s["baseline"]
+    while key:
+        path.add(key)
+        key = s["nodes"][key]["ancestor"]
+
+    main, upper, lower = [], [], []
+    rounds = {}
+    for card in nodes:
+        if card["id"] in path:
+            main.append(card)
+        rounds.setdefault(s["nodes"][card["id"]]["round"], []).append(card)
+
+    for batch in rounds.values():
+        # Even when the combination wins, its two inputs stay together on the side.
+        sources = {key for card in batch for key in card["insp"]}
+        group, singles = [], []
+        for card in batch:
+            if card["id"] not in path:
+                target = group if card["insp"] or card["id"] in sources else singles
+                target.append(card)
+        min(upper, lower, key=len).extend(group)
+        for card in singles:
+            min(upper, lower, key=len).append(card)
+
+    lanes = []
+    for lane, label, cards in (("above", "上方候选", upper), ("main", "主干", main), ("below", "下方候选", lower)):
+        if cards:
+            lanes.append({"id": lane, "label": label, "role": "primary"})
+            for card in cards:
+                card["lane"] = lane
+    return upper + main + lower[::-1], lanes
 
 
 def _research_panels(ctx):
@@ -119,6 +154,7 @@ def _research_panels(ctx):
             ]
         )
     main = s["current"].get("id")
+    visible, lanes = _research_layout(s, nodes[-1500:])
     return [
         {
             "type": "stats",
@@ -143,9 +179,9 @@ def _research_panels(ctx):
             "title": "模型演进",
             "span": 2,
             "data": {
-                "nodes": nodes[-1500:],
+                "nodes": visible,
                 "col_label": ["基线" if not i else f"第 {i} 轮 · {'组合' if pair else '单项'}" for i, pair in columns],
-                "lanes": [{"id": "models", "label": "整网", "role": "primary"}],
+                "lanes": lanes,
                 "best": main if s["front"] else None,
                 "sampled": len(nodes) > 1500,
             },
