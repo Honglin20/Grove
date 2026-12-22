@@ -349,6 +349,24 @@ def test_research_full_reversal_retains_main_and_archives_tradeoff(tmp_path):
     assert finish.task_id is None and sim.state["best"] == sim.state["baseline"]
 
 
+def test_combination_compares_against_best_eligible_single_even_if_not_a_source(tmp_path):
+    sim = Simulation(tmp_path, mode="research")
+    a, b, c = _propose(sim, "A", "B", "C")
+    assert _screen(sim, a, "b", 0.7) == []
+    assert _screen(sim, c, "d", 0.95) == []
+    (select,) = _screen(sim, b, "c", 0.8)
+    pair = [a.meta["node"], b.meta["node"]]
+    (combo,) = sim.done(select, {"action": "combine", "sources": pair, "reason": "A complements B"})
+    (train,) = _screen(sim, combo, "e", 0.9)
+    assert train.meta["node"] == c.meta["node"]
+    node = sim.panels["tree"]["nodes"][-1]
+    assert node["insp"] == pair and "比最佳单项 -0.05" in node["summary"]
+    table = sim.panels["models"]
+    row = dict(zip(table["columns"], table["rows"][-1], strict=True))
+    assert row["短训相对主干"] == pytest.approx(0.2)
+    assert row["组合相对最佳单项"] == pytest.approx(-0.05)
+
+
 def test_research_parallel_training_order_does_not_change_winner(tmp_path):
     sim = Simulation(tmp_path, mode="research", train_top_k=2, primary_direction="min")
     select, decision = _pair(sim)

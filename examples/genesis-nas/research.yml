@@ -1,0 +1,20 @@
+method: genesis_nas
+run:
+  max_parallel: 4
+  workspace:
+    protected_paths: ["evaluate.py", "grove.yml"]
+inputs:
+  mode: research
+  goal: >-
+    Classify XOR on CPU. Compare three independent hypotheses per round on the same base.
+    Explore feature interactions and head initialization, test a complementary pair when useful,
+    then ablate the best model. Preserve the two-feature interface and the training protocol.
+  module_root: model
+  max_rounds: 3
+  max_branches: 3
+  try_combination: true
+  train_top_k: 1
+  max_params: 8
+  check_cmd: ["$GROVE_PYTHON", "evaluate.py", "check"]
+  probe_cmd: ["$GROVE_PYTHON", "evaluate.py", "short"]
+  train_cmd: ["$GROVE_PYTHON", "evaluate.py", "train"]

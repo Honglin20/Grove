@@ -16,14 +16,18 @@ def _proxy(n):
     return value if type(value) in (float, int) else None
 
 
-def _label(n):
+def _label(s, n):
     if n.get("failed"):
         return "执行失败"
+    if n["id"] == s["current"].get("id") and s["front"]:
+        return "当前主干"
+    if n["stage"] == "rejected" and n.get("scores") and n["scores"] == s["nodes"][n["ancestor"]].get("scores"):
+        return "长训持平"
     return {
         "screened_out": "未进长训",
         "screened": "等待筛选",
         "archived": "保留备选",
-        "accepted": "已采纳",
+        "accepted": "曾任主干",
         "rejected": "未采纳",
         "train": "长训中",
         "probe": "短训中",
@@ -31,7 +35,18 @@ def _label(n):
     }.get(n["stage"], n["stage"])
 
 
-def _research_node(s, n, gen, index):
+def _comparison(s, n):
+    """Show the effect of combining edits separately from progress relative to the base."""
+    parent = n["ancestor"]
+    score = _proxy(n)
+    if not parent or score is None:
+        return None, None
+    base = _proxy(s["nodes"][parent])
+    single = _proxy(s["nodes"][n["best_single"]]) if n.get("best_single") else None
+    return (score - base if base is not None else None, score - single if single is not None else None)
+
+
+def _research_node(s, n, gen, index, deltas):
     key = n["id"]
     parent = n["ancestor"]
     state, outcome = _status(n)
@@ -42,9 +57,11 @@ def _research_node(s, n, gen, index):
     detail = []
     if proxy is not None:
         detail.append(f"短训 {proxy:.5g}")
-        base = _proxy(s["nodes"][parent]) if parent else None
-        if base is not None:
-            detail.append(f"Δ {proxy - base:+.4g}")
+        vs_base, vs_single = deltas
+        if vs_single is not None:
+            detail.append(f"比最佳单项 {vs_single:+.4g}")
+        elif vs_base is not None:
+            detail.append(f"比主干 {vs_base:+.4g}")
     if n.get("scores"):
         detail.append(f"长训 {n['scores'][0]:.5g}")
     return {
@@ -57,7 +74,7 @@ def _research_node(s, n, gen, index):
         "parent": parent,
         "state": state,
         "outcome": outcome,
-        "badges": [f"R{n['round']}", "主干" if key == s["current"].get("id") and s["front"] else _label(n)],
+        "badges": [f"R{n['round']}", _label(s, n)],
         "summary": " · ".join(detail) or str(n.get("outcome") or n["objective"])[:100],
         "insp": sources,
         "clickable": True,
@@ -85,7 +102,8 @@ def _research_panels(ctx):
             )
             continue
         gen = columns.setdefault((n["round"], bool(n.get("sources"))), len(columns))
-        nodes.append(_research_node(s, n, gen, len(nodes)))
+        deltas = _comparison(s, n)
+        nodes.append(_research_node(s, n, gen, len(nodes), deltas))
         rows.append(
             [
                 n["round"],
@@ -93,8 +111,9 @@ def _research_panels(ctx):
                 n["ancestor"],
                 " + ".join(n.get("sources", [])),
                 n["objective"][:100],
-                _label(n),
+                _label(s, n),
                 _proxy(n),
+                *deltas,
                 *(n.get("scores") or [None, None]),
                 n.get("outcome", "")[:100],
             ]
@@ -142,6 +161,8 @@ def _research_panels(ctx):
                 "假设",
                 "状态",
                 "短训",
+                "短训相对主干",
+                "组合相对最佳单项",
                 ctx.inputs["primary_metric"],
                 ctx.inputs["secondary_metric"],
                 "依据",

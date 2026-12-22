@@ -80,13 +80,15 @@ def _select(ctx, planner, decision):
     ids = decision.get("sources")
     require(decision["action"] == "combine" and isinstance(ids, list) and len(ids) == 2, "Expected a pair or skip")
     # Use proposal order, independent of completion order or which ID the manager wrote first.
-    sources = [n for n in _screened(ctx.state) if n["id"] in ids and n["base"] == planner["base"]]
+    singles = _screened(ctx.state)
+    sources = [n for n in singles if n["id"] in ids and n["base"] == planner["base"]]
     require(len(sources) == 2, "Choose two distinct eligible singles on this base")
     contract = planner["scope"] + "/CONTEXT.md"
     files = [{f.casefold() for f in n["files"] if f != contract} for n in sources]
     require(files[0].isdisjoint(files[1]), "Conflicting files. Choose a different pair or skip")
     combo = _model(ctx, reason)
     combo["sources"] = [n["id"] for n in sources]
+    combo["best_single"] = max(singles, key=lambda n: n["probe"]["proxy_score"])["id"]
     planner.update(stage="waiting", outcome=reason)
     return [orders.script(ctx, combo, "compose", sources)]
 
@@ -182,6 +184,7 @@ def record(state, node):
         "objective",
         "ancestor",
         "sources",
+        "best_single",
         "failed",
     )
     state["history"].append({k: node.get(k) for k in keys})
