@@ -156,18 +156,25 @@ class HostAdapter(ABC):
         )
 
     def install_constant_files(self, root: Path, written: list[str]) -> None:
-        """Write the skill and the waiter agent under ``root`` (the project, or the home directory)."""
+        """Write the skills and the waiter agent under ``root`` (the project, or the home directory)."""
+        from grove.host.templates import load_prepare_skill_template
         from grove.runtime.store import write_text_atomic
 
         host_dir = Path(root) / self.config_dirname
         skill_dir = host_dir / "skills" / "grove"
+        prep_skill_dir = host_dir / "skills" / "grove-prepare"
         agents_dir = host_dir / "agents"
         skill_dir.mkdir(parents=True, exist_ok=True)
+        prep_skill_dir.mkdir(parents=True, exist_ok=True)
         agents_dir.mkdir(parents=True, exist_ok=True)
 
         skill_path = skill_dir / "SKILL.md"
         write_text_atomic(skill_path, load_skill_template(bg_param=self.background_dispatch_param))
         record_written(skill_path, root, written)
+
+        prep_skill_path = prep_skill_dir / "SKILL.md"
+        write_text_atomic(prep_skill_path, load_prepare_skill_template())
+        record_written(prep_skill_path, root, written)
 
         waiter_path = agents_dir / "grove-waiter.md"
         write_text_atomic(waiter_path, self.compile_waiter_markdown(load_waiter_template()))

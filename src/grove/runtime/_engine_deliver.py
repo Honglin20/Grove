@@ -66,6 +66,8 @@ class _EventFlush:
     pending_views: tuple[list[dict[str, Any]], list[PanelValidationIssue]] | None
     pending_logs: list[str]
     jobs_to_terminate: list[JobRow]
+    pending_collections: tuple[Any, ...] = ()
+    event_task_id: str | None = None
 
 
 def _flip_terminal_task_row(
@@ -388,11 +390,46 @@ def _deliver_event_in_tx(scope: DeliverScope, ev_row: EventRow, now: float) -> _
         pending_views=ctx._published_payload,
         pending_logs=list(ctx._logs),
         jobs_to_terminate=jobs_to_terminate,
+        pending_collections=tuple(ctx._pending_collections),
+        event_task_id=ev_row.task_id,
     )
 
 
+def _flush_dataset_collections(scope: DeliverScope, flush: _EventFlush) -> list[str]:
+    if not flush.pending_collections:
+        return []
+    ds_raw = (scope.cfg.get("run") or {}).get("dataset")
+    if not isinstance(ds_raw, Mapping) or not ds_raw.get("dir"):
+        return []
+    from grove.runtime.dataset import DatasetIngestor, RunIngestScope
+
+    run_row = scope.store.get_run(scope.run_id)
+    if run_row is None:
+        return []
+    try:
+        ingestor = DatasetIngestor(scope.engine.project_dir, ds_raw)
+        ing_scope = RunIngestScope(
+            project_dir=scope.engine.project_dir,
+            run_dir=scope.rdir,
+            run_id=scope.run_id,
+            method_name=run_row.method_name,
+            seed=run_row.seed,
+            root_commit=run_row.root_commit,
+            dataset_cfg=ingestor.cfg,
+        )
+        issues = ingestor.ingest_records(
+            ing_scope,
+            scope.store,
+            flush.pending_collections,
+            default_task_id=flush.event_task_id,
+        )
+        return [f"[dataset_issue] key={i.record_key!r} slot={i.slot!r}: {i.reason}" for i in issues]
+    except Exception as exc:
+        return [f"[dataset_error] {type(exc).__name__}: {exc}"]
+
+
 def _flush_side_effects(scope: DeliverScope, flush: _EventFlush) -> bool:
-    """Flush views, logs, job kills, and archive export outside SQLite write transaction."""
+    """Flush views, dataset collections, logs, job kills, and archive export outside SQLite write transaction."""
     for job_row in flush.jobs_to_terminate:
         scope.engine.supervisor.terminate_job(job_row)
     if flush.reset_stall:
@@ -408,8 +445,10 @@ def _flush_side_effects(scope: DeliverScope, flush: _EventFlush) -> bool:
                 "issues": [iss.to_dict() for iss in issues],
             },
         )
-    if flush.pending_logs:
-        append_run_logs(scope.rdir, flush.seq, flush.pending_logs)
+    ds_logs = _flush_dataset_collections(scope, flush)
+    all_logs = [*flush.pending_logs, *ds_logs]
+    if all_logs:
+        append_run_logs(scope.rdir, flush.seq, all_logs)
     if flush.export_on_commit:
         scope.engine._drop_hook_bindings(run_id=scope.run_id)
         scope.engine.exporter.export_run_archive(scope.rdir)

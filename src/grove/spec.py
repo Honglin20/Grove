@@ -383,6 +383,40 @@ def resolve_hook_project_dir(explicit: Path | None, payload: Mapping[str, Any]) 
     return resolved
 
 
+class ArtifactKind(StrEnum):
+    """Typed artifact slot validator kinds for schema-driven dataset collection."""
+
+    TEXT = "text"
+    JSON = "json"
+    JSONL = "jsonl"
+    BINARY = "binary"
+    DIRECTORY = "directory"
+
+
+class CodeCaptureMode(StrEnum):
+    """How source code snapshots are extracted from Git refs into a dataset record."""
+
+    CHANGED_AND_PATCH = "changed_and_patch"
+    INCLUDE_GLOBS = "include_globs"
+    PATCH_ONLY = "patch_only"
+    FULL_TREE = "full_tree"
+    NONE = "none"
+
+
+class InvalidRecordPolicy(StrEnum):
+    """Behavior when a collected dataset record fails schema or artifact slot checks."""
+
+    WARN_AND_SKIP = "warn_and_skip"
+    QUARANTINE = "quarantine"
+
+
+class DedupPolicy(StrEnum):
+    """How records sharing identical normalized source trees are stored across runs."""
+
+    KEEP_ALL_INDEX_HASH = "keep_all_index_hash"
+    SKIP_SAME_CODE = "skip_same_code"
+
+
 __all__ = [
     "ACTIVE_JOB_STATUSES",
     "COLOR_ROLES",
@@ -409,11 +443,15 @@ __all__ = [
     "VALID_AXIS_DIRECTIONS",
     "VALID_NODE_STATES",
     "VALID_STEP_EDGE_KINDS",
+    "ArtifactKind",
+    "CodeCaptureMode",
     "ColorRole",
+    "DedupPolicy",
     "DispatchStatus",
     "EventKind",
     "FailReason",
     "HostName",
+    "InvalidRecordPolicy",
     "JobStatus",
     "NodeState",
     "NotesPolicy",

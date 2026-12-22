@@ -172,20 +172,25 @@ class WorkspaceManager:
         if not isinstance(run_cfg, Mapping):
             return ()
         ws_cfg = run_cfg.get("workspace")
-        if not isinstance(ws_cfg, Mapping):
-            return ()
-        raw_mounts = ws_cfg.get("mounts")
-        if isinstance(raw_mounts, (str, bytes)) or not isinstance(raw_mounts, Sequence):
-            return ()
+        raw_mounts = ws_cfg.get("mounts") if isinstance(ws_cfg, Mapping) else ()
         result: list[str] = []
-        for item in raw_mounts:
-            if isinstance(item, str) and item.strip():
-                try:
-                    norm = _normalize_mount_subpath(item)
-                except ValueError:
-                    continue
-                if norm not in result:
-                    result.append(norm)
+        if not isinstance(raw_mounts, (str, bytes)) and isinstance(raw_mounts, Sequence):
+            for item in raw_mounts:
+                if isinstance(item, str) and item.strip():
+                    with contextlib.suppress(ValueError):
+                        norm = _normalize_mount_subpath(item)
+                        if norm not in result:
+                            result.append(norm)
+        ds_cfg = run_cfg.get("dataset")
+        if isinstance(ds_cfg, Mapping) and isinstance(ds_cfg.get("dir"), str) and ds_cfg["dir"].strip():
+            ds_path = Path(ds_cfg["dir"].strip()).expanduser()
+            resolved_ds = ds_path.resolve() if ds_path.is_absolute() else (project_dir.resolve() / ds_path).resolve()
+            if resolved_ds != project_dir.resolve() and resolved_ds.is_relative_to(project_dir.resolve()):
+                rel_ds = resolved_ds.relative_to(project_dir.resolve()).as_posix()
+                with contextlib.suppress(ValueError):
+                    norm_ds = _normalize_mount_subpath(rel_ds)
+                    if norm_ds not in result:
+                        result.append(norm_ds)
         return tuple(result)
 
     def _meta_file_path(self, project_dir: Path, run_id: str, task_id: str) -> Path:

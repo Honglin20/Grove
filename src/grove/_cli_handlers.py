@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from grove.spec import (
@@ -405,11 +406,67 @@ def handle_mcp(args: argparse.Namespace) -> int:
     return run_stdio_server(args.project_dir)
 
 
+def _resolve_cli_dataset_dir(project_dir: Path, explicit_dir: Path | None) -> Path:
+    if explicit_dir is not None:
+        return Path(explicit_dir).expanduser().resolve()
+    from grove.runtime.dataset import resolve_project_dataset_dir
+
+    return resolve_project_dataset_dir(project_dir)
+
+
+def handle_dataset(args: argparse.Namespace) -> int:
+    def _do() -> int:
+        from grove.runtime.dataset import inspect_dataset_stats, sync_run_to_dataset, verify_dataset_integrity
+
+        if args.action == "sync":
+            payload = sync_run_to_dataset(args.project_dir, run_id=args.run_id)
+            return _emit_result(
+                args,
+                payload,
+                lambda d: f"Synchronized index.jsonl ({d['synced_records']} records) in {d['dataset_dir']}",
+            )
+        ds_dir = _resolve_cli_dataset_dir(args.project_dir, args.dataset_dir)
+        if args.action == "stats":
+            payload = inspect_dataset_stats(ds_dir)
+            return _emit_result(
+                args,
+                payload,
+                lambda d: (
+                    f"Dataset {d['dataset_dir']}: records={d['total_records']} "
+                    f"unique_code={d['unique_code_trees']} blobs={d['cas_blobs']}"
+                ),
+            )
+        payload = verify_dataset_integrity(ds_dir)
+        _emit_result(
+            args,
+            payload,
+            lambda d: f"Verified {d['checked_records']} records (ok={d['ok']}, errors={len(d['errors'])})",
+        )
+        return 0 if payload.get("ok") else 1
+
+    return _run_guarded(args, "dataset", _do)
+
+
+def handle_setup_check(args: argparse.Namespace) -> int:
+    from grove.runtime.setup_check import format_setup_check_report, run_setup_check
+
+    smoke_argv = list(args.smoke_argv) if getattr(args, "smoke_argv", None) else None
+    report = run_setup_check(
+        args.project_dir,
+        smoke=not bool(getattr(args, "no_smoke", False)),
+        smoke_argv=smoke_argv,
+        timeout_seconds=float(getattr(args, "timeout", 300.0)),
+    )
+    _emit_result(args, report, format_setup_check_report)
+    return 0 if report.get("ok") else 1
+
+
 __all__ = [
     "_emit_result",
     "_run_guarded",
     "handle_apply",
     "handle_control",
+    "handle_dataset",
     "handle_doctor",
     "handle_done",
     "handle_hook",
@@ -419,6 +476,7 @@ __all__ = [
     "handle_note",
     "handle_prepare",
     "handle_serve",
+    "handle_setup_check",
     "handle_start",
     "handle_status",
     "handle_wait",

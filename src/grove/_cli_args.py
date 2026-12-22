@@ -318,6 +318,39 @@ def cfg_mcp(p: argparse.ArgumentParser) -> None:
     add_session_project_arg(p, help_tail="the working directory")
 
 
+def cfg_dataset(p: argparse.ArgumentParser) -> None:
+    add_common_project_args(p)
+    p.add_argument(
+        "action",
+        choices=["sync", "verify", "stats"],
+        help="Dataset operation: sync (backfill from runs), verify (check hashes), or stats (summary)",
+    )
+    p.add_argument("--dir", dest="dataset_dir", type=Path, default=None, help="Explicit dataset directory path")
+    p.add_argument("--run-id", default=None, help="Specific run_id to synchronize (for 'sync')")
+
+
+def cfg_setup_check(p: argparse.ArgumentParser) -> None:
+    add_common_project_args(p)
+    p.add_argument(
+        "--no-smoke",
+        action="store_true",
+        help="Skip temporary detached worktree sandbox rehearsal",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Timeout in seconds for the detached worktree smoke execution (default: 300)",
+    )
+    p.add_argument(
+        "smoke_argv",
+        nargs=argparse.REMAINDER,
+        action=RemainderStripDoubleDashAction,
+        default=[],
+        help="Optional custom smoke command argv (default: evaluator dry-run when {output_dir} contract is active)",
+    )
+
+
 __all__ = [
     "EnvMapAction",
     "RemainderStripDoubleDashAction",
@@ -326,6 +359,7 @@ __all__ = [
     "add_session_project_arg",
     "cfg_apply",
     "cfg_control",
+    "cfg_dataset",
     "cfg_doctor",
     "cfg_done",
     "cfg_hook",
@@ -335,6 +369,7 @@ __all__ = [
     "cfg_note",
     "cfg_prepare",
     "cfg_serve",
+    "cfg_setup_check",
     "cfg_start",
     "cfg_status",
     "cfg_wait",

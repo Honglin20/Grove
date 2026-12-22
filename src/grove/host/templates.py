@@ -76,6 +76,11 @@ def load_skill_template(*, bg_param: str) -> str:
     return raw.replace("{{BG_PARAM}}", bg_param)
 
 
+def load_prepare_skill_template() -> str:
+    """Load ``templates/PREPARE_SKILL.md`` for pre-method project onboarding (``/grove-prepare``)."""
+    return (TEMPLATES_DIR / "PREPARE_SKILL.md").read_text(encoding="utf-8")
+
+
 def load_waiter_template() -> ParsedAgentTemplate:
     """Load ``templates/grove-waiter.md`` as a ``ParsedAgentTemplate``."""
     raw = (TEMPLATES_DIR / "grove-waiter.md").read_text(encoding="utf-8")
@@ -86,6 +91,7 @@ __all__ = [
     "FRONTMATTER_SPLIT_RE",
     "TEMPLATES_DIR",
     "ParsedAgentTemplate",
+    "load_prepare_skill_template",
     "load_skill_template",
     "load_waiter_template",
     "split_agent_frontmatter",

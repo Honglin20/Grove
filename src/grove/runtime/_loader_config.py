@@ -18,7 +18,7 @@ from grove.spec import parse_duration_seconds
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 _ALLOWED_GROVE_TOP_KEYS: frozenset[str] = frozenset({"method", "run", "inputs"})
 _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
-    {"max_parallel", "seed", "resources", "workspace", "budget"}
+    {"max_parallel", "seed", "resources", "workspace", "budget", "dataset"}
 )
 _ALLOWED_WORKSPACE_KEYS: frozenset[str] = frozenset(
     {"mounts", "env", "python_editable_redirect", "protected_paths", "hidden_paths"}
@@ -88,21 +88,25 @@ class ProjectConfig:
     resources: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     workspace: Mapping[str, Any] = field(default_factory=dict)
     budget: Mapping[str, Any] = field(default_factory=dict)
+    dataset: Mapping[str, Any] = field(default_factory=dict)
     raw_inputs: Mapping[str, Any] = field(default_factory=dict)
     # False when grove.yml does not set run.max_parallel and the default of 1 is in effect.
     max_parallel_explicit: bool = False
 
     def to_dict(self) -> dict[str, Any]:
+        run_section: dict[str, Any] = {
+            "max_parallel": self.max_parallel,
+            "seed": self.seed,
+            "resources": copy.deepcopy(dict(self.resources)),
+            "workspace": copy.deepcopy(dict(self.workspace)),
+            "budget": copy.deepcopy(dict(self.budget)),
+        }
+        if self.dataset:
+            run_section["dataset"] = copy.deepcopy(dict(self.dataset))
         return {
             "project_dir": str(self.project_dir),
             "method": self.method_ref,
-            "run": {
-                "max_parallel": self.max_parallel,
-                "seed": self.seed,
-                "resources": copy.deepcopy(dict(self.resources)),
-                "workspace": copy.deepcopy(dict(self.workspace)),
-                "budget": copy.deepcopy(dict(self.budget)),
-            },
+            "run": run_section,
             "inputs": copy.deepcopy(dict(self.raw_inputs)),
         }
 
@@ -241,6 +245,12 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
     cleaned_resources = _validate_resources_section(run_raw.get("resources") or {})
     cleaned_workspace = _validate_workspace_section(run_raw.get("workspace") or {})
     cleaned_budget = _validate_budget_section(run_raw.get("budget") or {})
+    cleaned_dataset: dict[str, Any] = {}
+    if run_raw.get("dataset") is not None:
+        from grove.runtime._dataset_schema import parse_dataset_config
+
+        parse_dataset_config(run_raw["dataset"])
+        cleaned_dataset = copy.deepcopy(dict(run_raw["dataset"]))
 
     inputs_raw = raw.get("inputs") or {}
     if not isinstance(inputs_raw, Mapping):
@@ -254,6 +264,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         resources=MappingProxyType(cleaned_resources),
         workspace=MappingProxyType(cleaned_workspace),
         budget=MappingProxyType(cleaned_budget),
+        dataset=MappingProxyType(cleaned_dataset),
         raw_inputs=MappingProxyType(copy.deepcopy(dict(inputs_raw))),
         max_parallel_explicit="max_parallel" in run_raw,
     )

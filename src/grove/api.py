@@ -16,6 +16,8 @@ from types import MappingProxyType
 from typing import Any, ClassVar, Protocol, TypeAlias, runtime_checkable
 
 from grove._api_checks import (
+    ARTIFACT_ORIGINS,
+    validate_artifact_subpath,
     validate_deliverable_path,
     validate_env_mapping,
     validate_resources_mapping,
@@ -560,6 +562,167 @@ Event: TypeAlias = Started | TaskDone | TaskFailed | Note | Resumed
 Action: TypeAlias = Task | Finish | Attention
 
 
+@dataclass(frozen=True, slots=True)
+class ArtifactSource:
+    """Pure descriptor pointing to a file or directory to archive into a dataset slot."""
+
+    path: str
+    task_id: str | None = None
+    base_dir: str | None = None
+    origin: str = "task_dir"
+    optional: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", validate_artifact_subpath(self.path))
+        if self.task_id is not None:
+            if not isinstance(self.task_id, str) or not self.task_id.strip():
+                raise ValueError("ArtifactSource.task_id must be a non-empty string when set")
+            object.__setattr__(self, "task_id", self.task_id.strip())
+        if self.base_dir is not None:
+            if not isinstance(self.base_dir, str) or not self.base_dir.strip():
+                raise ValueError("ArtifactSource.base_dir must be a non-empty string when set")
+            object.__setattr__(self, "base_dir", self.base_dir.strip())
+        eff_origin = "base_dir" if (self.base_dir and self.origin == "task_dir" and not self.task_id) else self.origin
+        if not isinstance(eff_origin, str) or eff_origin.strip() not in ARTIFACT_ORIGINS:
+            raise ValueError(f"ArtifactSource.origin must be one of {sorted(ARTIFACT_ORIGINS)}, got {self.origin!r}")
+        object.__setattr__(self, "origin", eff_origin.strip())
+        if not isinstance(self.optional, bool):
+            raise TypeError("ArtifactSource.optional must be a boolean")
+
+    @classmethod
+    def from_value(cls, raw: str | ArtifactSource | Mapping[str, Any]) -> ArtifactSource:
+        if isinstance(raw, cls):
+            return raw
+        if isinstance(raw, str):
+            return cls(path=raw)
+        if isinstance(raw, Mapping):
+            return cls(
+                path=raw["path"],
+                task_id=raw.get("task_id"),
+                base_dir=raw.get("base_dir"),
+                origin=str(raw.get("origin") or "task_dir"),
+                optional=bool(raw.get("optional", False)),
+            )
+        raise TypeError(f"Expected str, Mapping, or ArtifactSource, got {type(raw).__name__}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "task_id": self.task_id,
+            "base_dir": self.base_dir,
+            "origin": self.origin,
+            "optional": self.optional,
+        }
+
+
+def _normalize_str_tuple(values: Sequence[str], *, field_name: str) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise TypeError(f"{field_name} must be a sequence of strings")
+    cleaned: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field_name} entries must be non-empty strings")
+        val = item.strip()
+        if val not in cleaned:
+            cleaned.append(val)
+    return tuple(cleaned)
+
+
+@dataclass(frozen=True, slots=True)
+class CollectRecord:
+    """Domain-agnostic record descriptor queued by a method via ``ctx.collect(...)``."""
+
+    key: str
+    source_task_id: str | None = None
+    eval_task_ids: Sequence[str] = ()
+    parent_key: str | None = None
+    outcome: str = "completed"
+    tags: Sequence[str] = ()
+    fidelity: Mapping[str, Any] = field(default_factory=dict)
+    fields: Mapping[str, Any] = field(default_factory=dict)
+    artifacts: Mapping[str, str | ArtifactSource | Mapping[str, Any]] = field(default_factory=dict)
+    merge: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or not self.key.strip():
+            raise ValueError("CollectRecord.key must be a non-empty string")
+        object.__setattr__(self, "key", self.key.strip())
+        for opt_field in ("source_task_id", "parent_key"):
+            val = getattr(self, opt_field)
+            if val is not None:
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"CollectRecord.{opt_field} must be a non-empty string when set")
+                object.__setattr__(self, opt_field, val.strip())
+        if not isinstance(self.outcome, str) or not self.outcome.strip():
+            raise ValueError("CollectRecord.outcome must be a non-empty string")
+        object.__setattr__(self, "outcome", self.outcome.strip())
+        object.__setattr__(self, "eval_task_ids", _normalize_str_tuple(self.eval_task_ids, field_name="eval_task_ids"))
+        object.__setattr__(self, "tags", _normalize_str_tuple(self.tags, field_name="tags"))
+        if not isinstance(self.fidelity, Mapping):
+            raise TypeError("CollectRecord.fidelity must be a mapping")
+        object.__setattr__(self, "fidelity", freeze_json_value(self.fidelity, path="CollectRecord.fidelity"))
+        if not isinstance(self.fields, Mapping):
+            raise TypeError("CollectRecord.fields must be a mapping")
+        object.__setattr__(self, "fields", freeze_json_value(self.fields, path="CollectRecord.fields"))
+        if not isinstance(self.artifacts, Mapping):
+            raise TypeError("CollectRecord.artifacts must be a mapping")
+        norm_art = {str(k).strip(): ArtifactSource.from_value(v) for k, v in self.artifacts.items() if str(k).strip()}
+        object.__setattr__(self, "artifacts", MappingProxyType(norm_art))
+        if not isinstance(self.merge, bool):
+            raise TypeError("CollectRecord.merge must be a boolean")
+
+    @classmethod
+    def from_value(cls, raw: CollectRecord | Mapping[str, Any]) -> CollectRecord:
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, Mapping):
+            raise TypeError(f"Expected CollectRecord or Mapping, got {type(raw).__name__}")
+        return cls(
+            key=raw["key"],
+            source_task_id=raw.get("source_task_id"),
+            eval_task_ids=tuple(raw.get("eval_task_ids") or ()),
+            parent_key=raw.get("parent_key"),
+            outcome=str(raw.get("outcome") or "completed"),
+            tags=tuple(raw.get("tags") or ()),
+            fidelity=dict(raw.get("fidelity") or {}),
+            fields=dict(raw.get("fields") or {}),
+            artifacts=dict(raw.get("artifacts") or {}),
+            merge=bool(raw.get("merge", True)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "source_task_id": self.source_task_id,
+            "eval_task_ids": list(self.eval_task_ids),
+            "parent_key": self.parent_key,
+            "outcome": self.outcome,
+            "tags": list(self.tags),
+            "fidelity": thaw_json_value(self.fidelity),
+            "fields": thaw_json_value(self.fields),
+            "artifacts": {k: v.to_dict() for k, v in self.artifacts.items()},  # type: ignore[union-attr]
+            "merge": self.merge,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionIssue:
+    """Non-fatal validation or archival issue reported by ``ctx.collect(...)``."""
+
+    record_key: str
+    slot: str
+    reason: str
+    severity: str = "error"
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "record_key": self.record_key,
+            "slot": self.slot,
+            "reason": self.reason,
+            "severity": self.severity,
+        }
+
+
 @runtime_checkable
 class TaskQueryProtocol(Protocol):
     """Consistent read-only task query interface on ``ctx.tasks``."""
@@ -617,6 +780,46 @@ class ContextProtocol(Protocol):
         ...
 
 
+@runtime_checkable
+class DatasetContextProtocol(ContextProtocol, Protocol):
+    """Extended execution context supporting transactional dataset collection via ``ctx.collect(...)``."""
+
+    def collect(
+        self,
+        records: CollectRecord | Mapping[str, Any] | Sequence[CollectRecord | Mapping[str, Any]],
+    ) -> list[CollectionIssue]:
+        """Queue one or more dataset records to flush after transaction commit."""
+        ...
+
+
+def collect_records(
+    ctx: ContextProtocol,
+    records: CollectRecord | Mapping[str, Any] | Sequence[CollectRecord | Mapping[str, Any]],
+) -> list[CollectionIssue]:
+    """Queue dataset records when ``ctx`` supports ``collect(...)``; validate and no-op on minimal test doubles."""
+    collector = getattr(ctx, "collect", None)
+    if callable(collector):
+        return list(collector(records))
+    items = (
+        [records]
+        if isinstance(records, (CollectRecord, Mapping))
+        else list(records)
+        if isinstance(records, Sequence) and not isinstance(records, (str, bytes))
+        else None
+    )
+    if items is None:
+        msg = f"Expected CollectRecord or sequence, got {type(records).__name__}"
+        return [CollectionIssue("_batch", "_record", msg)]
+    issues: list[CollectionIssue] = []
+    for idx, item in enumerate(items):
+        try:
+            CollectRecord.from_value(item)
+        except (KeyError, TypeError, ValueError) as exc:
+            raw_key = str(item.get("key") or f"#{idx}") if isinstance(item, Mapping) else f"#{idx}"
+            issues.append(CollectionIssue(raw_key, "_record", str(exc)))
+    return issues
+
+
 class Method(ABC):
     """Abstract base class for pure, synchronous Grove method state machines."""
 
@@ -631,10 +834,14 @@ class Method(ABC):
 
 __all__ = [
     "Action",
+    "ArtifactSource",
     "Attention",
+    "CollectRecord",
+    "CollectionIssue",
     "CommitInfo",
     "CommitQueryProtocol",
     "ContextProtocol",
+    "DatasetContextProtocol",
     "Event",
     "Finish",
     "Method",
@@ -648,4 +855,6 @@ __all__ = [
     "TaskFailed",
     "TaskQueryProtocol",
     "TaskView",
+    "collect_records",
+    "validate_artifact_subpath",
 ]

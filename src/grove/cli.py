@@ -17,6 +17,7 @@ from pathlib import Path
 from grove._cli_args import (
     cfg_apply,
     cfg_control,
+    cfg_dataset,
     cfg_doctor,
     cfg_done,
     cfg_hook,
@@ -26,6 +27,7 @@ from grove._cli_args import (
     cfg_note,
     cfg_prepare,
     cfg_serve,
+    cfg_setup_check,
     cfg_start,
     cfg_status,
     cfg_wait,
@@ -34,6 +36,7 @@ from grove._cli_args import (
 from grove._cli_handlers import (
     handle_apply,
     handle_control,
+    handle_dataset,
     handle_doctor,
     handle_done,
     handle_hook,
@@ -43,6 +46,7 @@ from grove._cli_handlers import (
     handle_note,
     handle_prepare,
     handle_serve,
+    handle_setup_check,
     handle_start,
     handle_status,
     handle_wait,
@@ -170,6 +174,18 @@ def create_default_registry() -> CommandRegistry:
         help="Export a task snapshot patch or check out a branch from refs/grove/*",
         configure=cfg_apply,
         handler=handle_apply,
+    )
+    reg.register(
+        "dataset",
+        help="Synchronize, verify, or inspect a schema-driven collected dataset directory",
+        configure=cfg_dataset,
+        handler=handle_dataset,
+    )
+    reg.register(
+        "setup-check",
+        help="Verify project contract, dataset pool, and clean detached Git worktree execution",
+        configure=cfg_setup_check,
+        handler=handle_setup_check,
     )
     reg.register(
         "doctor",

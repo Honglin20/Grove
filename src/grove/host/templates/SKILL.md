@@ -22,6 +22,8 @@ A project runs **one method at a time**: it holds at most one unfinished run, an
 
 ### Every new run requires explicit user confirmation
 
+> **Tip for unadapted codebases**: If the repository has no evaluator script or baseline measurements yet (or the user wants empirical runtime probing, proxy training calibration, and unified `run.dataset` setup first), recommend running `/grove-prepare` (`grove setup-check`) before starting a method run.
+
 1. Use the requested method or read it from `grove.yml`. If neither is available, call `grove_prepare()` with **no arguments**, show the available methods with their `when_to_use` scenarios and `constraints`, and ask which method to use before proceeding.
    Once a method is chosen, call `grove_prepare(method="<name or path>")` before gathering inputs. It installs the native roles without creating a run.
 2. Draft the configuration in chat only. Use `inputs_schema` for questions (`ask`), types and defaults, and propose `run.max_parallel` according to `recommended_max_parallel` / `concurrency_hint` rather than leaving parallel methods throttled at `1`. Treat `existing_config` and project clues as suggestions. Mark inferred or migrated values and omit unrelated inputs.
