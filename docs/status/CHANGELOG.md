@@ -10,3 +10,4 @@
 - 2026-12-21　`8f8eb19` 给方法提供只读 `ctx.wall_seconds`，`708617d` 修复 Windows 应用快照时对 Git 换行转换的误判，`4919d36` 接入 [EvoResearch](../../methods/evoresearch/README.md)。12 项新增测试通过，覆盖并发补位、退审、复测、回退、重派、清理工作树后派生和应用。隔离安装验证通过。
 - 2026-12-22　`75c569b` 新增第六个内置方法 [Genesis NAS](../../methods/genesis_nas/README.md)。支持按目录递归委派、并行模块集成、版本化 CONTEXT.md、局部检查、整网快筛与训练、双目标验收。源码专项回归 57 项通过，安装包复跑 23 项通过，包含 19 张工单的 CPU 示例、重派恢复与应用。
 - 2026-12-22　`406899c` 为 [Genesis NAS](../architecture/2026-12-22-genesis-research.md) 增加可选研究模式，支持独立短训、组合复测、长训晋升和稳定主干。复用已有面板，记录 [Web 通用视图建议](../architecture/2026-12-22-web-method-views.md)。跨方法回归 194 项通过，1 项因缺少 Playwright 跳过。补充三分支用例后源码与安装包各 37 项方法测试通过，Chrome 实测 24 张工单的 CPU 运行归档。
+- 2026-12-22　`55b6cc2` 取消 Web 扩展，Genesis 沿用现有谱系图展示历次主干及组合相对最佳单项的分差。[三轮 CPU 验收](../architecture/2026-12-22-genesis-research.md) 完成 82 张工单，已复核离线页面和最终应用。三轮实验及方法测试 39 项通过，隔离安装复跑 38 项通过。
