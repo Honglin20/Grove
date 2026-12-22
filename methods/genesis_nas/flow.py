@@ -4,22 +4,20 @@ import json
 
 from grove.api import Attention, Finish, Method, Note, Resumed, Started, TaskFailed, thaw_json_value
 
-from . import orders
+from . import orders, research
 from .contracts import admit, children, gate, objective, rank, require, text, validate_config
 from .panels import publish
 
 
 def _outcome(ctx, node, status, reason):
     s = ctx.state
-    node.pop("contexts", None)
+    if node.get("experiment"):
+        return research.complete(ctx, node, status, reason)
     node.update(stage=status, outcome=reason)
-    s["history"].append(
-        {
-            k: node.get(k)
-            for k in ("round", "id", "base", "commit", "stage", "report", "outcome", "probe", "train", "scores", "task")
-        }
-    )
+    research.record(s, node)
     ctx.headline(f"Round {s['round']} · {status} · {reason}", notify=True)
+    if ctx.inputs.get("mode") == "research":
+        return research.begin(ctx)
     if s["round"] >= ctx.inputs["max_rounds"]:
         if not s["front"]:
             return [Finish("completed", "No feasible measured network. Retain the original model.")]
@@ -46,23 +44,31 @@ def _measure(ctx, n, stage, out):
         s["contexts"] = out["contexts"]
     require(out["commit"] == n["commit"], "Wrong measurement revision")
     metrics = out["metrics"]
+    require(isinstance(metrics, dict), "Expected measurement object")
     n[stage] = metrics
+    # The control needs a full score even when below the candidate shortlisting threshold.
+    screen = n["round"] != 0 or cfg.get("mode") != "research"
     if stage == "probe":
         if "score_source" not in s:
             key = cfg["primary_metric"]
             s["score_source"] = key if cfg["train_cmd"] or key in metrics else "proxy_score"
         n["contexts"] = out["contexts"]
-        blocked = gate(cfg, metrics)
+        blocked = gate(cfg, metrics, screen=screen)
         if blocked:
             return _outcome(ctx, n, "rejected", blocked)
+        if n.get("experiment"):
+            return research.complete(ctx, n, "screened", "Awaiting shortlist")
         if cfg["train_cmd"]:
             return [orders.script(ctx, n, "train")]
-    elif gate(cfg, {**n["probe"], **{k: v for k, v in metrics.items() if k in ("params", "latency_ms")}}):
+    elif gate(cfg, {**n["probe"], **{k: v for k, v in metrics.items() if k in ("params", "latency_ms")}}, screen=False):
         return _outcome(ctx, n, "rejected", "Training measurement violates model limits")
     n["scores"] = objective(cfg, n["probe"], n.get("train", {}), s["score_source"])
+    if n.get("experiment"):
+        return research.complete(ctx, n, "measured", "Full evaluation completed")
     point = {k: n[k] for k in ("id", "commit", "task", "scores")}
     if not admit(cfg, s, point):
         return _outcome(ctx, n, "rejected", "Dominated or equal to a previous model")
+    s["current"] = point
     s["contexts"] = n.pop("contexts")
     return _outcome(ctx, n, "accepted", f"Pareto {point['scores']}")
 
@@ -96,9 +102,13 @@ def _retry(ctx, n, reason):
         return [
             Attention(f"Baseline {n['stage']} failed: {reason}. Resume after fixing environment or start a new run.")
         ]
-    if n["stage"] in ("probe", "train") or n["attempt"] > ctx.inputs["max_retries"]:
+    if n["role"] == "coordinator":
+        return research.retry(ctx, n, reason)
+    if n.get("sources") or n["stage"] in ("probe", "train") or n["attempt"] > ctx.inputs["max_retries"]:
+        n["failed"] = True
         return _settle(ctx, n, False, reason)
-    if n["role"] == "manager" and ctx.state["allocated"] >= ctx.inputs["max_nodes"]:
+    if n["role"] == "manager" and not orders.remaining(ctx, n):
+        n["failed"] = True
         return _settle(ctx, n, False, f"Node budget exhausted. {reason}")
     n.update(attempt=n["attempt"] + 1, error=reason, commit=n["base"], review_base=None, question=None, findings=None)
     return [orders.agent(ctx, n, "plan" if n["role"] == "manager" else "execute")]
@@ -114,7 +124,7 @@ def _plan(ctx, n, d):
         return [orders.agent(ctx, n, "investigate")]
     require(action == "delegate", "Expected delegate, investigate or reject")
     s = ctx.state
-    plan = children(ctx.inputs, n, d.get("children"), ctx.inputs["max_nodes"] - s["allocated"])
+    plan = children(ctx.inputs, n, d.get("children"), orders.remaining(ctx, n))
     batch = [orders.node(s, parent=n, **item) for item in plan]
     n.update(stage="waiting", children=[item["id"] for item in batch])
     return [orders.agent(ctx, item, "plan" if item["role"] == "manager" else "execute") for item in batch]
@@ -126,6 +136,8 @@ def _agent(ctx, n, event):
         isinstance(d, dict) and type(d.get("dispatch")) is int and d["dispatch"] == event.task.dispatch,
         "Invalid decision.json or obsolete dispatch",
     )
+    if n["role"] == "coordinator":
+        return research.coordinate(ctx, n, d)
     if n["stage"] == "plan":
         return _plan(ctx, n, d)
     if n["stage"] == "investigate":
@@ -141,10 +153,17 @@ def _agent(ctx, n, event):
         )
         n.update(commit=info.head_commit, task=event.task.id, report=report, files=list(info.changed_files))
         return [orders.script(ctx, n, "check")]
+    return _review(ctx, n, d, event)
+
+
+def _review(ctx, n, d, event):
+    info = event.commit
     reason = text(d.get("reason"), "reason")
     if d["action"] == "reject":
         return _settle(ctx, n, False, reason)
     if d["action"] == "revise":
+        if n.get("sources"):
+            return _settle(ctx, n, False, reason)
         return _retry(ctx, n, reason)
     require(
         d["action"] == "accept" and info and info.base_commit == n["commit"],

@@ -1,8 +1,9 @@
 name: genesis_nas
 spec: "3.2"
-description: 按模块递归分工，合并同一父版本上的并行改动。经过局部检验、上级验收和整网测量后保留双目标 Pareto 前沿。
+description: 按模块递归分工，或从同一主干并行研究多个假设。支持独立短训、组合复测、长训晋升和双目标 Pareto 前沿。
 when_to_use:
   - 需要协同调整多个网络子模块，验证跨模块组合效果
+  - 需要同时比较多个独立改动，可为研究模式提供同条件短训和长训
   - 可以提供低成本模块检查与整网代理评估，可选完整训练
 constraints:
   - 项目需有 Git 提交。待改模块放在独立的 module_root 目录下，评测入口置于目录外
@@ -11,6 +12,23 @@ recommended_max_parallel: "建议 run.max_parallel 设为 4 至 6，训练资源
 notes: accept
 entry: flow.py:GenesisNAS
 inputs:
+  mode:
+    type: string
+    enum: [modules, research]
+    default: modules
+    description: modules 每轮协作实现一版，research 从稳定主干并行验证多个假设
+  max_branches:
+    type: integer
+    default: 3
+    description: 研究模式每轮独立假设数上限
+  try_combination:
+    type: boolean
+    default: true
+    description: 研究模式允许从通过短训的单项中选择一对，组合后重新短训
+  train_top_k:
+    type: integer
+    default: 1
+    description: 研究模式每轮最多长训几个候选，含组合
   goal:
     type: string
     ask: 搜索目标、数据集、允许改动的架构和验收条件
@@ -23,11 +41,11 @@ inputs:
     ask: 模块与集成检查命令，读取 GENESIS_SCOPE，向 $OUTPUT_JSON 写入 ok 和可选证据
   probe_cmd:
     type: array
-    ask: 整网快速评测命令，向 $OUTPUT_JSON 写入 proxy_score 及约束和成本指标
+    ask: 整网快速评测命令，研究模式下执行同条件短训，向 $OUTPUT_JSON 写入越高越好的 proxy_score 及约束和成本指标
   train_cmd:
     type: array
     default: []
-    description: 可选训练命令，向 $OUTPUT_JSON 写入主指标
+    description: 训练命令，研究模式必填，向 $OUTPUT_JSON 写入长训主指标
   fixed_paths:
     type: array
     default: []

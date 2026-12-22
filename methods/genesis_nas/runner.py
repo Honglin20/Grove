@@ -54,18 +54,44 @@ def compose(req):
     base = req["base"]
     parents = []
     scopes = []
+    combination = req.get("combination", False)
+    contract = req["scope"] + "/CONTEXT.md"
+    touched = set()
+    if combination:
+        require(len(req["children"]) == 2, "Expected two independent experiments")
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         git("read-tree", base, env=env)
         for child in req["children"]:
             scope = path(child["scope"])
-            require(inside(scope, req["scope"]) and not any(overlap(scope, s) for s in scopes), "Invalid sibling scope")
+            if combination:
+                require(scope == req["scope"], "Combination requires whole networks")
+            else:
+                require(
+                    inside(scope, req["scope"]) and not any(overlap(scope, s) for s in scopes), "Invalid sibling scope"
+                )
             scopes.append(scope)
             confirm_review(child)
             sha = child["commit"]
-            verify(base, sha, scope, req["fixed"])
+            files = verify(base, sha, scope, req["fixed"])
+            pathspec = []
+            if combination:
+                # Both reviews may document their own model. The combined review owns this contract.
+                edits = {f.casefold() for f in files if f != contract}
+                require(edits and touched.isdisjoint(edits), "Empty or conflicting combination")
+                touched.update(edits)
+                pathspec = [":(exclude,literal)" + contract]
             patch = git(
-                "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", base, sha, "--"
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                base,
+                sha,
+                "--",
+                *pathspec,
             )
             git("apply", "--cached", "--whitespace=nowarn", "-", env=env, data=patch)
             parents.extend(["-p", sha])

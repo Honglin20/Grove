@@ -47,6 +47,10 @@ def validate_config(cfg):
     for key in ("max_retries", "max_params", "max_latency_ms"):
         require(cfg[key] >= 0, f"{key} cannot be negative")
     require(cfg["max_nodes"] >= 2, "Allow room for at least one executor")
+    if cfg.get("mode") == "research":
+        require(cfg["train_cmd"], "Research requires train_cmd for full evaluation")
+        require(cfg["max_branches"] > 0 and cfg["train_top_k"] > 0, "max_branches and train_top_k must be positive")
+        require(cfg["max_nodes"] >= 3, "Allow room for coordinator, manager and executor")
     for key in ("check_cmd", "probe_cmd", "train_cmd"):
         require(
             (cfg[key] or key == "train_cmd") and all(isinstance(arg, str) and arg for arg in cfg[key]),
@@ -92,7 +96,7 @@ def numeric(data, name):
     return value
 
 
-def gate(cfg, probe):
+def gate(cfg, probe, *, screen=True):
     for key in ("params", "latency_ms"):
         limit = cfg["max_" + key]
         if key in probe or limit:
@@ -101,7 +105,7 @@ def gate(cfg, probe):
             if limit and value > limit:
                 return f"{key} {value} exceeds {limit}"
     score = numeric(probe, "proxy_score")
-    if score < cfg["proxy_threshold"]:
+    if screen and score < cfg["proxy_threshold"]:
         return f"proxy_score {score} below threshold"
     return None
 
@@ -128,5 +132,4 @@ def admit(cfg, state, point):
     if any(dominates(other, point) for other in front):
         return False
     state["front"] = [other for other in front if not dominates(point, other)] + [point]
-    state["current"] = point
     return True

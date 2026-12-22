@@ -21,14 +21,20 @@ def evaluate(mode):
         return {"ok": True, "scope": os.environ["GENESIS_SCOPE"]}
     if mode == "probe":
         return {"params": len(w) + 1, "proxy_score": 1.0}
-    if mode != "train":
+    if mode not in ("short", "train"):
         raise ValueError(mode)
-    for _ in range(80):
+    for _ in range(8 if mode == "short" else 80):
         for x, target in samples:
             prediction = 1 / (1 + math.exp(-(sum(v * z for v, z in zip(x, w, strict=True)) + b)))
             delta = 0.25 * (target - prediction)
             w = [weight + delta * v for weight, v in zip(w, x, strict=True)]
             b += delta
+    if mode == "short":
+        # Four labels make accuracy too coarse for screening. Higher negative loss is better.
+        loss = sum(
+            math.log1p(math.exp((1 - 2 * y) * (sum(v * z for v, z in zip(x, w, strict=True)) + b))) for x, y in samples
+        )
+        return {"proxy_score": math.exp(-loss / len(samples)), "params": len(w) + 1}
     correct = sum((sum(v * z for v, z in zip(x, w, strict=True)) + b >= 0) == y for x, y in samples)
     return {"accuracy": correct / len(samples)}
 

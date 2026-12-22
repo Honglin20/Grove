@@ -45,6 +45,7 @@ class Simulation:
     def publish(self, panels):
         _, issues = PanelValidator().validate_panels(panels)
         assert not issues
+        self.panels = {p["id"]: p["data"] for p in panels}
 
     def headline(self, message, notify):
         assert message and notify
@@ -267,3 +268,160 @@ def test_revise_keeps_audit_and_returns_to_original_base(tmp_path):
     assert "align the bias" in plan.brief and json.loads(plan.brief)["prior_children"]
     (child,) = sim.done(plan, delegate("model/head"))
     assert child.workdir["from"] == BASE and child.meta["node"] != "N0003"
+
+
+def _propose(sim, *goals):
+    order = sim.start()
+    assert order.name == "propose"
+    return sim.done(order, {"action": "propose", "hypotheses": list(goals)})
+
+
+def _screen(sim, plan, label, score, file=None):
+    sha = label * 40
+    if plan.name == "plan":
+        (ex,) = sim.done(plan, delegate("model/head"))
+        assert ex.meta["experiment"] == plan.meta["node"]
+        (check,) = sim.done(ex, {"action": "submit", "report": "done"}, CommitInfo(BASE, sha))
+        (compose,) = sim.done(check, {"commit": sha, "metrics": {"ok": True}})
+    else:
+        compose = plan
+    assert compose.name == "compose"
+    (check,) = sim.done(compose, {"commit": sha, "files": [file or f"model/head/{label}.py"]})
+    (review,) = sim.done(check, {"commit": sha, "metrics": {"ok": True}})
+    (short,) = sim.done(review, {"action": "accept", "reason": "valid"}, CommitInfo(sha, sha))
+    assert short.name == "probe" and short.workdir["from"] == sha
+    return sim.done(short, {**probe(sha, proxy_score=score), "contexts": {"model/CONTEXT.md": label}})
+
+
+def _pair(sim):
+    a, b = _propose(sim, "A", "B")
+    assert _screen(sim, b, "c", 0.8) == []
+    assert sim.state["current"]["commit"] == BASE
+    (select,) = _screen(sim, a, "b", 0.9)
+    assert select.name == "select"
+    ids = [item["id"] for item in json.loads(select.brief)["singles"]]
+    return select, {"action": "combine", "sources": ids, "reason": "complementary"}
+
+
+@pytest.mark.parametrize("mode", ["lower_score", "same_score", "compose_failed", "review_rejected", "skip"])
+def test_research_combination_cannot_displace_better_single(tmp_path, mode):
+    sim = Simulation(tmp_path, mode="research")
+    select, decision = _pair(sim)
+    if mode == "skip":
+        (train,) = sim.done(select, {"action": "skip", "reason": "not complementary"})
+    else:
+        (combo,) = sim.done(select, decision)
+        assert json.loads(combo.env["GENESIS_REQUEST"])["combination"]
+        if mode == "compose_failed":
+            (train,) = sim.done(combo, {"error": "conflict"}, failed=True)
+        elif mode == "review_rejected":
+            (check,) = sim.done(combo, {"commit": "d" * 40, "files": ["model/head/d.py"]})
+            (review,) = sim.done(check, {"commit": "d" * 40, "metrics": {"ok": True}})
+            (train,) = sim.done(review, {"action": "revise", "reason": "incompatible"})
+        else:
+            (train,) = _screen(sim, combo, "d", 0.9 if mode == "same_score" else 0.85)
+    assert train.name == "train" and train.workdir["from"] == "b" * 40
+    (finish,) = sim.done(train, {"commit": "b" * 40, "metrics": {"accuracy": 0.9}})
+    assert finish.task_id == sim.state["current"]["task"]
+    assert sim.state["contexts"]["model/CONTEXT.md"] == "b"
+    nodes = sim.panels["tree"]["nodes"]
+    assert [n["id"] for n in nodes[1:3]] == decision["sources"]
+    assert nodes[1]["ref"] == {"meta": {"experiment": decision["sources"][0]}}
+    assert nodes[2]["state"] == "done" and nodes[2]["outcome"] == "rejected"
+    if mode != "skip":
+        assert nodes[-1]["insp"] == decision["sources"]
+        assert nodes[-1]["state"] == ("failed" if mode == "compose_failed" else "done")
+
+
+def test_research_full_reversal_retains_main_and_archives_tradeoff(tmp_path):
+    sim = Simulation(tmp_path, mode="research", max_rounds=2, try_combination=False, train_top_k=2)
+    a, b = _propose(sim, "A", "B")
+    assert _screen(sim, a, "b", 0.9) == []
+    first, second = _screen(sim, b, "c", 0.8)
+    assert sim.done(second, {"commit": "c" * 40, "metrics": {"accuracy": 0.45, "params": 2}}) == []
+    assert sim.state["current"]["commit"] == BASE and len(sim.state["front"]) == 1
+    (next_round,) = sim.done(first, {"commit": "b" * 40, "metrics": {"accuracy": 0.4}})
+    data = json.loads(next_round.brief)
+    assert data["base"] == BASE and data["contracts"]["model/CONTEXT.md"] == "v1"
+    assert [h["stage"] for h in sim.state["history"]] == ["accepted", "rejected", "archived"]
+    assert len(data["frontier"]) == 2
+    (finish,) = sim.done(next_round, {"action": "stop", "reason": "done"})
+    assert finish.task_id is None and sim.state["best"] == sim.state["baseline"]
+
+
+def test_research_parallel_training_order_does_not_change_winner(tmp_path):
+    sim = Simulation(tmp_path, mode="research", train_top_k=2, primary_direction="min")
+    select, decision = _pair(sim)
+    (combo,) = sim.done(select, decision)
+    first, second = _screen(sim, combo, "d", 0.95)
+    assert first.workdir["from"] == "d" * 40 and second.workdir["from"] == "b" * 40
+    assert sim.done(second, {"commit": "b" * 40, "metrics": {"accuracy": 0.3}}) == []
+    assert sim.state["current"]["commit"] == BASE
+    (finish,) = sim.done(first, {"commit": "d" * 40, "metrics": {"accuracy": 0.4}})
+    assert finish.task_id == sim.state["current"]["task"] and sim.state["current"]["commit"] == "b" * 40
+
+
+def test_research_overlapping_alternatives_are_independent_but_cannot_combine(tmp_path):
+    sim = Simulation(tmp_path, mode="research", max_retries=1)
+    a, b = _propose(sim, "A", "B")
+    assert _screen(sim, a, "b", 0.9) == []
+    (select,) = _screen(sim, b, "c", 0.95, file="model/head/b.py")
+    ids = sim.state["experiments"]
+    (retry,) = sim.done(select, {"action": "combine", "sources": ids, "reason": "both"})
+    assert "Conflicting files" in retry.brief
+    (train,) = sim.done(retry, {"action": "combine", "sources": [ids[0], ids[0]], "reason": "bad"})
+    assert train.name == "train" and train.workdir["from"] == "c" * 40
+    (finish,) = sim.done(train, {"error": "training failed"}, failed=True)
+    assert finish.task_id is None and sim.state["current"]["commit"] == BASE
+
+
+def test_research_limits_and_sibling_isolation(tmp_path):
+    sim = Simulation(tmp_path, mode="research", max_nodes=5, max_retries=1)
+    (retry,) = _propose(sim, "A", "B", "C")
+    assert json.loads(retry.brief)["max_branches"] == 2
+    a, b = sim.done(retry, {"action": "propose", "hypotheses": ["A", "B"]})
+    assert json.loads(a.brief)["remaining_nodes"] == json.loads(b.brief)["remaining_nodes"] == 1
+    (again,) = sim.done(a, delegate("model/head", "model/encoder"))
+    assert sim.done(again, {"action": "reject", "reason": "not viable"}) == []
+    (train,) = _screen(sim, b, "c", 0.8)
+    (finish,) = sim.done(train, {"commit": "c" * 40, "metrics": {"accuracy": 0.9, "params": 10}})
+    assert finish.task_id is None and sim.state["allocated"] <= 5
+    assert sim.state["current"]["commit"] == BASE
+
+
+@pytest.mark.parametrize("bad", [{"train_cmd": []}, {"max_branches": 0}, {"train_top_k": 0}, {"max_nodes": 2}])
+def test_research_rejects_missing_long_training_and_invalid_budgets(tmp_path, bad):
+    sim = Simulation(tmp_path, mode="research", **bad)
+    (finish,) = sim.send(Started())
+    assert finish.reason == "invalid_config" and not sim.state
+
+
+def test_research_shortlist_threshold_never_removes_full_control(tmp_path):
+    sim = Simulation(tmp_path, mode="research", proxy_threshold=0.8)
+    (a,) = _propose(sim, "change head")
+    assert sim.state["current"]["scores"] == [0.5, 3]
+    (finish,) = _screen(sim, a, "b", 0.75)
+    assert finish.task_id is None and sim.state["current"]["commit"] == BASE
+    assert "threshold" in sim.state["history"][-1]["outcome"]
+
+
+def test_three_branches_wait_for_last_short_and_restart_on_promoted_base(tmp_path):
+    sim = Simulation(tmp_path, mode="research", max_rounds=2, max_nodes=8)
+    a, b, c = _propose(sim, "Attention", "Features", "FFN")
+    assert _screen(sim, b, "c", 0.8) == []
+    assert _screen(sim, a, "b", 0.9) == []
+    (select,) = _screen(sim, c, "d", 0.7)
+    ids = [n["id"] for n in json.loads(select.brief)["singles"]]
+    assert ids == [t.meta["node"] for t in (a, b, c)]
+    (combo,) = sim.done(select, {"action": "combine", "sources": ids[:2], "reason": "maybe complementary"})
+    assert sim.state["allocated"] == 8
+    (train,) = _screen(sim, combo, "e", 0.85)
+    (next_round,) = sim.done(train, {"commit": "b" * 40, "metrics": {"accuracy": 0.9}})
+    tasks = sim.done(next_round, {"action": "propose", "hypotheses": ["A2", "B2", "C2"]})
+    assert len(tasks) == 3
+    assert all(json.loads(t.brief)["base"] == "b" * 40 for t in tasks)
+    assert all(sim.state["nodes"][t.meta["node"]]["ancestor"] == ids[0] for t in tasks)
+    for t in tasks[:2]:
+        assert sim.done(t, {"action": "reject", "reason": "no change"}) == []
+    (finish,) = sim.done(tasks[2], {"action": "reject", "reason": "no change"})
+    assert finish.task_id == sim.state["history"][1]["task"]

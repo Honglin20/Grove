@@ -1,7 +1,167 @@
-"""Connect each candidate to its accepted base, then show its delegated subtrees."""
+"""Publish ordinary Grove panels. Research topology contains only whole networks."""
+
+
+def _status(n):
+    if n.get("failed"):
+        return "failed", ""
+    if n["stage"] in ("rejected", "screened_out"):
+        return "done", "rejected"
+    if n["stage"] in ("accepted", "archived"):
+        return "done", "accepted" if n["stage"] == "accepted" else ""
+    return "running", ""
+
+
+def _proxy(n):
+    value = n.get("probe", {}).get("proxy_score")
+    return value if type(value) in (float, int) else None
+
+
+def _label(n):
+    if n.get("failed"):
+        return "执行失败"
+    return {
+        "screened_out": "未进长训",
+        "screened": "等待筛选",
+        "archived": "保留备选",
+        "accepted": "已采纳",
+        "rejected": "未采纳",
+        "train": "长训中",
+        "probe": "短训中",
+        "measured": "等待比较",
+    }.get(n["stage"], n["stage"])
+
+
+def _research_node(s, n, gen, index):
+    key = n["id"]
+    parent = n["ancestor"]
+    state, outcome = _status(n)
+    sources = n.get("sources", [])
+    title = " + ".join(sources) if sources else n["objective"][:60]
+    proxy = _proxy(n)
+    ref = {"experiment": key} if n.get("experiment") else {"node": key}
+    detail = []
+    if proxy is not None:
+        detail.append(f"短训 {proxy:.5g}")
+        base = _proxy(s["nodes"][parent]) if parent else None
+        if base is not None:
+            detail.append(f"Δ {proxy - base:+.4g}")
+    if n.get("scores"):
+        detail.append(f"长训 {n['scores'][0]:.5g}")
+    return {
+        "id": key,
+        "label": key,
+        "lane": "models",
+        "gen": gen,
+        "order": index,
+        "name": "基线" if not parent else title,
+        "parent": parent,
+        "state": state,
+        "outcome": outcome,
+        "badges": [f"R{n['round']}", "主干" if key == s["current"].get("id") and s["front"] else _label(n)],
+        "summary": " · ".join(detail) or str(n.get("outcome") or n["objective"])[:100],
+        "insp": sources,
+        "clickable": True,
+        "ref": {"meta": ref},
+    }
+
+
+def _research_panels(ctx):
+    s = ctx.state
+    nodes, rows, work = [], [], []
+    columns = {}
+    for n in s["nodes"].values():
+        if n["parent"] or n["role"] == "coordinator":
+            work.append(
+                [
+                    n["round"],
+                    n.get("experiment"),
+                    n["id"],
+                    n["parent"],
+                    n["role"],
+                    n["scope"],
+                    n["stage"],
+                    (n.get("outcome") or n.get("error") or n["objective"])[:100],
+                ]
+            )
+            continue
+        gen = columns.setdefault((n["round"], bool(n.get("sources"))), len(columns))
+        nodes.append(_research_node(s, n, gen, len(nodes)))
+        rows.append(
+            [
+                n["round"],
+                n["id"],
+                n["ancestor"],
+                " + ".join(n.get("sources", [])),
+                n["objective"][:100],
+                _label(n),
+                _proxy(n),
+                *(n.get("scores") or [None, None]),
+                n.get("outcome", "")[:100],
+            ]
+        )
+    main = s["current"].get("id")
+    return [
+        {
+            "type": "stats",
+            "id": "status",
+            "title": "研究进展",
+            "data": {
+                "items": [
+                    {"id": "round", "caption": "当前轮次", "value": s["round"], "pin": True},
+                    {"id": "main", "caption": "主干", "value": main or "—", "pin": True},
+                    {
+                        "id": "front",
+                        "caption": "Pareto",
+                        "value": ", ".join(p["id"] for p in s["front"]) or "—",
+                        "pin": True,
+                    },
+                ]
+            },
+        },
+        {
+            "type": "lineage",
+            "id": "tree",
+            "title": "模型演进",
+            "span": 2,
+            "data": {
+                "nodes": nodes[-1500:],
+                "col_label": ["基线" if not i else f"第 {i} 轮 · {'组合' if pair else '单项'}" for i, pair in columns],
+                "lanes": [{"id": "models", "label": "整网", "role": "primary"}],
+                "best": main if s["front"] else None,
+                "sampled": len(nodes) > 1500,
+            },
+        },
+        _table(
+            "models",
+            "整网实验",
+            [
+                "轮次",
+                "节点",
+                "基于",
+                "组合来源",
+                "假设",
+                "状态",
+                "短训",
+                ctx.inputs["primary_metric"],
+                ctx.inputs["secondary_metric"],
+                "依据",
+            ],
+            rows,
+        ),
+        _table("work", "研究调度与模块分工", ["轮次", "实验", "节点", "上级", "角色", "目录", "状态", "说明"], work),
+    ]
+
+
+def _table(key, title, columns, rows):
+    if len(rows) > 1500:
+        title += "（最近 1500 条）"
+    return {"type": "table", "id": key, "title": title, "span": 2, "data": {"columns": columns, "rows": rows[-1500:]}}
 
 
 def publish(ctx):
+    if ctx.inputs.get("mode") == "research":
+        ctx.publish(_research_panels(ctx))
+        return
     s = ctx.state
     front = {p["id"] for p in s["front"]}
     nodes = []
@@ -12,7 +172,7 @@ def publish(ctx):
         stage = n["stage"]
         parent = n["parent"] or n["ancestor"]
         depths[n["id"]] = depths.get(parent, -1) + 1
-        status = {"accepted": "done", "rejected": "failed"}.get(stage, "running")
+        status, outcome = _status(n)
         nodes.append(
             {
                 "id": n["id"],
@@ -23,6 +183,7 @@ def publish(ctx):
                 "name": n["scope"][:60],
                 "parent": parent,
                 "state": status,
+                "outcome": outcome if not n["parent"] else "",
                 "badges": [n["role"], stage],
                 "summary": str(n.get("outcome") or n.get("report") or n.get("error") or n["objective"])[:100],
                 "quality": 1 if n["id"] in front else None,

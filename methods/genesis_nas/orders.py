@@ -14,7 +14,16 @@ def encode(data):
 def ticket(node, stage):
     node["stage"] = stage
     node["step"] += 1
-    return {"node": node["id"], "step": node["step"], "round": node["round"]}
+    meta = {"node": node["id"], "step": node["step"], "round": node["round"]}
+    if node.get("experiment"):
+        meta["experiment"] = node["experiment"]
+    return meta
+
+
+def remaining(ctx, n):
+    if n.get("experiment"):
+        return ctx.state["nodes"][n["experiment"]]["remaining"]
+    return ctx.inputs["max_nodes"] - ctx.state["allocated"]
 
 
 def refs(children):
@@ -31,6 +40,8 @@ def script(ctx, node, stage, children=()):
     command = stage if stage != "compose" else "check"
     if stage == "compose":
         req.update(commit=node["base"], review_base=None, children=[snapshot(child) for child in children])
+        if node.get("sources"):
+            req["combination"] = True
     else:
         req["argv"] = list(cfg[stage + "_cmd"])
     return Task(
@@ -45,14 +56,28 @@ def script(ctx, node, stage, children=()):
     )
 
 
-def _evidence(ctx, node):
+def _evidence(ctx, ids):
     return [
         {
             k: ctx.state["nodes"][i].get(k)
-            for k in ("id", "objective", "scope", "commit", "files", "report", "check", "error", "task")
+            for k in ("id", "objective", "scope", "commit", "files", "report", "check", "error", "task", "probe")
         }
-        for i in node["children"]
+        for i in ids
     ]
+
+
+def _coordination(ctx, node, stage):
+    s = ctx.state
+    main = s["nodes"][s["current"]["id"]]
+    data = {
+        "main": {k: main.get(k) for k in ("id", "commit", "probe", "scores")},
+        "frontier": s["front"],
+        "max_branches": node["limit"],
+        "recent_outcomes": s["history"][-(ctx.inputs["max_branches"] + 2) :],
+    }
+    if stage == "select":
+        data["singles"] = _evidence(ctx, [key for key in s["experiments"] if s["nodes"][key]["stage"] == "screened"])
+    return data
 
 
 def agent(ctx, node, stage):
@@ -61,7 +86,7 @@ def agent(ctx, node, stage):
     meta = ticket(node, stage)
     scope = node["scope"]
     role = {"execute": "executor", "investigate": "investigator"}.get(stage, "manager")
-    child_info = _evidence(ctx, node)
+    child_info = _evidence(ctx, node.get("sources", node["children"]))
     data = {
         **meta,
         "phase": stage,
@@ -91,18 +116,22 @@ def agent(ctx, node, stage):
         },
     }
     workdir = None
+    if stage in ("propose", "select"):
+        data.update(_coordination(ctx, node, stage))
     if stage == "plan":
         data.update(
             depth=node["depth"],
             max_depth=cfg["max_depth"],
             max_children=cfg["max_children"],
-            remaining_nodes=cfg["max_nodes"] - state["allocated"],
+            remaining_nodes=remaining(ctx, node),
             prior_children=child_info,
             frontier=state["front"],
             recent_outcomes=state["history"][-5:],
         )
     if stage == "review":
         data.update(children=child_info, candidate=node["commit"], check=node["check"], changed=node["files"])
+        if node.get("sources"):
+            data["combination_sources"] = node["sources"]
         workdir = {"from": node["commit"], "parents": refs(child_info)}
     if stage == "execute":
         workdir = {"from": node["base"]}
@@ -136,5 +165,8 @@ def node(state, role, scope, objective, parent=None):
         "ancestor": state["current"].get("id") if not parent else None,
     }
     state["nodes"][name] = item
+    if parent and parent.get("experiment"):
+        item["experiment"] = parent["experiment"]
+        state["nodes"][item["experiment"]]["remaining"] -= 1
     state["allocated"] += 1
     return item
