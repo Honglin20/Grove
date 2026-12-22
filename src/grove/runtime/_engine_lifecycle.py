@@ -292,9 +292,18 @@ def create_run_locked(
     engine._drop_hook_bindings()
     refresh = engine._refresh_agents(loaded.name, loaded.agent_files)
 
+    rel_ds_exclude: tuple[str, ...] = ()
+    if proj_cfg.dataset:
+        from grove.runtime.dataset import DatasetIngestor
+
+        ingestor = DatasetIngestor(engine.project_dir, proj_cfg.dataset)
+        ingestor.ensure_ready()
+        if rel_ds := ingestor.relative_to_project():
+            rel_ds_exclude = (f"/{rel_ds}/",)
+
     is_git = _is_git_repo(engine.project_dir)
     if is_git:
-        engine.workspace.ensure_git_exclude(engine.project_dir, DEFAULT_GIT_EXCLUDES)
+        engine.workspace.ensure_git_exclude(engine.project_dir, (*DEFAULT_GIT_EXCLUDES, *rel_ds_exclude))
 
     new_run_id = engine._mint_run_id()
     rdir = engine.run_dir(new_run_id)

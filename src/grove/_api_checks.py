@@ -183,10 +183,31 @@ def validated_argv(argv: Sequence[str] | None) -> tuple[str, ...]:
     return tuple(argv)
 
 
+ARTIFACT_ORIGINS: frozenset[str] = frozenset({"task_dir", "worktree", "work_dir", "base_dir"})
+
+
+def validate_artifact_subpath(raw: str, *, field_name: str = "artifact path") -> str:
+    """Validate a safe relative file or directory subpath for dataset artifact slots."""
+    if not isinstance(raw, str):
+        raise TypeError(f"{field_name} must be str, got {type(raw).__name__}")
+    cleaned = raw.strip()
+    if not cleaned or raw != cleaned:
+        raise ValueError(f"{field_name} must be a non-empty string without outer whitespace: {raw!r}")
+    norm = cleaned.replace("\\", "/").rstrip("/")
+    if not norm or norm.startswith("/") or Path(cleaned).is_absolute() or (len(norm) >= 2 and norm[1] == ":"):
+        raise ValueError(f"{field_name} must be a relative path: {raw!r}")
+    for part in norm.split("/"):
+        if part in ("", ".", "..") or part != part.strip() or any(ord(ch) < 32 for ch in part):
+            raise ValueError(f"Unsafe relative {field_name}: {raw!r}")
+    return norm
+
+
 __all__ = [
+    "ARTIFACT_ORIGINS",
     "WATCH_ALLOWED_KEYS",
     "WORKDIR_ALLOWED_KEYS",
     "compile_regex_list",
+    "validate_artifact_subpath",
     "validate_deliverable_path",
     "validate_env_mapping",
     "validate_resources_mapping",

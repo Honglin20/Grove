@@ -1,4 +1,4 @@
-"""Pure MCTS search-tree mathematics: dynamic min-max normalization, UCT, Virtual Loss & backpropagation.
+"""Pure MCTS search-tree mathematics: dynamic min-max normalization, Stepping-Stone protection, UCT & Virtual Loss.
 
 Contains zero I/O, zero wall-clock calls, and zero global RNG usage so all tree
 operations are 100% deterministic and scale-invariant across arbitrary objective domains.
@@ -17,6 +17,8 @@ def new_tree() -> dict[str, Any]:
     """Create a fresh JSON-serializable MCTS search tree rooted at virtual ``"root"``."""
     return {
         "next_seq": 1,
+        "metric_directions": {},
+        "stepping_stone_floor": 0.0,
         "nodes": {
             "root": {
                 "id": "root",
@@ -32,6 +34,7 @@ def new_tree() -> dict[str, Any]:
                 "virtual_inflight": 0,
                 "raw_score": None,
                 "self_q": None,
+                "is_stepping_stone": False,
                 "state": "done",
                 "stage": "done",
                 "outcome": "root",
@@ -39,10 +42,16 @@ def new_tree() -> dict[str, Any]:
                 "attempt": 0,
                 "max_debug_attempts": 0,
                 "code_task_id": None,
+                "eval_task_id": None,
+                "head_commit": None,
                 "artifact_path": None,
                 "action_summary": "",
+                "hypothesis": "",
+                "pre_report": "",
                 "last_error": None,
                 "metrics": {},
+                "primary_metrics": {},
+                "auxiliary_metrics": {},
             }
         },
         "rollouts": [],
@@ -91,13 +100,7 @@ def normalize_score(
     s_max: float | None,
     direction: str,
 ) -> float:
-    """Map raw objective score into scale-invariant ``q in [0, 1]``.
-
-    - Failed rollout (``raw_score is None``) -> ``0.0``
-    - Degenerate range (``s_min == s_max``) -> ``0.5``
-    - ``direction == "max"`` -> ``(s - s_min) / (s_max - s_min)``
-    - ``direction == "min"`` -> ``(s_max - s) / (s_max - s_min)``
-    """
+    """Map raw objective score into scale-invariant ``q in [0, 1]``."""
     if raw_score is None or s_min is None or s_max is None:
         return 0.0
     span = s_max - s_min
@@ -105,6 +108,47 @@ def normalize_score(
         return 0.5
     q = (s_max - raw_score) / span if direction == "min" else (raw_score - s_min) / span
     return min(1.0, max(0.0, q))
+
+
+def _extract_signed_vector(node: Mapping[str, Any], dirs: Mapping[str, str]) -> dict[str, float]:
+    m_map = node.get("metrics") or {}
+    vec: dict[str, float] = {}
+    for k, d in dirs.items():
+        val = m_map.get(k)
+        if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)):
+            vec[k] = float(val) if d == "max" else -float(val)
+    return vec
+
+
+def _dominates_vector(ovec: Mapping[str, float], vec: Mapping[str, float]) -> bool:
+    shared = [k for k in vec if k in ovec]
+    if len(shared) < 2:
+        return False
+    return all(ovec[k] >= vec[k] for k in shared) and any(ovec[k] > vec[k] + _TIE_EPS for k in shared)
+
+
+def compute_stepping_stone_ids(
+    tree: Mapping[str, Any],
+    metric_directions: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Identify multi-objective non-dominated nodes (e.g. latency breakthroughs) across ``metric_directions``."""
+    dirs = dict(metric_directions if metric_directions is not None else (tree.get("metric_directions") or {}))
+    if len(dirs) < 2:
+        return set()
+    points: dict[str, dict[str, float]] = {}
+    for nid, nd in tree["nodes"].items():
+        if (nid == "root" and not nd.get("metrics")) or (nid != "root" and nd.get("raw_score") is None):
+            continue
+        vec = _extract_signed_vector(nd, dirs)
+        if len(vec) >= 2:
+            points[nid] = vec
+    if len(points) < 2:
+        return set()
+    return {
+        nid
+        for nid, vec in points.items()
+        if nid != "root" and not any(_dominates_vector(ovec, vec) for oid, ovec in points.items() if oid != nid)
+    }
 
 
 def compute_uct(
@@ -115,12 +159,7 @@ def compute_uct(
     exploration_c: float,
     virtual_loss: float,
 ) -> float:
-    """Compute closed-form UCT score of ``child_id`` under ``parent_id`` with Virtual Loss.
-
-    ``N_eff(p) = n_p + v_p``, ``n_eff(i) = n_i + v_i``:
-    ``Q_eff(i) = (W_i - virtual_loss * v_i) / (n_i + v_i)``
-    ``UCT(i) = Q_eff(i) + c * sqrt(ln(max(1, N_eff(p))) / n_eff(i))``
-    """
+    """Compute closed-form UCT score of ``child_id`` under ``parent_id`` with Virtual Loss."""
     nodes = tree["nodes"]
     parent = nodes[parent_id]
     child = nodes[child_id]
@@ -210,20 +249,10 @@ def select_expansion_parent(
     max_children_per_node: int,
     rng: Any,
 ) -> str | None:
-    """Select an expansion parent by descending from ``"root"`` via UCT + Virtual Loss.
-
-    At each scored node ``u``:
-    - Unopened top-level arms under ``"root"`` have ``n_eff == 0`` (``UCT == +inf``) and open first.
-    - At any non-root scored node ``u``, if ``_planned_child_count(u) < max_children_per_node`` and either
-      no scored child subtree has capacity OR ``u``'s progressive-widening UCT beats the best
-      expandable child's UCT, ``u`` itself is chosen to spawn a new child.
-    - Otherwise traversal descends into ``argmax_{i in expandable_children(u)} UCT(u, i)``.
-    """
+    """Select an expansion parent by descending from ``"root"`` via UCT + Virtual Loss."""
     max_k = max(1, int(max_children_per_node))
     nodes = tree["nodes"]
     if not _has_expandable_slot(tree, "root", max_k):
-        # Emergency recovery when every surviving branch filled its planned slots with failed children
-        # while 0 rollouts remain in-flight, so remaining rollout budget is never stranded early.
         if in_flight_count(tree) == 0:
             scored_survivors = [
                 node
@@ -324,6 +353,7 @@ def expand_node(
         "virtual_inflight": 0,
         "raw_score": None,
         "self_q": None,
+        "is_stepping_stone": False,
         "state": "running",
         "stage": "implement",
         "outcome": None,
@@ -331,10 +361,16 @@ def expand_node(
         "attempt": 0,
         "max_debug_attempts": max(0, int(max_debug_attempts)),
         "code_task_id": None,
+        "eval_task_id": None,
+        "head_commit": None,
         "artifact_path": None,
         "action_summary": "",
+        "hypothesis": "",
+        "pre_report": "",
         "last_error": None,
         "metrics": {},
+        "primary_metrics": {},
+        "auxiliary_metrics": {},
     }
     nodes[nid] = node
     parent["children"].append(nid)
@@ -346,12 +382,13 @@ def expand_node(
 
 
 def recompute_normalized_values(tree: dict[str, Any], *, direction: str) -> None:
-    """Recompute exact dynamic min-max normalized ``visits`` and ``value_sum`` across all nodes."""
+    """Recompute dynamic min-max normalized ``visits`` and ``value_sum`` with Stepping-Stone protection."""
     nodes = tree["nodes"]
     for nd in nodes.values():
         nd["visits"] = 0
         nd["value_sum"] = 0.0
         nd["self_q"] = None
+        nd["is_stepping_stone"] = False
 
     rollouts: list[dict[str, Any]] = tree["rollouts"]
     valid_scores = [
@@ -362,10 +399,18 @@ def recompute_normalized_values(tree: dict[str, Any], *, direction: str) -> None
     s_min = min(valid_scores) if valid_scores else None
     s_max = max(valid_scores) if valid_scores else None
 
+    ss_floor = min(1.0, max(0.0, float(tree.get("stepping_stone_floor") or 0.0)))
+    stepping_ids = compute_stepping_stone_ids(tree) if ss_floor > 0.0 else set()
+    for sid in stepping_ids:
+        if sid in nodes:
+            nodes[sid]["is_stepping_stone"] = True
+
     for r in rollouts:
         rid = str(r["node_id"])
         raw_sc = float(r["raw_score"]) if r.get("raw_score") is not None else None
         q = normalize_score(raw_sc, s_min, s_max, direction)
+        if raw_sc is not None and rid in stepping_ids:
+            q = max(q, ss_floor)
         if rid in nodes:
             nodes[rid]["self_q"] = q if raw_sc is not None else None
             for anc_id in ancestor_chain(tree, rid):
@@ -379,6 +424,7 @@ def backpropagate(
     *,
     raw_score: float | None,
     direction: str = "max",
+    outcome_override: str | None = None,
 ) -> float:
     """Release Virtual Loss on ``path(node_id -> root)`` and backpropagate normalized reward ``q``."""
     nodes = tree["nodes"]
@@ -405,12 +451,14 @@ def backpropagate(
     if clean_score is not None:
         node["state"] = "done"
         node["stage"] = "done"
-        if not node.get("outcome"):
+        if outcome_override:
+            node["outcome"] = outcome_override
+        elif not node.get("outcome"):
             node["outcome"] = "repaired" if int(node.get("attempt", 0)) > 0 else "success"
     else:
         node["state"] = "failed"
         node["stage"] = "failed"
-        node["outcome"] = "all_failed"
+        node["outcome"] = outcome_override or "all_failed"
 
     tree["rollouts"].append({"node_id": node_id, "raw_score": clean_score})
     recompute_normalized_values(tree, direction=direction)
@@ -421,6 +469,7 @@ def backpropagate(
 __all__ = [
     "ancestor_chain",
     "backpropagate",
+    "compute_stepping_stone_ids",
     "compute_uct",
     "expand_node",
     "in_flight_count",

@@ -1,0 +1,6 @@
+method: evoresearch
+run:
+  max_parallel: 3
+  workspace:
+    protected_paths: ["evaluator.py", "research.md", "research_spec.json", "baseline"]
+inputs: {}

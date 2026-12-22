@@ -275,6 +275,85 @@ def summarize_pareto_for_prompt(
     return "\n".join(lines)
 
 
+def stepping_stone_ids(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    secondary_direction: str = "min",
+    primary_direction: str = "max",
+) -> set[str]:
+    """Identify hardware-feasible architectures achieving latency/cost breakthroughs (even if primary/proxy dipped)."""
+    hw_valid: list[tuple[str, float, float]] = []
+    for rec in records:
+        if not isinstance(rec, Mapping) or rec.get("probe_passed") is not True:
+            continue
+        if rec.get("terminal_outcome") == "constraint_rejected":
+            continue
+        aid = rec.get("id")
+        sv = finite_float(rec.get("secondary_val"))
+        yv = finite_float(rec.get("primary_val"))
+        if yv is None:
+            yv = finite_float(rec.get("proxy_score"))
+        if isinstance(aid, str) and aid.strip() and sv is not None and yv is not None:
+            hw_valid.append((aid.strip(), sv, yv))
+    if not hw_valid:
+        return set()
+    best_sec = (
+        min(hw_valid, key=lambda t: t[1])[1]
+        if secondary_direction == "min"
+        else max(hw_valid, key=lambda t: t[1])[1]
+    )
+    stones: set[str] = set()
+    for idx, (aid, ax, ay) in enumerate(hw_valid):
+        dominated = any(
+            j != idx
+            and dominates_2d(bx, by, ax, ay, x_direction=secondary_direction, y_direction=primary_direction)
+            for j, (_, bx, by) in enumerate(hw_valid)
+        )
+        if not dominated or math.isclose(ax, best_sec, rel_tol=1e-9):
+            stones.add(aid)
+    return stones
+
+
+def summarize_stepping_stones_for_prompt(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    primary_metric: str,
+    primary_direction: str,
+    secondary_metric: str,
+    secondary_direction: str,
+) -> str:
+    """Format hardware-feasible latency/cost Stepping-Stone backbones not yet on the primary feasible frontier."""
+    stone_set = stepping_stone_ids(
+        records,
+        secondary_direction=secondary_direction,
+        primary_direction=primary_direction,
+    )
+    front_set = pareto_front_ids(
+        records,
+        x_direction=secondary_direction,
+        y_direction=primary_direction,
+        require_feasible=True,
+    )
+    extra_ids = stone_set - front_set
+    if not extra_ids:
+        return "None separate from the active 2D Pareto frontier."
+    lines = [
+        f"Stepping-Stone Pool ({len(extra_ids)} latency/cost breakthrough backbones available as `base_arch_id` "
+        f"to recover `{primary_metric}`):"
+    ]
+    for rec in records:
+        aid = str(rec.get("id") or "")
+        if aid not in extra_ids:
+            continue
+        pv = finite_float(rec.get("primary_val"))
+        prx = finite_float(rec.get("proxy_score"))
+        sv = finite_float(rec.get("secondary_val"))
+        q_str = f"{primary_metric}={pv:.4g}" if pv is not None else (f"proxy={prx:.4g}" if prx is not None else "n/a")
+        s_str = f"{secondary_metric}={sv:.4g}" if sv is not None else "n/a"
+        lines.append(f"  - {aid} ({rec.get('arch_name')}): {s_str}, {q_str} [STEPPING-STONE: `can_branch=yes`]")
+    return "\n".join(lines)
+
+
 __all__ = [
     "dominates_2d",
     "finite_float",
@@ -283,5 +362,7 @@ __all__ = [
     "pareto_front_ids",
     "rank_pareto_front",
     "select_best_primary",
+    "stepping_stone_ids",
     "summarize_pareto_for_prompt",
+    "summarize_stepping_stones_for_prompt",
 ]

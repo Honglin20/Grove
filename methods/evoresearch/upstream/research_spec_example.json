@@ -1,0 +1,150 @@
+{
+  "directions": {
+    "accuracy": "max",
+    "fid": "min",
+    "latency_ms": "min"
+  },
+  "metrics_schema": {
+    "type": "object",
+    "properties": {
+      "primary": {
+        "type": "object",
+        "properties": {
+          "accuracy": {
+            "type": "number",
+            "description": "Fraction of generated samples assigned their conditioning class by the fixed reference classifier"
+          },
+          "fid": {
+            "type": "number",
+            "description": "Fréchet Inception Distance between generated samples and the fixed reference set"
+          }
+        },
+        "required": ["accuracy", "fid"],
+        "additionalProperties": false
+      },
+      "auxiliary": {
+        "type": "object",
+        "properties": {
+          "latency_ms": {
+            "type": "number",
+            "description": "Mean wall-clock time to generate one sample, in milliseconds"
+          },
+          "weakest_class": {
+            "type": "string",
+            "description": "Conditioning class whose generated samples were least often recognized by the reference classifier"
+          },
+          "per_class_accuracy": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "Recognition accuracy by conditioning class for this run"
+          },
+          "evaluation_note": {
+            "type": ["string", "null"],
+            "description": "Diagnostic note from the evaluator, when applicable; may be omitted or null"
+          },
+          "sampling_warnings": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Non-fatal sampling warnings keyed by warning type; details vary by condition. The evaluator writes an empty object when there are no warnings."
+          }
+        },
+        "required": [
+          "latency_ms",
+          "weakest_class",
+          "per_class_accuracy",
+          "sampling_warnings"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": ["primary", "auxiliary"],
+    "additionalProperties": false
+  },
+  "result_schema": {
+    "type": "object",
+    "properties": {
+      "primary": {
+        "type": "object",
+        "properties": {
+          "accuracy": {
+            "type": "number",
+            "description": "Mean accuracy over the selected runs"
+          },
+          "fid": {
+            "type": "number",
+            "description": "Mean FID over the selected runs"
+          }
+        },
+        "required": ["accuracy", "fid"],
+        "additionalProperties": false
+      },
+      "auxiliary": {
+        "type": "object",
+        "properties": {
+          "latency_ms": {
+            "type": "number",
+            "description": "Arithmetic mean latency across the selected runs, in milliseconds"
+          },
+          "weakest_class": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "Original class labels in selected_runs order, including for a single run"
+          },
+          "per_class_accuracy": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number"
+              }
+            },
+            "description": "Original per-class dictionaries in selected_runs order; nested numbers are not averaged"
+          },
+          "evaluation_note": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": ["string", "null"]
+            },
+            "description": "Original evaluator notes in selected_runs order; omitted or null observations occupy null slots"
+          },
+          "sampling_warnings": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Original sampling-warning objects in selected_runs order, including empty objects for runs without warnings"
+          }
+        },
+        "required": [
+          "latency_ms",
+          "weakest_class",
+          "per_class_accuracy",
+          "evaluation_note",
+          "sampling_warnings"
+        ],
+        "additionalProperties": false
+      },
+      "selected_runs": {
+        "type": "array",
+        "description": "Successful runs of the delivered implementation retained on the final branch, in ascending order; failed runs and runs of other implementations remain as history",
+        "minItems": 1,
+        "uniqueItems": true,
+        "items": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "required": ["primary", "auxiliary", "selected_runs"],
+    "additionalProperties": false
+  }
+}

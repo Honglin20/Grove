@@ -82,7 +82,7 @@ class TestWheelCarriesTheMethods:
         on_disk = sorted(
             p.name for p in (REPO_ROOT / "methods").iterdir() if p.is_dir() and (p / "method.yml").is_file()
         )
-        assert on_disk == ["evotrias", "greedy", "mcts", "nas_agent"]
+        assert on_disk == ["evoresearch", "evotrias", "genesis_nas", "greedy", "mcts", "nas_agent"]
         # find_packages() only picks up directories with __init__.py, so each method must be a package.
         for name in on_disk:
             assert (REPO_ROOT / "methods" / name / "__init__.py").is_file(), name
@@ -103,6 +103,6 @@ class TestWheelCarriesTheMethods:
 
     def test_manifest_lists_the_method_data_and_the_other_package_data(self) -> None:
         manifest = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
-        assert "recursive-include methods *.yml *.md *.sh" in manifest
+        assert "recursive-include methods *.yml *.md *.sh *.json" in manifest
         assert "recursive-include src/grove/host/templates *" in manifest
         assert "recursive-include src/grove/web/static *" in manifest

@@ -1,17 +1,16 @@
 name: greedy
-spec: "3.1"
+spec: "3.2"
 description: >-
-  单锚点 Best-of-k 贪心爬山（Hill-Climbing）基线：每一轮围绕当前全局最优方案并发派生多个不同切入角度的改进候选，
-  整批评测完成后仅接受严格更优者作为下一轮起点。
+  第一性原理单锚点正交瓶颈假设爬山（Best-of-k Hill-Climbing）：围绕当前最优锚点的实测与 Profiling 证据，
+  并发派发多个正交瓶颈证伪假设，整批评测完成后仅接受严格超越锚点的突破方案。
 
 when_to_use:
-  - "快速局部调优、参数/算子/启发式微调（10～30 次低预算即可快速收敛）"
-  - "首次接入新项目时验证评测脚本闭环，或作为对照实验的标准基线（Baseline）"
+  - "围绕明确基线与 Profiling 瓶颈开展受控单锚点结构精修（10～30 次低预算快速收敛）"
+  - "跨方法对照实验的标准受控贪心基线（与 evoresearch / mcts / evotrias / nas_agent 共享同一套项目契约）"
 
 constraints:
-  - "支持任意指标键名（score_key）与最大化/最小化（direction: max | min）"
-  - "支持单文件模式（默认）与多文件 Git Worktree 模式（use_worktree: true，需 Git 仓库）"
-  - "单锚点贪心推进，若搜索空间高度非凸、容易卡在局部最优，建议改用 mcts 或 evotrias"
+  - "兼容统一科研契约（research.md + research_spec.json + baseline/ + --output-dir {output_dir}）与轻量直接命令模式"
+  - "单锚点严格单调推进；若需要保留跨步降时延踏脚石（Stepping-Stones），建议切换为 mcts、evotrias 或 nas_agent"
 
 recommended_max_parallel: "建议 run.max_parallel 与 max_concurrent_tasks 一致（默认 2）"
 
@@ -20,45 +19,72 @@ notes: accept
 entry: flow.py:Greedy
 
 inputs:
-  goal:
+  research:
     type: string
-    ask: 要优化的目标与约束说明
-  evaluator:
-    type: array
-    ask: 评测命令参数数组；用 $ARTIFACT 指代候选程序文件，用 $OUTPUT_JSON 指代输出 JSON 路径
-  artifact:
+    default: research.md
+    description: 统一科研任务描述文件（含 7 键 YAML Frontmatter 与目标/约束正文）
+  spec:
     type: string
-    default: solution.py
-    description: 候选程序主文件名（开启 use_worktree 时为工作树内相对入口路径）
-  initial_program:
+    default: research_spec.json
+    description: 闭合主/辅测量指标与优化方向契约文件
+  baseline_dir:
     type: string
     default: ""
-    description: 可选起始基线程序路径（首个有效评分产出前作为变异起点参考）
-  use_worktree:
-    type: boolean
-    default: false
-    description: 多文件 Git 仓库设为 true，每个候选在独立 Git Worktree 上变异并记录完整提交谱系
+    description: 预测量基线证据目录（默认读取 research.md 的 base_branch 或 baseline）
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluator.py", "--output-dir", "{output_dir}"]
+    ask: 评测脚本执行命令 argv（默认使用统一契约 evaluator.py --output-dir {output_dir}）
+    description: 评测命令 argv；含 {output_dir} 时启用受信任统一实验模式，否则启用轻量 $ARTIFACT/$OUTPUT_JSON 模式
+  profiles:
+    type: object
+    default: {}
+    description: 可选评测参数档位映射（当 evaluator 含 {profile} 时生效）
+  fixed_paths:
+    type: array
+    default: ["evaluator.py"]
+    description: 相对根快照冻结不变的评测文件或目录列表
   eval_resources:
     type: object
     default: {}
-    description: '每次客观评测脚本租借的资源令牌，如 {"gpu": 1, "port": 1}'
+    description: '每次正式评测申请的资源令牌，如 {"gpu": 1}'
+  guidance:
+    type: string
+    default: ""
+    description: 可选初始研究指导说明
+  goal:
+    type: string
+    default: ""
+    description: 轻量直接模式下的优化目标描述（统一科研契约模式下自动从 research.md 读取）
+  artifact:
+    type: string
+    default: solution.py
+    description: 轻量单文件模式下的候选主文件名
+  initial_program:
+    type: string
+    default: ""
+    description: 轻量模式下的可选起始参考程序路径
+  use_worktree:
+    type: boolean
+    default: false
+    description: 轻量模式下是否启用独立 Git Worktree（统一科研契约模式下自动强制开启）
   max_total_tasks:
     type: integer
     default: 30
-    description: 计划铸造的候选总预算上限（成功与失败均计入）
+    description: 计划派发的候选预算上限
   max_concurrent_tasks:
     type: integer
     default: 2
-    description: 每一轮从当前最优同时派生的候选数（批大小）；大于 1 时同一轮自动分配互不相同的变异聚焦方向
+    description: 每一轮围绕当前最优锚点并发探索的正交瓶颈假设槽位数
   max_debug_attempts:
     type: integer
     default: 2
-    description: 单个候选初次实现失败或评测报错后的最大定点 debug 重试次数
+    description: 单个候选实现或评测报错后的最大定点修复重试次数
   direction:
     type: string
     enum: ["max", "min"]
     default: max
-    description: 目标指标优化方向（max 越大越优，min 越小越优；严格单调接受）
+    description: 轻量模式下的主指标方向（统一科研契约模式下自动从 research_spec.json 读取）
   eval_timeout:
     type: string
     default: "10m"
@@ -66,4 +92,4 @@ inputs:
   score_key:
     type: string
     default: fitness
-    description: 评测输出 JSON 中读取的主标量指标键名
+    description: 轻量模式下的主标量指标键名（统一科研契约模式下自动绑定首个 primary 指标）

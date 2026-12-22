@@ -221,11 +221,31 @@ def references(
             ext_lane_order.append(lid)
         ext_by_lane[lid].append(c)
 
-    # Strictly top-2 elites per external lineage
+    # Top-2 primary elites per external lineage + best Stepping-Stone (secondary/cost breakthrough) if distinct
+    sec_dirs: Mapping[str, str] = s.get("secondary_directions") or {}
     external_elites: list[dict[str, Any]] = []
     for lid in ext_lane_order:
         lane_cands = sorted(ext_by_lane[lid], key=lambda c: float(c["fitness"]), reverse=True)
-        external_elites.extend(lane_cands[:2])
+        chosen_lane_elites = list(lane_cands[:2])
+        chosen_ids = {c["id"] for c in chosen_lane_elites}
+        for skey, sdir in sec_dirs.items():
+            with_sec = [
+                c
+                for c in lane_cands
+                if isinstance((c.get("metrics") or {}).get(skey), (int, float))
+                and not isinstance((c.get("metrics") or {}).get(skey), bool)
+            ]
+            if with_sec:
+                best_ss = (
+                    min(with_sec, key=lambda c: float(c["metrics"][skey]))
+                    if sdir == "min"
+                    else max(with_sec, key=lambda c: float(c["metrics"][skey]))
+                )
+                if best_ss["id"] not in chosen_ids:
+                    best_ss["is_stepping_stone"] = True
+                    chosen_lane_elites.append(best_ss)
+                    chosen_ids.add(best_ss["id"])
+        external_elites.extend(chosen_lane_elites)
 
     picked_ids: set[str] = set()
     intra_refs: list[str] = []
@@ -382,16 +402,41 @@ def brief(
     attempt_no = int(cand.get("attempt", 1))
     eff_rng = rng if rng is not None else random.Random(f"evotrias-brief:{cid}:{attempt_no}")
 
-    use_wt = bool(inputs.get("use_worktree", False))
+    use_wt = bool(s.get("research_mode") or inputs.get("use_worktree", False))
+    rmode = bool(s.get("research_mode"))
     artifact = str(inputs.get("artifact") or "solution.py")
-    goal = str(inputs.get("goal") or "")
+    rctx = s.get("research_ctx") if isinstance(s.get("research_ctx"), Mapping) else None
+    goal = str(inputs.get("goal") or "").strip() or str(
+        ((rctx or {}).get("limits") or {}).get("title") or "参见下方 research.md 任务目标与约束"
+    )
 
     raw_cands = s.get("lineage", {}).get("cands", {})
     cands_map = raw_cands if isinstance(raw_cands, Mapping) else {}
 
     lines = _brief_mode_lines(cand, error)
     lines.extend(["", "## 优化目标与交付方式", f"- **核心目标**：{goal}"])
-    if use_wt:
+    if rmode:
+        sk = str(s.get("effective_score_key") or inputs.get("score_key") or "fitness")
+        sdir = str(s.get("effective_direction") or inputs.get("direction") or "max")
+        lines.append(f"- **主优化指标**：`{sk}`（方向：`{sdir}`）")
+        lines.append(
+            "- **统一科研契约工作树模式**：直接在当前隔离 Git Worktree 中修改源码（严禁残留未跟踪临时文件，"
+            "严禁改动冻结的 `fixed_paths`），并在本任务目录写入 `debrief.json`"
+            "（`{\"action\": \"evaluate\"|\"abandon\", \"bottleneck\": \"...\", "
+            "\"hypothesis\": \"...\", \"report\": \"...\"}`）。"
+        )
+        if rctx is not None:
+            lines.append(f"- **预测量基线（`baseline/result.json`）**：`{rctx.get('baseline')}`")
+            if rctx.get("baseline_std"):
+                lines.append(f"- **基线种子底噪 $\\sigma_0$**：`{rctx['baseline_std']}`")
+            if rctx.get("fixed"):
+                lines.append(f"- **冻结只读路径**：`{rctx['fixed']}`")
+            if str(inputs.get("guidance") or "").strip():
+                lines.append(f"- **初始研究指导**：{str(inputs['guidance']).strip()}")
+            body = str(rctx.get("research_body") or "").strip()
+            if body:
+                lines.extend(["", "## 研究任务与 Profiling 约束（`research.md`）", body[:2400]])
+    elif use_wt:
         lines.append(
             f"- **多文件工作树模式（`use_worktree: true`）**：直接在当前任务隔离 Git 工作树中修改代码"
             f"（主入口提示：`{artifact}`），严禁触碰受保护的评测脚本。"

@@ -223,6 +223,7 @@ class _DeliveryContext(ContextProtocol):
     def __init__(
         self,
         *,
+        wall_seconds: float,
         state: dict[str, Any],
         inputs: Mapping[str, Any],
         env: Mapping[str, str],
@@ -232,6 +233,7 @@ class _DeliveryContext(ContextProtocol):
         rng: random.Random,
         panel_validator: PanelValidatorProtocol,
     ) -> None:
+        self._wall_seconds = wall_seconds
         self.state = state
         self.inputs = MappingProxyType(dict(inputs))
         self.env = MappingProxyType(dict(env))
@@ -241,9 +243,14 @@ class _DeliveryContext(ContextProtocol):
         self.rng = rng
         self._panel_validator = panel_validator
         self._published_payload: tuple[list[dict[str, Any]], list[PanelValidationIssue]] | None = None
+        self._pending_collections: list[Any] = []
         self._latest_headline: str | None = None
         self._notified_headline: str | None = None
         self._logs: list[str] = []
+
+    @property
+    def wall_seconds(self) -> float:
+        return self._wall_seconds
 
     def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[PanelValidationIssue]:
         valid, issues = self._panel_validator.validate_panels(panels)
@@ -254,6 +261,36 @@ class _DeliveryContext(ContextProtocol):
                 f"type={issue.panel_type!r} field={issue.field}: {issue.reason}"
             )
         return list(issues)
+
+    def collect(
+        self,
+        records: Any,
+    ) -> list[Any]:
+        from grove.api import CollectionIssue, CollectRecord
+
+        items = (
+            [records]
+            if isinstance(records, (CollectRecord, Mapping))
+            else list(records)
+            if isinstance(records, Sequence) and not isinstance(records, (str, bytes))
+            else None
+        )
+        if items is None:
+            msg = f"Expected CollectRecord or sequence, got {type(records).__name__}"
+            iss = CollectionIssue("_batch", "_record", msg)
+            self._logs.append(f"[collect_dropped] {iss.reason}")
+            return [iss]
+        issues: list[CollectionIssue] = []
+        for idx, item in enumerate(items):
+            try:
+                parsed = CollectRecord.from_value(item)
+                self._pending_collections.append(parsed)
+            except (KeyError, TypeError, ValueError) as exc:
+                raw_key = str(item.get("key") or f"#{idx}") if isinstance(item, Mapping) else f"#{idx}"
+                iss = CollectionIssue(raw_key, "_record", str(exc))
+                issues.append(iss)
+                self._logs.append(f"[collect_dropped] key={raw_key!r}: {exc}")
+        return issues
 
     def headline(self, text: str, notify: bool = False) -> None:
         if not isinstance(text, str):

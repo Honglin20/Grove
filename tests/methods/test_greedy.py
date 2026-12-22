@@ -36,7 +36,6 @@ from grove.host import install_host, split_agent_frontmatter
 from grove.plot.charts import extract_pinned_stats, render_panel, render_panel_svg
 from grove.plot.validator import PanelValidator
 from grove.runtime.loader import (
-    MissingInputError,
     load_method,
     load_project_config,
     parse_method_manifest,
@@ -155,6 +154,7 @@ class _Harness:
                 self.tasks = _FakeTaskQuery(harness.tasks_map)
                 self.commits = _FakeCommitQuery(harness.commits_map)
                 self.rng = rng
+                self.wall_seconds = 0.0
 
             def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[Any]:
                 valid, issues = harness.validator.validate_panels(panels)
@@ -276,19 +276,25 @@ class TestGreedyManifestAndIsolation:
     def test_manifest_matches_master_plan_section_5_2(self) -> None:
         manifest = parse_method_manifest(GREEDY_METHOD_DIR)
         assert manifest["name"] == "greedy"
-        assert manifest["spec"] == "3.1"
+        assert manifest["spec"] == "3.2"
         assert manifest["notes"] is NotesPolicy.ACCEPT
         assert manifest["entry"] == "flow.py:Greedy"
         assert len(manifest["agent_files"]) == 1
         assert manifest["agent_files"][0].name == "mutator.md"
 
         expected_inputs = {
-            "goal": ("string", None),
-            "evaluator": ("array", None),
+            "research": ("string", "research.md"),
+            "spec": ("string", "research_spec.json"),
+            "baseline_dir": ("string", ""),
+            "evaluator": ("array", ["$GROVE_PYTHON", "evaluator.py", "--output-dir", "{output_dir}"]),
+            "profiles": ("object", {}),
+            "fixed_paths": ("array", ["evaluator.py"]),
+            "eval_resources": ("object", {}),
+            "guidance": ("string", ""),
+            "goal": ("string", ""),
             "artifact": ("string", "solution.py"),
             "initial_program": ("string", ""),
             "use_worktree": ("boolean", False),
-            "eval_resources": ("object", {}),
             "max_total_tasks": ("integer", 30),
             "max_concurrent_tasks": ("integer", 2),
             "max_debug_attempts": ("integer", 2),
@@ -300,16 +306,14 @@ class TestGreedyManifestAndIsolation:
         assert set(schema.keys()) == set(expected_inputs.keys())
         for key, (exp_type, exp_default) in expected_inputs.items():
             assert schema[key]["type"] == exp_type
-            if exp_default is None:
-                assert "ask" in schema[key] and schema[key]["ask"]
-            else:
-                assert schema[key]["default"] == exp_default
+            assert schema[key]["default"] == exp_default
         assert list(schema["direction"]["enum"]) == ["max", "min"]
 
     def test_input_validation_defaults_and_rejections(self) -> None:
         loaded = load_method(REPO_ROOT, "greedy")
-        with pytest.raises(MissingInputError):
-            loaded.validate_inputs({"goal": "Only goal"})
+        zero_cfg = loaded.validate_inputs({})
+        assert zero_cfg["research"] == "research.md"
+        assert "{output_dir}" in zero_cfg["evaluator"]
 
         resolved = loaded.validate_inputs(
             {

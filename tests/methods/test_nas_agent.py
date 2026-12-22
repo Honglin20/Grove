@@ -347,16 +347,25 @@ class TestManifestPurityAndHostInstall:
     def test_method_yml_schema_and_all_inputs(self) -> None:
         manifest = parse_method_manifest(NAS_METHOD_DIR)
         assert manifest["name"] == "nas_agent"
-        assert manifest["spec"] == "3.1"
+        assert manifest["spec"] == "3.2"
         assert manifest["notes"] == NotesPolicy.ACCEPT
         assert manifest["entry"] == "flow.py:NasAgent"
 
         expected_inputs = {
+            "research",
+            "spec",
+            "baseline_dir",
+            "evaluator",
+            "profiles",
+            "fixed_paths",
+            "eval_resources",
+            "guidance",
             "goal",
             "probe_cmd",
             "train_cmd",
             "max_architectures",
             "max_concurrent",
+            "max_train_inflight",
             "max_coder_retries",
             "max_params",
             "max_latency_ms",
@@ -375,6 +384,10 @@ class TestManifestPurityAndHostInstall:
         assert set(manifest["inputs_schema"].keys()) == expected_inputs
 
         loaded = load_method(REPO_ROOT, "nas_agent")
+        zero_cfg = loaded.validate_inputs({})
+        assert zero_cfg["probe_cmd"] == []
+        assert zero_cfg["max_train_inflight"] == 4
+
         defaults = loaded.validate_inputs(
             {
                 "goal": "Find compact network",

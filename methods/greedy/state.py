@@ -12,11 +12,16 @@ from .prompts import (
     _MAX_RECENT_ANCHOR_FAILURES,
     MUTATION_FOCI,
     _format_score,
+    effective_score_key,
 )
 
 
-def initial_greedy_state() -> dict[str, Any]:
+def initial_greedy_state(*, research_mode: bool = False) -> dict[str, Any]:
     return {
+        "research_mode": research_mode,
+        "research_ctx": None,
+        "effective_score_key": None,
+        "effective_direction": None,
         "best_cand_id": None,
         "best_score": None,
         "first_score": None,
@@ -38,6 +43,24 @@ def initial_greedy_state() -> dict[str, Any]:
         "round_members": [],
         "rounds": [],
     }
+
+
+def effective_max_total(ctx: ContextProtocol) -> int:
+    rctx = ctx.state.get("research_ctx")
+    if isinstance(rctx, Mapping):
+        lim = (rctx.get("limits") or {}).get("max_proposals")
+        if isinstance(lim, int) and lim > 0:
+            return lim
+    return max(1, int(ctx.inputs["max_total_tasks"]))
+
+
+def effective_max_concurrent(ctx: ContextProtocol) -> int:
+    rctx = ctx.state.get("research_ctx")
+    if isinstance(rctx, Mapping) and "max_concurrent_tasks" not in ctx.inputs:
+        lim = (rctx.get("limits") or {}).get("max_concurrent_workers")
+        if isinstance(lim, int) and lim > 0:
+            return lim
+    return max(1, int(ctx.inputs["max_concurrent_tasks"]))
 
 
 def in_flight_candidates(state: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -83,7 +106,7 @@ def record_anchor_non_improvement(
         "outcome": outcome,
         "score": cand["score"],
         "focus": cand["focus"],
-        "summary": cand.get("last_summary") or "",
+        "summary": cand.get("hypothesis") or cand.get("last_summary") or "",
         "error": cand.get("last_error") or "",
     }
     history: list[dict[str, Any]] = state["recent_failures_on_anchor"]
@@ -141,10 +164,9 @@ def assign_diversified_focus(
 def emit_throttled_headline(ctx: ContextProtocol, *, improved: bool) -> None:
     s = ctx.state
     completed = int(s["completed"])
-    max_total = int(ctx.inputs["max_total_tasks"])
-    best_disp = (
-        f"{_format_score(s['best_score'])} ({s['best_cand_id']})" if s["best_score"] is not None else "—"
-    )
+    max_total = effective_max_total(ctx)
+    anchor_label = s["best_cand_id"] or ("baseline" if s.get("research_mode") else None)
+    best_disp = f"{_format_score(s['best_score'])} ({anchor_label})" if s["best_score"] is not None else "—"
     if improved:
         text = f"Greedy {completed}/{max_total} · new best {best_disp} · improvements {s['improvements']}"
         ctx.headline(text, notify=True)
@@ -159,7 +181,7 @@ def emit_throttled_headline(ctx: ContextProtocol, *, improved: bool) -> None:
 def emit_round_headline(ctx: ContextProtocol, *, winner: dict[str, Any] | None, size: int) -> None:
     s = ctx.state
     completed = int(s["completed"])
-    max_total = int(ctx.inputs["max_total_tasks"])
+    max_total = effective_max_total(ctx)
     round_no = int(s["round_no"])
     if winner is not None:
         text = (
@@ -168,9 +190,8 @@ def emit_round_headline(ctx: ContextProtocol, *, winner: dict[str, Any] | None, 
         )
         ctx.headline(text, notify=True)
         return
-    best_disp = (
-        f"{_format_score(s['best_score'])} ({s['best_cand_id']})" if s["best_score"] is not None else "—"
-    )
+    anchor_label = s["best_cand_id"] or ("baseline" if s.get("research_mode") else None)
+    best_disp = f"{_format_score(s['best_score'])} ({anchor_label})" if s["best_score"] is not None else "—"
     text = f"Greedy {completed}/{max_total} · round {round_no}: none of {size} beat {best_disp}"
     ctx.headline(text, notify=completed > 0 and completed % 5 == 0)
 
@@ -189,7 +210,7 @@ def best_code_task_id(state: Mapping[str, Any]) -> str | None:
 
 def build_finish_summary(ctx: ContextProtocol) -> str:
     s = ctx.state
-    score_key = str(ctx.inputs["score_key"])
+    score_key = effective_score_key(ctx)
     completed = int(s["completed"])
     improvements = int(s["improvements"])
     rounds = len(s["rounds"])
@@ -200,6 +221,11 @@ def build_finish_summary(ctx: ContextProtocol) -> str:
             f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates, "
             f"{improvements} accepted improvements): "
             f"best {s['best_cand_id']}{tid_note} with {score_key}={_format_score(s['best_score'])}."
+        )
+    if s.get("research_mode") and s.get("best_score") is not None:
+        return (
+            f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates, 0 improvements over baseline): "
+            f"retained baseline with {score_key}={_format_score(s['best_score'])}."
         )
     return (
         f"Greedy hill-climbing finished {rounds} rounds ({completed} candidates) "

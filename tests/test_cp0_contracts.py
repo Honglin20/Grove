@@ -599,6 +599,7 @@ class TestPublicApiEventsAndProtocols:
                 self.tasks: TaskQueryProtocol = DummyTasks()
                 self.commits: CommitQueryProtocol = DummyCommits()
                 self.rng = random.Random(42)
+                self.wall_seconds = 0.0
                 self.headlines: list[tuple[str, bool]] = []
 
             def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[Any]:

@@ -1,16 +1,16 @@
 name: mcts
-spec: "3.1"
+spec: "3.2"
 description: >-
-  并行蒙特卡洛树搜索（MCTS + UCT + 虚拟损失）：在利用高分分支与回溯探索潜力分支之间自动平衡，
-  支持多路并行子代理同时展开不同子树而不重复扎堆。
+  踏脚石感知的第一性原理蒙特卡洛树搜索（MCTS + UCT + 虚拟损失 + Pareto 踏脚石保底）：
+  沿因果假设轨迹平衡高分分支深挖与跨步结构重构，保护率先突破时延/成本墙的踏脚石节点免遭雪藏。
 
 when_to_use:
-  - "需要多步结构重构或跨模块先铺垫再收益、单步贪心（greedy）容易卡死在局部最优的非凸代码搜索"
-  - "中等预算（20～50 次尝试）下希望保留多条候选分支并支持自动回溯探索"
+  - "需要跨步结构重构（如第一步大改主干击穿时延墙、第二步在低时延骨架上补回精度）的非凸架构与代码搜索"
+  - "中等预算（20～50 次尝试）下希望保留多条正交因果假设树并支持自动回溯探索"
 
 constraints:
-  - "支持任意指标键名（score_key）与最大化/最小化（direction: max | min）"
-  - "支持单文件模式（默认）与多文件 Git Worktree 模式（use_worktree: true，需 Git 仓库）"
+  - "兼容统一科研契约（research.md + research_spec.json + baseline/ + --output-dir {output_dir}）与轻量直接命令模式"
+  - "多目标场景下自动对非支配前沿/时延破局节点赋予 stepping_stone_floor 保底奖励"
 
 recommended_max_parallel: "建议 run.max_parallel 与 max_concurrent_tasks 一致（默认 4）"
 
@@ -19,36 +19,62 @@ notes: accept
 entry: flow.py:MCTS
 
 inputs:
-  goal:
+  research:
     type: string
-    ask: 要优化什么目标
-  evaluator:
-    type: array
-    ask: 评测命令参数数组；用 $ARTIFACT 指候选程序文件，用 $OUTPUT_JSON 指结果 JSON
-  artifact:
+    default: research.md
+    description: 统一科研任务描述文件（含 7 键 YAML Frontmatter 与目标/约束正文）
+  spec:
     type: string
-    default: solution.py
-    description: 候选程序主文件路径（开启 use_worktree 时相对代码工作树根目录）
-  initial_program:
+    default: research_spec.json
+    description: 闭合主/辅测量指标与优化方向契约文件
+  baseline_dir:
     type: string
     default: ""
-    description: 可选的初始基准程序路径（相对项目根目录）
-  use_worktree:
-    type: boolean
-    default: false
-    description: 修改多文件 Git 仓库时设为 true，每次树扩展与调试在独立 Git Worktree 中执行并记录永久 Commit DAG
+    description: 预测量基线证据目录（默认读取 research.md 的 base_branch 或 baseline）
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluator.py", "--output-dir", "{output_dir}"]
+    description: 评测命令 argv；含 {output_dir} 时启用受信任统一实验模式，否则启用轻量 $ARTIFACT/$OUTPUT_JSON 模式
+  profiles:
+    type: object
+    default: {}
+    description: 可选评测参数档位映射（当 evaluator 含 {profile} 时生效）
+  fixed_paths:
+    type: array
+    default: ["evaluator.py"]
+    description: 相对根快照冻结不变的评测文件或目录列表
   eval_resources:
     type: object
     default: {}
-    description: '每次评测脚本申请的资源令牌字典，如 {"gpu": 1, "port": 1}'
+    description: '每次正式评测申请的资源令牌字典，如 {"gpu": 1}'
+  guidance:
+    type: string
+    default: ""
+    description: 可选初始研究指导说明
+  goal:
+    type: string
+    default: ""
+    description: 轻量直接模式下的优化目标描述（统一科研契约模式下自动从 research.md 读取）
+  artifact:
+    type: string
+    default: solution.py
+    description: 轻量单文件模式下的候选主文件路径
+  initial_program:
+    type: string
+    default: ""
+    description: 轻量模式下的可选初始基准程序路径
+  use_worktree:
+    type: boolean
+    default: false
+    description: 轻量模式下是否启用独立 Git Worktree（统一科研契约模式下自动强制开启）
   max_total_tasks:
     type: integer
     default: 40
-    description: 硬预算：全程最多铸造的计划搜索节点数（成功与失败均计入）
+    description: 全程最多派发的计划树节点预算上限
   max_concurrent_tasks:
     type: integer
     default: 4
-    description: 同时在飞的并行 MCTS 节点扩展/评测上限
+    description: 同时并行展开/评测的 MCTS 树节点上限
   exploration_c:
     type: number
     default: 1.41421356
@@ -56,7 +82,11 @@ inputs:
   virtual_loss:
     type: number
     default: 1.0
-    description: 并行扩展在途期间对祖先链施加的虚拟损失权重，防止多工人在同一轮重复扎堆同一分支
+    description: 并行扩展在途期间对祖先链施加的虚拟损失权重
+  stepping_stone_floor:
+    type: number
+    default: 0.75
+    description: 多目标非支配前沿/时延突破踏脚石节点的最低归一化奖励保底值（[0, 1]）
   max_children_per_node:
     type: integer
     default: 4
@@ -64,12 +94,12 @@ inputs:
   max_debug_attempts:
     type: integer
     default: 2
-    description: 单个树节点首次实现评测失败后允许的最大定点 debug 修复次数
+    description: 单个树节点首次实现评测失败后允许的最大定点修复次数
   direction:
     type: string
     enum: ["max", "min"]
     default: "max"
-    description: 目标优化方向：max 为越大越优，min 为越小越优
+    description: 轻量模式下的主指标优化方向（统一科研契约模式下自动从 research_spec.json 读取）
   eval_timeout:
     type: string
     default: "10m"
@@ -77,4 +107,4 @@ inputs:
   score_key:
     type: string
     default: fitness
-    description: 评测输出 JSON 中读取的主指标字段名
+    description: 轻量模式下的主指标字段名（统一科研契约模式下自动绑定首个 primary 指标）

@@ -1,0 +1,43 @@
+name: evoresearch
+spec: "3.2"
+description: Researcher 基于假设和实验结果异步选父，Worker 自主实现和复测，Reviewer 按代码版本独立审查。
+when_to_use:
+  - 希望并行验证多个研究方向，分析失败证据，并根据结果继续提案或做消融实验
+  - 需要独立审查、重复测量或多目标 Pareto 比较
+constraints:
+  - 需要 Git 项目、research.md、research_spec.json、可执行评测器与基线测量。参见 examples/evoresearch
+  - 在 fixed_paths 中冻结评测入口和固定条件，配合 run.workspace.protected_paths
+recommended_max_parallel: "建议比 max_concurrent_workers 多 1 个 Agent 名额，另设实验并发和 GPU 资源池"
+notes: accept
+entry: flow.py:EvoResearch
+inputs:
+  research:
+    type: string
+    default: research.md
+  spec:
+    type: string
+    default: research_spec.json
+  baseline_dir:
+    type: string
+    default: ""
+    description: 基线证据目录，默认与 research.md 的 base_branch 同名
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluator.py", "--output-dir", "{output_dir}"]
+    description: 固定 argv，必须含 {output_dir}，可用 {profile} 展开预设参数
+  profiles:
+    type: object
+    default: {}
+    description: 允许 Worker 选择的评测参数组，名称映射到 argv 片段
+  fixed_paths:
+    type: array
+    default: ["evaluator.py"]
+    description: 相对根快照保持不变的文件或目录
+  eval_resources:
+    type: object
+    default: {}
+    description: 每次正式实验申请的资源令牌
+  guidance:
+    type: string
+    default: ""
+    description: 发给 Researcher 的初始研究指导

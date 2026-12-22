@@ -306,6 +306,7 @@ def _run_stop_on_finish(
     try:
         loaded = engine._load_run_method(run)
         ctx = _DeliveryContext(
+            wall_seconds=run.wall_seconds,
             state=json.loads(run.state_json or "{}"),
             inputs=cfg.get("inputs") or {},
             env=cfg.get("env") or {},
@@ -378,8 +379,8 @@ def control_run_locked(engine: Any, run_id: str, *, jobs: str) -> dict[str, Any]
                     continue
                 store.update_task(replace(task, status=TaskStatus.CANCELLED, finished_at=now))
 
-            pending_views, pending_logs = _run_stop_on_finish(engine, store, run, rdir, cfg)
             compute_and_apply_metrics(engine.budget, store, run, now)
+            pending_views, pending_logs = _run_stop_on_finish(engine, store, run, rdir, cfg)
             run.status = RunStatus.STOPPED
             run.finish_reason = "stopped"
             run.finished_at = now

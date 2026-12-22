@@ -63,7 +63,6 @@ from grove.host import install_host, split_agent_frontmatter
 from grove.plot.charts import extract_pinned_stats, render_panel, render_panel_svg
 from grove.plot.validator import PanelValidator
 from grove.runtime.loader import (
-    MissingInputError,
     load_method,
     load_project_config,
     parse_method_manifest,
@@ -239,21 +238,28 @@ class TestMctsManifestAndBoundaries:
     def test_method_yml_matches_master_plan_contract(self) -> None:
         manifest = parse_method_manifest(MCTS_DIR)
         assert manifest["name"] == "mcts"
-        assert manifest["spec"] == "3.1"
+        assert manifest["spec"] == "3.2"
         assert manifest["notes"] is NotesPolicy.ACCEPT
         assert manifest["entry"] == "flow.py:MCTS"
 
         expected_inputs = {
-            "goal",
+            "research",
+            "spec",
+            "baseline_dir",
             "evaluator",
+            "profiles",
+            "fixed_paths",
+            "eval_resources",
+            "guidance",
+            "goal",
             "artifact",
             "initial_program",
             "use_worktree",
-            "eval_resources",
             "max_total_tasks",
             "max_concurrent_tasks",
             "exploration_c",
             "virtual_loss",
+            "stepping_stone_floor",
             "max_children_per_node",
             "max_debug_attempts",
             "direction",
@@ -265,9 +271,9 @@ class TestMctsManifestAndBoundaries:
         loaded = load_method(REPO_ROOT, "mcts")
         assert issubclass(loaded.method_cls, Method)
 
-        with pytest.raises(MissingInputError) as exc_info:
-            loaded.validate_inputs({})
-        assert set(exc_info.value.missing_prompts.keys()) == {"goal", "evaluator"}
+        zero_cfg = loaded.validate_inputs({})
+        assert zero_cfg["research"] == "research.md"
+        assert zero_cfg["stepping_stone_floor"] == pytest.approx(0.75)
 
         resolved = loaded.validate_inputs(
             {

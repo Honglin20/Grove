@@ -145,12 +145,16 @@ def _prepare_script_paths(scope: LaunchScope, task: TaskRow) -> _PreparedScript:
 
     job_id = scope.store.next_job_id(scope.run_id, task.task_id)
     jobs_dir = scope.rdir / "jobs"
+    artifacts_dir = task_dir / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
     output_json_path = task_dir / "output.json"
     out_str = str(output_json_path)
     raw_argv: list[str] = json.loads(task.argv_json or "[]")
     resolved_argv = [
         arg.replace("$GROVE_OUTPUT_JSON", out_str)
         .replace("$OUTPUT_JSON", out_str)
+        .replace("$GROVE_ARTIFACTS_DIR", str(artifacts_dir))
+        .replace("$GROVE_TASK_DIR", str(task_dir))
         .replace("$GROVE_PYTHON", sys.executable)
         for arg in raw_argv
     ]
@@ -300,6 +304,7 @@ def _assemble_script_env(
         "GROVE_TASK_ID": task.task_id,
         "GROVE_DISPATCH": str(max(1, task.dispatch_count)),
         "GROVE_TASK_DIR": str(task_dir),
+        "GROVE_ARTIFACTS_DIR": str(task_dir / "artifacts"),
         "GROVE_RUN_DIR": str(scope.rdir),
         "GROVE_WORK_DIR": str(work_dir),
         "GROVE_METHOD_DIR": str(scope.loaded.method_dir),

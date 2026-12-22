@@ -1,0 +1,73 @@
+{
+  "directions": {
+    "mse": "min"
+  },
+  "metrics_schema": {
+    "type": "object",
+    "properties": {
+      "primary": {
+        "type": "object",
+        "properties": {
+          "mse": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "mse"
+        ],
+        "additionalProperties": false
+      },
+      "auxiliary": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "primary",
+      "auxiliary"
+    ],
+    "additionalProperties": false
+  },
+  "result_schema": {
+    "type": "object",
+    "properties": {
+      "primary": {
+        "type": "object",
+        "properties": {
+          "mse": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "mse"
+        ],
+        "additionalProperties": false
+      },
+      "auxiliary": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "selected_runs": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": true,
+        "items": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "required": [
+      "primary",
+      "auxiliary",
+      "selected_runs"
+    ],
+    "additionalProperties": false
+  }
+}
