@@ -51,9 +51,9 @@
     <circle cx="22" cy="12" r="3.4" fill="#34D399" />
 
     <!-- Eyebrow Pill -->
-    <rect x="58" y="8" width="362" height="28" rx="14" fill="#111C30" stroke="#1E293B" stroke-width="1" />
+    <rect x="58" y="8" width="384" height="28" rx="14" fill="#111C30" stroke="#1E293B" stroke-width="1" />
     <circle cx="74" cy="22" r="3.5" fill="#34D399" />
-    <text x="86" y="26" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.9">AUTONOMOUS RESEARCH RUNTIME · SPEC v3.2</text>
+    <text x="86" y="26" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.9">AUTONOMOUS RESEARCH &amp; ARCHITECTURE SEARCH</text>
   </g>
 
   <!-- Wordmark & Tagline -->
@@ -87,7 +87,7 @@
     <circle cx="18" cy="18" r="4" fill="#334155" />
     <circle cx="31" cy="18" r="4" fill="#334155" />
     <circle cx="44" cy="18" r="4" fill="#10B981" />
-    <text x="62" y="22" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">refs/grove/run/*  —  worktree lineage &amp; pool</text>
+    <text x="62" y="22" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">parallel worktree search  →  unified data pool</text>
 
     <!-- DAG Edges -->
     <!-- Root (46, 132) to Gen 1 -->
