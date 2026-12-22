@@ -2,9 +2,9 @@
 
 import json
 
-from grove.api import Task
+from grove.api import Task, thaw_json_value
 
-from .contracts import chain
+from .contracts import chain, effective_cfg
 
 
 def encode(data):
@@ -21,9 +21,10 @@ def ticket(node, stage):
 
 
 def remaining(ctx, n):
+    cfg = effective_cfg(ctx)
     if n.get("experiment"):
         return ctx.state["nodes"][n["experiment"]]["remaining"]
-    return ctx.inputs["max_nodes"] - ctx.state["allocated"]
+    return cfg["max_nodes"] - ctx.state["allocated"]
 
 
 def refs(children):
@@ -34,8 +35,30 @@ def snapshot(node):
     return {k: node.get(k) for k in ("scope", "commit", "review_base")}
 
 
+def _unified_request(ctx, cfg, stage):
+    profiles = thaw_json_value(cfg.get("profiles") or {})
+    prof_name = None
+    if profiles:
+        if stage == "probe":
+            prof_name = "quick" if "quick" in profiles else next(iter(profiles))
+        elif stage == "train":
+            prof_name = "full" if "full" in profiles else list(profiles)[-1]
+    params = list(profiles.get(prof_name, ())) if prof_name else []
+    rctx = ctx.state.get("research_ctx") or {}
+    return {
+        "evaluator": list(thaw_json_value(cfg["evaluator"])),
+        "parameters": params,
+        "profile": prof_name,
+        "spec": cfg["spec"],
+        "primary_metric": cfg["primary_metric"],
+        "primary_direction": cfg["primary_direction"],
+        "secondary_metric": cfg["secondary_metric"],
+        "global_fixed": list(rctx.get("fixed") or ()),
+    }
+
+
 def script(ctx, node, stage, children=()):
-    cfg = ctx.inputs
+    cfg = effective_cfg(ctx)
     req = {**snapshot(node), "base": node["base"], "stage": stage, "fixed": list(cfg["fixed_paths"])}
     command = stage if stage != "compose" else "check"
     if stage == "compose":
@@ -43,7 +66,21 @@ def script(ctx, node, stage, children=()):
         if node.get("sources"):
             req["combination"] = True
     else:
-        req["argv"] = list(cfg[stage + "_cmd"])
+        req.update(
+            id=node["id"],
+            objective=node["objective"],
+            report=node.get("report"),
+            sources=node.get("sources"),
+        )
+        raw_argv = list(cfg[stage + "_cmd"])
+        if ctx.state.get("research_mode") and (not raw_argv or raw_argv == ["__unified_train__"]):
+            req["argv"] = []
+            req["unified"] = _unified_request(ctx, cfg, stage)
+        else:
+            req["argv"] = raw_argv
+    res = None
+    if stage != "compose":
+        res = thaw_json_value(cfg[stage + "_resources"]) or None
     return Task(
         kind="script",
         name=stage,
@@ -51,7 +88,7 @@ def script(ctx, node, stage, children=()):
         argv=["$GROVE_PYTHON", "-I", str(ctx.paths.method_dir / "runner.py")],
         env={"GENESIS_REQUEST": encode(req)},
         workdir={"from": req["commit"], "parents": refs(children)},
-        resources=(cfg[stage + "_resources"] or None) if stage != "compose" else None,
+        resources=res,
         timeout=cfg[command + "_timeout"],
     )
 
@@ -68,12 +105,13 @@ def _evidence(ctx, ids):
 
 def _coordination(ctx, node, stage):
     s = ctx.state
+    cfg = effective_cfg(ctx)
     main = s["nodes"][s["current"]["id"]]
     data = {
         "main": {k: main.get(k) for k in ("id", "commit", "probe", "scores")},
         "frontier": s["front"],
         "max_branches": node["limit"],
-        "recent_outcomes": s["history"][-(ctx.inputs["max_branches"] + 2) :],
+        "recent_outcomes": s["history"][-(cfg["max_branches"] + 2) :],
     }
     if stage == "select":
         data["singles"] = _evidence(ctx, [key for key in s["experiments"] if s["nodes"][key]["stage"] == "screened"])
@@ -81,7 +119,7 @@ def _coordination(ctx, node, stage):
 
 
 def agent(ctx, node, stage):
-    cfg = ctx.inputs
+    cfg = effective_cfg(ctx)
     state = ctx.state
     meta = ticket(node, stage)
     scope = node["scope"]
@@ -115,6 +153,10 @@ def agent(ctx, node, stage):
             )
         },
     }
+    rctx = state.get("research_ctx")
+    if isinstance(rctx, dict):
+        data["baseline_evidence"] = rctx.get("baseline")
+        data["baseline_noise_std"] = rctx.get("baseline_std")
     workdir = None
     if stage in ("propose", "select"):
         data.update(_coordination(ctx, node, stage))

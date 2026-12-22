@@ -1,22 +1,22 @@
-"""Reflective Multi-Agent Git-Worktree Neural Architecture Search (``NasAgent``).
+"""First-Principles Reflective Multi-Agent Git-Worktree Architecture Search (``NasAgent``).
 
-Implements ``docs/architecture/master-plan.md`` §5.4 using ONLY Python stdlib and ``grove.api``:
-- Stage 1 ``architect`` (``agent`` -> ``proposal.json``)
-- Stage 2 ``coder`` (``agent`` in isolated Git worktree -> ``impl.json``)
-- Stage 3 ``probe`` (``script`` in coder worktree with mandatory OOM/NaN/NCCL ``watch`` guard
-  & targeted ``coder`` ``debug`` repair loop up to ``max_coder_retries``)
-- Stage 4 Hardware Constraint & Proxy Gate -> non-blocking detached async ``train`` (``script``)
-  + ``reflector`` (``agent`` -> ``reflection.json``) performing commit-diff structural attribution
-- Exact 2D non-dominated Pareto frontier, clean drain barrier, and 5 validated Web panels.
+Supports both:
+- Unified 5-Method Research Contract (``research.md`` + ``research_spec.json`` + ``baseline/`` + ``{output_dir}``
+  with optional two-speed ``profiles: {quick, full}``), trusted ``prepare`` / ``evaluate`` / ``archive``,
+  Stepping-Stone retention, rational ``abandon`` stop-loss, and two-phase ``collect_records(ctx, ...)`` archival.
+- Explicit ``probe_cmd`` / ``train_cmd`` multi-agent NAS pipelines.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
 from grove.api import (
     Action,
+    Attention,
+    CollectRecord,
     ContextProtocol,
     Event,
     Finish,
@@ -27,10 +27,13 @@ from grove.api import (
     Task,
     TaskDone,
     TaskFailed,
+    collect_records,
+    thaw_json_value,
 )
 
 from . import memory, pareto
 from .decisions import (
+    handle_archive_event,
     handle_probe_event,
     handle_reflector_event,
     handle_train_event,
@@ -38,6 +41,7 @@ from .decisions import (
 from .panels import _TERMINAL_ARCH_STAGES, publish_panels
 from .prompts import (
     _ARCH_ID_MENTION_RE,
+    _RUNNER_ARGV,
     PROBE_ABORT_REGEX,
     _arch_map,
     _build_architect_brief,
@@ -47,17 +51,26 @@ from .prompts import (
     _clean_str_list,
     _normalize_proposal,
     _resolve_commit_dict,
+    effective_max_architectures,
+    effective_metrics,
+    is_research_contract,
 )
 
-# Async `"training"` is intentionally excluded from active synthesis pipeline slots so detached
-# GPU/CPU training jobs NEVER block the next `architect` round!
 _PIPELINE_ACTIVE_STAGES: frozenset[str] = frozenset({"architect", "coder", "probing", "reflecting"})
 
 
 def _ensure_state(ctx: ContextProtocol) -> dict[str, Any]:
     s = ctx.state
     if not s.get("initialized"):
+        rmode = is_research_contract(ctx.inputs)
         s["initialized"] = True
+        s["research_mode"] = rmode
+        s["preparing"] = False
+        s["research_ctx"] = None
+        s["effective_primary_metric"] = None
+        s["effective_primary_direction"] = None
+        s["effective_secondary_metric"] = None
+        s["effective_secondary_direction"] = None
         s["planned_minted"] = 0
         s["total_minted"] = 0
         s["eval_seq"] = 0
@@ -116,20 +129,26 @@ def _mint_architecture(
         "motif_tags": [],
         "coder_task_id": None,
         "coder_task_ids": [],
+        "probe_task_id": None,
+        "train_task_id": None,
         "commit": None,
         "params": None,
         "latency_ms": None,
         "proxy_score": None,
         "primary_val": None,
         "secondary_val": None,
+        "primary_metrics": {},
+        "auxiliary_metrics": {},
         "primary_delta": None,
         "secondary_delta": None,
         "probe_passed": None,
         "feasible": None,
         "gate_passed": None,
         "on_pareto_front": False,
+        "is_stepping_stone": False,
         "rejection_reasons": [],
         "failure_detail": "",
+        "coder_report": "",
         "terminal_outcome": None,
         "eval_index": None,
     }
@@ -148,20 +167,21 @@ def _mint_architecture(
 
 
 def _refill(ctx: ContextProtocol, state: dict[str, Any]) -> list[Task]:
-    """Maintain up to ``max_concurrent`` synthesis/probe pipelines while async ``train`` runs non-blockingly."""
-    max_arch = max(1, int(ctx.inputs["max_architectures"]))
+    """Maintain up to ``max_concurrent`` synthesis pipelines with ``max_train_inflight`` backpressure."""
+    if state.get("preparing"):
+        return []
+    max_arch = effective_max_architectures(ctx, state)
     max_conc = max(1, int(ctx.inputs["max_concurrent"]))
+    max_train_q = max(1, int(ctx.inputs.get("max_train_inflight", 4)))
 
-    active_count = sum(
-        1
-        for a in state.get("architectures", [])
-        if isinstance(a, Mapping) and a.get("stage") in _PIPELINE_ACTIVE_STAGES
-    )
+    archs = [a for a in state.get("architectures", []) if isinstance(a, Mapping)]
+    active_count = sum(1 for a in archs if a.get("stage") in _PIPELINE_ACTIVE_STAGES)
+    training_count = sum(1 for a in archs if a.get("stage") == "training")
 
     spawned: list[Task] = []
     pending_notes: list[str] = state.setdefault("pending_notes", [])
 
-    while active_count < max_conc:
+    while active_count < max_conc and training_count < max_train_q:
         if pending_notes:
             note_txt = pending_notes.pop(0)
             if int(state["planned_minted"]) < max_arch:
@@ -180,7 +200,9 @@ def _refill(ctx: ContextProtocol, state: dict[str, Any]) -> list[Task]:
 
 def _is_fully_drained(ctx: ContextProtocol, state: Mapping[str, Any]) -> bool:
     """Return ``True`` strictly when budget is minted, notes queue is empty, and ALL pipelines finished."""
-    max_arch = max(1, int(ctx.inputs["max_architectures"]))
+    if state.get("preparing"):
+        return False
+    max_arch = effective_max_architectures(ctx, state)
     if int(state.get("planned_minted", 0)) < max_arch:
         return False
     if state.get("pending_notes"):
@@ -192,26 +214,24 @@ def _is_fully_drained(ctx: ContextProtocol, state: Mapping[str, Any]) -> bool:
 
 
 def _best_coder_task_id(ctx: ContextProtocol, state: Mapping[str, Any]) -> str | None:
-    inp = ctx.inputs
+    _, p_dir, _, s_dir = effective_metrics(ctx, state)
     archs = [a for a in state.get("architectures", []) if isinstance(a, dict)]
     ranked = pareto.rank_pareto_front(
         archs,
-        x_direction=str(inp["secondary_direction"]),
-        y_direction=str(inp["primary_direction"]),
+        x_direction=s_dir,
+        y_direction=p_dir,
         require_feasible=True,
     )
     if not ranked:
-        return None
+        best_1d = pareto.select_best_primary(archs, x_direction=s_dir, y_direction=p_dir, require_feasible=True)
+        tid_1d = best_1d.get("coder_task_id") if best_1d else None
+        return str(tid_1d) if isinstance(tid_1d, str) and tid_1d.strip() else None
     tid = ranked[0].get("coder_task_id")
     return str(tid) if isinstance(tid, str) and tid.strip() else None
 
 
 def _format_finish_summary(ctx: ContextProtocol, state: Mapping[str, Any]) -> str:
-    inp = ctx.inputs
-    p_metric = str(inp["primary_metric"])
-    p_dir = str(inp["primary_direction"])
-    s_metric = str(inp["secondary_metric"])
-    s_dir = str(inp["secondary_direction"])
+    p_metric, p_dir, s_metric, s_dir = effective_metrics(ctx, state)
     archs = [a for a in state.get("architectures", []) if isinstance(a, dict)]
 
     ranked = pareto.rank_pareto_front(
@@ -240,6 +260,59 @@ def _format_finish_summary(ctx: ContextProtocol, state: Mapping[str, Any]) -> st
 class NasAgent(Method):
     """Reflective Multi-Agent Git-Worktree Neural Architecture Search state machine."""
 
+    def _make_prepare_task(self, ctx: ContextProtocol) -> Task:
+        req = {
+            k: thaw_json_value(ctx.inputs[k])
+            for k in ("research", "spec", "baseline_dir", "evaluator", "profiles", "fixed_paths")
+            if k in ctx.inputs
+        }
+        return Task(
+            kind="script",
+            name="prepare",
+            workdir={"from": "HEAD"},
+            argv=[*_RUNNER_ARGV, "prepare"],
+            env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
+        )
+
+    def _handle_prepare_event(
+        self,
+        ctx: ContextProtocol,
+        state: dict[str, Any],
+        event: TaskDone | TaskFailed,
+    ) -> list[Action]:
+        state["preparing"] = False
+        if isinstance(event, TaskFailed):
+            err = event.output_json.get("error") or str(event.error)
+            return [Attention(f"nas_agent baseline prepare failed: {err}")]
+        data = thaw_json_value(event.output_json)
+        state["research_ctx"] = data
+        spec = data["spec"]
+        directions = spec["directions"]
+        pri_keys = list(spec["metrics_schema"]["properties"]["primary"]["properties"].keys())
+        aux_num_keys = [
+            k for k in spec["metrics_schema"]["properties"]["auxiliary"]["properties"] if k in directions
+        ]
+        p_m = pri_keys[0]
+        p_d = str(directions[p_m])
+        if len(pri_keys) >= 2:
+            s_m = pri_keys[1]
+            s_d = str(directions[s_m])
+        elif aux_num_keys:
+            s_m = aux_num_keys[0]
+            s_d = str(directions[s_m])
+        else:
+            s_m = p_m
+            s_d = p_d
+        state["effective_primary_metric"] = p_m
+        state["effective_primary_direction"] = p_d
+        state["effective_secondary_metric"] = s_m
+        state["effective_secondary_direction"] = s_d
+        base_pri = data["baseline"]["primary"].get(p_m)
+        if isinstance(base_pri, (int, float)):
+            state["best_primary"] = float(base_pri)
+            state["best_arch_id"] = "baseline"
+        return []
+
     def _finish_or_actions(
         self,
         ctx: ContextProtocol,
@@ -253,17 +326,55 @@ class NasAgent(Method):
             return [Finish("completed", summary=summary, task_id=_best_coder_task_id(ctx, state))]
         return actions
 
+    def _dispatch_task_event(
+        self,
+        ctx: ContextProtocol,
+        state: dict[str, Any],
+        event: TaskDone | TaskFailed,
+    ) -> list[Action]:
+        if event.task.name == "prepare":
+            prep_acts = self._handle_prepare_event(ctx, state, event)
+            if prep_acts and isinstance(prep_acts[0], Attention):
+                publish_panels(ctx, state)
+                return prep_acts
+            return self._finish_or_actions(ctx, state, _refill(ctx, state))
+
+        arch_id = str(event.task.meta.get("arch") or "")
+        arch = _arch_map(state).get(arch_id)
+        if arch is None:
+            ctx.log(f"[nas_agent] Ignoring event for unknown architecture {arch_id!r}")
+            publish_panels(ctx, state)
+            return []
+
+        handlers = {
+            "architect": self._handle_architect_event,
+            "coder": self._handle_coder_event,
+            "probe": self._handle_probe_event,
+            "train": self._handle_train_event,
+            "reflector": self._handle_reflector_event,
+            "archive": self._handle_archive_event,
+        }
+        actions: list[Action] = []
+        handler = handlers.get(event.task.name)
+        if handler is not None:
+            actions.extend(handler(ctx, state, arch, event))
+        actions.extend(_refill(ctx, state))
+        return self._finish_or_actions(ctx, state, actions)
+
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         state = _ensure_state(ctx)
-        actions: list[Action] = []
 
         if isinstance(event, Started):
-            actions.extend(_refill(ctx, state))
+            if state.get("research_mode"):
+                state["preparing"] = True
+                publish_panels(ctx, state)
+                return [self._make_prepare_task(ctx)]
+            actions = _refill(ctx, state)
             if actions:
+                p_m, p_d, s_m, s_d = effective_metrics(ctx, state)
                 ctx.headline(
-                    f"[nas_agent] Started search across up to {ctx.inputs['max_architectures']} architectures "
-                    f"({ctx.inputs['primary_metric']} {ctx.inputs['primary_direction']} vs "
-                    f"{ctx.inputs['secondary_metric']} {ctx.inputs['secondary_direction']})",
+                    f"[nas_agent] Started search across up to {effective_max_architectures(ctx, state)} architectures "
+                    f"({p_m} {p_d} vs {s_m} {s_d})",
                     notify=True,
                 )
             publish_panels(ctx, state)
@@ -274,34 +385,18 @@ class NasAgent(Method):
             if txt:
                 state.setdefault("pending_notes", []).append(txt)
                 ctx.log(f"[nas_agent] Queued user note: {txt}")
-            actions.extend(_refill(ctx, state))
+            actions = _refill(ctx, state)
             publish_panels(ctx, state)
             return actions
 
         if isinstance(event, Resumed):
-            actions.extend(_refill(ctx, state))
-            return self._finish_or_actions(ctx, state, actions)
+            if state.get("research_mode") and state.get("research_ctx") is None and not state.get("preparing"):
+                state["preparing"] = True
+                return [self._make_prepare_task(ctx)]
+            return self._finish_or_actions(ctx, state, _refill(ctx, state))
 
         if isinstance(event, (TaskDone, TaskFailed)):
-            arch_id = str(event.task.meta.get("arch") or "")
-            arch = _arch_map(state).get(arch_id)
-            if arch is None:
-                ctx.log(f"[nas_agent] Ignoring event for unknown architecture {arch_id!r}")
-                publish_panels(ctx, state)
-                return []
-
-            handlers = {
-                "architect": self._handle_architect_event,
-                "coder": self._handle_coder_event,
-                "probe": self._handle_probe_event,
-                "train": self._handle_train_event,
-                "reflector": self._handle_reflector_event,
-            }
-            handler = handlers.get(event.task.name)
-            if handler is not None:
-                actions.extend(handler(ctx, state, arch, event))
-            actions.extend(_refill(ctx, state))
-            return self._finish_or_actions(ctx, state, actions)
+            return self._dispatch_task_event(ctx, state, event)
 
         publish_panels(ctx, state)
         return []
@@ -396,6 +491,26 @@ class NasAgent(Method):
                 arch["motif_tags"] = tags
             if isinstance(impl_raw.get("summary"), str) and impl_raw["summary"].strip():
                 arch["impl_summary"] = impl_raw["summary"].strip()
+            if isinstance(impl_raw.get("report"), str) and impl_raw["report"].strip():
+                arch["coder_report"] = impl_raw["report"].strip()
+            if str(impl_raw.get("action") or "").strip() == "abandon":
+                arch["probe_passed"] = False
+                arch["feasible"] = False
+                arch["terminal_outcome"] = "abandoned"
+                arch["failure_detail"] = "Abandoned by coder after in-turn smoke/profile check"
+                collect_records(
+                    ctx,
+                    CollectRecord(
+                        key=str(arch["id"]),
+                        source_task_id=arch["coder_task_id"],
+                        parent_key=arch.get("base_arch_id") or ("baseline" if state.get("research_mode") else None),
+                        outcome="abandoned",
+                        fields={"arch_name": arch.get("arch_name"), "hypothesis": arch.get("hypothesis")},
+                        merge=True,
+                    ),
+                )
+                arch["stage"] = "reflecting"
+                return [_build_reflector_task(ctx, state, arch, commit_dict)]
 
         arch["stage"] = "probing"
         return [_build_probe_task(ctx, arch)]
@@ -426,6 +541,15 @@ class NasAgent(Method):
         event: TaskDone | TaskFailed,
     ) -> list[Action]:
         return handle_reflector_event(ctx, state, arch, event)
+
+    def _handle_archive_event(
+        self,
+        ctx: ContextProtocol,
+        state: dict[str, Any],
+        arch: dict[str, Any],
+        event: TaskDone | TaskFailed,
+    ) -> list[Action]:
+        return handle_archive_event(ctx, state, arch, event)
 
 
 __all__ = ["PROBE_ABORT_REGEX", "NasAgent"]

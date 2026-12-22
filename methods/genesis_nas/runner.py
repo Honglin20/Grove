@@ -118,16 +118,94 @@ def contexts(scope):
     return records
 
 
+def _write_node_report(req, task, head, result):
+    lines = [
+        f"# Genesis NAS Node `{req.get('id') or 'candidate'}` (`{req['stage']}`)",
+        f"- **Scope**: `{req['scope']}`",
+        f"- **Commit**: `{head}`",
+        f"- **Objective**: {req.get('objective') or ''}",
+    ]
+    if req.get("sources"):
+        lines.append(f"- **Combined Sources**: `{', '.join(str(x) for x in req['sources'])}`")
+    if req.get("report"):
+        lines.extend(["", "## Architectural Notes", str(req["report"])])
+    lines.extend(["", "## Measured Metrics", f"```json\n{json.dumps(result, indent=2, ensure_ascii=False)}\n```"])
+    (task / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _invoke_unified(req, task, artifacts):
+    uni = req["unified"]
+    stage = req["stage"]
+    if stage == "check":
+        import ast
+
+        scope_dir = Path(req["scope"])
+        py_files = sorted(p for p in scope_dir.rglob("*.py") if p.is_file() and not p.is_symlink())
+        for py_f in py_files:
+            ast.parse(py_f.read_text(encoding="utf-8-sig"), filename=str(py_f))
+        out = task / "measurement.json"
+        payload = {"ok": True, "scope": req["scope"], "checked_files": len(py_files)}
+        out.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        return payload
+
+    params = list(uni.get("parameters") or ())
+    argv = []
+    for arg in uni["evaluator"]:
+        s_arg = str(arg)
+        if s_arg == "{profile}":
+            argv.extend(str(p) for p in params)
+        else:
+            argv.append(
+                s_arg.replace("$GROVE_PYTHON", sys.executable).replace("{output_dir}", str(artifacts))
+            )
+    env = {
+        **{k: v for k, v in os.environ.items() if k not in ("OUTPUT_JSON", "GROVE_OUTPUT_JSON")},
+        "GENESIS_SCOPE": req["scope"],
+        "GROVE_ARTIFACTS_DIR": str(artifacts),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    with (task / "command.json").open("w", encoding="utf-8") as trace:
+        json.dump(argv, trace)
+    subprocess.run(argv, env=env, check=True)
+    m_path = artifacts / "metrics.json"
+    require(m_path.is_file() and not m_path.is_symlink(), "Expected metrics.json inside {output_dir}")
+    raw = json.loads(m_path.read_text(encoding="utf-8-sig"))
+    require(isinstance(raw, dict), "Expected metrics.json object")
+    pri = raw.get("primary") if isinstance(raw.get("primary"), dict) else {}
+    aux = raw.get("auxiliary") if isinstance(raw.get("auxiliary"), dict) else {}
+    flat = {**aux, **pri} if (pri or aux) else dict(raw)
+    p_key = uni["primary_metric"]
+    if "proxy_score" not in flat and isinstance(flat.get(p_key), (int, float)):
+        p_val = float(flat[p_key])
+        flat["proxy_score"] = p_val if uni["primary_direction"] == "max" else -p_val
+    if "latency_ms" not in flat and isinstance(flat.get("latency_us"), (int, float)):
+        flat["latency_ms"] = float(flat["latency_us"]) / 1000.0
+    if "params" not in flat and uni.get("secondary_metric") == "params":
+        flat["params"] = 0
+    (task / "measurement.json").write_text(json.dumps(flat, allow_nan=False), encoding="utf-8")
+    return flat
+
+
 def invoke(req, task):
+    artifacts = task / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    if req.get("unified"):
+        return _invoke_unified(req, task, artifacts)
     out = task / "measurement.json"
     env = {
         **os.environ,
         "GENESIS_SCOPE": req["scope"],
         "OUTPUT_JSON": str(out),
         "GROVE_OUTPUT_JSON": str(out),
+        "GROVE_ARTIFACTS_DIR": str(artifacts),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    argv = [arg.replace("$GROVE_PYTHON", sys.executable).replace("$OUTPUT_JSON", str(out)) for arg in req["argv"]]
+    argv = [
+        arg.replace("$GROVE_PYTHON", sys.executable)
+        .replace("$OUTPUT_JSON", str(out))
+        .replace("{output_dir}", str(artifacts))
+        for arg in req["argv"]
+    ]
     with (task / "command.json").open("w", encoding="utf-8") as trace:
         json.dump(argv, trace)
     subprocess.run(argv, env=env, check=True)
@@ -149,6 +227,9 @@ def evaluate(req, task, head):
         revision("rev-parse", "HEAD") == head and not git("diff", "--name-only", "HEAD", "--"),
         "Evaluator changed the implementation",
     )
+    require(not any(p.is_symlink() for p in (task / "artifacts").rglob("*")), "Symlink in evaluation artifacts")
+    if req["stage"] in ("probe", "train"):
+        _write_node_report(req, task, head, result)
     response = {"commit": head, "metrics": result}
     if req["stage"] == "probe":
         response["contexts"] = contexts(scope)

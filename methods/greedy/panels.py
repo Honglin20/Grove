@@ -18,6 +18,8 @@ from .prompts import (
     _format_score,
     _is_strict_improvement,
     _start_label,
+    effective_direction,
+    effective_score_key,
 )
 
 _PANEL_SAMPLE_CAP: Final[int] = 900
@@ -106,6 +108,8 @@ def node_summary(ctx: ContextProtocol, cand: Mapping[str, Any]) -> str:
     """What came of the candidate in the agent's own words; its stage while there is nothing yet."""
     if cand["status"] == "failed":
         return _clip(cand.get("last_error") or "失败", _SUMMARY_CAP)
+    if cand["status"] == "abandoned":
+        return _clip(cand.get("last_summary") or cand.get("last_error") or "主动止损", _SUMMARY_CAP)
     if cand.get("last_summary"):
         return _clip(cand["last_summary"], _SUMMARY_CAP)
     return stage_text(ctx, cand)
@@ -121,7 +125,7 @@ def node_badges(cand: Mapping[str, Any]) -> list[str]:
         anchor_score = cand.get("anchor_score")
         if anchor_score is not None:
             badges.append(_format_delta(float(score) - float(anchor_score)))
-    if cand["status"] in ("done", "failed"):
+    if cand["status"] in ("done", "failed", "abandoned"):
         badges.append(_OUTCOME_LABELS.get(str(cand.get("outcome")), str(cand.get("outcome"))))
     elif cand["status"] == "scored":
         badges.append("等本轮评完")
@@ -132,13 +136,13 @@ def node_badges(cand: Mapping[str, Any]) -> list[str]:
 
 def panel_stats(ctx: ContextProtocol, *, in_flight: int, round_open: bool) -> dict[str, Any]:
     s = ctx.state
-    score_key = str(ctx.inputs["score_key"])
-    direction = str(ctx.inputs["direction"])
+    score_key = effective_score_key(ctx)
+    direction = effective_direction(ctx)
     max_total = int(ctx.inputs["max_total_tasks"])
     size = max(1, int(ctx.inputs["max_concurrent_tasks"]))
     completed = int(s["completed"])
     improvements = int(s["improvements"])
-    failed_cnt = sum(1 for cid in s["cand_order"] if s["candidates"][cid]["outcome"] == "failed")
+    failed_cnt = sum(1 for cid in s["cand_order"] if s["candidates"][cid]["outcome"] in ("failed", "abandoned"))
     round_no = int(s["round_no"])
 
     if s["best_score"] is None:
@@ -200,8 +204,8 @@ def panel_stats(ctx: ContextProtocol, *, in_flight: int, round_open: bool) -> di
 
 def panel_progress(ctx: ContextProtocol) -> dict[str, Any]:
     s = ctx.state
-    score_key = str(ctx.inputs["score_key"])
-    direction = str(ctx.inputs["direction"])
+    score_key = effective_score_key(ctx)
+    direction = effective_direction(ctx)
     history: list[dict[str, Any]] = list(s["eval_history"])
 
     sampled = False
@@ -295,7 +299,7 @@ def _nearest_kept_ancestor(
 
 def panel_lineage(ctx: ContextProtocol) -> dict[str, Any]:
     s = ctx.state
-    direction = str(ctx.inputs["direction"])
+    direction = effective_direction(ctx)
     cands_map: dict[str, dict[str, Any]] = s["candidates"]
     cand_ids: list[str] = list(s["cand_order"])
     best_id: str | None = s["best_cand_id"]
@@ -314,7 +318,7 @@ def panel_lineage(ctx: ContextProtocol) -> dict[str, Any]:
     for cid in cand_ids:
         c = cands_map[cid]
         parent_ref = _nearest_kept_ancestor(cid, cands_map, kept_lookup)
-        st = str(c["status"])
+        st = "failed" if str(c["status"]) == "abandoned" else str(c["status"])
         node_state = st if st in ("pending", "running", "done", "failed") else "running"
         outcome = str(c.get("outcome") or "")
 
@@ -398,8 +402,8 @@ def panel_lineage(ctx: ContextProtocol) -> dict[str, Any]:
 
 def panel_table(ctx: ContextProtocol) -> dict[str, Any]:
     s = ctx.state
-    score_key = str(ctx.inputs["score_key"])
-    direction = str(ctx.inputs["direction"])
+    score_key = effective_score_key(ctx)
+    direction = effective_direction(ctx)
     cands_map: dict[str, dict[str, Any]] = s["candidates"]
     all_cands = [cands_map[cid] for cid in s["cand_order"]]
 
@@ -428,7 +432,7 @@ def panel_table(ctx: ContextProtocol) -> dict[str, Any]:
         delta_cell: str | None = (
             _format_delta(float(sc) - float(anc_sc)) if (sc is not None and anc_sc is not None) else None
         )
-        if c["status"] in ("done", "failed"):
+        if c["status"] in ("done", "failed", "abandoned"):
             outcome_cell = _OUTCOME_LABELS.get(str(c["outcome"]), str(c["outcome"]))
             note_cell = c.get("last_summary") or c.get("last_error") or ""
         else:

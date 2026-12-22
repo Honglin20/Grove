@@ -1,71 +1,102 @@
 name: evotrias
-spec: "3.1"
+spec: "3.2"
 description: >-
-  多谱系异步程序进化：从多个独立初始方向并行演化，支持跨谱系精英借鉴、
-  经验自动蒸馏（Notes）以及平台期元策略指导（Meta-Guidance）破局。
+  第一性原理多谱系实证进化（EvoTrias）：基于真实基线与 Profiling 瓶颈立项正交谱系并行演化，
+  支持跨谱系主指标精英与低时延踏脚石（Stepping-Stone）结构杂交、证伪经验自动蒸馏（Notes）及停滞期元策略破局。
 
 when_to_use:
-  - "开放式算法设计、复杂启发式发现或长周期深度代码优化（建议预算 ≥ 20～50+ 个候选）"
-  - "希望自动沉淀成功/失败经验并在停滞期自动切换宏观突破方向的研究型任务"
+  - "需要多条正交架构路线并行演化、跨谱系结构杂交（如高精谱系与低时延踏脚石谱系融合）的深度搜索（建议预算 ≥ 20～50+）"
+  - "希望基于实验证伪报告自动蒸馏成败规律并在平台期自动切换宏观突破方向的研究型任务"
 
 constraints:
-  - "评测输出 JSON 必须包含数值字段 fitness，且固定按最大化（越大越优）寻优（最小化指标请取负号或转换）"
-  - "包含 explorer / notes_writer / meta_writer 辅助代理，单候选 Token 开销高于 greedy 与 mcts"
-  - "支持单文件模式（默认）与多文件 Git Worktree 模式（use_worktree: true，需 Git 仓库）"
+  - "兼容统一科研契约（research.md + research_spec.json + baseline/ + --output-dir {output_dir}）与轻量直接命令模式"
+  - "支持任意指标键名（score_key）与最大化/最小化（direction: max | min，统一科研契约模式下自动从 research_spec.json 绑定）"
 
 recommended_max_parallel: "建议 run.max_parallel 设为 max_concurrent_tasks + 1（默认 5，为经验蒸馏预留 1 个槽位）"
 
-# 接收人工插入：说"基于 <候选> 试试 Y"，这一项排进下一次补位的最前面
 notes: accept
 
-# 流程在 flow.py 里：补位、选父、选参考、Notes、元指导。agent 文件在 agents/ 目录下
 entry: flow.py:Evotrias
 
-# inputs：写了 ask 的，启动前必须问用户；其余取默认值。
 inputs:
-  goal:
+  research:
     type: string
-    ask: 要优化什么
-  evaluator:
-    type: array
-    ask: 评测命令，按参数逐个写；用 $ARTIFACT 指候选程序文件，用 $OUTPUT_JSON 指结果 JSON
-  artifact:
+    default: research.md
+    description: 统一科研任务描述文件（含 7 键 YAML Frontmatter 与目标/约束正文）
+  spec:
     type: string
-    default: solution.py
-    description: 候选程序的主文件名（多文件仓库开启 use_worktree 时可留作主入口说明）
-  initial_program:
+    default: research_spec.json
+    description: 闭合主/辅测量指标与优化方向契约文件
+  baseline_dir:
     type: string
     default: ""
-    description: 起始程序的路径；根候选以它为参考。可以没有
-  use_worktree:
-    type: boolean
-    default: false
-    description: 修改多文件真实 Git 仓库时设为 true，每个候选在独立 Git Worktree 上演化并记录完整 diff DAG
+    description: 预测量基线证据目录（默认读取 research.md 的 base_branch 或 baseline）
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluator.py", "--output-dir", "{output_dir}"]
+    description: 评测命令 argv；含 {output_dir} 时启用受信任统一实验模式，否则启用轻量 $ARTIFACT/$OUTPUT_JSON 模式
+  profiles:
+    type: object
+    default: {}
+    description: 可选评测参数档位映射（当 evaluator 含 {profile} 时生效）
+  fixed_paths:
+    type: array
+    default: ["evaluator.py"]
+    description: 相对根快照冻结不变的评测文件或目录列表
   eval_resources:
     type: object
     default: {}
-    description: '评测/训练脚本每次租借的资源令牌，如 {"gpu": 1, "port": 1}'
+    description: '评测/训练脚本每次租借的资源令牌，如 {"gpu": 1}'
+  guidance:
+    type: string
+    default: ""
+    description: 可选初始研究指导说明
+  goal:
+    type: string
+    default: ""
+    description: 轻量直接模式下的优化目标描述（统一科研契约模式下自动从 research.md 读取）
+  artifact:
+    type: string
+    default: solution.py
+    description: 轻量单文件模式下的候选主文件名
+  initial_program:
+    type: string
+    default: ""
+    description: 轻量模式下的可选起始参考程序路径
+  use_worktree:
+    type: boolean
+    default: false
+    description: 轻量模式下是否启用独立 Git Worktree（统一科研契约模式下自动强制开启）
   max_total_tasks:
     type: integer
     default: 50
-    description: 硬预算：全程最多铸多少个候选（成功和失败都算）
+    description: 全程最多派发的候选预算上限
   lineage_root_number:
     type: integer
     default: 4
-    description: 初始方向数，等于谱系根数
+    description: 初始正交谱系根数量
   max_concurrent_tasks:
     type: integer
     default: 4
-    description: 同时在跑的候选数上限；run.max_parallel 建议设成它加 1
+    description: 同时并行推进的候选数上限
   eval_timeout:
     type: string
     default: "10m"
-    description: 一次评测最多跑多久；超时算这次尝试失败
+    description: 单次客观评测超时上限
+  score_key:
+    type: string
+    default: fitness
+    description: 轻量模式下的主指标键名（统一科研契约模式下自动绑定首个 primary 指标）
+  direction:
+    type: string
+    enum: ["max", "min"]
+    default: max
+    description: 轻量模式下的主指标方向（统一科研契约模式下自动从 research_spec.json 读取）
   notes_enabled:
     type: boolean
     default: true
-    description: 关掉之后不蒸馏 Notes
+    description: 是否启用证伪经验自动蒸馏（Notes）
   meta_evolve_enabled:
     type: boolean
     default: true
-    description: 关掉之后停滞时不请元指导
+    description: 是否启用平台期元指导（Meta-Guidance）

@@ -15,6 +15,9 @@ from .prompts import (
     _node_name,
     _node_summary,
     _start_label,
+    effective_direction,
+    effective_max_total,
+    effective_score_key,
 )
 
 _PROGRESS_SAMPLE_CAP = 950
@@ -65,10 +68,10 @@ def _build_stats_panel(
     search_nodes: Sequence[Mapping[str, Any]],
     root_branches: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    s, inp = ctx.state, ctx.inputs
-    score_key = str(inp["score_key"])
-    direction = str(inp["direction"])
-    max_total = max(0, int(inp["max_total_tasks"]))
+    s = ctx.state
+    score_key = effective_score_key(ctx)
+    direction = effective_direction(ctx)
+    max_total = effective_max_total(ctx)
     completed = int(s.get("completed", 0))
     minted = int(s.get("minted", 0))
     best_score = s.get("best_score")
@@ -131,10 +134,10 @@ def _build_stats_panel(
 
 
 def _build_progress_panel(ctx: ContextProtocol) -> dict[str, Any]:
-    s, inp = ctx.state, ctx.inputs
-    score_key = str(inp["score_key"])
-    direction = str(inp["direction"])
-    max_total = max(0, int(inp["max_total_tasks"]))
+    s = ctx.state
+    score_key = effective_score_key(ctx)
+    direction = effective_direction(ctx)
+    max_total = effective_max_total(ctx)
 
     attempts_log: list[dict[str, Any]] = list(s.get("attempts_log") or [])
     must_keep_idx = {
@@ -330,8 +333,8 @@ def _build_table_panel(
     search_nodes: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     inp = ctx.inputs
-    score_key = str(inp["score_key"])
-    direction = str(inp["direction"])
+    score_key = effective_score_key(ctx)
+    direction = effective_direction(ctx)
 
     ranked_nodes = sorted(search_nodes, key=lambda nd: _table_sort_key(nd, direction))
     table_sampled = len(ranked_nodes) > _NODE_SAMPLE_CAP

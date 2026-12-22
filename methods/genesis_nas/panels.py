@@ -1,5 +1,7 @@
 """Publish ordinary Grove panels. Research topology contains only whole networks."""
 
+from .contracts import effective_cfg
+
 
 def _status(n):
     if n.get("failed"):
@@ -199,8 +201,8 @@ def _research_panels(ctx):
                 "短训",
                 "短训相对主干",
                 "组合相对最佳单项",
-                ctx.inputs["primary_metric"],
-                ctx.inputs["secondary_metric"],
+                effective_cfg(ctx)["primary_metric"],
+                effective_cfg(ctx)["secondary_metric"],
                 "依据",
             ],
             rows,
@@ -216,7 +218,8 @@ def _table(key, title, columns, rows):
 
 
 def publish(ctx):
-    if ctx.inputs.get("mode") == "research":
+    cfg = effective_cfg(ctx)
+    if cfg.get("mode") == "research":
         ctx.publish(_research_panels(ctx))
         return
     s = ctx.state
@@ -287,8 +290,8 @@ def publish(ctx):
                         "轮次",
                         "节点",
                         "状态",
-                        s.get("score_source", ctx.inputs["primary_metric"]),
-                        ctx.inputs["secondary_metric"],
+                        s.get("score_source", cfg["primary_metric"]),
+                        cfg["secondary_metric"],
                         "依据",
                     ],
                     "rows": rows,

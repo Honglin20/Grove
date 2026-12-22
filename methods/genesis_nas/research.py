@@ -1,9 +1,9 @@
 """Round barriers for independent hypotheses. Only measured finalists may advance the main model."""
 
-from grove.api import Finish
+from grove.api import ArtifactSource, CollectRecord, Finish, collect_records
 
 from . import orders
-from .contracts import admit, rank, require, text
+from .contracts import admit, effective_cfg, rank, require, text
 
 
 def _finish(ctx, reason):
@@ -21,7 +21,7 @@ def _finish(ctx, reason):
 
 
 def begin(ctx):
-    s, cfg = ctx.state, ctx.inputs
+    s, cfg = ctx.state, effective_cfg(ctx)
     if s["round"] >= cfg["max_rounds"]:
         return _finish(ctx, "Round limit.")
     s.update(round=s["round"] + 1, allocated=0, experiments=[], finalists=[])
@@ -33,14 +33,15 @@ def begin(ctx):
 
 
 def _model(ctx, objective):
-    s = ctx.state
-    n = orders.node(s, "manager", ctx.inputs["module_root"], objective)
+    s, cfg = ctx.state, effective_cfg(ctx)
+    n = orders.node(s, "manager", cfg["module_root"], objective)
     n["experiment"] = n["id"]
     s["experiments"].append(n["id"])
     return n
 
 
 def _propose(ctx, planner, decision):
+    cfg = effective_cfg(ctx)
     if decision["action"] == "stop":
         reason = text(decision.get("reason"), "reason")
         planner.update(stage="accepted", outcome=reason)
@@ -51,8 +52,8 @@ def _propose(ctx, planner, decision):
     goals = [text(item, "hypothesis") for item in items]
     require(len(set(goals)) == len(goals), "Duplicate hypotheses")
     # Fixed quotas prevent the fastest agent from exhausting a slower experiment's nodes.
-    budget = ctx.inputs["max_nodes"] - 1
-    if ctx.inputs["try_combination"] and len(goals) > 1 and budget > 2 * len(goals):
+    budget = cfg["max_nodes"] - 1
+    if cfg["try_combination"] and len(goals) > 1 and budget > 2 * len(goals):
         budget -= 1
     quota, extras = divmod(budget, len(goals))
     planner.update(stage="waiting", attempt=1, error=None)
@@ -100,7 +101,8 @@ def coordinate(ctx, planner, decision):
 
 
 def retry(ctx, planner, reason):
-    if planner["attempt"] <= ctx.inputs["max_retries"]:
+    cfg = effective_cfg(ctx)
+    if planner["attempt"] <= cfg["max_retries"]:
         planner.update(attempt=planner["attempt"] + 1, error=reason)
         return [orders.agent(ctx, planner, planner["stage"])]
     selecting = planner["stage"] == "select"
@@ -109,13 +111,13 @@ def retry(ctx, planner, reason):
 
 
 def _train(ctx):
-    s = ctx.state
+    s, cfg = ctx.state, effective_cfg(ctx)
     planner = s["nodes"][s["coordinator"]]
     if not planner.get("failed"):
         planner["stage"] = "accepted"
     # Stable sort keeps the simpler single ahead of an equal combination.
     ranked = sorted(_screened(s), key=lambda n: -n["probe"]["proxy_score"])
-    cutoff = ctx.inputs["train_top_k"]
+    cutoff = cfg["train_top_k"]
     for n in ranked[cutoff:]:
         n.update(stage="screened_out", outcome="Outside the full-training budget")
     s["finalists"] = [n["id"] for n in ranked[:cutoff]]
@@ -126,7 +128,7 @@ def _train(ctx):
 
 def complete(ctx, node, stage, reason):
     """Wait for every sibling, including rejections, before moving to the next phase."""
-    s = ctx.state
+    s, cfg = ctx.state, effective_cfg(ctx)
     node.update(stage=stage, outcome=reason)
     if s["finalists"]:
         if any(s["nodes"][key]["stage"] == "train" for key in s["finalists"]):
@@ -134,16 +136,16 @@ def complete(ctx, node, stage, reason):
         return _resolve(ctx)
     if any(n["stage"] not in ("screened", "rejected") for n in _experiments(s)):
         return []
-    if not node.get("sources") and ctx.inputs["try_combination"] and len(_screened(s)) >= 2:
+    if not node.get("sources") and cfg["try_combination"] and len(_screened(s)) >= 2:
         planner = s["nodes"][s["coordinator"]]
-        if s["allocated"] < ctx.inputs["max_nodes"]:
+        if s["allocated"] < cfg["max_nodes"]:
             return [orders.agent(ctx, planner, "select")]
         planner["outcome"] = "No node budget for combination"
     return _train(ctx)
 
 
 def _resolve(ctx):
-    s, cfg = ctx.state, ctx.inputs
+    s, cfg = ctx.state, effective_cfg(ctx)
     for key in s["finalists"]:
         n = s["nodes"][key]
         if n["stage"] == "measured":
@@ -162,12 +164,83 @@ def _resolve(ctx):
                 n.update(stage="archived", outcome="Pareto trade-off, main retained")
             else:
                 n.update(stage="rejected", outcome="Dominated or equal after full training")
-        record(s, n)
+        record(ctx, n)
     ctx.headline(f"Round {s['round']} · main {s['current']['id']} · Pareto {len(front)}", notify=True)
     return begin(ctx)
 
 
-def record(state, node):
+def _collect_node_dataset(ctx, node):
+    probe_m = dict(node.get("probe") or {})
+    train_m = dict(node.get("train") or {})
+    if not probe_m and not train_m:
+        return
+    s, cfg = ctx.state, effective_cfg(ctx)
+    eval_ids = [
+        str(e["task"])
+        for e in (node.get("evidence") or ())
+        if e.get("stage") in ("probe", "train") and e.get("task")
+    ]
+    merged_m = {**probe_m, **train_m}
+    p_key = str(s.get("score_source") or cfg["primary_metric"])
+    s_key = str(cfg["secondary_metric"])
+    pri_map = {p_key: merged_m[p_key]} if p_key in merged_m else {}
+    aux_map = {k: v for k, v in merged_m.items() if k != p_key}
+    fields = {
+        "primary_metrics": pri_map,
+        "auxiliary_metrics": aux_map,
+        "probe_metrics": probe_m,
+        "train_metrics": train_m,
+        "objective": str(node.get("objective") or ""),
+        "scope": str(node.get("scope") or ""),
+        "outcome_reason": str(node.get("outcome") or ""),
+    }
+    if node.get("scores"):
+        fields["scores"] = list(node["scores"])
+    if node.get("sources"):
+        fields["sources"] = list(node["sources"])
+    if p_key in merged_m:
+        fields[p_key] = merged_m[p_key]
+    if s_key in merged_m:
+        fields[s_key] = merged_m[s_key]
+
+    front_ids = {p["id"] for p in s["front"]}
+    tags = []
+    if node["round"] == 0:
+        tags.append("baseline")
+    if node["id"] in front_ids:
+        tags.append("pareto_front")
+    if node.get("sources"):
+        tags.append("combination")
+
+    parent_key = node.get("ancestor") or (s.get("baseline") if node["round"] > 0 else None)
+    arts = (
+        {"report": ArtifactSource(path="report.md", task_id=eval_ids[-1], optional=True)}
+        if eval_ids
+        else {}
+    )
+    collect_records(
+        ctx,
+        CollectRecord(
+            key=str(node["id"]),
+            source_task_id=node.get("task"),
+            eval_task_ids=eval_ids,
+            parent_key=parent_key,
+            outcome=str(node.get("stage") or "completed"),
+            tags=tags,
+            fidelity={
+                "stage": "train" if train_m else "probe",
+                "mode": str(cfg.get("mode") or "modules"),
+                "round": int(node.get("round", 0)),
+            },
+            fields=fields,
+            artifacts=arts,
+            merge=True,
+        ),
+    )
+
+
+def record(ctx, node):
+    state = ctx.state
     node.pop("contexts", None)
     keys = (
         "round",
@@ -188,3 +261,4 @@ def record(state, node):
         "failed",
     )
     state["history"].append({k: node.get(k) for k in keys})
+    _collect_node_dataset(ctx, node)

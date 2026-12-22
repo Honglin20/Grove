@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from grove.api import TaskFailed
+from grove.api import ArtifactSource, CollectRecord, TaskFailed, collect_records
 
 from . import prompts
 from .measurements import aggregate, digest, require, validate
@@ -105,6 +105,7 @@ def _measured(ctx, w, event):
     record = {
         "number": m["number"],
         "commit": w["commit"],
+        "task_id": event.task.id,
         "dir": str(event.task.dir),
         "profile": w["profile"],
         "log": str(event.task.dir / f"run-{m['number']}" / "execution.log"),
@@ -234,6 +235,28 @@ def _archived(ctx, w, event):
         report_path=str(event.task.dir / "report.md"),
         report=pending["report"],
         result=pending["result"],
+    )
+    res = pending["result"]
+    sel_runs = set(res["selected_runs"]) if isinstance(res, dict) and "selected_runs" in res else set()
+    eval_tids = [r["task_id"] for r in w["runs"] if r.get("task_id") and (not sel_runs or r["number"] in sel_runs)]
+    fields = {"description": w["description"], "assignment": w["assignment"]}
+    if isinstance(res, dict):
+        fields["primary_metrics"] = res["primary"]
+        fields["auxiliary_metrics"] = res["auxiliary"]
+        fields.update(res["primary"])
+    collect_records(
+        ctx,
+        CollectRecord(
+            key=w["id"],
+            source_task_id=w["code_task"],
+            eval_task_ids=[*eval_tids, event.task.id],
+            parent_key=w["parent"] or "baseline",
+            outcome=pending["status"],
+            fidelity={"profile": w.get("profile") or "default"},
+            fields=fields,
+            artifacts={"report": ArtifactSource(path="report.md", task_id=event.task.id, optional=True)},
+            merge=True,
+        ),
     )
     return _terminate(ctx, w, pending["status"])
 

@@ -37,20 +37,44 @@ def overlap(left, right):
     return inside(left.casefold(), right.casefold()) or inside(right.casefold(), left.casefold())
 
 
+def is_research_contract(cfg):
+    if cfg.get("check_cmd") or cfg.get("probe_cmd"):
+        return False
+    ev = [str(x) for x in (cfg.get("evaluator") or ())]
+    return "{output_dir}" in ev
+
+
+def effective_cfg(ctx):
+    return ctx.state.get("effective_cfg") or ctx.inputs
+
+
 def validate_config(cfg):
     path(cfg["module_root"])
+    unified = is_research_contract(cfg)
     for item in cfg["fixed_paths"]:
-        require(not inside(cfg["module_root"].casefold(), path(item).casefold()), "Model root is frozen")
-    text(cfg["goal"], "goal")
+        clean = path(item)
+        if not unified:
+            require(not inside(cfg["module_root"].casefold(), clean.casefold()), "Model root is frozen")
+        else:
+            require(clean.casefold() != cfg["module_root"].casefold(), "Model root is frozen")
     for key in ("max_nodes", "max_children", "max_rounds", "max_depth"):
         require(cfg[key] > 0, f"{key} must be positive")
     for key in ("max_retries", "max_params", "max_latency_ms"):
         require(cfg[key] >= 0, f"{key} cannot be negative")
     require(cfg["max_nodes"] >= 2, "Allow room for at least one executor")
     if cfg.get("mode") == "research":
-        require(cfg["train_cmd"], "Research requires train_cmd for full evaluation")
         require(cfg["max_branches"] > 0 and cfg["train_top_k"] > 0, "max_branches and train_top_k must be positive")
         require(cfg["max_nodes"] >= 3, "Allow room for coordinator, manager and executor")
+        if not unified:
+            require(cfg["train_cmd"], "Research requires train_cmd for full evaluation")
+    if unified:
+        ev = cfg.get("evaluator") or ()
+        require(
+            bool(ev) and all(isinstance(a, str) and a for a in ev) and list(ev).count("{output_dir}") == 1,
+            "Unified evaluator requires exactly one {output_dir} argument",
+        )
+        return
+    text(cfg["goal"], "goal")
     for key in ("check_cmd", "probe_cmd", "train_cmd"):
         require(
             (cfg[key] or key == "train_cmd") and all(isinstance(arg, str) and arg for arg in cfg[key]),

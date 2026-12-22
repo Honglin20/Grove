@@ -29,8 +29,33 @@ inputs:
     type: integer
     default: 1
     description: 研究模式每轮最多长训几个候选，含组合
+  research:
+    type: string
+    default: research.md
+    description: 统一科研任务描述文件（当未显式指定 check_cmd/probe_cmd 时自动启用统一科研契约模式）
+  spec:
+    type: string
+    default: research_spec.json
+    description: 闭合主/辅测量指标与优化方向契约文件
+  baseline_dir:
+    type: string
+    default: ""
+    description: 预测量基线证据目录（默认读取 research.md 的 base_branch 或 baseline）
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluator.py", "--output-dir", "{output_dir}"]
+    description: 统一契约评测命令 argv（当未显式配置 probe_cmd 时自动映射为整网 probe/train）
+  profiles:
+    type: object
+    default: {}
+    description: 可选多保真度评测档位（如 quick 映射短训 probe，full 映射长训 train）
+  eval_resources:
+    type: object
+    default: {}
+    description: '统一评测阶段默认申请的资源令牌，如 {"gpu": 1}'
   goal:
     type: string
+    default: ""
     ask: 搜索目标、数据集、允许改动的架构和验收条件
   module_root:
     type: string
@@ -38,9 +63,11 @@ inputs:
     description: 允许改动的模型目录，相对项目根目录
   check_cmd:
     type: array
+    default: []
     ask: 模块与集成检查命令，读取 GENESIS_SCOPE，向 $OUTPUT_JSON 写入 ok 和可选证据
   probe_cmd:
     type: array
+    default: []
     ask: 整网快速评测命令，研究模式下执行同条件短训，向 $OUTPUT_JSON 写入越高越好的 proxy_score 及约束和成本指标
   train_cmd:
     type: array
