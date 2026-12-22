@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="grove-title grove-desc">
+  <title id="grove-title">Grove — First-Principles Autonomous Research &amp; Architecture Optimization Runtime</title>
+  <desc id="grove-desc">Domain-neutral atomic execution runtime, isolated Git worktree DAGs, unified CAS dataset pool, and six pluggable state-machine search methods for coding agents.</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090D16" />
+      <stop offset="55%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#0B1324" />
+    </linearGradient>
+
+    <radialGradient id="glow-emerald" cx="78%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.16" />
+      <stop offset="55%" stop-color="#0EA5E9" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="glow-left" cx="12%" cy="22%" r="38%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="brand-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+
+    <linearGradient id="edge-active" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.95" />
+    </linearGradient>
+
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.35" />
+    </pattern>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="1198" height="298" rx="18" fill="url(#bg-grad)" stroke="#1E293B" stroke-width="2" />
+  <rect x="2" y="2" width="1196" height="296" rx="17" fill="url(#dot-grid)" />
+  <rect x="2" y="2" width="1196" height="296" rx="17" fill="url(#glow-emerald)" />
+  <rect x="2" y="2" width="1196" height="296" rx="17" fill="url(#glow-left)" />
+
+  <!-- Left Column: Emblem + Eyebrow -->
+  <g transform="translate(56, 46)">
+    <!-- Geometric Grove Emblem -->
+    <rect x="0" y="0" width="44" height="44" rx="11" fill="#0F172A" stroke="url(#brand-grad)" stroke-width="1.75" />
+    <path d="M13 31 V23 C13 18 17 16 22 16 M31 31 V24 C31 20 27 18 22 18 M22 32 V12" fill="none" stroke="url(#brand-grad)" stroke-width="2.2" stroke-linecap="round" />
+    <circle cx="13" cy="31" r="2.6" fill="#38BDF8" />
+    <circle cx="31" cy="31" r="2.6" fill="#38BDF8" />
+    <circle cx="22" cy="12" r="3.4" fill="#34D399" />
+
+    <!-- Eyebrow Pill -->
+    <rect x="58" y="8" width="362" height="28" rx="14" fill="#111C30" stroke="#1E293B" stroke-width="1" />
+    <circle cx="74" cy="22" r="3.5" fill="#34D399" />
+    <text x="86" y="26" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.9">AUTONOMOUS RESEARCH RUNTIME · SPEC v3.2</text>
+  </g>
+
+  <!-- Wordmark & Tagline -->
+  <g transform="translate(56, 152)">
+    <text x="0" y="0" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.5">Grove</text>
+    <text x="2" y="36" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="18.5" font-weight="500">First-principles architecture search &amp; code optimization for Coding Agents.</text>
+    <text x="2" y="62" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="400">Pure state-machine methods · Isolated Git worktrees · Trusted evaluation · CAS dataset pool</text>
+  </g>
+
+  <!-- Feature Pills (Bottom Left) -->
+  <g transform="translate(56, 236)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500">
+    <rect x="0" y="0" width="184" height="28" rx="7" fill="#0D1526" stroke="#1E293B" />
+    <circle cx="15" cy="14" r="3.5" fill="#10B981" />
+    <text x="26" y="18" fill="#CBD5E1">Git Worktree Sandbox</text>
+
+    <rect x="196" y="0" width="186" height="28" rx="7" fill="#0D1526" stroke="#1E293B" />
+    <circle cx="211" cy="14" r="3.5" fill="#38BDF8" />
+    <text x="222" y="18" fill="#CBD5E1">6 Pluggable Methods</text>
+
+    <rect x="394" y="0" width="212" height="28" rx="7" fill="#0D1526" stroke="#1E293B" />
+    <circle cx="409" cy="14" r="3.5" fill="#818CF8" />
+    <text x="420" y="18" fill="#CBD5E1">CAS + SQLite Data Pool</text>
+  </g>
+
+  <!-- Right Column: Interactive Worktree Lineage & Pareto Card -->
+  <g transform="translate(706, 34)">
+    <rect x="0" y="0" width="446" height="232" rx="14" fill="#080D19" fill-opacity="0.88" stroke="#1E293B" stroke-width="1.5" />
+
+    <!-- Card Header -->
+    <line x1="0" y1="36" x2="446" y2="36" stroke="#1E293B" stroke-width="1" />
+    <circle cx="18" cy="18" r="4" fill="#334155" />
+    <circle cx="31" cy="18" r="4" fill="#334155" />
+    <circle cx="44" cy="18" r="4" fill="#10B981" />
+    <text x="62" y="22" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">refs/grove/run/*  —  worktree lineage &amp; pool</text>
+
+    <!-- DAG Edges -->
+    <!-- Root (46, 132) to Gen 1 -->
+    <path d="M56 132 C92 132, 98 76, 136 76" fill="none" stroke="#475569" stroke-width="1.75" stroke-dasharray="4 3" />
+    <path d="M56 132 C92 132, 98 132, 136 132" fill="none" stroke="url(#edge-active)" stroke-width="2.2" />
+    <path d="M56 132 C92 132, 98 188, 136 188" fill="none" stroke="#38BDF8" stroke-opacity="0.6" stroke-width="1.75" />
+
+    <!-- Gen 1 to Gen 2 -->
+    <path d="M152 132 C192 132, 200 100, 240 100" fill="none" stroke="url(#edge-active)" stroke-width="2.4" />
+    <path d="M152 188 C196 188, 202 100, 240 100" fill="none" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="3 3" />
+    <path d="M152 188 C192 188, 202 174, 240 174" fill="none" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.8" />
+
+    <!-- Gen 2 to Dataset Archive Sink -->
+    <path d="M256 100 C292 100, 302 124, 330 124" fill="none" stroke="#10B981" stroke-opacity="0.85" stroke-width="2" />
+    <path d="M256 174 C292 174, 302 142, 330 142" fill="none" stroke="#38BDF8" stroke-opacity="0.6" stroke-width="1.6" />
+
+    <!-- Root Node: HEAD -->
+    <circle cx="46" cy="132" r="10" fill="#0F172A" stroke="#38BDF8" stroke-width="2.2" />
+    <circle cx="46" cy="132" r="3.5" fill="#38BDF8" />
+    <text x="46" y="157" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">HEAD</text>
+
+    <!-- Gen 1 Top: Pruned / Guarded Failure -->
+    <circle cx="144" cy="76" r="9" fill="#1F1218" stroke="#EF4444" stroke-width="1.75" />
+    <path d="M140.5 72.5 L147.5 79.5 M147.5 72.5 L140.5 79.5" stroke="#F87171" stroke-width="1.75" stroke-linecap="round" />
+    <text x="144" y="59" text-anchor="middle" fill="#F87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">pruned</text>
+
+    <!-- Gen 1 Middle: Promoted Parent -->
+    <circle cx="144" cy="132" r="9" fill="#0D2329" stroke="#38BDF8" stroke-width="2" />
+    <circle cx="144" cy="132" r="3.5" fill="#38BDF8" />
+    <text x="144" y="154" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">c0002</text>
+
+    <!-- Gen 1 Bottom: Parallel Candidate -->
+    <circle cx="144" cy="188" r="9" fill="#0F172A" stroke="#64748B" stroke-width="1.8" />
+    <circle cx="144" cy="188" r="3" fill="#94A3B8" />
+    <text x="144" y="210" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">c0003</text>
+
+    <!-- Gen 2 Top: Pareto Optimal Best -->
+    <circle cx="248" cy="100" r="16" fill="#10B981" fill-opacity="0.18" />
+    <circle cx="248" cy="100" r="10.5" fill="#06281E" stroke="#34D399" stroke-width="2.4" />
+    <circle cx="248" cy="100" r="4.2" fill="#34D399" />
+    <rect x="206" y="58" width="84" height="20" rx="5" fill="#063224" stroke="#10B981" stroke-width="1" />
+    <text x="248" y="72" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">Pareto ★</text>
+
+    <!-- Gen 2 Bottom: Trade-off Frontier Node -->
+    <circle cx="248" cy="174" r="9.5" fill="#0D1F33" stroke="#38BDF8" stroke-width="2" />
+    <circle cx="248" cy="174" r="3.5" fill="#38BDF8" />
+    <text x="248" y="197" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">c0007</text>
+
+    <!-- Right Sink: Unified Dataset Pool Box -->
+    <g transform="translate(330, 82)">
+      <rect x="0" y="0" width="98" height="104" rx="10" fill="#0E1729" stroke="#334155" stroke-width="1.4" />
+      <text x="49" y="23" text-anchor="middle" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">Data Pool</text>
+      <line x1="10" y1="32" x2="88" y2="32" stroke="#1E293B" />
+      <text x="14" y="50" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">• code+diff</text>
+      <text x="14" y="66" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">• metrics</text>
+      <text x="14" y="82" fill="#A5B4FC" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">• model.onnx</text>
+      <text x="14" y="96" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5">• CAS sha256</text>
+    </g>
+  </g>
+</svg>
