@@ -107,10 +107,14 @@ def _row_to_task(row: sqlite3.Row) -> TaskRow:
         created_at=float(row["created_at"]),
         started_at=float(row["started_at"]) if row["started_at"] is not None else None,
         finished_at=float(row["finished_at"]) if row["finished_at"] is not None else None,
+        title=row["title"],
     )
 
 
 def _row_to_dispatch(row: sqlite3.Row) -> DispatchRow:
+    keys = tuple(row.keys())
+    raw_act = row["last_activity_at"] if "last_activity_at" in keys else None
+    raw_tx = row["transcript_path"] if "transcript_path" in keys else None
     return DispatchRow(
         run_id=row["run_id"],
         task_id=row["task_id"],
@@ -124,6 +128,8 @@ def _row_to_dispatch(row: sqlite3.Row) -> DispatchRow:
         started_at=float(row["started_at"]),
         finished_at=float(row["finished_at"]) if row["finished_at"] is not None else None,
         duration_seconds=float(row["duration_seconds"]) if row["duration_seconds"] is not None else None,
+        last_activity_at=float(raw_act) if raw_act is not None else None,
+        transcript_path=str(raw_tx) if raw_tx is not None else None,
     )
 
 

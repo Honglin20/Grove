@@ -18,7 +18,7 @@ from grove.spec import parse_duration_seconds
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 _ALLOWED_GROVE_TOP_KEYS: frozenset[str] = frozenset({"method", "run", "inputs"})
 _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
-    {"max_parallel", "seed", "resources", "workspace", "budget", "dataset"}
+    {"max_parallel", "seed", "resources", "workspace", "budget", "dataset", "agent_idle_timeout"}
 )
 _ALLOWED_WORKSPACE_KEYS: frozenset[str] = frozenset(
     {"mounts", "env", "python_editable_redirect", "protected_paths", "hidden_paths"}
@@ -89,6 +89,7 @@ class ProjectConfig:
     workspace: Mapping[str, Any] = field(default_factory=dict)
     budget: Mapping[str, Any] = field(default_factory=dict)
     dataset: Mapping[str, Any] = field(default_factory=dict)
+    agent_idle_timeout: str | float | None = None
     raw_inputs: Mapping[str, Any] = field(default_factory=dict)
     # False when grove.yml does not set run.max_parallel and the default of 1 is in effect.
     max_parallel_explicit: bool = False
@@ -103,6 +104,8 @@ class ProjectConfig:
         }
         if self.dataset:
             run_section["dataset"] = copy.deepcopy(dict(self.dataset))
+        if self.agent_idle_timeout is not None:
+            run_section["agent_idle_timeout"] = self.agent_idle_timeout
         return {
             "project_dir": str(self.project_dir),
             "method": self.method_ref,
@@ -252,6 +255,13 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         parse_dataset_config(run_raw["dataset"])
         cleaned_dataset = copy.deepcopy(dict(run_raw["dataset"]))
 
+    agent_idle_raw = run_raw.get("agent_idle_timeout")
+    if agent_idle_raw is not None:
+        if isinstance(agent_idle_raw, bool):
+            raise ValueError(f"grove.yml run.agent_idle_timeout must be a duration or 0, got {agent_idle_raw!r}")
+        if not (isinstance(agent_idle_raw, (int, float)) and float(agent_idle_raw) == 0.0):
+            parse_duration_seconds(agent_idle_raw)
+
     inputs_raw = raw.get("inputs") or {}
     if not isinstance(inputs_raw, Mapping):
         raise ValueError("grove.yml 'inputs' section must be a mapping")
@@ -265,6 +275,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         workspace=MappingProxyType(cleaned_workspace),
         budget=MappingProxyType(cleaned_budget),
         dataset=MappingProxyType(cleaned_dataset),
+        agent_idle_timeout=agent_idle_raw,
         raw_inputs=MappingProxyType(copy.deepcopy(dict(inputs_raw))),
         max_parallel_explicit="max_parallel" in run_raw,
     )

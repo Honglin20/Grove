@@ -635,7 +635,8 @@ class TestReadOnlySqliteAndMultiProjectServer:
                 "span": 2,
                 "data": {
                     "x": {"label": "次数", "kind": "index"},
-                    "y": {"label": "得分", "direction": "max"},
+                    # ``metric`` names what the axis measures: the run's baseline for it is drawn as a line
+                    "y": {"label": "得分", "direction": "max", "metric": "score"},
                     "series": [{"id": "best", "name": "最优", "role": "primary", "points": [[0, 0.80], [1, 0.965]]}],
                     "attempts": [[0, 0.80], [1, 0.965]],
                 },
@@ -661,6 +662,18 @@ class TestReadOnlySqliteAndMultiProjectServer:
             },
         ]
         (run_b_dir / "views.json").write_text(json.dumps(panels, ensure_ascii=False), encoding="utf-8")
+        # What the method measured before changing anything: the baseline every candidate is read against
+        (run_b_dir / "baseline.json").write_text(
+            json.dumps(
+                {
+                    "label": "基线：未改动的代码",
+                    "metrics": {"score": {"value": 0.8, "unit": None}},
+                    "task_id": None,
+                    "at": 1.0,
+                }
+            ),
+            encoding="utf-8",
+        )
         # A third dispatch whose order file is nowhere on disk: its order text and HTML stay empty
         extra_conn = sqlite3.connect(str(run_b_dir / "grove.db"))
         try:
@@ -735,6 +748,13 @@ class TestReadOnlySqliteAndMultiProjectServer:
             assert len(run_b["chart_panels"]) == 2  # b-stats + b-prog
             assert len(run_b["table_panels"]) == 1  # b-table
             assert len(run_b["overview_markdown"]) == 1  # b-notes
+            # The run's baseline comes with the run, and is drawn on the chart whose axis names its metric
+            assert run_b["baseline"]["label"] == "基线：未改动的代码"
+            assert run_b["baseline"]["metrics"] == {"score": {"value": 0.8, "unit": None}}
+            progress_card = next(card for card in run_b["chart_panels"] if "主指标曲线" in card)
+            assert 'data-role="baseline"' in progress_card and "基线：未改动的代码 0.8" in progress_card
+            # A run without a baseline says so
+            assert _fetch_json(f"{base_url}/api/run?run_id=r-alpha")["baseline"] is None
 
             # Run A has no steps/lineage panel -> falls back to Task Strip grouped by task.name
             run_a = _fetch_json(f"{base_url}/api/run?run_id=r-alpha")

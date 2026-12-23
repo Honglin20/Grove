@@ -1456,3 +1456,151 @@ class TestRuntimeEngineLifecycle:
         with SQLiteStore(rdir / "grove.db") as store:
             run = store.get_run(run_id)
             assert st["state"]["elapsed"] == pytest.approx(run.finished_at - run.created_at)
+
+
+def test_a_task_carries_its_title_to_the_order_the_dispatch_and_the_status(tmp_path: Path) -> None:
+    """WP2 of ``docs/status/2026-12-23-node-page-work-order.md``: a task is called by what it is for."""
+    proj = tmp_path / "project"
+    proj.mkdir()
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _write_test_method(
+        proj / "methods",
+        "titled_flow",
+        flow_code=(
+            "from grove.api import Method, Started, Task\n"
+            "class SampleFlow(Method):\n"
+            "    def on_event(self, ctx, event):\n"
+            "        if isinstance(event, Started):\n"
+            "            return [\n"
+            "                Task(kind='agent', name='coder', role='worker',\n"
+            "                     title='实现方案 1（通道减半）', brief='halve the channels',\n"
+            "                     deliverables=['candidate.json']),\n"
+            "                Task(kind='script', name='probe', title='评估方案 1',\n"
+            "                     argv=['python', '-c', 'print(1)']),\n"
+            "            ]\n"
+            "        return []\n"
+        ),
+    )
+    (proj / "grove.yml").write_text("method: titled_flow\nrun:\n  max_parallel: 1\n", encoding="utf-8")
+
+    engine, sup, _ws, _guard, _exp = _make_engine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    rdir = proj / ".grove" / "runs" / run_id
+
+    # max_parallel 1: the agent's task goes first, and its title is on the dispatch
+    step = engine.next_step(run_id)
+    assert len(step["dispatch"]) == 1
+    disp = step["dispatch"][0]
+    assert disp["task_id"] == "t-0001"
+    assert disp["title"] == "实现方案 1（通道减半）"
+    assert disp["display_title"] == "实现方案 1（通道减半）"
+    assert (proj / disp["order_path"]).read_text(encoding="utf-8").splitlines()[0] == "# 工单：实现方案 1（通道减半）"
+    assert disp["order_path"].replace("\\", "/").endswith("t-0001/order.md")
+
+    # The status an agent reads names the task the same way (the script, still queued behind it, too)
+    def called() -> dict[str, tuple[str | None, str]]:
+        return {t["task_id"]: (t["title"], t["display_title"]) for t in engine.get_status(run_id)["active_tasks"]}
+
+    titled, untitled = ("实现方案 1（通道减半）", "实现方案 1（通道减半）"), ("评估方案 1", "评估方案 1")
+    assert called() == {"t-0001": titled, "t-0002": untitled}
+
+    # The agent writes down its purpose before starting: that sentence is now the task's name
+    task_dir = rdir / "tasks" / "t-0001"
+    (task_dir / "candidate.json").write_text('{"val": 1}', encoding="utf-8")
+    (task_dir / "plan.md").write_text("## 目的\n把通道数减半，并保持精度\n", encoding="utf-8")
+    assert called()["t-0001"] == ("实现方案 1（通道减半）", "把通道数减半，并保持精度")
+
+    assert engine.complete_task(run_id, "t-0001", 1, status="ok", summary="done")["ok"] is True
+    # A script task's title travels with it too
+    assert len(sup.spawn_calls) == 1
+    from grove.runtime.store import SQLiteStore
+
+    with SQLiteStore(rdir / "grove.db") as store:
+        assert store.get_task(run_id, "t-0002").title == "评估方案 1"
+
+
+def test_a_method_sets_the_baseline_through_ctx_and_it_lands_in_the_run_directory(tmp_path: Path) -> None:
+    """WP3 of ``docs/status/2026-12-23-node-page-work-order.md``: written once the event has committed."""
+    from grove.runtime.baseline import read_baseline
+    from grove.web.payload import build_run_payload
+
+    proj = tmp_path / "project"
+    proj.mkdir()
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _write_test_method(
+        proj / "methods",
+        "baselined_flow",
+        flow_code=(
+            "from grove.api import Method, Started, Task, TaskDone\n"
+            "class SampleFlow(Method):\n"
+            "    def on_event(self, ctx, event):\n"
+            "        if isinstance(event, Started):\n"
+            "            ctx.set_baseline('基线：未改动的代码',\n"
+            "                           {'accuracy': 0.9914, 'latency_us': 1351.3}, task_id='t-0000')\n"
+            "            ctx.publish([{'id': 'sc', 'type': 'scatter', 'data': {\n"
+            "                'x': {'label': 'latency_ms', 'direction': 'min'},\n"
+            "                'y': {'label': 'accuracy', 'direction': 'max'},\n"
+            "                'points': [{'id': 'c1', 'x': 1.354, 'y': 0.9899}]}}])\n"
+            "            return [Task(kind='agent', name='coder', role='worker', deliverables=['candidate.json'])]\n"
+            "        if isinstance(event, TaskDone):\n"
+            "            ctx.set_baseline('基线：重测', {'accuracy': 0.9915})  # the last call of a run wins\n"
+            "        return []\n"
+        ),
+    )
+    (proj / "grove.yml").write_text("method: baselined_flow\n", encoding="utf-8")
+
+    engine, _sup, _ws, _guard, _exp = _make_engine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    rdir = proj / ".grove" / "runs" / run_id
+    step = engine.next_step(run_id)
+    task_id = step["dispatch"][0]["task_id"]
+
+    # On disk once the event that set it has committed, with the time it was written
+    stored = read_baseline(rdir)
+    assert stored is not None and stored["label"] == "基线：未改动的代码" and stored["task_id"] == "t-0000"
+    assert stored["metrics"] == {
+        "accuracy": {"value": 0.9914, "unit": None},
+        "latency_us": {"value": 1351.3, "unit": "us"},
+    }
+    assert stored["at"] is not None and stored["at"] > 0
+    # The page reads it, and draws it where the axes name its metrics
+    payload = build_run_payload(rdir)
+    assert payload["baseline"] == stored
+    assert 'data-role="baseline"' in "".join(payload["chart_panels"])
+
+    # The next event sets it again: the last call wins
+    (rdir / "tasks" / task_id).joinpath("candidate.json").write_text('{"val": 1}', encoding="utf-8")
+    assert engine.complete_task(run_id, task_id, 1, status="ok", summary="done")["ok"] is True
+    engine.next_step(run_id)  # delivers the event
+    again = read_baseline(rdir)
+    assert again is not None and again["label"] == "基线：重测"
+    assert again["metrics"] == {"accuracy": {"value": 0.9915, "unit": None}}
+
+
+def test_a_baseline_set_during_an_event_that_fails_is_not_written(tmp_path: Path) -> None:
+    from grove.runtime.baseline import BASELINE_FILE
+
+    proj = tmp_path / "project"
+    proj.mkdir()
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _write_test_method(
+        proj / "methods",
+        "failing_baseline_flow",
+        flow_code=(
+            "from grove.api import Method, Started\n"
+            "class SampleFlow(Method):\n"
+            "    def on_event(self, ctx, event):\n"
+            "        if isinstance(event, Started):\n"
+            "            ctx.set_baseline('基线', {'accuracy': 0.99})\n"
+            "            raise RuntimeError('the method broke after setting its baseline')\n"
+            "        return []\n"
+        ),
+    )
+    (proj / "grove.yml").write_text("method: failing_baseline_flow\n", encoding="utf-8")
+
+    engine, _sup, _ws, _guard, _exp = _make_engine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    rdir = proj / ".grove" / "runs" / run_id
+    engine.next_step(run_id)
+    assert not (rdir / BASELINE_FILE).exists()
+    assert engine.get_status(run_id)["status"] == "attention"

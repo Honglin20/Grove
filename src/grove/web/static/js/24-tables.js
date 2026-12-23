@@ -12,7 +12,7 @@
     return (t) =>
       (status === "all" || t.status === status) &&
       (!q ||
-        [t.task_id, t.name, t.role, t.summary, t.error_text, t.error_message].some((v) =>
+        [t.task_id, t.display_title, t.name, t.role, t.summary, t.error_text, t.error_message].some((v) =>
           String(v || "")
             .toLowerCase()
             .includes(q),
@@ -27,7 +27,7 @@
         k: "task",
         label: "任务",
         first: "asc",
-        sort: (t) => String(t.name || "").toLowerCase(),
+        sort: (t) => String(t.display_title || t.task_id || "").toLowerCase(),
         render: views.taskName,
       },
       {
@@ -116,6 +116,7 @@
   // What the task table's columns write to a file
   views.csv.tasks = (t) => [
     t.task_id,
+    t.display_title || t.task_id,
     t.name,
     t.role || t.kind,
     STATUS_LABEL[t.status] || t.status,

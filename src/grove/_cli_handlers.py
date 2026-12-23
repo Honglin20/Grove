@@ -376,11 +376,12 @@ def handle_hook(args: argparse.Namespace) -> int:
         is_tty = False
     stdin_text = "" if is_tty else sys.stdin.read()
 
-    if str(args.event).strip() == "PreToolUse":
+    event_name = str(args.event).strip()
+    if event_name in ("PreToolUse", "Stop", "SubagentStop"):
         payload = parse_hook_stdin(stdin_text)
         if not guard_is_on(resolve_hook_project_dir(args.project_dir, payload)):
-            # The host runs this on every tool call while a run is active: with no unfinished run in
-            # the project there is nothing to guard, so allow without importing the rest of Grove.
+            # With no unfinished run in the project there is nothing to guard or keep alive,
+            # so exit 0 before importing the rest of Grove.
             return 0
     else:
         payload = {}

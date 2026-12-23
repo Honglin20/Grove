@@ -12,6 +12,7 @@ from grove.plot.charts._frame import CollisionMap, PlotFrame
 from grove.plot.charts._numbers import decimals, fmt_axis_number, fmt_sig, nice_ticks, text_px_width
 from grove.plot.charts._svg import (
     axis_title_with_direction,
+    baseline_name,
     hit_group,
     line_d,
     step_d,
@@ -105,13 +106,17 @@ def _progress_legend(
     for s_idx, (series, role) in enumerate(named_series):
         name = str(series.get("name") or series.get("id") or f"系列 {s_idx + 1}")
         items.append(("line", role, name, f"series-{s_idx}"))
-    items.extend(
-        ("dash", str(r.get("role") or "dim"), str(r.get("label") or "参考线"), f"ref-{r_idx}")
-        for r_idx, r in enumerate(refs)
-    )
+    items.extend(_ref_legend_item(r_idx, r) for r_idx, r in enumerate(refs))
     if marks:
         items.append(("dot", "amber", "关键标记", "marks"))
     return items
+
+
+def _ref_legend_item(r_idx: int, ref: Mapping[str, Any]) -> tuple[str, str, str, str | None]:
+    """A reference line's entry in the legend; the baseline's names it as that."""
+    if ref.get("role") == "baseline":
+        return "dash", "baseline", baseline_name(ref.get("label")), f"ref-{r_idx}"
+    return "dash", str(ref.get("role") or "dim"), str(ref.get("label") or "参考线"), f"ref-{r_idx}"
 
 
 def _panel_arrays(data: Mapping[str, Any]) -> _ProgressData:
@@ -324,7 +329,10 @@ def _primary_endpoint(drw: _ProgressDrawing) -> tuple[tuple[float, float] | None
 
 
 def _draw_refs(drw: _ProgressDrawing) -> None:
-    """Each reference line across the frame, its label at the first of three offsets that covers nothing."""
+    """Each reference line across the frame, its label at the first of three offsets that covers nothing.
+
+    The baseline of the run (``role: "baseline"``) is dashed in its own colour and says so.
+    """
     frame, cmap, parts, refs, tail = drw.frame, drw.cmap, drw.parts, drw.refs, drw.tail
     for r_idx, r in enumerate(refs):
         rv = float(r["value"])
@@ -332,11 +340,14 @@ def _draw_refs(drw: _ProgressDrawing) -> None:
             continue
         ry = frame.y(rv)
         role = str(r.get("role") or "dim")
+        is_baseline = role == "baseline"
+        role_attr = ' data-role="baseline"' if is_baseline else ""
         parts.append(
-            f'<g data-layer="ref-{r_idx}">'
+            f'<g data-layer="ref-{r_idx}"{role_attr}>'
             + svg_line(frame.x0, ry, frame.x1, ry, "ref", role=role, dash=str(r.get("dash") or "6 4"), sw=1.4, op=0.75)
         )
-        ref_lbl = f"{r.get('label', '')} {fmt_sig(rv)}".strip()
+        name = baseline_name(r.get("label")) if is_baseline else str(r.get("label") or "")
+        ref_lbl = f"{name} {fmt_sig(rv)}".strip()
         cand_ys = (ry - 10.0, ry + 16.0, ry - 21.0)
         chosen_y = cand_ys[0]
         for cy in cand_ys:

@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     role TEXT,
+    title TEXT,
     tag TEXT,
     brief TEXT NOT NULL DEFAULT '',
     deliverables_json TEXT NOT NULL DEFAULT '[]',
@@ -116,6 +117,8 @@ CREATE TABLE IF NOT EXISTS dispatches (
     started_at REAL NOT NULL DEFAULT 0.0,
     finished_at REAL,
     duration_seconds REAL,
+    last_activity_at REAL,
+    transcript_path TEXT,
     PRIMARY KEY (run_id, task_id, dispatch)
 );
 

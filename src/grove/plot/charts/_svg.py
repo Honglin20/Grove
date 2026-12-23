@@ -242,11 +242,20 @@ def axis_title_with_direction(conf: Mapping[str, Any]) -> str:
     return label
 
 
+def baseline_name(label: object) -> str:
+    """What a baseline is called on a chart: always the word ``基线``, followed by what a method named it."""
+    text = str(label or "").strip()
+    if not text:
+        return "基线"
+    return text if "基线" in text else f"基线：{text}"
+
+
 __all__ = [
     "LANE_PALETTE",
     "TEXT_SCALE",
     "_UID_COUNTER",
     "axis_title_with_direction",
+    "baseline_name",
     "esc",
     "hit_circle",
     "hit_group",

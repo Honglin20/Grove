@@ -909,9 +909,13 @@ class TestByteCursorWatchContinuationAndCrashReattach:
             exit_path=str(tmp_path / "no_exit.json"),
             started_at=now - 20.0,
         )
-        inspected_crashed = sup.inspect_job(crashed_job)
+        # A job is declared lost only after a confirm window (tests/test_job_liveness.py); here the
+        # decision itself is under test, so the window is nil
+        inspected_crashed = ProcessSupervisor(lost_confirm_seconds=0.0).inspect_job(crashed_job)
         assert inspected_crashed.status == JobStatus.LOST
         assert inspected_crashed.term_reason == FailReason.LOST
+        # With the window the same job is still running on the first look
+        assert sup.inspect_job(crashed_job).status == JobStatus.RUNNING
 
     def test_wait_for_predicate_long_poll_and_window_cap(self) -> None:
         from grove.runtime.watch import MAX_WINDOW_SECONDS, wait_for_predicate
@@ -1095,7 +1099,9 @@ class TestByteCursorWatchContinuationAndCrashReattach:
         from grove.runtime.jobs import ProcessSupervisor
         from grove.runtime.watch import _resolve_effective_watch, watch_job
 
-        sup = ProcessSupervisor()
+        # The lost case fakes a wrapper that is already gone, and this test's watch window is two seconds;
+        # a job is declared lost only after a confirm window (tests/test_job_liveness.py)
+        sup = ProcessSupervisor(lost_confirm_seconds=0.0)
 
         # 1. `_resolve_effective_watch` & multi-window continuation preserve job-level abort_regex/timeouts
         job_with_spec = JobRow(

@@ -25,7 +25,10 @@ from grove.spec import FailReason
 
 _INT_RE: re.Pattern[str] = re.compile(r"^[+-]?[0-9]+$")
 _HEARTBEAT_INTERVAL_SECONDS: float = 0.5
+_HB_FAILURE_NOTE_SECONDS: float = 30.0
 _LOOP_TICK_SECONDS: float = 0.02
+# job id -> when a failed heartbeat write was last said in the log (one wrapper process per job)
+_hb_failure_noted: dict[str, float] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +232,30 @@ def _record_chunk(ctx: StreamPipeContext, chunk: bytes) -> bool:
     return ctx.evaluator.feed_bytes(chunk)
 
 
+def _note_heartbeat_failure(job_id: str, log_file: BinaryIO | None, exc: OSError) -> None:
+    """Say once in a while in the job's log that the heartbeat is not being written; not on every tick."""
+    now = time.monotonic()
+    if now - _hb_failure_noted.get(job_id, 0.0) < _HB_FAILURE_NOTE_SECONDS:
+        return
+    _hb_failure_noted[job_id] = now
+    with contextlib.suppress(OSError, ValueError):
+        log_file.write(f"\n[grove] heartbeat could not be written ({exc.strerror or exc}); retrying\n".encode())
+        log_file.flush()
+
+
+def write_heartbeat_safely(hb: HeartbeatContext, log_file: BinaryIO | None = None) -> None:
+    """Write the heartbeat; a write that fails is noted in the log and tried again at the next tick.
+
+    It is not fatal. The engine declares a job lost only once it has confirmed the wrapper is gone, so a
+    wrapper that cannot write its heartbeat for a while must go on streaming the child's output
+    (2026-12-23: one died on ``os.replace`` raising ``WinError 5`` under load, and its job was lost).
+    """
+    try:
+        write_heartbeat_ctx(hb)
+    except OSError as exc:
+        _note_heartbeat_failure(hb.job_id, log_file, exc)
+
+
 def _check_timers_and_heartbeat(
     ctx: StreamPipeContext,
     now_mono: float,
@@ -242,7 +269,10 @@ def _check_timers_and_heartbeat(
     if ctx.idle_limit is not None and (now_mono - last_byte_mono) >= ctx.idle_limit:
         return FailReason.IDLE_TIMEOUT, last_hb_mono
     if (now_mono - last_hb_mono) >= _HEARTBEAT_INTERVAL_SECONDS:
-        write_heartbeat_ctx(ctx.hb)
+        try:
+            write_heartbeat_ctx(ctx.hb)
+        except OSError as exc:
+            _note_heartbeat_failure(ctx.hb.job_id, ctx.log_file, exc)
         return None, now_mono
     return None, last_hb_mono
 

@@ -23,7 +23,7 @@ from grove.runtime._contracts import (
 from grove.runtime._engine_context import WAITER_IDLE_RECONCILE_SECONDS, _run_condition
 from grove.runtime.loader import render_env_templates
 from grove.runtime.locks import HeldLock, run_lock
-from grove.runtime.schedule import SUBAGENT_WATCH_ORIGIN, WAITER_LEASE_MARGIN_SECONDS
+from grove.runtime.schedule import SUBAGENT_WATCH_ORIGIN, WAITER_HEARTBEAT_TTL_SECONDS
 from grove.runtime.store import SQLiteStore
 from grove.runtime.workspace import build_worktree_pythonpath
 from grove.spec import (
@@ -32,6 +32,7 @@ from grove.spec import (
     DEFAULT_WATCH_TIMEOUT_SECONDS,
     MAX_WAIT_SECONDS,
     TERMINAL_RUN_STATUSES,
+    DispatchStatus,
     FailReason,
     JobStatus,
     RunStatus,
@@ -39,6 +40,8 @@ from grove.spec import (
     TaskStatus,
     WatchEventKind,
 )
+
+WAITER_HEARTBEAT_REFRESH_SECONDS: float = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +77,14 @@ class _WatchStoreScope:
     cfg: Mapping[str, Any]
 
 
+def _set_waiter_lease(store: SQLiteStore, run_id: str, until: float | None) -> None:
+    latest = store.get_run(run_id)
+    if latest is not None and latest.waiter_lease_until != until:
+        latest.waiter_lease_until = until
+        latest.updated_at = time.time()
+        store.update_run(latest)
+
+
 def _check_wait_iteration(
     engine: Any,
     store: SQLiteStore,
@@ -86,31 +97,28 @@ def _check_wait_iteration(
     ready_agents_now = {
         t.task_id for t in store.list_tasks(run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))
     }
+    running_agents = store.list_tasks(run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,))
     active_scripts = store.list_tasks(
         run_id,
         kind=TaskKind.SCRIPT,
         statuses=(TaskStatus.READY, TaskStatus.RUNNING),
     )
     active_jobs = store.list_jobs(run_id, origin="script", active_only=True)
+    cfg = json.loads(cur_run.config_json or "{}")
+    max_parallel = int((cfg.get("run") or {}).get("max_parallel", 1))
+    has_dispatchable_agent = bool(ready_agents_now) and len(running_agents) < max_parallel
 
     state_changed = (
         cur_run.event_cursor > initial_cursor
         or bool(ready_agents_now - initial_ready_agents)
+        or has_dispatchable_agent
         or cur_run.status in TERMINAL_RUN_STATUSES
         or cur_run.status is RunStatus.ATTENTION
     )
     if state_changed:
-        latest = store.get_run(run_id)
-        if latest is not None and latest.waiter_lease_until is not None:
-            latest.waiter_lease_until = None
-            store.update_run(latest)
         return WaitOutcome(changed=True, terminal=True)
 
-    if not active_scripts and not active_jobs and cur_run.status is not RunStatus.STALLED:
-        latest = store.get_run(run_id)
-        if latest is not None and latest.waiter_lease_until is not None:
-            latest.waiter_lease_until = None
-            store.update_run(latest)
+    if not active_scripts and not active_jobs and not running_agents and cur_run.status is not RunStatus.STALLED:
         return WaitOutcome(changed=False, terminal=True)
     return None
 
@@ -121,7 +129,7 @@ def wait_for_change(
     *,
     seconds: int | float = DEFAULT_WAIT_SECONDS,
 ) -> dict[str, Any]:
-    """``grove_wait``: zero-token blocking monitor for background script completion or stall backoff wakeup."""
+    """``grove_wait``: zero-token blocking monitor for script/agent progress or stall backoff wakeup."""
     clamped = min(max(0.05, float(seconds)), float(MAX_WAIT_SECONDS))
     rdir = engine.run_dir(run_id)
 
@@ -130,6 +138,7 @@ def wait_for_change(
         if initial_run is None:
             raise ValueError(f"Run {run_id!r} not found")
         if initial_run.status in TERMINAL_RUN_STATUSES or initial_run.status is RunStatus.ATTENTION:
+            _set_waiter_lease(store, run_id, None)
             return WaitOutcome(changed=False, terminal=True).to_payload()
 
         initial_cursor = initial_run.event_cursor
@@ -137,23 +146,30 @@ def wait_for_change(
             t.task_id for t in store.list_tasks(run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))
         }
         now = time.time()
-        initial_run.waiter_lease_until = now + clamped + WAITER_LEASE_MARGIN_SECONDS
-        initial_run.updated_at = now
-        store.update_run(initial_run)
+        _set_waiter_lease(store, run_id, now + WAITER_HEARTBEAT_TTL_SECONDS)
 
     deadline = time.monotonic() + clamped
+    last_refresh_mono = time.monotonic()
     cond = _run_condition(rdir)
-    while True:
-        with run_lock(rdir), engine._open_store(run_id) as store:
-            outcome = _check_wait_iteration(engine, store, run_id, initial_cursor, initial_ready_agents)
-            if outcome is not None:
-                return outcome.to_payload()
+    try:
+        while True:
+            with run_lock(rdir), engine._open_store(run_id) as store:
+                outcome = _check_wait_iteration(engine, store, run_id, initial_cursor, initial_ready_agents)
+                if outcome is not None:
+                    return outcome.to_payload()
+                now_mono = time.monotonic()
+                if (now_mono - last_refresh_mono) >= WAITER_HEARTBEAT_REFRESH_SECONDS:
+                    _set_waiter_lease(store, run_id, time.time() + WAITER_HEARTBEAT_TTL_SECONDS)
+                    last_refresh_mono = now_mono
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            return WaitOutcome(changed=False, terminal=False).to_payload()
-        with cond:
-            cond.wait(timeout=min(WAITER_IDLE_RECONCILE_SECONDS, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return WaitOutcome(changed=False, terminal=False).to_payload()
+            with cond:
+                cond.wait(timeout=min(WAITER_IDLE_RECONCILE_SECONDS, remaining))
+    finally:
+        with run_lock(rdir), engine._open_store(run_id) as store:
+            _set_waiter_lease(store, run_id, None)
 
 
 def _build_watch_spec_from_request(req: WatchRequest) -> WatchSpec | None:
@@ -380,6 +396,13 @@ def _spawn_watched_job(scope: _WatchStoreScope, req: WatchRequest, watch_spec: W
     return target_job
 
 
+def _touch_task_dispatch_activity(store: SQLiteStore, run_id: str, task_id: str) -> None:
+    now = time.time()
+    for disp in store.list_dispatches(run_id, task_id=task_id):
+        if disp.status is DispatchStatus.RUNNING:
+            store.touch_dispatch_activity(run_id, task_id, disp.dispatch, now=now)
+
+
 def watch_subprocess_locked(engine: Any, req: WatchRequest) -> dict[str, Any]:
     """``grove_watch``: spawn, stream-monitor by byte cursor, or terminate a detached managed child process."""
     if req.from_offset < 0:
@@ -408,6 +431,8 @@ def watch_subprocess_locked(engine: Any, req: WatchRequest) -> dict[str, Any]:
             cfg=cfg,
         )
 
+        _touch_task_dispatch_activity(store, req.run_id, req.task_id)
+
         if req.kill:
             return _kill_watched_job(scope, req)
 
@@ -430,6 +455,7 @@ def watch_subprocess_locked(engine: Any, req: WatchRequest) -> dict[str, Any]:
         finally:
             req.held.resume()
 
+        _touch_task_dispatch_activity(store, req.run_id, req.task_id)
         reconciled = replace(engine.supervisor.inspect_job(target_job), last_offset=outcome.next_offset)
         store.update_job(reconciled)
         if reconciled.status not in ACTIVE_JOB_STATUSES:

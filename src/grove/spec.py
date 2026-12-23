@@ -180,9 +180,10 @@ MCP_TOOL_NAMES: Final[tuple[str, ...]] = (
     "grove_control",
 )
 
-DEFAULT_WAIT_SECONDS: Final[int] = 900
+DEFAULT_WAIT_SECONDS: Final[int] = 180
 MAX_WAIT_SECONDS: Final[int] = 1200
 DEFAULT_WATCH_TIMEOUT_SECONDS: Final[int] = 600
+DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS: Final[float] = 1200.0
 SPARSE_STATE_CHECKPOINT_INTERVAL: Final[int] = 200
 
 
@@ -242,6 +243,8 @@ class ColorRole(StrEnum):
     INK = "ink"
     INK2 = "ink2"
     INK3 = "ink3"
+    # The baseline of a run, drawn by the base layer on every chart whose axes name one of its metrics
+    BASELINE = "baseline"
 
 
 COLOR_ROLES: Final[tuple[str, ...]] = tuple(member.value for member in ColorRole)
@@ -320,6 +323,100 @@ def parse_duration_seconds(value: str | int | float) -> float:
     if pos != len(text) or not math.isfinite(total) or total <= 0.0:
         raise ValueError(f"Invalid or non-positive duration: {value!r}")
     return total
+
+
+# ---------------------------------------------------------------------------
+# Metric units (docs/status/2026-12-23-node-page-work-order.md §4.2)
+# ---------------------------------------------------------------------------
+
+# The unit a metric name may end with, written ``<name>_<unit>``: the dimension it belongs to, and how many of
+# that dimension's base unit (the second, the byte, the percent) one of it is.
+METRIC_UNITS: Final[dict[str, tuple[str, float]]] = {
+    "ns": ("time", 1e-9),
+    "us": ("time", 1e-6),
+    "µs": ("time", 1e-6),
+    "usec": ("time", 1e-6),
+    "ms": ("time", 1e-3),
+    "s": ("time", 1.0),
+    "sec": ("time", 1.0),
+    "b": ("bytes", 1.0),
+    "kb": ("bytes", 1e3),
+    "kib": ("bytes", 1024.0),
+    "mb": ("bytes", 1e6),
+    "mib": ("bytes", 1024.0**2),
+    "gb": ("bytes", 1e9),
+    "gib": ("bytes", 1024.0**3),
+    "pct": ("percent", 1.0),
+    "percent": ("percent", 1.0),
+}
+
+# A metric whose name carries no unit is read as a time or as a size when its last word is one of these: the
+# check for a unit mix-up has to know whether values a thousand times apart are possible at all.
+TIME_METRIC_WORDS: Final[frozenset[str]] = frozenset(
+    {"latency", "time", "elapsed", "duration", "runtime", "wall", "etime"}
+)
+BYTES_METRIC_WORDS: Final[frozenset[str]] = frozenset(
+    {"size", "bytes", "byte", "mem", "memory", "rss", "vram", "footprint"}
+)
+
+# Two values of one metric at least this many times apart, in a dimension whose units are a thousand apart,
+# are probably not in the same unit
+UNIT_SUSPECT_RATIO: Final[float] = 500.0
+
+
+def split_metric_key(name: str) -> tuple[str, str | None]:
+    """``("latency", "ms")`` for ``latency_ms``; ``(name, None)`` when the name ends in no known unit.
+
+    The unit is what stands after the last underscore, lower-cased; it is one only when something stands
+    before it and it is in ``METRIC_UNITS``.
+    """
+    text = str(name).strip()
+    base, sep, tail = text.rpartition("_")
+    unit = tail.lower() if (sep and base) else ""
+    return (text, None) if unit not in METRIC_UNITS else (base, unit)
+
+
+def metric_dimension(name: str, unit: str | None = None) -> str | None:
+    """``"time"``, ``"bytes"``, ``"percent"`` or ``None``: by the unit the metric is reported in when there is
+    one, else by the unit its name ends with, else by what its name says."""
+    if unit is not None:
+        found = METRIC_UNITS.get(str(unit).strip().lower())
+        return found[0] if found else None
+    base, suffix = split_metric_key(name)
+    if suffix is not None:
+        return METRIC_UNITS[suffix][0]
+    words = re.split(r"[^a-z0-9]+", base.lower())
+    word = words[-1] if words else ""
+    if word in TIME_METRIC_WORDS:
+        return "time"
+    if word in BYTES_METRIC_WORDS:
+        return "bytes"
+    return None
+
+
+def convert_metric_value(value: float, from_unit: str | None, to_unit: str | None) -> float | None:
+    """A value from one unit of a dimension into another of the same dimension; ``None`` when it cannot be done
+    (a unit is not known, or the two are of different dimensions)."""
+    source = METRIC_UNITS.get(str(from_unit).strip().lower()) if from_unit else None
+    target = METRIC_UNITS.get(str(to_unit).strip().lower()) if to_unit else None
+    if source is None or target is None or source[0] != target[0]:
+        return None
+    return float(value) * source[1] / target[1]
+
+
+def unit_mix_suspected(metric: str, first: float, second: float, *, unit: str | None = None) -> bool:
+    """Whether two values of one metric are probably not in the same unit.
+
+    Only in a dimension whose units are a thousand apart (time, bytes) can one quantity be written a thousand
+    ways; there, two values at least ``UNIT_SUSPECT_RATIO`` times apart are probably a unit mix-up. Of any
+    other metric this says nothing: two accuracies five hundred times apart differ, they are not mixed up.
+    """
+    if metric_dimension(metric, unit) not in ("time", "bytes"):
+        return False
+    a, b = abs(float(first)), abs(float(second))
+    if not (math.isfinite(a) and math.isfinite(b)) or a == 0.0 or b == 0.0:
+        return False
+    return max(a, b) / min(a, b) >= UNIT_SUSPECT_RATIO
 
 
 def resolve_grove_home(env: Mapping[str, str] | None = None) -> Path:
@@ -421,6 +518,7 @@ __all__ = [
     "ACTIVE_JOB_STATUSES",
     "COLOR_ROLES",
     "COMPARISON_SERIES_PALETTE",
+    "DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS",
     "DEFAULT_WAIT_SECONDS",
     "DEFAULT_WATCH_TIMEOUT_SECONDS",
     "FORBIDDEN_DELIVERABLE_PREFIXES",

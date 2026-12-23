@@ -14,6 +14,7 @@ from grove.plot.charts._frame import CollisionMap, PlotFrame
 from grove.plot.charts._numbers import decimals, fmt_sig, nice_ticks, text_px_width
 from grove.plot.charts._svg import (
     axis_title_with_direction,
+    baseline_name,
     hit_group,
     step_d,
     svg_circle,
@@ -58,16 +59,27 @@ def _scatter_legend(
     else:
         items.append(("ring", "dim", "候选点", "other-pts"))
     if baseline_label is not None:
-        items.append(("ring2", "dim", baseline_label, "baseline"))
+        items.append(("diam", "baseline", baseline_label, "baseline"))
     if constraint_drawn:
         items.append(("band", "bad", "超出约束", "constraint"))
     return items
 
 
-def _plot_ranges(pts: list[dict[str, Any]], cons: Mapping[str, Any] | None) -> tuple[list[float], list[float], bool]:
-    """The ends of both axes with air around the points, widened to take in a nearby constraint line.
+def _take_in(rng: list[float], value: Any, near: tuple[float, float], pad: float) -> None:
+    """Widen one end of a range, in place, to take in ``value`` when it lies not far beyond the points."""
+    if isinstance(value, (int, float)) and near[0] <= float(value) <= near[1]:
+        v = float(value)
+        rng[0], rng[1] = min(rng[0], v - pad * 0.6), max(rng[1], v + pad * 0.6)
 
-    ``at_most`` says which side of the constraint line lies out of bounds.
+
+def _plot_ranges(
+    pts: list[dict[str, Any]], cons: Mapping[str, Any] | None, base: Mapping[str, Any] | None = None
+) -> tuple[list[float], list[float], bool]:
+    """The ends of both axes with air around the points, widened to take in a nearby constraint line and a
+    nearby baseline.
+
+    ``at_most`` says which side of the constraint line lies out of bounds. Something nearby lies within 2.5
+    air-widths of the points; a baseline farther out is called out from the edge of the frame instead.
     """
     xs = [float(q["x"]) for q in pts]
     ys = [float(q["y"]) for q in pts]
@@ -75,12 +87,14 @@ def _plot_ranges(pts: list[dict[str, Any]], cons: Mapping[str, Any] | None) -> t
     py_pad = (max(ys) - min(ys)) * 0.16 or abs(min(ys)) * 0.08 or 1.0
     xr = [min(xs) - px_pad, max(xs) + px_pad]
     yr = [min(ys) - py_pad, max(ys) + py_pad]
+    near_x = (min(xs) - 2.5 * px_pad, max(xs) + 2.5 * px_pad)
+    near_y = (min(ys) - 2.5 * py_pad, max(ys) + 2.5 * py_pad)
 
     at_most = bool(cons.get("at_most", True)) if cons else True
-    if cons and isinstance(cons.get("value"), (int, float)):
-        cv = float(cons["value"])
-        if min(xs) - 2.5 * px_pad <= cv <= max(xs) + 2.5 * px_pad:
-            xr = [min(xr[0], cv - px_pad * 0.6), max(xr[1], cv + px_pad * 0.6)]
+    _take_in(xr, cons.get("value") if cons else None, near_x, px_pad)
+    if base is not None:
+        _take_in(xr, base.get("x"), near_x, px_pad)
+        _take_in(yr, base.get("y"), near_y, py_pad)
     return xr, yr, at_most
 
 
@@ -209,41 +223,48 @@ def _outside_callout(drw: _ScatterDrawing, btxt: str, *, dx_dir: int, dy_dir: in
     tx, ty = best_xy
     cmap.add_reserved_box(tx, ty, tx + tw, ty + box_h, as_label=False, pad=5.0)
     icx, icy = tx + 16.0, ty + box_h / 2.0
-    ring_d = (
-        f"M{icx - 5.8:.1f},{icy:.1f} a5.8,5.8 0 1,0 11.6,0 a5.8,5.8 0 1,0 -11.6,0 "
-        f"M{icx - 2.6:.1f},{icy:.1f} a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0"
-    )
     parts.append(
         f'<rect x="{tx:.1f}" y="{ty:.1f}" width="{tw:.1f}" height="{box_h:.1f}" rx="13.0"'
         f' style="fill:var(--surface);stroke:var(--line-2)"/>'
-        + svg_path(ring_d, "ref", role="dim", sw=1.25)
-        + svg_text(tx + 30.0, ty + 17.0, btxt, "lab", "start", role="dim")
+        + svg_path(_diamond_d(icx, icy, 5.6), "ring2", role="baseline", sw=1.4, fill="surface")
+        + svg_text(tx + 30.0, ty + 17.0, btxt, "lab", "start", role="baseline")
     )
+
+
+# Half the diagonal of the baseline's diamond: above the 14 px up to which the page counts a mark as something
+# a label must keep clear of, and unlike every candidate's circle
+_BASELINE_MARK_UNITS: float = 7.0
+
+
+def _diamond_d(cx: float, cy: float, r: float) -> str:
+    """The outline of a diamond centred at ``(cx, cy)``."""
+    return f"M{cx:.1f},{cy - r:.1f} L{cx + r:.1f},{cy:.1f} L{cx:.1f},{cy + r:.1f} L{cx - r:.1f},{cy:.1f} Z"
 
 
 def _draw_baseline(drw: _ScatterDrawing, *, stair_segs: list[tuple[float, float, float, float]],
                    cons_x: float | None) -> bool:
     """The baseline marked inside the frame, or called out from the edge when it lies outside.
 
-    Whether it was inside comes back: the legend then says `（在图外）`.
+    Inside, it is a hollow diamond with dashed guides to both axes: no candidate is drawn that way. Whether it
+    was inside comes back: the legend then says `（在图外）`.
     """
     frame, cmap, parts, base = drw.frame, drw.cmap, drw.parts, drw.base
     if not (base and isinstance(base.get("x"), (int, float)) and isinstance(base.get("y"), (int, float))):
         return True
     bx_v, by_v = float(base["x"]), float(base["y"])
-    b_name = str(base.get("label") or "基线")
+    b_name = baseline_name(base.get("label"))
     base_inside = frame.xr[0] <= bx_v <= frame.xr[1] and frame.yr[0] <= by_v <= frame.yr[1]
-    parts.append('<g data-layer="baseline">')
+    parts.append('<g data-layer="baseline" data-role="baseline">')
     if base_inside:
         bcx, bcy = frame.x(bx_v), frame.y(by_v)
-        cmap.add_marker_circle(bcx, bcy, 9.0)
-        parts.append(
-            svg_circle(bcx, bcy, 8.5, "ring2", stroke="dim", sw=1.1)
-            + svg_circle(bcx, bcy, 4.5, "ringdot", stroke="dim", sw=1.6)
-        )
+        r = _BASELINE_MARK_UNITS
+        cmap.add_marker_circle(bcx, bcy, r + 3.0)
+        parts.append(svg_line(bcx, bcy + r, bcx, frame.y0, "ref", role="baseline", dash="4 3", sw=1.1, op=0.45))
+        parts.append(svg_line(bcx - r, bcy, frame.x0, bcy, "ref", role="baseline", dash="4 3", sw=1.1, op=0.45))
+        parts.append(svg_path(_diamond_d(bcx, bcy, r), "ring2", role="baseline", sw=1.8, fill="surface"))
         btxt = f"{b_name} ({fmt_sig(bx_v)}, {fmt_sig(by_v)})"
-        tx, ty, anc = cmap.place_point_label(bcx, bcy, btxt, radius=9.0)
-        parts.append(svg_text(tx, ty, btxt, "lab", anc, role="dim"))
+        tx, ty, anc = cmap.place_point_label(bcx, bcy, btxt, radius=r + 3.0)
+        parts.append(svg_text(tx, ty, btxt, "lab", anc, role="baseline"))
     else:
         dx_dir = -1 if bx_v < frame.xr[0] else (1 if bx_v > frame.xr[1] else 0)
         dy_dir = 1 if by_v < frame.yr[0] else (-1 if by_v > frame.yr[1] else 0)
@@ -325,7 +346,7 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
     xconf = {"label": data["x"]} if isinstance(data.get("x"), str) else dict(data.get("x") or {})
     yconf = {"label": data["y"]} if isinstance(data.get("y"), str) else dict(data.get("y") or {})
 
-    xr, yr, at_most = _plot_ranges(pts, cons)
+    xr, yr, at_most = _plot_ranges(pts, cons, base)
     xt = nice_ticks(xr[0], xr[1], 5)
     yt = nice_ticks(yr[0], yr[1], 5)
     frame = PlotFrame(
@@ -386,7 +407,7 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
     out.append("</svg>")
 
     on_front_only = any(bool(q.get("front")) and idx not in nd_indices for idx, q in enumerate(pts))
-    baseline_label = None if not base else str(base.get("label") or "基线") + ("" if base_inside else "（在图外）")
+    baseline_label = None if not base else baseline_name(base.get("label")) + ("" if base_inside else "（在图外）")
     return "".join(out), render_legend(_scatter_legend(has_recorded_front, on_front_only, baseline_label, cons_drawn))
 
 

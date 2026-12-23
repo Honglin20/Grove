@@ -79,7 +79,7 @@ _FAIL_WORDS: dict[str, str] = {
     "idle_timeout": "脚本长时间没有输出",
     "matched_abort": "输出命中了中止规则",
     "killed": "脚本被终止",
-    "lost": "脚本进程丢失",
+    "lost": "作业进程丢失",
     "agent_failed": "子代理未能完成任务",
     "agent_aborted": "子代理被中断",
     "deliverable_missing": "没有产出约定的交付文件",
@@ -89,17 +89,35 @@ _FAIL_WORDS: dict[str, str] = {
 _JOB_MESSAGE_RE = re.compile(
     r"^Script job \S+ terminated with reason=(?P<reason>[a-z_:]+)(?: \(exit_code=(?P<code>-?\d+)\))?"
 )
+# What the engine adds when a job is declared lost (``runtime/_engine_reconcile.py``)
+_LOST_DETAIL_RE = re.compile(
+    r"; wrapper not seen for (?P<secs>[\d.]+)s on end; "
+    r"last heartbeat (?P<heartbeat>[^;]*); last output (?P<output>[^;]*);"
+)
+
+
+def _lost_text(secs: str, heartbeat: str, output: str) -> str:
+    said = f"作业进程丢失（{float(secs):g} 秒内持续不可见"
+    if heartbeat != "—":
+        said += f"；最后心跳 {heartbeat}"
+    if output != "—":
+        said += f"；最后输出 {output}"
+    return f"{said}）"
 
 
 def friendly_error(reason: str | None, message: str | None) -> str:
     """A failure a person can read: what went wrong, without the engine's identifiers.
 
     An exit code is kept when there is one (it is what the log is looked up by); a job id, a ``reason=`` key
-    and an English template are not. A message that is none of the known shapes is shown as it is.
+    and an English template are not. A lost job says how long it went unseen and when it was last heard from.
+    A message that is none of the known shapes is shown as it is.
     """
     msg = str(message or "").strip()
     job = _JOB_MESSAGE_RE.match(msg)
     if job:
+        lost = _LOST_DETAIL_RE.search(msg) if job.group("reason") == "lost" else None
+        if lost:
+            return _lost_text(lost.group("secs"), lost.group("heartbeat"), lost.group("output"))
         code = job.group("code")
         words = _FAIL_WORDS.get(job.group("reason") or "", "脚本终止")
         return f"{words}（退出码 {code}）" if code not in (None, "0") else words

@@ -195,7 +195,7 @@ def create_default_registry() -> CommandRegistry:
     )
     reg.register(
         "hook",
-        help="Internal host hook: PreToolUse sandbox check for Grove subagents",
+        help="Internal host hook: PreToolUse guard, Stop no-idle loop, and SubagentStop recovery",
         configure=cfg_hook,
         handler=handle_hook,
     )

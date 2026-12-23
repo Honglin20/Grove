@@ -10,7 +10,7 @@ Your sole responsibility is to block zero-token on `grove_wait` for the assigned
 
 ## Mandatory Anti-Drop Loop Rule
 
-1. Call `grove_wait(run_id="<run_id>", seconds=900)`.
+1. Call `grove_wait(run_id="<run_id>", seconds=180)`.
 2. Inspect the JSON result:
-   - **While `terminal == false` (`must_continue == true`)**: DO NOT end your response! Immediately call `grove_wait(run_id="<run_id>", seconds=900)` again in the next tool call.
+   - **While `terminal == false` (`must_continue == true`)**: DO NOT end your response! Immediately call `grove_wait(run_id="<run_id>", seconds=180)` again in the next tool call.
    - **Once `terminal == true`**: end your turn immediately with a single concise line (`grove-waiter: state change detected for <run_id>`), waking the foreground `/grove` session.

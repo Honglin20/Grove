@@ -37,6 +37,7 @@ from grove.runtime._contracts import (
     TaskRow,
 )
 from grove.runtime._proc import NO_WINDOW
+from grove.runtime.baseline import baseline_record
 from grove.runtime.loader import MissingInputError
 from grove.runtime.store import (
     SQLiteStore,
@@ -137,6 +138,7 @@ def _task_row_to_view(row: TaskRow, run_dir: Path) -> TaskView:
         status=row.status,
         dir=run_dir / "tasks" / row.task_id,
         role=row.role,
+        title=row.title,
         tag=row.tag,
         meta=json.loads(row.meta_json or "{}"),
         dispatch=row.dispatch_count,
@@ -244,6 +246,8 @@ class _DeliveryContext(ContextProtocol):
         self._panel_validator = panel_validator
         self._published_payload: tuple[list[dict[str, Any]], list[PanelValidationIssue]] | None = None
         self._pending_collections: list[Any] = []
+        # The baseline the method set during this event, written to the run directory once it has committed
+        self._pending_baseline: dict[str, Any] | None = None
         self._latest_headline: str | None = None
         self._notified_headline: str | None = None
         self._logs: list[str] = []
@@ -251,6 +255,9 @@ class _DeliveryContext(ContextProtocol):
     @property
     def wall_seconds(self) -> float:
         return self._wall_seconds
+
+    def set_baseline(self, label: str | None, metrics: Any, task_id: str | None = None) -> None:
+        self._pending_baseline = baseline_record(label, metrics, task_id=task_id)
 
     def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[PanelValidationIssue]:
         valid, issues = self._panel_validator.validate_panels(panels)

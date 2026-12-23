@@ -195,10 +195,10 @@ class TestHostAdapters:
         assert "Agent(grove-*)" in allow
         assert merged["permissions"]["deny"] == ["Bash(rm -rf /)"]
 
-        # Only PreToolUse is installed; it names no project and exits before Python when none is active.
+        # PreToolUse, Stop, and SubagentStop are installed; each exits before Python when no run is active.
         assert "grove hook" not in json.dumps(merged["hooks"]["SessionStart"])
         assert "echo user_hook" in json.dumps(merged["hooks"]["SessionStart"])  # the user's own hook stays
-        assert set(merged["hooks"]) == {"SessionStart", "PreToolUse"}
+        assert set(merged["hooks"]) == {"SessionStart", "PreToolUse", "Stop", "SubagentStop"}
         pretool_entries = merged["hooks"]["PreToolUse"]
         assert len(pretool_entries) == 1
         assert pretool_entries[0]["matcher"] == "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
@@ -206,6 +206,14 @@ class TestHostAdapters:
         assert command.startswith('[ -e "${CLAUDE_PROJECT_DIR}/.grove/guard.on" ] || exit 0; ')
         assert command.endswith(f" -m grove hook {host_key} PreToolUse")
         assert str(proj) not in command
+        for ev_name in ("Stop", "SubagentStop"):
+            ev_entries = merged["hooks"][ev_name]
+            assert len(ev_entries) == 1
+            assert ev_entries[0]["matcher"] == ""
+            ev_cmd = ev_entries[0]["hooks"][0]["command"]
+            assert ev_cmd.startswith('[ -e "${CLAUDE_PROJECT_DIR}/.grove/guard.on" ] || exit 0; ')
+            assert ev_cmd.endswith(f" -m grove hook {host_key} {ev_name}")
+            assert str(proj) not in ev_cmd
 
         # Idempotency: installing a second time must NOT duplicate hooks or permissions!
         install_host(proj, host=HostName(host_key), method_ref="demo_method")
@@ -213,6 +221,8 @@ class TestHostAdapters:
         assert merged_again["permissions"]["allow"].count("mcp__grove__*") == 1
         assert merged_again["enabledMcpjsonServers"].count("grove") == 1
         assert len(merged_again["hooks"]["PreToolUse"]) == len(merged["hooks"]["PreToolUse"])
+        assert len(merged_again["hooks"]["Stop"]) == len(merged["hooks"]["Stop"])
+        assert len(merged_again["hooks"]["SubagentStop"]) == len(merged["hooks"]["SubagentStop"])
 
         # The .bak keeps the state from before Grove first touched the file, even across reinstalls.
         assert json.loads((host_dir / "settings.json.bak").read_text(encoding="utf-8")) == existing_settings

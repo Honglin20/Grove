@@ -30,6 +30,7 @@ from grove.runtime._engine_context import (
     compute_and_apply_metrics,
     write_stall_state,
 )
+from grove.runtime.baseline import write_baseline
 from grove.runtime.loader import LoadedMethod
 from grove.runtime.store import SQLiteStore, write_json_atomic
 from grove.spec import (
@@ -68,6 +69,8 @@ class _EventFlush:
     jobs_to_terminate: list[JobRow]
     pending_collections: tuple[Any, ...] = ()
     event_task_id: str | None = None
+    # The baseline the method set while delivering this event; ``None`` when it set none
+    pending_baseline: dict[str, Any] | None = None
 
 
 def _flip_terminal_task_row(
@@ -218,6 +221,7 @@ def _insert_scheduled_task(
             kind=act.kind,
             status=TaskStatus.READY,
             role=act.role,
+            title=act.title,
             tag=act.tag,
             brief=act.brief,
             deliverables_json=json.dumps(t_dict["deliverables"], ensure_ascii=False),
@@ -392,6 +396,9 @@ def _deliver_event_in_tx(scope: DeliverScope, ev_row: EventRow, now: float) -> _
         jobs_to_terminate=jobs_to_terminate,
         pending_collections=tuple(ctx._pending_collections),
         event_task_id=ev_row.task_id,
+        pending_baseline=(
+            {**ctx._pending_baseline, "at": ctx._pending_baseline["at"] or now} if ctx._pending_baseline else None
+        ),
     )
 
 
@@ -445,6 +452,9 @@ def _flush_side_effects(scope: DeliverScope, flush: _EventFlush) -> bool:
                 "issues": [iss.to_dict() for iss in issues],
             },
         )
+    if flush.pending_baseline is not None:
+        # The event is committed: the baseline is now a fact of the run, and the page re-reads the panels for it
+        write_baseline(scope.rdir, flush.pending_baseline)
     ds_logs = _flush_dataset_collections(scope, flush)
     all_logs = [*flush.pending_logs, *ds_logs]
     if all_logs:

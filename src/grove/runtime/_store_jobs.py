@@ -62,8 +62,9 @@ class _StoreJobsLeasesMixin:
                 """
                 INSERT INTO dispatches (
                     run_id, task_id, dispatch, status, order_path, agent_session_id,
-                    summary, error_reason, error_message, started_at, finished_at, duration_seconds
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    summary, error_reason, error_message, started_at, finished_at,
+                    duration_seconds, last_activity_at, transcript_path
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     disp.run_id,
@@ -78,6 +79,8 @@ class _StoreJobsLeasesMixin:
                     disp.started_at,
                     disp.finished_at,
                     disp.duration_seconds,
+                    disp.last_activity_at,
+                    disp.transcript_path,
                 ),
             )
 
@@ -88,7 +91,8 @@ class _StoreJobsLeasesMixin:
                 UPDATE dispatches SET
                     status = ?, agent_session_id = ?, summary = ?,
                     error_reason = ?, error_message = ?,
-                    finished_at = ?, duration_seconds = ?
+                    finished_at = ?, duration_seconds = ?,
+                    last_activity_at = ?, transcript_path = ?
                 WHERE run_id = ? AND task_id = ? AND dispatch = ?
                 """,
                 (
@@ -99,11 +103,45 @@ class _StoreJobsLeasesMixin:
                     disp.error_message,
                     disp.finished_at,
                     disp.duration_seconds,
+                    disp.last_activity_at,
+                    disp.transcript_path,
                     disp.run_id,
                     disp.task_id,
                     disp.dispatch,
                 ),
             )
+
+    def touch_dispatch_activity(
+        self,
+        run_id: str,
+        task_id: str,
+        dispatch: int,
+        *,
+        now: float | None = None,
+        transcript_path: str | None = None,
+    ) -> None:
+        """Record subagent heartbeat activity on a running dispatch row."""
+        ts = time.time() if now is None else float(now)
+        with self.transaction():
+            if transcript_path:
+                self._conn.execute(
+                    """
+                    UPDATE dispatches
+                    SET last_activity_at = MAX(COALESCE(last_activity_at, 0.0), ?),
+                        transcript_path = COALESCE(NULLIF(?, ''), transcript_path)
+                    WHERE run_id = ? AND task_id = ? AND dispatch = ?
+                    """,
+                    (ts, transcript_path, run_id, task_id, int(dispatch)),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE dispatches
+                    SET last_activity_at = MAX(COALESCE(last_activity_at, 0.0), ?)
+                    WHERE run_id = ? AND task_id = ? AND dispatch = ?
+                    """,
+                    (ts, run_id, task_id, int(dispatch)),
+                )
 
     def get_dispatch(self, run_id: str, task_id: str, dispatch: int) -> DispatchRow | None:
         row = self._conn.execute(

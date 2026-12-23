@@ -37,7 +37,9 @@ _SERVER_INSTRUCTIONS = (
     "Grove Spec 3.2 atomic scheduling server. "
     "Before every new run call grove_prepare, show the full proposed configuration and end the turn "
     "for explicit user confirmation before writing grove.yml or calling grove_start. "
-    "Resume an existing run with grove_start(run_id). Drive runs via grove_next. "
+    "Resume an existing run with grove_start(run_id). Drive runs continuously via grove_next + grove_wait "
+    "(do NOT go idle while a run is running or stalled: launch dispatched subagents in the background, "
+    "block zero-token on grove_wait(run_id=..., seconds=180) until terminal == true, then call grove_next). "
     "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
     "and MUST call grove_done before ending their turn. "
     "Whenever grove_watch or grove_wait returns terminal == false (must_continue == true), "
@@ -152,10 +154,12 @@ def create_mcp_server(
     @server.tool(
         name="grove_next",
         description=(
-            "Reconcile finished background jobs, reclaim any subagents in exited that terminated without "
-            "calling grove_done, deliver pending events synchronously to the method state machine, "
-            "launch ready script tasks, claim up to max_parallel agent work orders, and return "
-            "{run_id, status, dispatch, spawn_waiter, headline?, attention?, finished?}."
+            "Reconcile finished background jobs and stale subagents, reclaim any subagents in exited that "
+            "terminated without calling grove_done, deliver pending events synchronously to the method state "
+            "machine, launch ready script tasks, claim up to max_parallel agent work orders, and return "
+            "{run_id, status, dispatch, spawn_waiter, wait_needed, headline?, attention?, finished?, instruction}. "
+            "Always follow the returned instruction: while the run is active, launch dispatched tasks in the "
+            "background and immediately call grove_wait(run_id, seconds=180) instead of going idle."
         ),
     )
     async def grove_next(
@@ -195,11 +199,12 @@ def create_mcp_server(
     @server.tool(
         name="grove_wait",
         description=(
-            "Block zero-token on background script completion, failure, or stall backoff wakeup for run_id "
-            "(up to 1200 seconds per window). MANDATORY ANTI-DROP CONTINUATION CONTRACT: Inspect the returned "
-            "JSON payload. Whenever terminal == false (must_continue == true), the run is still active and "
-            "only the current polling window expired — you MUST NOT end your response turn; you MUST immediately "
-            "call grove_wait(run_id=..., seconds=...) again until terminal == true."
+            "Block zero-token on background script completion, running subagent progress, failure, or stall "
+            "backoff wakeup for run_id (default 180s, up to 1200s per window). MANDATORY ANTI-DROP CONTINUATION "
+            "CONTRACT: Inspect the returned JSON payload. Whenever terminal == false (must_continue == true), "
+            "the run is still active and only the current polling window expired — you MUST NOT end your "
+            "response turn or go idle; you MUST immediately call grove_wait(run_id=..., seconds=180) again "
+            "until terminal == true, then immediately call grove_next(run_id=...)."
         ),
     )
     async def grove_wait(
