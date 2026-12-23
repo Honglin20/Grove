@@ -30,43 +30,58 @@ def _seconds_line(label: str, key: str, seconds: Any) -> str:
 
 def _summary_json(run_payload: Mapping[str, Any], run_id: str) -> str:
     """``summary.json``: what a person or a script reads first about a run."""
-    return json.dumps(
-        {
-            "run_id": run_id,
-            "project_name": run_payload["project_name"],
-            "project_dir": run_payload["project_dir"],
-            "method_name": run_payload["method_name"],
-            "goal": run_payload["goal"],
-            "status": run_payload["status"],
-            "status_sentence": run_payload["status_sentence"],
-            "finish_reason": run_payload["finish_reason"],
-            "finish_summary": run_payload["finish_summary"],
-            "finish_task_id": run_payload.get("finish_task_id"),
-            "apply_command": run_payload.get("apply_command"),
-            "headline": run_payload["headline"],
-            "created_at": run_payload["created_at"],
-            "updated_at": run_payload["updated_at"],
-            "finished_at": run_payload["finished_at"],
-            "metrics": run_payload["metrics"],
-            "task_counts": run_payload["task_counts"],
-            "pinned_stats": run_payload["pinned_stats"],
-            "dropped_panel_issues": run_payload["dropped_panel_issues"],
-            "tasks": [
-                {
-                    "task_id": t["task_id"],
-                    "name": t["name"],
-                    "kind": t["kind"],
-                    "role": t["role"],
-                    "status": t["status"],
-                    "duration": t["duration"],
-                    "summary": t["summary"],
-                }
-                for t in run_payload["all_tasks"]
-            ],
-        },
-        ensure_ascii=False,
-        indent=2,
-    ) + "\n"
+    return (
+        json.dumps(
+            {
+                "run_id": run_id,
+                "project_name": run_payload["project_name"],
+                "project_dir": run_payload["project_dir"],
+                "method_name": run_payload["method_name"],
+                "goal": run_payload["goal"],
+                "baseline": run_payload.get("baseline"),
+                "status": run_payload["status"],
+                "status_sentence": run_payload["status_sentence"],
+                "finish_reason": run_payload["finish_reason"],
+                "finish_summary": run_payload["finish_summary"],
+                "finish_task_id": run_payload.get("finish_task_id"),
+                "apply_command": run_payload.get("apply_command"),
+                "headline": run_payload["headline"],
+                "created_at": run_payload["created_at"],
+                "updated_at": run_payload["updated_at"],
+                "finished_at": run_payload["finished_at"],
+                "metrics": run_payload["metrics"],
+                "task_counts": run_payload["task_counts"],
+                "pinned_stats": run_payload["pinned_stats"],
+                "dropped_panel_issues": run_payload["dropped_panel_issues"],
+                "tasks": [
+                    {
+                        "task_id": t["task_id"],
+                        "name": t["name"],
+                        "kind": t["kind"],
+                        "role": t["role"],
+                        "status": t["status"],
+                        "duration": t["duration"],
+                        "summary": t["summary"],
+                    }
+                    for t in run_payload["all_tasks"]
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def _baseline_section(baseline: Mapping[str, Any] | None) -> list[str]:
+    """The baseline section of ``summary.md``: what it is, and what it measured; nothing when there is none."""
+    if not baseline:
+        return []
+    lines = ["", f"## 基线：`{baseline.get('label')}`", ""]
+    for name, metric in (baseline.get("metrics") or {}).items():
+        unit = f" {metric['unit']}" if isinstance(metric, Mapping) and metric.get("unit") else ""
+        lines.append(f"- **{name}**：`{metric['value']}{unit}`" if isinstance(metric, Mapping) else f"- **{name}**")
+    return lines
 
 
 def _summary_markdown(run_payload: Mapping[str, Any], run_id: str) -> str:
@@ -83,6 +98,7 @@ def _summary_markdown(run_payload: Mapping[str, Any], run_id: str) -> str:
     ]
     if run_payload["goal"]:
         lines.append(f"- **目标**：{run_payload['goal']}")
+    lines.extend(_baseline_section(run_payload.get("baseline")))
     if run_payload.get("finish_summary"):
         lines.append(f"- **完成结论**：{run_payload['finish_summary']}")
     if run_payload.get("finish_task_id"):

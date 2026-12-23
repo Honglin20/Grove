@@ -26,6 +26,7 @@ from grove.runtime._schedule_done import (
     validate_and_record_done,
 )
 from grove.runtime.orders import build_dispatch_prompt, write_work_order
+from grove.runtime.plan import display_title
 from grove.runtime.store import SQLiteStore
 from grove.spec import (
     DispatchStatus,
@@ -442,6 +443,9 @@ def claim_agent_dispatches(
             {
                 "task_id": task.task_id,
                 "task_name": task.name,
+                "title": task.title,
+                # The work order is written now, before the agent states its purpose, so its title is the method's
+                "display_title": display_title(task.name, task.title, ""),
                 "role": task.role or "agent",
                 "agent_name": f"grove-{run.method_name}-{task.role or 'agent'}",
                 "dispatch": dispatch_num,

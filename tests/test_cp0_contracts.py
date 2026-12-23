@@ -180,9 +180,12 @@ class TestSpecConstantsAndEnums:
             "ink",
             "ink2",
             "ink3",
+            # The run's baseline, drawn by the base layer alone (2026-12-23 node-page work order §4.3)
+            "baseline",
         }
         assert set(COLOR_ROLES) == expected_roles
         assert set(ColorRole) == expected_roles
+        assert COLOR_ROLES[-1] == "baseline"  # added at the end: the sixteen roles a method names keep their order
 
         assert tuple(VALID_NODE_STATES) == ("pending", "running", "done", "failed")
         assert set(NodeState) == {"pending", "running", "done", "failed"}

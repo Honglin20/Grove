@@ -35,10 +35,12 @@
 
   function eventColumns(run) {
     const taskOf = (id) => (run.all_tasks || []).find((x) => x.task_id === id);
+    const taskName = (e) => String((taskOf(e.task_id) || {}).display_title || e.task_id || "");
     const taskCell = (e) => {
       if (!e.task_id) return `<span class="dim">—</span>`;
       const task = taskOf(e.task_id);
-      return `${task ? `<span class="cell-main">${esc(task.name)}</span>` : ""}<span class="cell-sub mono">${esc(e.task_id)}</span>`;
+      // A task the run still lists is called by what it is for; otherwise only its number is known
+      return task ? views.taskName(task) : `<span class="cell-sub mono">${esc(e.task_id)}</span>`;
     };
     return [
       {
@@ -60,7 +62,7 @@
         k: "task",
         label: "任务",
         first: "asc",
-        sort: (e) => String((taskOf(e.task_id) || {}).name || e.task_id || ""),
+        sort: taskName,
         render: taskCell,
       },
       { k: "summary", label: "详情", render: (e) => `<span class="wrap-cell">${esc(e.summary || "")}</span>` },

@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     role TEXT,
+    title TEXT,
     tag TEXT,
     brief TEXT NOT NULL DEFAULT '',
     deliverables_json TEXT NOT NULL DEFAULT '[]',

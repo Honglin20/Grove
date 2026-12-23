@@ -49,9 +49,12 @@
     return `<div class="tbl-scroll"><table class="bt data-table" data-table="${esc(cfg.id)}"><thead><tr>${cfg.cols.map(kit.sortHead).join("")}</tr></thead><tbody>${body}</tbody></table></div>${foot}`;
   }
 
-  // A task as a table cell says it: its name, and its id below in smaller type
+  // A task as a table cell says it: what it is for, and its role and id below in smaller type
+  const taskLabel = (t) => t.display_title || t.name || t.task_id;
+
   function taskName(t) {
-    return `<span class="nowrap"><span class="cell-main">${esc(t.name || t.task_id)}</span><span class="cell-sub mono" title="${esc(t.task_id)}">${esc(t.task_id)}</span></span>`;
+    const tag = [t.role || (t.kind === "script" ? "脚本" : ""), t.task_id].filter(Boolean).join(" · ");
+    return `<span class="nowrap"><span class="cell-main">${esc(taskLabel(t))}</span><span class="cell-sub mono" title="${esc(t.task_id)}">${esc(tag)}</span></span>`;
   }
 
   function emptyRow(span, text) {
@@ -218,6 +221,7 @@
   G.afterDraw(applyLayers);
 
   views.taskName = taskName;
+  views.taskLabel = taskLabel;
   views.emptyRow = emptyRow;
   views.dataTable = dataTable;
   views.withCsv = withCsv;

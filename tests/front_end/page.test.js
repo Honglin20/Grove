@@ -280,6 +280,32 @@ describe("the page and its data", () => {
     assert.equal(new Set(keys).size, keys.length, keys.join(", "));
   });
 
+  test("in the task table a task is called by what it is for, its role and number being the small label under it", async () => {
+    const run = {
+      run_id: "r-1",
+      project_id: "p-1",
+      status: "finished",
+      task_counts: {},
+      metrics: {},
+      all_tasks: [
+        { task_id: "t-0001", name: "coder", role: "coder", kind: "agent", display_title: "把通道数减半，并保持精度", status: "done" },
+        { task_id: "t-0007", name: "probe", kind: "script", status: "done" },
+      ],
+    };
+    const { page, drawings } = drawnPage([LIST, run]);
+    page.location.hash = "#/run/r-1/tables?project=p-1";
+    await page.Grove.renderRoute();
+    const cell = (id) => drawings.at(-1).match(new RegExp(`<tr class="clickable" data-key="t:${id}"[^>]*>(.*?)</tr>`))[1].match(/<td>(.*?)<\/td>/)[1];
+    assert.equal(
+      cell("t-0001"),
+      '<span class="nowrap"><span class="cell-main">把通道数减半，并保持精度</span><span class="cell-sub mono" title="t-0001">coder · t-0001</span></span>',
+    );
+    assert.equal(
+      cell("t-0007"),
+      '<span class="nowrap"><span class="cell-main">probe</span><span class="cell-sub mono" title="t-0007">脚本 · t-0007</span></span>',
+    );
+  });
+
   test("where the width folds the sidebar, its button opens it at the first press and closes it at the next", async () => {
     const { page, listeners, drawings } = drawnPage([LIST]);
     page.innerWidth = 1000;
@@ -334,6 +360,37 @@ describe("the page and its data", () => {
     assert.ok(ticked() && picked(), page.location.hash);
     assert.equal(await press(box), true);
     assert.ok(!ticked() && !picked(), page.location.hash);
+  });
+});
+
+describe("how a task is named", () => {
+  const { G } = loadPage({ hash: "#/run/r-1/overview?project=p-1" });
+
+  test("a task is called by what it is for, with its role and number below in smaller type", () => {
+    const named = G.views.taskName({ task_id: "t-0003", name: "coder", role: "coder", display_title: "把通道数减半，并保持精度", status: "running" });
+    assert.equal(
+      named,
+      '<span class="nowrap"><span class="cell-main">把通道数减半，并保持精度</span><span class="cell-sub mono" title="t-0003">coder · t-0003</span></span>',
+    );
+  });
+
+  test("without a title it is called by its role, and a script by what it is; without either, by its number", () => {
+    const main = (html) => html.match(/<span class="cell-main">(.*?)<\/span>/)[1];
+    const sub = (html) => html.match(/<span class="cell-sub mono"[^>]*>(.*?)<\/span>/)[1];
+    const agent = G.views.taskName({ task_id: "t-0001", name: "architect", role: "architect", status: "done" });
+    assert.equal(main(agent), "architect");
+    assert.equal(sub(agent), "architect · t-0001");
+    const script = G.views.taskName({ task_id: "t-0007", name: "probe", kind: "script", status: "done" });
+    assert.equal(main(script), "probe");
+    assert.equal(sub(script), "脚本 · t-0007");
+    const bare = G.views.taskName({ task_id: "t-0009", status: "done" });
+    assert.equal(main(bare), "t-0009");
+    assert.equal(sub(bare), "t-0009");
+  });
+
+  test("what a task is called is shown as text, never as markup", () => {
+    const named = G.views.taskName({ task_id: "t-0001", name: "coder", role: "coder", display_title: HOSTILE, status: "done" });
+    assert.ok(!named.includes("<img") && named.includes("&lt;img src=x onerror=alert(1)&gt;"));
   });
 });
 

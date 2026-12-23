@@ -133,7 +133,8 @@ def render_work_order_markdown(
         readonly_parts.append(f"受保护路径 ({', '.join(protected_paths)})")
 
     lines: list[str] = [
-        f"# 工单 {task.task_id}",
+        # The title says what the task is for; the task's number is on the next line
+        f"# 工单：{task.title or task.name}",
         (
             f"run_id: {run.run_id} | task_id: {task.task_id} | dispatch: {dispatch} | "
             f"task_name: {task.name} | role: {task.role or 'agent'}"

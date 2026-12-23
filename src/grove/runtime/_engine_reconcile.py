@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from grove.runtime._contracts import (
@@ -30,7 +31,42 @@ from grove.spec import (
 )
 
 
-def _enqueue_reconciled_job_event(store: SQLiteStore, run_id: str, inspected: JobRow, now: float) -> None:
+def _clock_text(stamp: float | None) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(stamp)) if stamp else "—"
+
+
+def _last_output_time(log_path: str | None) -> float | None:
+    if not log_path:
+        return None
+    try:
+        return os.path.getmtime(log_path)
+    except OSError:
+        return None
+
+
+def lost_job_detail(supervisor: ProcessSupervisorProtocol, job: JobRow) -> str:
+    """What is known when a job is declared lost, for the task's failure message.
+
+    A job is declared lost only once its wrapper has gone unseen for a while (``runtime/jobs.py``), so this
+    says how long that was and when the wrapper was last heard from.
+    """
+    confirm = float(getattr(supervisor, "lost_confirm_seconds", 0.0) or 0.0)
+    return (
+        f"wrapper not seen for {confirm:g}s on end; last heartbeat {_clock_text(job.heartbeat_at)}; "
+        f"last output {_clock_text(_last_output_time(job.log_path))}; log {job.log_path or '—'}"
+    )
+
+
+def _failure_message(job: JobRow, reason: object, lost_detail: str | None) -> str:
+    message = f"Script job {job.job_id} terminated with reason={reason} (exit_code={job.exit_code})"
+    if reason == FailReason.LOST and lost_detail:
+        return f"{message}; {lost_detail}"
+    return message
+
+
+def _enqueue_reconciled_job_event(
+    store: SQLiteStore, run_id: str, inspected: JobRow, now: float, *, lost_detail: str | None = None
+) -> None:
     """Enqueue idempotent ``TASK_DONE`` or ``TASK_FAILED`` for a terminated script job."""
     finished_ts = inspected.finished_at or now
     dur = max(0.0, finished_ts - inspected.started_at)
@@ -76,10 +112,7 @@ def _enqueue_reconciled_job_event(store: SQLiteStore, run_id: str, inspected: Jo
         idempotency_key=f"task_term:{inspected.task_id}",
         payload={
             "reason": str(reason),
-            "message": (
-                f"Script job {inspected.job_id} terminated with reason={reason} "
-                f"(exit_code={inspected.exit_code})"
-            ),
+            "message": _failure_message(inspected, reason, lost_detail),
             "matched_line": inspected.matched_line,
             "output_json": out_obj,
             "exit_code": inspected.exit_code,
@@ -126,7 +159,8 @@ def phase1_reconcile(
 
         resource_pool.release_for_holder(run_id=run_id, holder_id=inspected.job_id)
         store.release_leases_for_holder(run_id, inspected.job_id, released_at=inspected.finished_at or now)
-        _enqueue_reconciled_job_event(store, run_id, inspected, now)
+        detail = lost_job_detail(supervisor, inspected) if inspected.status is JobStatus.LOST else None
+        _enqueue_reconciled_job_event(store, run_id, inspected, now, lost_detail=detail)
 
     idle_timeout = _resolve_agent_idle_timeout(store.get_run(run_id))
     if idle_timeout is not None:
