@@ -498,9 +498,11 @@ class WaitOutcome:
         if not self.terminal:
             object.__setattr__(self, "must_continue", True)
             if not self.instruction:
+                from grove.spec import DEFAULT_WAIT_SECONDS
+
                 default_instruction = (
                     "RUN STILL ACTIVE (wait window expired without a state change). "
-                    "Do NOT end your response or go idle. Immediately call grove_wait(run_id=..., seconds=180) "
+                    f"Do NOT end your response or go idle. Immediately call grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
                     "again to continue monitoring until terminal == true."
                 )
                 object.__setattr__(self, "instruction", default_instruction)

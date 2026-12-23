@@ -86,8 +86,10 @@ The host may discover roles written by `grove_prepare` only on a later user turn
    Grove agent checkpoint. Do not call any tools and do not read any files. Reply with exactly: GROVE_AGENT_OK
    ```
 2. The reply contains `GROVE_AGENT_OK`: the agent is loaded. Carry on.
-3. Unknown agent type (including a rejected dispatch): stop this turn. No sleeps, same-turn retries, fallback
-   agents, new runs or further work orders. Name the pending agent and ask the user to send “继续” in this
-   session to retry. For a pending new run, keep the approved proposal unsaved and retry step 5 of Section 1.
-   For an existing run, retry the failed agent checkpoint before resuming that run by ID to reclaim unlaunched orders.
+3. Unknown agent type (including a rejected dispatch): if an active run already exists, call
+   `grove_control(run_id="<run_id>", action="yield")` first so the Stop hook releases this turn, then stop this
+   turn. No sleeps, same-turn retries, fallback agents, new runs or further work orders. Name the pending agent
+   and ask the user to send “继续” in this session to retry. For a pending new run, keep the approved proposal
+   unsaved and retry step 5 of Section 1. For an existing run, retry the failed agent checkpoint before resuming
+   that run by ID to reclaim unlaunched orders.
 4. On any other failure or unexpected reply, stop and report it.

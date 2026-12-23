@@ -201,7 +201,7 @@ class TestHostAdapters:
         assert set(merged["hooks"]) == {"SessionStart", "PreToolUse", "Stop", "SubagentStop"}
         pretool_entries = merged["hooks"]["PreToolUse"]
         assert len(pretool_entries) == 1
-        assert pretool_entries[0]["matcher"] == "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
+        assert pretool_entries[0]["matcher"] == ""
         command = pretool_entries[0]["hooks"][0]["command"]
         assert command.startswith('[ -e "${CLAUDE_PROJECT_DIR}/.grove/guard.on" ] || exit 0; ')
         assert command.endswith(f" -m grove hook {host_key} PreToolUse")

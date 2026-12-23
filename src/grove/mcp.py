@@ -25,6 +25,7 @@ from grove.runtime.schedule import GroveDoneValidationError
 from grove.spec import (
     DEFAULT_WAIT_SECONDS,
     DEFAULT_WATCH_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS,
     MCP_TOOL_NAMES,
     PACKAGE_VERSION,
     SPEC_VERSION,
@@ -39,7 +40,7 @@ _SERVER_INSTRUCTIONS = (
     "for explicit user confirmation before writing grove.yml or calling grove_start. "
     "Resume an existing run with grove_start(run_id). Drive runs continuously via grove_next + grove_wait "
     "(do NOT go idle while a run is running or stalled: launch dispatched subagents in the background, "
-    "block zero-token on grove_wait(run_id=..., seconds=180) until terminal == true, then call grove_next). "
+    f"block zero-token on grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) until terminal == true, then call grove_next). "
     "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
     "and MUST call grove_done before ending their turn. "
     "Whenever grove_watch or grove_wait returns terminal == false (must_continue == true), "
@@ -159,7 +160,7 @@ def create_mcp_server(
             "machine, launch ready script tasks, claim up to max_parallel agent work orders, and return "
             "{run_id, status, dispatch, spawn_waiter, wait_needed, headline?, attention?, finished?, instruction}. "
             "Always follow the returned instruction: while the run is active, launch dispatched tasks in the "
-            "background and immediately call grove_wait(run_id, seconds=180) instead of going idle."
+            f"background and immediately call grove_wait(run_id, seconds={DEFAULT_WAIT_SECONDS}) instead of going idle."
         ),
     )
     async def grove_next(
@@ -200,10 +201,10 @@ def create_mcp_server(
         name="grove_wait",
         description=(
             "Block zero-token on background script completion, running subagent progress, failure, or stall "
-            "backoff wakeup for run_id (default 180s, up to 1200s per window). MANDATORY ANTI-DROP CONTINUATION "
+            f"backoff wakeup for run_id (default {DEFAULT_WAIT_SECONDS}s, up to {MAX_WAIT_SECONDS}s per window). MANDATORY ANTI-DROP CONTINUATION "
             "CONTRACT: Inspect the returned JSON payload. Whenever terminal == false (must_continue == true), "
             "the run is still active and only the current polling window expired — you MUST NOT end your "
-            "response turn or go idle; you MUST immediately call grove_wait(run_id=..., seconds=180) again "
+            f"response turn or go idle; you MUST immediately call grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) again "
             "until terminal == true, then immediately call grove_next(run_id=...)."
         ),
     )
@@ -285,10 +286,11 @@ def create_mcp_server(
     @server.tool(
         name="grove_control",
         description=(
-            "Explicitly stop an active run (terminal transition; stopped runs cannot be resumed). "
-            "Defaults to jobs='kill' to terminate active background processes cleanly and release leased resources; "
-            "pass jobs='wait' only if active background processes should finish on their own "
-            "(new runs remain blocked until they exit)."
+            "Control an active run. action='stop' (default) permanently stops the run (terminal transition; "
+            "cannot be resumed) and defaults to jobs='kill' to terminate active background processes cleanly "
+            "and release leased resources (pass jobs='wait' only to let active processes finish on their own). "
+            "action='yield' keeps the run active and releases the Stop hook for this turn so the session can "
+            "hand control back to the user (e.g. during an agent checkpoint) until the next grove_start/next/wait."
         ),
     )
     async def grove_control(

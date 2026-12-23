@@ -79,8 +79,24 @@ def clear_hook_bindings(project_dir: Path, *, run_id: str | None = None, task_id
     return removed
 
 
+def extract_subagent_id(payload: Mapping[str, Any]) -> str | None:
+    """Return the subagent identifier from a hook payload, or ``None`` for the main session.
+
+    Claude Code / CAC only populate ``agent_id`` (or ``subagent_id`` / ``agent_session_id``) inside a
+    subagent. Never fall back to ``session_id`` or ``transcript_path``, which belong to the main session.
+    """
+    for key in ("agent_id", "subagent_id", "agent_session_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def derive_agent_session_key(payload: Mapping[str, Any]) -> str:
-    for key in ("agent_id", "subagent_id", "agent_session_id", "transcript_path", "session_id"):
+    subagent_id = extract_subagent_id(payload)
+    if subagent_id:
+        return subagent_id
+    for key in ("transcript_path", "session_id"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -104,13 +120,19 @@ class _BoundTask:
     run_id: str
     task_id: str
     dispatch: int = 0
+    fenced_reason: str | None = None
 
 
 def _extract_transcript_path(payload: Mapping[str, Any]) -> str | None:
-    for key in ("agent_transcript_path", "transcript_path"):
-        val = payload.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+    """Return the subagent's own transcript path when provided.
+
+    Never use ``transcript_path``: in Claude Code ``PreToolUse``, ``transcript_path`` is the *main*
+    session's transcript, which is updated on every foreground ``grove_wait`` turn and would falsely
+    keep a hung subagent looking alive forever.
+    """
+    val = payload.get("agent_transcript_path")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
     return None
 
 
@@ -120,7 +142,7 @@ def _bound_running_task(
     *,
     transcript_path: str | None = None,
 ) -> _BoundTask | None:
-    """The task an agent is bound to, when that task is running; ``None`` otherwise.
+    """The task a subagent is bound to, when running or fenced after abort/supersession; ``None`` otherwise.
 
     The main session is never bound; importing the store only here keeps its cost off its tool calls.
     """
@@ -137,10 +159,29 @@ def _bound_running_task(
     with SQLiteStore(db_file) as store:
         run_row = store.get_run(run_id)
         task_row = store.get_task(run_id, task_id)
-        if run_row is None or task_row is None or task_row.status is not TaskStatus.RUNNING:
+        if run_row is None or task_row is None:
+            return None
+        disp_row = store.get_dispatch(run_id, task_id, dispatch_num) if dispatch_num > 0 else None
+        if dispatch_num > 0 and (
+            (disp_row is not None and disp_row.status is DispatchStatus.ABORTED)
+            or task_row.dispatch_count > dispatch_num
+        ):
+            status_label = str(disp_row.status) if disp_row is not None else "superseded"
+            return _BoundTask(
+                run_row=run_row,
+                task_row=task_row,
+                run_id=run_id,
+                task_id=task_id,
+                dispatch=dispatch_num,
+                fenced_reason=(
+                    f"Grove dispatch {dispatch_num} of task {task_id!r} was reclaimed ({status_label}; "
+                    f"active dispatch={task_row.dispatch_count}). Stop working immediately to avoid "
+                    f"corrupting the workspace of a retried dispatch."
+                ),
+            )
+        if task_row.status is not TaskStatus.RUNNING:
             return None
         if dispatch_num > 0:
-            disp_row = store.get_dispatch(run_id, task_id, dispatch_num)
             now = time.time()
             needs_touch = disp_row is not None and (
                 disp_row.last_activity_at is None
@@ -245,6 +286,22 @@ def _bind_to_order_task(
     return True
 
 
+def _deny_tool_response(tool_name: str, deny_reason: str) -> tuple[int, str, str]:
+    deny_json = json.dumps(
+        {
+            "decision": "block",
+            "reason": deny_reason,
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": deny_reason,
+            },
+        },
+        ensure_ascii=False,
+    )
+    return (2, deny_json + "\n", f"Grove PreToolUse guard blocked {tool_name}: {deny_reason}\n")
+
+
 def _guard_verdict(
     project_dir: Path,
     bound: _BoundTask,
@@ -255,6 +312,7 @@ def _guard_verdict(
     """What the guard decides about the call of an agent bound to a task: nothing to say when it is allowed,
     the block a host reads out when it is not."""
     from grove.host._stop_hooks import STOP_HOOK_STATE_FILE
+    from grove.runtime.driver import DRIVER_PROGRESS_FILE, DRIVER_SESSION_FILE
 
     run_row, task_row, run_id, task_id = bound.run_row, bound.task_row, bound.run_id, bound.task_id
     run_dir = project_dir / ".grove" / "runs" / run_id
@@ -272,6 +330,8 @@ def _guard_verdict(
         HOOK_BINDINGS_DIR,
         LEGACY_HOOK_BINDINGS_FILE,
         STOP_HOOK_STATE_FILE,
+        DRIVER_SESSION_FILE,
+        DRIVER_PROGRESS_FILE,
         f".grove/{GUARD_SENTINEL_NAME}",
     )
     allowed_write_dirs: list[Path] = [
@@ -292,20 +352,7 @@ def _guard_verdict(
     )
     if allowed:
         return (0, "", "")
-
-    deny_json = json.dumps(
-        {
-            "decision": "block",
-            "reason": deny_reason,
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": deny_reason,
-            },
-        },
-        ensure_ascii=False,
-    )
-    return (2, deny_json + "\n", f"Grove PreToolUse guard blocked {tool_name}: {deny_reason}\n")
+    return _deny_tool_response(tool_name, deny_reason)
 
 
 def execute_hook_event(
@@ -318,10 +365,11 @@ def execute_hook_event(
 ) -> tuple[int, str, str]:
     """Process ``grove hook <host> <event>`` payload and return ``(exit_code, stdout_str, stderr_str)``.
 
-    Handles ``PreToolUse`` (subagent binding, activity heartbeat, and Layer-1 workspace guard),
-    ``Stop`` (prevents the main session from going idle while a run is ``running``/``stalled``), and
-    ``SubagentStop`` (enforces ``grove_done`` and reclaims abnormally exiting subagents in 0s).
-    Without an unfinished run in the project (no ``.grove/guard.on``), every call exits immediately.
+    Handles ``PreToolUse`` (main-session driver registration, subagent binding, activity heartbeat,
+    reclaimed-dispatch fencing, and Layer-1 workspace guard), ``Stop`` (prevents the driving session from
+    going idle while a run is ``running``/``stalled``), and ``SubagentStop`` (enforces ``grove_done`` and
+    reclaims abnormally exiting subagents in 0s). Without an unfinished run in the project (no
+    ``.grove/guard.on``), every call exits immediately.
     """
     event_name = str(event).strip()
     if event_name not in ("PreToolUse", "Stop", "SubagentStop"):
@@ -360,18 +408,38 @@ def execute_hook_event(
         return (0, "", "")
 
     norm_tool = tool_name.strip().lower().rsplit("__", 1)[-1]
-    agent_key = derive_agent_session_key(payload)
+    subagent_id = extract_subagent_id(payload)
+
+    # Main session (no agent_id): never bind to a task order or apply subagent guard.
+    # Only record which main session is driving the run when it calls grove_start/next/wait.
+    if subagent_id is None:
+        from grove.runtime.driver import DRIVING_TOOL_NAMES, record_driver_session
+
+        if norm_tool in DRIVING_TOOL_NAMES:
+            raw_sid = payload.get("session_id")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                raw_rid = tool_input.get("run_id")
+                rid = raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None
+                record_driver_session(resolved_proj, raw_sid.strip(), run_id=rid)
+        return (0, "", "")
+
     tx_path = _extract_transcript_path(payload)
-    bound = load_hook_binding(resolved_proj, agent_key)
+    bound = load_hook_binding(resolved_proj, subagent_id)
     task = _bound_running_task(resolved_proj, bound, transcript_path=tx_path)
 
-    # 1. An agent is bound to the task whose work order it reads, unless it is bound to a running task already
+    # 0. Fence reclaimed/superseded subagent dispatches so zombies cannot mutate a retried worktree.
+    if task is not None and task.fenced_reason is not None:
+        if norm_tool == "grove_done":
+            return (0, "", "")
+        return _deny_tool_response(tool_name, task.fenced_reason)
+
+    # 1. A subagent is bound to the task whose work order it reads, unless bound to a running task already
     unbound_read = task is None and norm_tool in HOOK_READ_TOOLS
     if unbound_read and _bind_to_order_task(
         resolved_proj,
         host,
         tool_input,
-        agent_key,
+        subagent_id,
         transcript_path=tx_path,
     ):
         return (0, "", "")
@@ -389,6 +457,7 @@ __all__ = [
     "clear_hook_bindings",
     "derive_agent_session_key",
     "execute_hook_event",
+    "extract_subagent_id",
     "hook_binding_path",
     "load_hook_binding",
     "resolve_guard",
