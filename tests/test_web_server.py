@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -728,9 +729,11 @@ class TestReadOnlySqliteAndMultiProjectServer:
             runs_list = projects_data["runs"]
             assert [r["run_id"] for r in runs_list] == ["r-beta", "r-alpha"]
             assert runs_list[0]["best_text"] == "0.9650"
-            assert "1/10" in runs_list[0]["progress_text"]
+            # An older progress item that says 「1/10」 is read in the method's own units, with air around the slash
+            assert runs_list[0]["progress_text"] == "1 / 10"
             assert runs_list[1]["best_text"] == ""
-            assert "1" in runs_list[1]["progress_text"]
+            # Nothing of the method's own says how far this run is: not a task count, but 「尚无进展」
+            assert runs_list[1]["progress_text"] == "尚无进展" and runs_list[1]["progress"] is None
 
             # 3. Single run endpoint: natural status sentence, unset budget -> 不限, dropped panel warning
             run_b = _fetch_json(f"{base_url}/api/run?run_id=r-beta")
@@ -829,6 +832,23 @@ class TestReadOnlySqliteAndMultiProjectServer:
             srv.shutdown()
             srv.server_close()
 
+    def test_connections_a_page_opens_at_once_all_wait_for_the_server(self) -> None:
+        """A page asks for its scripts, styles and fonts over connections of their own, several at a time. One the
+        server has not taken yet waits in its queue; past the queue's end it is refused on Windows, and the page
+        comes up without a script and never draws itself."""
+        srv = create_server(host="127.0.0.1", port=0)
+        waiting: list[socket.socket] = []
+        try:
+            for _ in range(64):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(5.0)
+                sock.connect((srv.host, srv.port))
+                waiting.append(sock)
+        finally:
+            for sock in waiting:
+                sock.close()
+            srv.server_close()
+
 
 # ---------------------------------------------------------------------------
 # 2. WebExporter (Offline Archive + Detached Daemon Reuse) & Headless DOM Gate
@@ -920,7 +940,7 @@ class TestWebExporterAndHeadlessUi:
         CHROME_EXECUTABLE is None,
         reason="Chrome not found: install it or point GROVE_TEST_CHROME at the executable",
     )
-    def test_headless_chrome_dom_geometry_zero_overlaps_and_inspector_flow(
+    def test_headless_chrome_dom_geometry_zero_overlaps_and_node_page_flow(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         playwright_sync = pytest.importorskip("playwright.sync_api")
@@ -1123,19 +1143,23 @@ class TestWebExporterAndHeadlessUi:
                                 f"DOM defects at {vw}x{vh} {theme} {tab_hash}: {res}"
                             )
 
-                    # Verify clicking a step node opens the Right Task Inspector (hidden by default)
+                    # Clicking a step opens the step's own page (there is no side panel any more); the page of
+                    # the task it names carries the entry to the code diff
                     page.evaluate("location.hash = '#/run/r-ui/process'")
-                    page.wait_for_timeout(40)
-                    assert page.locator("#inspector").is_visible() is False
+                    page.wait_for_function("() => !document.documentElement.hasAttribute('data-loading')")
                     page.locator('[data-step-id="implement"]').click()
-                    page.wait_for_timeout(40)
-                    assert page.locator("#inspector").is_visible() is True
-                    assert "t-0001" in page.locator("#inspector").inner_text()
+                    page.wait_for_selector('[data-key="page:node"] [data-key^="step:"]')
+                    assert "/node/implement" in page.evaluate("() => location.hash")
+                    assert page.locator("#inspector").count() == 0
+                    assert "t-0001" in page.locator('[data-key="page:node"]').inner_text()
+                    page.locator('[data-key^="step:"]').first.click()
+                    page.wait_for_selector('[data-key="page:task"] [data-open-diff]')
+                    assert "/task/t-000" in page.evaluate("() => location.hash")
+                    assert "t-0001" in page.locator(".pagebar").inner_text()
 
                     # Clicking changed file opens Code Diff view with Unified & Side-by-Side toggle
                     page.locator("[data-open-diff]").first.click()
-                    page.wait_for_timeout(40)
-                    assert page.locator("#diff-Overlay, .diff-view").first.is_visible() is True
+                    page.wait_for_selector("#diff-overlay:not([hidden])")
                     res_u = page.evaluate(dom_check_js)
                     assert res_u == {"overlap": [], "svg": [], "trunc": []}
 
@@ -1143,6 +1167,10 @@ class TestWebExporterAndHeadlessUi:
                     page.wait_for_timeout(40)
                     res_s = page.evaluate(dom_check_js)
                     assert res_s == {"overlap": [], "svg": [], "trunc": []}
+                    # 返回 takes the diff off and leaves the task's page as it was
+                    page.locator("#diff-overlay [data-back]").click()
+                    page.wait_for_function("() => document.querySelector('#diff-overlay').hidden")
+                    assert "/task/t-000" in page.evaluate("() => location.hash")
                     page.close()
 
                 # Mandatory negative self-test proving dom_check_js catches all 3 defect classes
@@ -1175,30 +1203,26 @@ class TestWebExporterAndHeadlessUi:
 # ---------------------------------------------------------------------------
 
 
-def test_home_best_text_ignores_ratio_and_counter_pins() -> None:
+def test_home_progress_and_best_come_from_the_items_that_say_so() -> None:
     from grove.web.views import summarize_pinned_for_home as _summarize_pinned_for_home
 
+    # A round count is progress in rounds; a job count is not progress at all
     prog, best = _summarize_pinned_for_home(
         [
             {"id": "round", "value": "1/2", "caption": "当前轮次", "pin": True},
             {"id": "jobs", "value": "3/3", "caption": "后台作业", "pin": True},
-        ],
-        done_tasks=4,
-        total_tasks=9,
+        ]
     )
-    assert best == ""
-    assert "1/2" in prog
+    assert best == "" and prog == "1 / 2 轮"
 
     prog2, best2 = _summarize_pinned_for_home(
         [
             {"id": "best_score", "value": "0.9512", "caption": "当前最优", "pin": True},
             {"id": "cand_prog", "value": "14", "unit": "/20", "caption": "已完成候选", "pin": True},
-        ],
-        done_tasks=1,
-        total_tasks=2,
+        ]
     )
-    assert best2 == "0.9512"
-    assert "14/20" in prog2
+    assert best2 == "0.9512" and prog2 == "14 / 20 个候选"
 
-    prog3, best3 = _summarize_pinned_for_home([], done_tasks=2, total_tasks=5)
-    assert best3 == "" and "2 / 5" in prog3
+    # Nothing pinned is no progress at all, whatever the task counts were
+    prog3, best3 = _summarize_pinned_for_home([])
+    assert best3 == "" and prog3 == "尚无进展"

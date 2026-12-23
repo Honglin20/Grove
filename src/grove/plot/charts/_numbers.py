@@ -7,13 +7,23 @@ import math
 
 
 def decimals(low: float, high: float) -> int:
-    """Unified decimal places across an entire axis: <0.1 -> 3, <2 -> 2, else 0."""
+    """Unified decimal places across an entire axis: <0.1 -> 3, <2 -> 2, else 0.
+
+    A tick spacing those places cannot tell from its neighbour takes more: a span of 0.002 puts the ticks
+    0.0005 apart, and three places would write two of them alike."""
     span = abs(high - low)
-    if span < 0.1:
-        return 3
-    if span < 2.0:
-        return 2
-    return 0
+    dec = 3 if span < 0.1 else (2 if span < 2.0 else 0)
+    if span <= 0 or not math.isfinite(span):
+        return dec
+    ticks = nice_ticks(low, high, 5)
+    if len(ticks) < 2:
+        return dec
+    gap = ticks[1] - ticks[0]
+    need = 0
+    while need < 8 and abs(gap - round(gap)) >= 1e-6 * max(1.0, abs(gap)):
+        need += 1
+        gap *= 10.0
+    return max(dec, need)
 
 
 def fmt_axis_number(value: float, dec: int | None = None, *, plus: bool = False) -> str:

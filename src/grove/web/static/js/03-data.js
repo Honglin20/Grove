@@ -79,7 +79,7 @@
   const CARD_PAD_X = 48; // a chart card's left and right padding together, in px
   const GRID_GAP = 16; // between two half-width cards, in px
 
-  const layout = { full: 1000, half: 492, used: "", width: 1000 };
+  const layout = { full: 1000, half: 492, page: 860, used: "", width: 1000 };
   function measureLayout() {
     const main = document.querySelector("main.main");
     let width = main ? main.clientWidth - 48 : window.innerWidth - 300;
@@ -89,6 +89,10 @@
     const full = Math.max(480, Math.floor((width - CARD_PAD_X) / G.TEXT_SCALE));
     layout.full = Math.min(full, 2600);
     layout.half = Math.min(half, 1300);
+    // A node's or a task's page is laid out no wider than 1280 px (``.container.page``), its one chart a card
+    // spanning all of it
+    const page = Math.max(480, Math.floor((Math.min(width, 1280) - CARD_PAD_X - 2) / G.TEXT_SCALE));
+    layout.page = Math.min(page, 2600);
     layout.width = width; // how many pixels the content column has inside its padding
   }
 
@@ -108,9 +112,14 @@
       layout.used = `${layout.full}x${layout.half}`;
       return getJSON(`/api/run?${runParams({ w: layout.full, hw: layout.half })}`);
     },
+    // One of the documents a run was started from: what it is for, its research note, spec, evaluator, config
+    runDoc(docId) {
+      if (G.ARCHIVE) return Promise.resolve((G.ARCHIVE.run_docs || {})[docId] || null);
+      return getJSON(`/api/run-doc?${runParams({ doc: docId })}`);
+    },
     task(taskId) {
       if (G.ARCHIVE) return Promise.resolve((G.ARCHIVE.tasks_detail || {})[taskId] || null);
-      return getJSON(`/api/task?${runParams({ task_id: taskId })}`);
+      return getJSON(`/api/task?${runParams({ task_id: taskId, w: layout.page })}`);
     },
     log(taskId) {
       if (G.ARCHIVE) {
@@ -179,7 +188,7 @@
     // How long the wait before the next read: a run that is over gets a slower beat
     delay() {
       const r = G.route.current;
-      const run = r && r.view === "run" ? store.run : null;
+      const run = r && G.isRunPage(r) ? store.run : null;
       return run && G.TERMINAL_STATUSES.has(run.status) ? POLL_SETTLED_MS : POLL_LIVE_MS;
     },
     async kick() {

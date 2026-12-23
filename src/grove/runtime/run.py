@@ -89,6 +89,7 @@ from grove.runtime._wiring import (
     refresh_method_agents,
 )
 from grove.runtime.budget import BudgetTracker
+from grove.runtime.engine_mark import note_engine
 from grove.runtime.guard import WorkspaceGuard
 from grove.runtime.jobs import ProcessSupervisor
 from grove.runtime.loader import (
@@ -383,12 +384,16 @@ class RuntimeEngine:
         if run_id is not None and run_id.strip():
             target = run_id.strip()
             with run_lock(self.run_dir(target)):
+                note_engine(self.run_dir(target))
                 res = self._resume_existing_run(target)
             bump_driver_progress(self.project_dir, str(res.get("run_id") or target))
             return res
         clear_driver_state(self.project_dir)
         res = self._start_new_run()
         if res.get("run_id"):
+            started = self.run_dir(str(res["run_id"]))
+            with run_lock(started):
+                note_engine(started)
             bump_driver_progress(self.project_dir, str(res["run_id"]))
         return res
 
@@ -440,6 +445,7 @@ class RuntimeEngine:
         target_id = self._resolve_target_run_id(run_id)
         rdir = self.run_dir(target_id)
         with run_lock(rdir):
+            note_engine(rdir)
             try:
                 return self._next_step_locked(target_id, exited=tuple(exited or ()))
             finally:
@@ -459,6 +465,7 @@ class RuntimeEngine:
     ) -> dict[str, Any]:
         rdir = self.run_dir(run_id)
         with run_lock(rdir):
+            note_engine(rdir)
             try:
                 return self._complete_task_locked(run_id, task_id, dispatch, status=status, summary=summary)
             finally:
@@ -476,11 +483,15 @@ class RuntimeEngine:
         return complete_task_locked(self, run_id, task_id, dispatch, status=status, summary=summary)
 
     def wait_for_change(self, run_id: str, *, seconds: int | float = DEFAULT_WAIT_SECONDS) -> dict[str, Any]:
+        rdir = self.run_dir(run_id)
+        with run_lock(rdir):
+            note_engine(rdir)
         return wait_for_change(self, run_id, seconds=seconds)
 
     def watch_subprocess(self, run_id: str, task_id: str, **kwargs: Any) -> dict[str, Any]:
         rdir = self.run_dir(run_id)
         with HeldLock(run_lock_path(rdir)) as held:
+            note_engine(rdir)
             try:
                 return self._watch_subprocess_locked(run_id, task_id, held=held, **kwargs)
             finally:

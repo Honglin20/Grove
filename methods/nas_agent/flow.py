@@ -23,6 +23,7 @@ from grove.api import (
     Method,
     Note,
     Resumed,
+    set_baseline,
     Started,
     Task,
     TaskDone,
@@ -33,16 +34,21 @@ from grove.api import (
 
 from . import memory, pareto
 from .decisions import (
+    _extract_runner_or_direct_payload,
     handle_archive_event,
     handle_probe_event,
     handle_reflector_event,
     handle_train_event,
 )
-from .panels import _TERMINAL_ARCH_STAGES, publish_panels
+from .lineage import _TERMINAL_ARCH_STAGES
+from .metrics import read_metrics
+from .panels import publish_panels
 from .prompts import (
     _ARCH_ID_MENTION_RE,
     _RUNNER_ARGV,
+    BASELINE_LABELS,
     PROBE_ABORT_REGEX,
+    _watch_of,
     _arch_map,
     _build_architect_brief,
     _build_coder_task,
@@ -53,6 +59,7 @@ from .prompts import (
     _resolve_commit_dict,
     effective_max_architectures,
     effective_metrics,
+    has_two_stage_train,
     is_research_contract,
 )
 
@@ -67,6 +74,9 @@ def _ensure_state(ctx: ContextProtocol) -> dict[str, Any]:
         s["research_mode"] = rmode
         s["preparing"] = False
         s["research_ctx"] = None
+        s["calibrating"] = False
+        s["baseline"] = None
+        s["baseline_failed"] = False
         s["effective_primary_metric"] = None
         s["effective_primary_direction"] = None
         s["effective_secondary_metric"] = None
@@ -111,7 +121,8 @@ def _mint_architecture(
     arch_record: dict[str, Any] = {
         "id": arch_id,
         "order": idx,
-        "arch_name": f"pending_{arch_id}",
+        # Nameless until the architect proposes one: a node without a name is named by what its agent set out to do
+        "arch_name": "",
         "base_arch_id": note_hint,
         "lane": arch_id,
         "gen": 0,
@@ -159,6 +170,7 @@ def _mint_architecture(
         kind="agent",
         name="architect",
         role="architect",
+        title=f"提出方案 {idx}",
         brief=brief,
         deliverables=["proposal.json"],
         meta={"arch": arch_id, "stage": "architect"},
@@ -166,9 +178,75 @@ def _mint_architecture(
     )
 
 
+def _make_baseline_task(ctx: ContextProtocol) -> Task:
+    """Measure the code the run starts from with the evaluation command, so that candidates are judged against
+    it rather than against nothing."""
+    inp = ctx.inputs
+    watch = _watch_of(ctx, "probe_metrics_regex")
+    resources = dict(inp["probe_resources"]) if inp.get("probe_resources") else None
+    return Task(
+        kind="script",
+        name="baseline",
+        title="基线评测：未改动的代码",
+        argv=[str(x) for x in inp["probe_cmd"]],
+        workdir={"from": "HEAD"},
+        resources=resources,
+        timeout=str(inp["probe_timeout"]),
+        watch=watch,
+        meta={"arch": "baseline", "stage": "baseline"},
+    )
+
+
+def _calibrates(ctx: ContextProtocol, state: Mapping[str, Any]) -> bool:
+    """Whether the run measures its baseline before it proposes anything: explicit commands, asked for, not yet."""
+    if state.get("research_mode") or state.get("baseline") is not None:
+        return False
+    return bool(ctx.inputs.get("calibrate_baseline", True))
+
+
+def _baseline_from(
+    ctx: ContextProtocol, state: dict[str, Any], flat: Mapping[str, Any], *, source: str, task_id: str | None
+) -> dict[str, Any] | None:
+    """The baseline as one evaluation of the unmodified code read it: its primary and secondary metrics, in the
+    units the run measures them in; ``None`` when the output says neither.
+
+    Where an evaluation prints no primary metric, the proxy score stands in for it as it does for a candidate's,
+    unless a candidate's result comes from a second stage. The primary becomes the floor nothing is the best
+    below.
+    """
+    p_metric, _, s_metric, _ = effective_metrics(ctx, state)
+    scratch: dict[str, Any] = {}
+    read = read_metrics(scratch, flat, p_metric, s_metric)
+    primary = read["primary"]
+    if primary is None and "proxy_score" in flat and not has_two_stage_train(ctx, state):
+        primary = read["proxy"]
+    secondary = None if read["secondary"] is None or s_metric == p_metric else float(read["secondary"])
+    if primary is None and secondary is None:
+        return None
+    baseline: dict[str, Any] = {
+        "primary": None if primary is None else float(primary),
+        "secondary": secondary,
+        "task_id": task_id,
+        "source": source,
+        "converted_from": dict(scratch["converted_from"]),
+    }
+    state["baseline"] = baseline
+    if primary is not None:
+        state["best_primary"] = float(primary)
+    state["best_arch_id"] = None
+    metrics: dict[str, float] = {}
+    if primary is not None:
+        metrics[p_metric] = float(primary)
+    if secondary is not None:
+        metrics[s_metric] = secondary
+    set_baseline(ctx, BASELINE_LABELS[source], metrics, task_id=task_id)
+    return baseline
+
+
 def _refill(ctx: ContextProtocol, state: dict[str, Any]) -> list[Task]:
-    """Maintain up to ``max_concurrent`` synthesis pipelines with ``max_train_inflight`` backpressure."""
-    if state.get("preparing"):
+    """Maintain up to ``max_concurrent`` synthesis pipelines with ``max_train_inflight`` backpressure. Nothing
+    is proposed before the run knows its baseline."""
+    if state.get("preparing") or state.get("calibrating") or state.get("baseline_failed"):
         return []
     max_arch = effective_max_architectures(ctx, state)
     max_conc = max(1, int(ctx.inputs["max_concurrent"]))
@@ -200,7 +278,7 @@ def _refill(ctx: ContextProtocol, state: dict[str, Any]) -> list[Task]:
 
 def _is_fully_drained(ctx: ContextProtocol, state: Mapping[str, Any]) -> bool:
     """Return ``True`` strictly when budget is minted, notes queue is empty, and ALL pipelines finished."""
-    if state.get("preparing"):
+    if state.get("preparing") or state.get("calibrating") or state.get("baseline_failed"):
         return False
     max_arch = effective_max_architectures(ctx, state)
     if int(state.get("planned_minted", 0)) < max_arch:
@@ -269,6 +347,7 @@ class NasAgent(Method):
         return Task(
             kind="script",
             name="prepare",
+            title="读取研究说明和基线证据",
             workdir={"from": "HEAD"},
             argv=[*_RUNNER_ARGV, "prepare"],
             env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
@@ -307,11 +386,54 @@ class NasAgent(Method):
         state["effective_primary_direction"] = p_d
         state["effective_secondary_metric"] = s_m
         state["effective_secondary_direction"] = s_d
-        base_pri = data["baseline"]["primary"].get(p_m)
-        if isinstance(base_pri, (int, float)):
-            state["best_primary"] = float(base_pri)
-            state["best_arch_id"] = "baseline"
+        state["best_arch_id"] = None
+        # What the unmodified code measured is the baseline of the run, as in explicit mode
+        measured = data.get("baseline") if isinstance(data.get("baseline"), Mapping) else {}
+        flat, _, _ = _extract_runner_or_direct_payload({"metrics": measured})
+        _baseline_from(ctx, state, flat, source="prepare", task_id=event.task.id)
         return []
+
+    def _baseline_failed(self, ctx: ContextProtocol, state: dict[str, Any], detail: str) -> list[Action]:
+        """The baseline could not be measured: stop and ask, since nothing can be judged against it."""
+        state["calibrating"] = False
+        state["baseline_failed"] = True
+        publish_panels(ctx, state)
+        return [
+            Attention(
+                f"nas_agent 标定基线失败：{detail}。没有基线就没法判断方案是否超过了起点。"
+                "修好评估命令后继续运行会重新标定；不想标定，就把 calibrate_baseline 设为 false 重新开始。"
+            )
+        ]
+
+    def _handle_baseline_event(
+        self,
+        ctx: ContextProtocol,
+        state: dict[str, Any],
+        event: TaskDone | TaskFailed,
+    ) -> list[Action]:
+        state["calibrating"] = False
+        detail = ""
+        if isinstance(event, TaskFailed):
+            out_err = event.output_json.get("error") if isinstance(event.output_json, Mapping) else None
+            detail = f"reason={event.error.reason}"
+            if event.error.message:
+                detail += f"; message={event.error.message}"
+            if out_err:
+                detail += f"; detail={out_err}"
+        else:
+            flat, _, _ = _extract_runner_or_direct_payload(event.output_json)
+            baseline = _baseline_from(ctx, state, flat, source="probe", task_id=event.task.id)
+            if baseline is None:
+                p_metric, _, s_metric, _ = effective_metrics(ctx, state)
+                detail = f"输出里既没有 {p_metric!r} 也没有 {s_metric!r}: got {dict(flat)!r}"
+            else:
+                p_metric, _, s_metric, _ = effective_metrics(ctx, state)
+                measured = ((p_metric, baseline["primary"]), (s_metric, baseline["secondary"]))
+                said = "、".join(f"{name}={value:.4g}" for name, value in measured if value is not None)
+                ctx.headline(f"[nas_agent] 基线已标定（未改动的代码）：{said}", notify=True)
+        if detail:
+            return self._baseline_failed(ctx, state, detail)
+        return self._finish_or_actions(ctx, state, _refill(ctx, state))
 
     def _finish_or_actions(
         self,
@@ -332,6 +454,9 @@ class NasAgent(Method):
         state: dict[str, Any],
         event: TaskDone | TaskFailed,
     ) -> list[Action]:
+        if event.task.name == "baseline":
+            return self._handle_baseline_event(ctx, state, event)
+
         if event.task.name == "prepare":
             prep_acts = self._handle_prepare_event(ctx, state, event)
             if prep_acts and isinstance(prep_acts[0], Attention):
@@ -369,6 +494,11 @@ class NasAgent(Method):
                 state["preparing"] = True
                 publish_panels(ctx, state)
                 return [self._make_prepare_task(ctx)]
+            if _calibrates(ctx, state):
+                # The code the run starts from is measured first: nothing is proposed before it
+                state["calibrating"] = True
+                publish_panels(ctx, state)
+                return [_make_baseline_task(ctx)]
             actions = _refill(ctx, state)
             if actions:
                 p_m, p_d, s_m, s_d = effective_metrics(ctx, state)
@@ -390,6 +520,12 @@ class NasAgent(Method):
             return actions
 
         if isinstance(event, Resumed):
+            if state.get("baseline_failed"):
+                # The person who was asked says to go on: the baseline is measured again
+                state["baseline_failed"] = False
+                state["calibrating"] = True
+                publish_panels(ctx, state)
+                return [_make_baseline_task(ctx)]
             if state.get("research_mode") and state.get("research_ctx") is None and not state.get("preparing"):
                 state["preparing"] = True
                 return [self._make_prepare_task(ctx)]
@@ -420,6 +556,7 @@ class NasAgent(Method):
                         kind="agent",
                         name="architect",
                         role="architect",
+                        title=f"重新提出方案 {arch['order']}（第 {int(arch['architect_retries']) + 1} 次）",
                         brief=_build_architect_brief(ctx, state, arch),
                         deliverables=["proposal.json"],
                         meta={"arch": arch["id"], "stage": "architect", "retry": arch["architect_retries"]},

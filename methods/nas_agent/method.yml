@@ -129,7 +129,27 @@ inputs:
     enum: ["min", "max"]
     default: min
     description: 次优化指标方向
+  calibrate_baseline:
+    type: boolean
+    default: true
+    description: 显式命令模式下先在未改动的代码上跑一次 probe_cmd 标定基线（基线任务失败时停下来问人；设为 false 则不标定）
+  primary_must_hold:
+    type: boolean
+    default: true
+    description: 有基线时，候选在评估阶段的主指标不能劣于基线
+  secondary_target_ratio:
+    type: number
+    default: 1.0
+    description: 有基线时，候选的次指标要达到基线的多少：方向为 min 时目标是不高于「基线 × 比例」，为 max 时是不低于（如时延减半填 0.5）
   train_output_regex:
     type: string
     default: ""
     description: 可选的命名捕获组正则，用于从原生训练日志流提取指标
+  probe_metrics_regex:
+    type: array
+    default: []
+    description: 评估脚本输出的声明式指标正则数组（每个须有名为 value 的捕获组，可选 name、step、unit），作业输出据此画出曲线和进度
+  train_metrics_regex:
+    type: array
+    default: []
+    description: 训练脚本输出的声明式指标正则数组（同上）

@@ -33,6 +33,7 @@ window.Grove = window.Grove || {};
     ready: "排队中",
     cancelled: "已作废",
     pending: "未开始",
+    unfinished: "未完成",
   };
   // One colour for one meaning: under way is blue, needs a person is amber, no progress is coral, went well
   // is green, went badly is red, and what a person ended or what has not started is grey
@@ -47,6 +48,8 @@ window.Grove = window.Grove || {};
     ready: "queued",
     cancelled: "neutral",
     pending: "neutral",
+    // Left running where the run is over: it is a fact about the run, not a state that asks for anything
+    unfinished: "neutral",
   };
   const LIVE_STATUSES = new Set(["running", "attention", "stalled"]);
   const TERMINAL_STATUSES = new Set(["finished", "stopped", "failed"]);
@@ -300,6 +303,23 @@ window.Grove = window.Grove || {};
   G.TAB_LABEL = TAB_LABEL;
   G.STATUS_LABEL = STATUS_LABEL;
   G.TONE = TONE;
+  // A run that is not over and whose engine is gone (``runtime/engine_mark.py``): the page says so
+  // instead of 运行中, and its clock stands where it last changed
+  function engineGone(run) {
+    return !!run && !!run.engine && run.engine.alive === false && LIVE_STATUSES.has(run.status);
+  }
+
+  // What a run is called on a page: its status, or 运行已中断
+  function statusName(run) {
+    return engineGone(run) ? "运行已中断" : STATUS_LABEL[run.status] || run.status;
+  }
+
+  // When the run last changed: the last line a job printed where that is later than its row
+  const lastChange = (run) => run.last_activity || run.updated_at;
+
+  G.engineGone = engineGone;
+  G.statusName = statusName;
+  G.lastChange = lastChange;
   G.LIVE_STATUSES = LIVE_STATUSES;
   G.TERMINAL_STATUSES = TERMINAL_STATUSES;
   G.TASK_TERMINAL = TASK_TERMINAL;

@@ -16,7 +16,8 @@ from grove.plot.tokens import STATIC_DIR, chart_css
 from grove.web.canvas import DEFAULT_CHART_UNITS, half_chart_width
 from grove.web.detail import build_task_detail, enrich_transcript, read_full_task_log
 from grove.web.diffs import read_task_file
-from grove.web.payload import build_run_payload
+from grove.web.documents import read_run_document
+from grove.web.payload import build_run_payload, run_config
 
 # The page's scripts, one file per part; they share one global object and load in name order
 JS_DIR: Final[Path] = STATIC_DIR / "js"
@@ -146,8 +147,9 @@ def build_archive_bundle(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(run payload, everything the offline page reads)`` for one run.
 
-    Reads each task's detail, its diff and the files it changed or delivered, and the conversation of every
-    agent dispatch whose transcript is on file, so the offline page answers what the live one does.
+    Reads each task's detail, its diff and the files it changed or delivered, the conversation of every agent
+    dispatch whose transcript is on file, and the documents the run was started from, so the offline page
+    answers what the live one does.
     """
     run_dir = Path(run_dir).resolve()
     run_payload = build_run_payload(
@@ -182,6 +184,11 @@ def build_archive_bundle(
         if files:
             files_by_task[tid] = files
 
+    # What the run was started from, as the goal view reads it (``/api/run-doc`` live): the page cannot ask
+    # for it while it is offline
+    config = run_config(run_dir)
+    run_docs = {str(doc["id"]): read_run_document(config, project_dir, str(doc["id"])) for doc in run_payload["docs"]}
+
     bundle = {
         "generated_at": time.time(),
         "home_row": {key: run_payload[key] for key in _HOME_ROW_KEYS},
@@ -189,6 +196,7 @@ def build_archive_bundle(
         "tasks_detail": tasks_detail,
         "files": files_by_task,
         "transcripts": transcripts_by_task,
+        "run_docs": {doc_id: doc for doc_id, doc in run_docs.items() if doc is not None},
     }
     return run_payload, bundle
 

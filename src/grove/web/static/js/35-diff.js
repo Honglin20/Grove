@@ -114,6 +114,8 @@
   }
 
   detail.loadFullFile = ensureFullFile;
+  // How many files were read whole, for the page to know whether a load read anything
+  detail.filesRead = () => fullFiles.size;
 
   // A delivered file, whole
   function fullFilePane(taskId, path) {
@@ -143,7 +145,7 @@
     if (opening.fileOnly && opening.current) return fullFilePane(taskId, opening.current);
     if (!files.length) {
       const singleFile = d.kind === "agent" && (d.deliverables || []).some((x) => x.exists);
-      return `<div class="state state-in-card">${icon("file", 32)}<h2>没有代码改动</h2><p>${singleFile ? "单文件模式不产生 Git 差异，这一步的改动就是交付文件，在检查器里可以点开看全文。" : "这个任务没有留下改动。"}</p></div>`;
+      return `<div class="state state-in-card">${icon("file", 32)}<h2>没有代码改动</h2><p>${singleFile ? "单文件模式不产生 Git 差异，这一步的改动就是交付文件，在任务页的「交付文件」里可以点开看全文。" : "这个任务没有留下改动。"}</p></div>`;
     }
     const shown = opening.showAll ? files : files.filter((f) => f.path === opening.current);
     if (!shown.length) return `<div class="state state-in-card">${icon("file", 32)}<h2>选一个文件</h2></div>`;
@@ -177,10 +179,10 @@
 
   function diffOverlayHTML() {
     const r = route.current;
-    const open = detail.isOpen() && r.get("view") === "diff";
+    const open = detail.covered() && r.get("view") === "diff";
     const shell = `<div id="diff-overlay" class="overlay diff-view" role="dialog" aria-label="代码差异"${open ? "" : " hidden"}>`;
     if (!open) return `${shell}</div>`;
-    const taskId = r.get("task");
+    const taskId = r.taskId;
     const d = detail.taskOf(taskId);
     if (!d) return `${shell}<div class="state">${icon("file", 32)}<h2>读取中</h2></div></div>`;
     const files = diffFilesOf(d);
@@ -197,12 +199,12 @@
     const many = files.length > 1 && !opening.fileOnly && !opening.full;
     return `${shell}
       <div class="ov-top">
-        <div class="ov-crumb"><b class="mono">${esc(taskId)}</b><span class="ov-name">${esc(views.taskLabel(d))}</span><span class="ov-sep" aria-hidden="true">›</span><h2 class="ov-title">${esc(title)}</h2><span class="ov-sub">${esc(sub)}</span></div>
+        ${detail.backButton()}
+        <div class="ov-crumb"><span class="ov-name" title="${esc(views.taskLabel(d))}">${esc(views.taskLabel(d))}</span><span class="ov-sep" aria-hidden="true">›</span><h2 class="ov-title">${esc(title)}</h2><span class="ov-sub">${esc(sub)}</span></div>
         <div class="ov-ctl">
           ${opening.fileOnly ? "" : detail.choice("差异的显示方式", "统一", 'data-diff-mode="unified"', "并排", 'data-diff-mode="split"', split)}
           ${many ? `<button type="button" class="btn-ctl${opening.showAll ? " on" : ""}" data-diff-all="${opening.showAll ? "0" : "1"}" aria-pressed="${opening.showAll}">${opening.showAll ? "逐个文件" : "全部文件"}</button>` : ""}
           ${detail.copyLinkBtn()}
-          <button type="button" class="btn-ctl" data-close-diff="1" title="回到页面（Esc）">${icon("collapse", 14)}收起</button>
         </div>
       </div>
       <div class="ov-body">
@@ -215,13 +217,16 @@
 
   // ---------- clicks on the diff ----------
 
-  // A file a task delivered, read in full
+  // A file a task delivered, read in full. The address changes once the file has been read, and only if the
+  // page is still the one the click was made on: a click's result must not land on a page opened since
   async function openDeliveredFile(el) {
     const relPath = el.getAttribute("data-open-file");
-    const taskId = route.current.get("task");
+    const taskId = route.current.taskId;
+    const clickedOn = store.loadSeq;
     if (relPath && taskId) {
-      await ensureFullFile(taskId, relPath, store.loadSeq);
-      detail.openView({ view: "diff", diff: relPath, file: "1", full: null, mode: null, dispatch: null });
+      await ensureFullFile(taskId, relPath, clickedOn);
+      if (store.loadSeq === clickedOn)
+        detail.openView({ view: "diff", diff: relPath, file: "1", full: null, mode: null, dispatch: null });
     }
   }
 
@@ -256,12 +261,15 @@
     route.go(route.with({ all: all ? "1" : null, diff: all ? null : route.current.get("diff") }), { replace: true });
   }
 
+  // A changed file, read in full in place of the diff: as above, only if the page is still the diff it was
+  // clicked in (返回 pressed while the file was being read leaves the task's page as it was)
   async function openFullFile(el) {
     const relPath = el.getAttribute("data-open-full-file");
-    const taskId = route.current.get("task");
+    const taskId = route.current.taskId;
+    const clickedOn = store.loadSeq;
     if (relPath && taskId) {
-      await ensureFullFile(taskId, relPath, store.loadSeq);
-      route.go(route.with({ diff: relPath, full: "1", all: null }), { replace: true });
+      await ensureFullFile(taskId, relPath, clickedOn);
+      if (store.loadSeq === clickedOn) route.go(route.with({ diff: relPath, full: "1", all: null }), { replace: true });
     }
   }
 
@@ -271,7 +279,7 @@
 
   // In the diff, j and k go to the next file and the previous one
   function stepThroughDiffFiles(key) {
-    const d = detail.taskOf(route.current.get("task"));
+    const d = detail.taskOf(route.current.taskId);
     const files = d ? diffFilesOf(d) : [];
     if (!files.length) return;
     const idx = Math.max(
@@ -292,7 +300,6 @@
     ["[data-diff-all]", setDiffScope],
     ["[data-open-full-file]", openFullFile],
     ["[data-close-full-file]", closeFullFile],
-    ["[data-close-diff]", () => detail.closeView()],
   ]) {
     G.onClick(selector, action);
   }

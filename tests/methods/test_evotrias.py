@@ -193,7 +193,11 @@ class HarnessCtx(ContextProtocol):
         self.validation_issues: list[Any] = []
         self.headlines: list[tuple[str, bool]] = []
         self.logs: list[str] = []
+        self.baselines: list[tuple[str | None, dict[str, Any], str | None]] = []
         self._task_counter = 0
+
+    def set_baseline(self, label: str | None, metrics: Any, task_id: str | None = None) -> None:
+        self.baselines.append((label, dict(metrics), task_id))
 
     def step_event(self, method: Any, event: Event) -> list[Action]:
         self._seq += 1
@@ -1603,3 +1607,186 @@ class TestRuntimeEngineEndToEnd:
         assert f"refs/grove/{run_id}/" in refs_proc.stdout
         # Original repository working tree pkg/solver.py remains untouched ("return 10")
         assert "return 10" in (proj / "pkg" / "solver.py").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 9. WP10: the start point as the baseline, what each node measured, progress in the method's own units
+# ---------------------------------------------------------------------------
+
+# What the prepare task brings under the research contract
+_EVO_PREPARED: dict[str, Any] = {
+    "root": "a" * 40,
+    "limits": {"max_proposals": 4, "max_concurrent_workers": 1},
+    "research_body": "Find a better model.",
+    "spec": {
+        "directions": {"fitness": "max", "latency_ms": "min"},
+        "metrics_schema": {
+            "properties": {
+                "primary": {"properties": {"fitness": {"type": "number"}, "latency_ms": {"type": "number"}}},
+                "auxiliary": {"properties": {}},
+            }
+        },
+        "result_schema": {},
+    },
+    "baseline": {"selected_runs": [1], "primary": {"fitness": 0.6, "latency_ms": 2.0}, "auxiliary": {}},
+    "baseline_std": {},
+    "baseline_run_dir": "",
+    "baseline_files": [],
+    "fixed": ["evaluator.py"],
+}
+
+
+# The inputs a run under the research contract is given
+_EVO_RESEARCH: dict[str, Any] = {
+    "evaluator": ["python", "evaluator.py", "{output_dir}"],
+    "max_total_tasks": 6,
+    "research": "research.md",
+    "spec": "research_spec.json",
+    "baseline_dir": "baseline",
+}
+
+
+def _evo_data(ctx: HarnessCtx, panel_id: str) -> dict[str, Any]:
+    return {panel["id"]: panel["data"] for panel in ctx.published_batches[-1]}[panel_id]
+
+
+def _evo_items(ctx: HarnessCtx) -> dict[str, Any]:
+    return {item["id"]: item for item in _evo_data(ctx, "evo-stats")["items"]}
+
+
+def _evo_nodes(ctx: HarnessCtx) -> dict[str, Any]:
+    return {node["id"]: node for node in _evo_data(ctx, "evo-lineage")["nodes"]}
+
+
+def _evo_readings(node: Mapping[str, Any]) -> list[tuple[str, float, str]]:
+    return [(metric["id"], metric["value"], metric["direction"]) for metric in node.get("metrics", [])]
+
+
+def _evo_at_work(ctx: HarnessCtx, method: Any, first: Task) -> tuple[Task, Task]:
+    """From the first task of a started search to its first two candidates being implemented."""
+    if first.name == "prepare":
+        [explore] = ctx.step_event(method, ctx.done_script(first, _EVO_PREPARED))
+    else:
+        explore = first
+    first_cand, second_cand, *_ = ctx.step_event(
+        method, ctx.done_agent(explore, {"directions.json": {"directions": ["Dir-A", "Dir-B", "Dir-C"]}})
+    )
+    return first_cand, second_cand
+
+
+def _evo_scored(ctx: HarnessCtx, method: Any, implement: Task, output: Mapping[str, Any]) -> list[Action]:
+    """Take one candidate through its evaluation."""
+    [evaluate] = ctx.step_event(method, ctx.done_agent(implement, {"solution.py": "x=1"}))
+    assert evaluate.name == "evaluate"
+    return ctx.step_event(method, ctx.done_script(evaluate, dict(output)))
+
+
+class TestEvoTriasStartPointFactsAndProgress:
+    def test_the_start_point_is_reported_as_the_baseline(self, tmp_path: Path) -> None:
+        method, _pkg = _load_evotrias()
+        # Under the research contract the prepare task brings what was measured of the starting code
+        research = HarnessCtx(tmp_path / "r", _EVO_RESEARCH)
+        [prep] = research.step_event(method, Started())
+        assert prep.name == "prepare" and research.baselines == []
+        research.step_event(method, research.done_script(prep, _EVO_PREPARED))
+        assert research.baselines == [("基线：起始代码", {"fitness": 0.6, "latency_ms": 2.0}, "t-0001")]
+        # In the light mode there is no start point, so nothing is ever reported as one
+        light = HarnessCtx(tmp_path / "light", {"max_total_tasks": 6})
+        (first, _) = _evo_at_work(light, method, light.step_event(method, Started())[0])
+        _evo_scored(light, method, first, {"fitness": 0.4})
+        assert light.baselines == []
+
+    def test_nodes_carry_what_they_measured(self, tmp_path: Path) -> None:
+        method, _pkg = _load_evotrias()
+        light = HarnessCtx(tmp_path / "light", {"max_total_tasks": 6})
+        (first, second) = _evo_at_work(light, method, light.step_event(method, Started())[0])
+        # Before a score a candidate says nothing
+        assert "metrics" not in _evo_nodes(light)["c0001"] and "metrics" not in _evo_nodes(light)["c0002"]
+        _evo_scored(light, method, first, {"fitness": 0.4})
+        # The light mode gives a direction to the score alone
+        assert _evo_readings(_evo_nodes(light)["c0001"]) == [("fitness", 0.4, "max")]
+        assert "metrics" not in _evo_nodes(light)[second.meta["cand"]]
+        # Under the research contract every metric the spec gives a direction to is read, converted where due
+        research = HarnessCtx(tmp_path / "r", _EVO_RESEARCH)
+        (first, _second) = _evo_at_work(research, method, research.step_event(method, Started())[0])
+        _evo_scored(research, method, first, {"metrics": {"primary": {"fitness": 0.7, "latency_us": 1500}}})
+        measured = _evo_nodes(research)["c0001"]
+        assert _evo_readings(measured) == [("fitness", 0.7, "max"), ("latency_ms", 1.5, "min")]
+        assert measured["metrics"][1]["label"] == "latency_ms（由 latency_us 换算）"
+
+    def test_progress_is_counted_in_the_methods_own_units(self, tmp_path: Path) -> None:
+        method, _pkg = _load_evotrias()
+        light = HarnessCtx(tmp_path / "light", {"max_total_tasks": 6})
+        (first, _) = _evo_at_work(light, method, light.step_event(method, Started())[0])
+        items = _evo_items(light)
+        progress = items["candidate_progress"]
+        assert (progress["progress"], progress["value"], progress["total"], progress["unit"]) == (
+            True,
+            0,
+            6,
+            "个候选",
+        )
+        assert "任务" not in json.dumps(items, ensure_ascii=False)
+        # The best is declared the best; in the light mode it is the first score's
+        assert items["best_fitness"]["best"] is True and items["best_fitness"]["value"] == "—"
+        assert items["best_fitness"]["compare"] == "等待首个有效评分"
+        _evo_scored(light, method, first, {"fitness": 0.4})
+        items = _evo_items(light)
+        assert (items["best_fitness"]["value"], items["best_fitness"]["compare"]) == (0.4, "最优候选 c0001")
+        assert (items["candidate_progress"]["value"], items["candidate_progress"]["total"]) == (1, 6)
+        # Under the research contract the baseline holds the best until a candidate passes it
+        research = HarnessCtx(tmp_path / "r", _EVO_RESEARCH)
+        (first, second) = _evo_at_work(research, method, research.step_event(method, Started())[0])
+        items = _evo_items(research)
+        assert items["best_fitness"]["value"] == "—" and items["best_fitness"]["compare"] == "尚无候选超过基线"
+        assert (items["candidate_progress"]["value"], items["candidate_progress"]["total"]) == (0, 4)
+        _evo_scored(research, method, first, {"metrics": {"primary": {"fitness": 0.55}}})
+        items = _evo_items(research)
+        assert items["best_fitness"]["value"] == "—" and items["best_fitness"]["compare"] == "尚无候选超过基线"
+        _evo_scored(research, method, second, {"metrics": {"primary": {"fitness": 0.7}}})
+        items = _evo_items(research)
+        assert (items["best_fitness"]["value"], items["best_fitness"]["compare"]) == (0.7, "最优候选 c0002")
+
+    def test_a_min_run_shows_what_was_measured_and_calls_the_lower_score_the_best(self, tmp_path: Path) -> None:
+        method, _pkg = _load_evotrias()
+        # The method keeps its scores sign-turned, so that bigger is always better in its own state; what the
+        # panels say is what the evaluation reported, and the lower one is called the best
+        light = HarnessCtx(tmp_path / "light", {"max_total_tasks": 6, "score_key": "r2", "direction": "min"})
+        (first, second) = _evo_at_work(light, method, light.step_event(method, Started())[0])
+        _evo_scored(light, method, first, {"r2": 0.3})
+        _evo_scored(light, method, second, {"r2": 0.2})
+        nodes = _evo_nodes(light)
+        assert _evo_readings(nodes["c0001"]) == [("r2", 0.3, "min")]
+        assert _evo_readings(nodes["c0002"]) == [("r2", 0.2, "min")]
+        best = _evo_items(light)["best_fitness"]
+        assert (best["value"], best["metric"], best["compare"]) == (0.2, "r2", "最优候选 c0002")
+        # The method's own chart, table, badge and closing sentence say the same
+        progress = _evo_data(light, "evo-progress")
+        assert (progress["y"]["label"], progress["y"]["direction"]) == ("r2", "min")
+        assert progress["series"][0]["points"] == [[1, 0.3], [2, 0.2]]
+        assert progress["attempts"] == [[1, 0.3], [2, 0.2]]
+        assert nodes["c0002"]["badges"] == ["0.2"]
+        attempts = _evo_data(light, "evo-attempts")
+        assert attempts["direction"] == "min"
+        scores = {row[0]: row[5] for row in attempts["rows"]}
+        assert (scores["c0001"], scores["c0002"]) == (0.3, 0.2)
+        closing = sys.modules[f"{_pkg.__name__}.lineage"].summary(light.state)
+        assert "历史最优 0.2 (c0002" in closing
+        # Under the research contract a candidate worse than the baseline does not take the best from it
+        research = HarnessCtx(tmp_path / "r", _EVO_RESEARCH)
+        [prep] = research.step_event(method, Started())
+        prepared = {
+            **_EVO_PREPARED,
+            "spec": {**_EVO_PREPARED["spec"], "directions": {"fitness": "min", "latency_ms": "min"}},
+            "baseline": {"selected_runs": [1], "primary": {"fitness": 0.6, "latency_ms": 2.0}, "auxiliary": {}},
+        }
+        [explore] = research.step_event(method, research.done_script(prep, prepared))
+        (first, second) = _evo_at_work(research, method, explore)
+        _evo_scored(research, method, first, {"metrics": {"primary": {"fitness": 0.7}}})
+        assert _evo_readings(_evo_nodes(research)["c0001"]) == [("fitness", 0.7, "min")]
+        best = _evo_items(research)["best_fitness"]
+        assert (best["value"], best["compare"]) == ("—", "尚无候选超过基线")
+        _evo_scored(research, method, second, {"metrics": {"primary": {"fitness": 0.55}}})
+        assert _evo_readings(_evo_nodes(research)["c0002"]) == [("fitness", 0.55, "min")]
+        best = _evo_items(research)["best_fitness"]
+        assert (best["value"], best["compare"]) == (0.55, "最优候选 c0002")

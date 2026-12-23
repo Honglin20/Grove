@@ -361,6 +361,8 @@ def _lineage_legend(drw: _LineageDrawing, *, has_insp: bool, all_badges: set[str
         lg_items.append(("dot", "primary", "当前最优 ★", None))
     if any(n.get("state") == "running" for n in nodes):
         lg_items.append(("ring", "running", "进行中", None))
+    if any(n.get("state") == "unfinished" for n in nodes):
+        lg_items.append(("ring", "dim", "未完成", None))
     if any(n.get("state") == "failed" for n in nodes):
         lg_items.append(("dot", "bad", "失败", None))
     if has_insp:

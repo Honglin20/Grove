@@ -22,7 +22,6 @@ button{font-family:inherit;color:inherit}
 .dim{color:var(--dim)}
 .neg{color:var(--bad)}
 .ic{flex:none;vertical-align:-.2em}
-body.is-resizing{cursor:col-resize;user-select:none}
 
 /* ---------- what says a state: dots and chips ---------- */
 
@@ -115,20 +114,27 @@ body.is-resizing{cursor:col-resize;user-select:none}
 .side-foot{flex:none;padding:10px 16px;border-top:1px solid var(--line);font-size:var(--fs-12);color:var(--dim)}
 
 .col{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
-.top{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;min-height:56px;padding:10px 24px;border-bottom:1px solid var(--line);background:var(--surface)}
-.top-left{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;min-width:0;flex:1 1 320px}
+/* A run's top bar is two rows: where the page is and the run's status, then what the run is for with the clock
+   and the controls. Either row grows to two lines of text at the most; narrower, a row wraps inside itself */
+.top{flex:none;display:flex;flex-direction:column;justify-content:center;gap:6px 16px;min-height:56px;padding:8px 24px;border-bottom:1px solid var(--line);background:var(--surface)}
+.top-row{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;min-width:0}
+.top-left{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;min-width:0;flex:0 1 auto}
 .crumb{display:inline-flex;align-items:center;gap:8px;min-width:0;max-width:100%;font-size:14px;color:var(--ink)}
 .crumb b{font-weight:600;white-space:nowrap}
 .crumb .sep{color:var(--faint)}
 .crumb-link{display:inline-flex;align-items:center;min-height:24px;color:var(--ink);font-weight:600;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .crumb-link:hover{text-decoration:underline}
 .method-badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;background:var(--surface-2);border:1px solid var(--line);font:600 var(--fs-12)/1.4 var(--font-mono);color:var(--ink-2);white-space:nowrap}
-.goal-text{flex:1 1 240px;min-width:0;color:var(--dim);line-height:1.45;overflow-wrap:anywhere}
-.top-right{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;font-size:13px;color:var(--dim)}
+/* What the run is for, in one sentence: two lines at the most, the whole of it in the goal view */
+.goal-text{flex:1 1 240px;min-width:0;color:var(--dim);line-height:1.45;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.top-goal>:not(.goal-text){flex:none}
+.top-right{display:flex;align-items:center;justify-content:flex-end;gap:8px 12px;flex-wrap:wrap;min-width:0;flex:1 1 240px;font-size:13px;color:var(--dim)}
 .top-time{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;font-variant-numeric:tabular-nums}
-.chip.top-status{max-width:100%;min-width:0;padding:4px 12px;border-radius:12px;white-space:normal;line-height:1.45}
+/* The status sentence after the status word: as wide as the row left, two lines at the most */
+.chip.top-status{flex:0 1 auto;max-width:100%;min-width:0;padding:4px 12px;border-radius:12px;white-space:normal;line-height:1.45}
 .chip.top-status .chip-txt{flex:none}
 .chip-detail{min-width:0;margin-left:2px;overflow-wrap:anywhere;font-weight:500}
+.chip.top-status .chip-detail{flex:0 1 auto;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .net{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:var(--dim)}
 .net.is-off{color:var(--bad);font-weight:600}
 
@@ -137,8 +143,10 @@ body.is-resizing{cursor:col-resize;user-select:none}
 .tab-link:hover{color:var(--ink);text-decoration:none}
 .tab-link.on{color:var(--ink);font-weight:600;border-bottom-color:var(--ink)}
 
-.body-split{position:relative;flex:1;min-height:0;display:flex;overflow:hidden}
+.body-split{position:relative;flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
 .main{flex:1;min-width:0;min-height:0;overflow-y:auto;overflow-x:hidden;padding:18px 24px 32px;scrollbar-gutter:stable;container-type:inline-size;container-name:main}
+/* a page laid out in its own panes from edge to edge (the goal view) */
+.main.main-flush{padding:0;overflow:hidden;display:flex}
 .container{width:100%;max-width:1760px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
 .container.wide{max-width:1760px}
 
@@ -161,7 +169,8 @@ body.is-resizing{cursor:col-resize;user-select:none}
 .banner.warn-banner{border-color:color-mix(in srgb,var(--attention) 45%,transparent);background:color-mix(in srgb,var(--attention) 6%,var(--surface))}
 .banner.warn-banner>.ic{color:var(--attention)}
 .banner-list{flex:1 0 100%;margin:2px 0 0;padding:0;list-style:none;font:13px/1.6 var(--font-sans);color:var(--ink-2)}
-.banner-list code{font:12.5px var(--font-mono);background:var(--surface-2);border:1px solid var(--line);border-radius:5px;padding:0 5px}
+.banner-list code,.banner-body code{font:12.5px var(--font-mono);background:var(--surface-2);border:1px solid var(--line);border-radius:5px;padding:0 5px}
+.top>.banner{margin:4px 0 6px}
 .status-banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border:1px solid var(--line);border-left:4px solid var(--dim-2);border-radius:10px;background:var(--surface)}
 .status-banner[data-tone=running]{border-left-color:var(--running)}
 .status-banner[data-tone=attention]{border-left-color:var(--attention)}
@@ -208,6 +217,8 @@ table.bt{width:100%;border-collapse:collapse;font-size:13px}
 .th-sort.on .ic{opacity:1}
 .wrap-cell{white-space:normal;overflow-wrap:anywhere;min-width:160px}
 .goal{margin-top:4px;font-size:14px;line-height:1.5;color:var(--ink-2)}
+/* On the home table the goal is the sentence that says what the run is for, in two lines at the most */
+.home-table .goal{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:44ch}
 .nowrap{white-space:nowrap}
 .pname{font-weight:600;color:var(--ink)}
 .ppath{display:block;margin-top:1px;font:var(--fs-12) var(--font-mono);color:var(--faint);overflow-wrap:anywhere}
@@ -217,11 +228,15 @@ table.bt{width:100%;border-collapse:collapse;font-size:13px}
 .row-check.is-shown,tr:hover .row-check,tr:focus-within .row-check,tr:focus-within .row-check input:focus-visible{opacity:1}
 .row-check input{width:15px;height:15px;margin:0;accent-color:var(--running);cursor:pointer}
 .prog{display:flex;flex-direction:column;gap:4px}
+/* What a run has used of its limits, under how far it is; a run without limits has no such line */
+.prog .budget{font-size:13px;line-height:1.4;color:var(--ink-2);font-variant-numeric:tabular-nums}
 .spark{display:block;overflow:visible}
 .spark-area{fill:var(--accent-16)}
 .spark-line{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
 .spark-end{fill:var(--surface);stroke:var(--accent);stroke-width:1.6}
 .bt td.best{font:600 14px var(--font-mono);color:var(--ink)}
+/* The best when nobody holds it yet, a trend there is nothing to draw, a progress nothing tells: said in words, not highlighted */
+.bt td.none{font:400 14px var(--font-sans);color:var(--dim)}
 .bt td.time{color:var(--dim);font-variant-numeric:tabular-nums}
 .cell-main{color:var(--ink)}
 .cell-sub{margin-left:8px;font:var(--fs-12) var(--font-mono);color:var(--faint)}
@@ -263,7 +278,17 @@ dl.kv-grid{display:grid;grid-template-columns:80px minmax(0,1fr);gap:8px 12px;ma
 .bbar-fill{display:block;height:100%;border-radius:3px;background:var(--running)}
 .bbar-fill.over{background:var(--bad)}
 .bbar-v{white-space:nowrap}
-.ov-two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+/* the two cards: as tall as the taller one (the other stretches to it); past 440 px their lines scroll inside */
+.ov-two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:stretch}
+.ov-card{display:flex;flex-direction:column;min-height:0}
+.card-scroll{flex:1 1 auto;min-height:0;max-height:440px;overflow-y:auto}
+.ov-row{display:flex;flex-direction:column;gap:2px;width:100%;padding:10px 16px;border:0;border-bottom:1px solid var(--line);background:none;color:inherit;font-family:inherit;text-align:left;text-decoration:none;cursor:pointer}
+.ov-row:last-child{border-bottom:0}
+.ov-row:hover{background:var(--accent-16);text-decoration:none}
+/* a line's title and its one thing more: two lines each at the most */
+.ov-row-t,.ov-row-s{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.ov-row-t{font:600 14px/1.4 var(--font-sans);color:var(--ink)}
+.ov-row-s{font-size:13px;line-height:1.45;color:var(--ink-2)}
 .pstrip{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line)}
 .pstep-pill{display:inline-flex;align-items:center;gap:6px;max-width:420px;min-width:0;min-height:28px;padding:3px 12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2);color:var(--ink-2);font:500 13px/1.35 var(--font-sans);text-align:left;cursor:pointer}
 .pstep-pill:hover{border-color:var(--dim);background:var(--track);color:var(--ink)}
@@ -301,62 +326,62 @@ dl.kv-grid{display:grid;grid-template-columns:80px minmax(0,1fr);gap:8px 12px;ma
 /* what is under the pointer stands out; the rest of the drawing steps back */
 .cv-scale:has(.is-hover) .lineage-node:not(.is-hover),.cv-scale:has(.is-hover) .step-node:not(.is-hover){opacity:.45}
 .cv-scale .is-lit{stroke-opacity:1;stroke-width:2.8px}
-.lineage-node.is-selected rect.card{stroke:var(--accent-ink);stroke-width:2.6}
-.step-node.is-selected>rect{stroke:var(--accent-ink);stroke-width:2.4}
 
-/* ---------- the inspector: slides in beside the page ---------- */
+/* ---------- a page opened from another one: a node's page, a task's page, the goal ---------- */
 
-.inspector{--panel-width:460px;position:relative;flex:none;width:var(--panel-width);min-width:0;min-height:0;display:flex;flex-direction:column;overflow:clip;background:var(--surface)}
-.inspector>*{width:var(--panel-width)}
-.inspector>[data-key=insp]{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
-/* Hidden, it stays laid out at no width: the page answers a click at once and the panel slides out of the edge */
-.inspector[hidden]{display:flex!important;width:0;visibility:hidden;pointer-events:none}
-@media (prefers-reduced-motion:no-preference){
-  .inspector{transition:width .26s var(--ease)}
-  .inspector[hidden]{transition:width .2s var(--ease),visibility 0s .2s}
-}
-.insp-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 12px 12px 16px;border-bottom:1px solid var(--line)}
-.insp-head-main{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1}
-.insp-title{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;min-width:0;font:600 14px/1.3 var(--font-sans);color:var(--ink);overflow-wrap:anywhere}
-.insp-name{font-weight:600}
-.insp-id{font:var(--fs-12) var(--font-mono);color:var(--faint);font-weight:400}
-.insp-body{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 24px;display:flex;flex-direction:column;gap:14px}
-.insp-sec{padding-top:12px;border-top:1px solid var(--line)}
-.insp-sec:first-child{padding-top:0;border-top:0}
-.insp-sec-t{display:flex;align-items:baseline;gap:8px;margin-bottom:8px;font:600 13px/1.3 var(--font-sans);color:var(--ink-2)}
+/* The bar over the page: 「← 返回」 at the left (16 px in from the content's edge, right under the run's top
+   bar), what the page is about in the middle, its status at the right */
+.pagebar{flex:none;display:flex;align-items:center;gap:8px 16px;min-height:48px;padding:6px 16px 6px 12px;border-bottom:1px solid var(--line);background:var(--surface)}
+.btn-back{display:inline-flex;align-items:center;gap:4px;flex:none;min-height:28px;min-width:28px;padding:3px 10px 3px 4px;border:0;border-radius:8px;background:none;color:var(--ink-2);font:500 14px/1.2 var(--font-sans);cursor:pointer;white-space:nowrap}
+.btn-back:hover{background:var(--surface-2);color:var(--ink)}
+.btn-back .ic{margin-left:-2px}
+.pagebar-main{flex:1;min-width:0;display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap}
+.page-title{margin:0;min-width:0;font:600 16px/1.3 var(--font-sans);color:var(--ink);overflow-wrap:anywhere}
+.page-crumb{font-size:14px;color:var(--dim);white-space:nowrap}
+.page-sub{font:var(--fs-12) var(--font-mono);color:var(--faint);white-space:nowrap}
+.pagebar-side{display:flex;align-items:center;gap:8px;flex:none;flex-wrap:wrap;justify-content:flex-end;max-width:46%}
+.page-link{display:inline-flex;align-items:center;gap:4px;min-width:0;min-height:24px;color:var(--accent-ink);font-size:13px;font-weight:500}
+.page-link-t{min-width:0;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stage{display:inline-flex;align-items:center;min-height:24px;padding:2px 10px;border-radius:999px;border:1px solid var(--line-2);background:var(--surface-2);font:600 var(--fs-12)/1.3 var(--font-sans);color:var(--ink-2);white-space:nowrap}
+
+/* the page under the bar: cards one under another, a page to read not as wide as the charts */
+.container.page{max-width:1280px}
+.page-sec-t{display:flex;align-items:baseline;gap:8px;margin-bottom:8px;font:600 13px/1.3 var(--font-sans);color:var(--ink-2)}
 .sec-n{font-weight:400;color:var(--faint)}
 .sec-empty{font-size:13px;line-height:1.5;color:var(--dim)}
-.insp-node{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--line-2);border-radius:12px;background:var(--surface-2)}
-.insp-node-name{font:600 14px/1.4 var(--font-sans);color:var(--ink);overflow-wrap:anywhere}
-.insp-node-sum{font-size:13px;line-height:1.5;color:var(--ink-2);overflow-wrap:anywhere}
-.insp-node-meta{display:flex;flex-wrap:wrap;gap:6px}
-.link-row{display:inline-flex;align-items:center;gap:6px;min-height:28px;max-width:100%;padding:2px 8px;border:0;border-radius:6px;background:none;color:var(--accent-ink);font:500 13px var(--font-sans);cursor:pointer;text-align:left}
-.link-row:hover{background:var(--accent-16)}
-.link-row.is-back .ic{transform:rotate(180deg)}
-.link-row-t{min-width:0;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.link-rows{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
-.link-rows-k{padding-left:8px;font-size:var(--fs-12);color:var(--faint)}
-.chip-list{display:flex;flex-wrap:wrap;gap:6px}
-.task-chip{display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:3px 10px;border:1px solid var(--line-2);border-radius:999px;background:var(--surface);color:var(--ink-2);font:500 13px var(--font-sans);cursor:pointer}
-.task-chip:hover{border-color:var(--dim);color:var(--ink)}
-.task-chip.on{border-color:var(--ink);background:var(--ink);color:var(--surface);font-weight:600}
-.task-chip.on .dot{background:var(--surface)}
-.insp-result{font-size:14px;line-height:1.55;color:var(--ink-2);overflow-wrap:anywhere}
-.insp-result.neg{color:var(--bad)}
-.disp-list{display:flex;flex-direction:column;gap:4px;margin-bottom:8px}
-.disp-btn{display:grid;grid-template-columns:12px auto minmax(0,1fr);gap:8px;align-items:center;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);text-align:left;cursor:pointer;font-size:13px}
-.disp-btn:hover{border-color:var(--dim)}
-.disp-btn.on{border-color:var(--accent-ink);background:var(--accent-16)}
-.disp-k{font-weight:600}
-.disp-v{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim)}
+.card-scroll .sec-empty{padding:14px 16px}
+.metrics td:first-child{white-space:nowrap}
+.verdict{display:inline-flex;align-items:center;min-height:22px;padding:1px 10px;border-radius:999px;font:600 var(--fs-12)/1.3 var(--font-sans)}
+.verdict[data-tone=good]{color:var(--good);background:color-mix(in srgb,var(--good) 12%,transparent)}
+.verdict[data-tone=bad]{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}
+.activity{display:flex;flex-direction:column;gap:10px;padding:14px 16px}
+.activity-text{font-size:14px;line-height:1.6;color:var(--ink);overflow-wrap:anywhere}
+.activity-text.neg{color:var(--bad)}
+.activity-text.warn{display:flex;align-items:flex-start;gap:8px;color:var(--attention)}
+.activity-text.warn .ic{flex:none;margin-top:4px}
+.pgbar{display:flex;align-items:center;gap:12px;min-height:20px}
+.pgbar-track{flex:none;width:240px;max-width:100%;height:8px;border-radius:4px;background:var(--track);overflow:hidden}
+.pgbar-track i{display:block;height:100%;border-radius:4px;background:var(--running)}
+.pgbar-label{min-width:0;font-size:13px;color:var(--ink-2);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+dl.kv-elapsed{padding:0}
+.bt th.step-dot,.bt td.step-dot{width:28px;padding-right:0}
+.bt td.step-dot .dot{margin:5px 0 4px 4px}
+
+/* what there is to read of a task */
+.page-secs{display:flex;flex-direction:column;gap:14px;padding:14px 16px 18px}
+.page-secs>.page-sec+.page-sec{padding-top:12px;border-top:1px solid var(--line)}
+.page-secs .code-box{max-height:none}
+/* A chart is asked for at the width of the page; one drawn wider (in an archive, after the window narrowed) shrinks to fit */
+.page-charts .gplot svg{max-width:100%;height:auto}
 .entry-list{display:flex;flex-direction:column;gap:6px}
-.doc-entry{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);text-align:left;cursor:pointer}
+.doc-entry{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);font-size:14px;text-align:left;cursor:pointer}
 .doc-entry:hover{border-color:var(--accent-45);background:var(--accent-16)}
 .de-t{flex:1 1 140px;min-width:0;font:600 14px/1.35 var(--font-sans);color:var(--ink);overflow-wrap:anywhere}
 .de-s{flex:1 0 100%;font:var(--fs-12)/1.4 var(--font-mono);color:var(--dim)}
 .de-go{display:inline-flex;align-items:center;gap:4px;flex:none;margin-left:auto;font-size:13px;font-weight:600;color:var(--accent-ink)}
 .file-list{display:flex;flex-direction:column;gap:4px}
-.file-row{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:5px 8px;border:1px solid transparent;border-radius:8px;background:none;text-align:left;cursor:pointer;font-size:13px;color:var(--ink-2)}
+.file-row{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:5px 8px;border:1px solid transparent;border-radius:8px;background:none;text-align:left;font-size:13px;color:var(--ink-2)}
+button.file-row{cursor:pointer}
 button.file-row:hover{background:var(--surface-2);border-color:var(--line)}
 .file-row.is-missing{cursor:default}
 .file-ic{display:inline-flex;flex:none;color:var(--faint)}
@@ -366,22 +391,25 @@ button.file-row:hover{background:var(--surface-2);border-color:var(--line)}
 .add-num{color:var(--good);font-weight:600}
 .del-num{color:var(--bad);font-weight:600}
 .code-box{margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);font:var(--fs-12)/1.6 var(--font-mono);color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow-y:auto}
-.insp-resize{position:absolute;top:0;bottom:0;left:-3px;z-index:2;width:6px;cursor:col-resize}
-.insp-resize::after{content:"";position:absolute;top:0;bottom:0;left:2px;width:2px;background:transparent}
-.insp-resize:hover::after,.insp-resize:focus-visible::after{background:var(--accent-ink)}
+
+/* the goal view: the documents on the left, the one shown on the right */
+.doc-body{flex:1;min-width:0;min-height:0;display:flex;overflow:hidden}
+.doc-head{display:flex;flex-wrap:wrap;gap:4px 14px;margin:0 0 14px;font-size:13px;color:var(--dim)}
+.doc-code{padding:16px 20px 24px;border:1px solid var(--line);border-radius:12px;background:var(--surface);font-size:12.5px;line-height:1.65}
 
 /* ---------- what covers the page: the reading view and the diff ---------- */
 
 .overlay{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
-.body-split.is-covered>.main,.body-split.is-covered>.inspector{visibility:hidden}
-.ov-top{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;min-height:52px;padding:8px 16px 8px 24px;border-bottom:1px solid var(--line);background:var(--surface)}
-.ov-crumb{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 280px;font-size:13px;color:var(--dim)}
-.ov-crumb b{color:var(--ink);font-weight:600;white-space:nowrap}
-.ov-name{color:var(--ink-2);white-space:nowrap}
+/* what covers a task's page hides the page: its bar and its body are neither measured nor read meanwhile */
+.body-split.is-read>.pagebar,.body-split.is-read>.main{visibility:hidden}
+/* the bar of what covers the page: the same bar as the page under it, 「← 返回」 first */
+.ov-top{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;min-height:48px;padding:6px 16px 6px 12px;border-bottom:1px solid var(--line);background:var(--surface)}
+.ov-crumb{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 280px;font-size:14px;color:var(--dim)}
+.ov-name{flex:0 1 auto;min-width:0;max-width:42%;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ov-sep{color:var(--faint)}
-.ov-title{margin:0;font:600 14px/1.3 var(--font-sans);color:var(--ink);white-space:nowrap}
+.ov-title{margin:0;font:600 16px/1.3 var(--font-sans);color:var(--ink);white-space:nowrap}
 .ov-sub{color:var(--dim);white-space:nowrap}
-.ov-ctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ov-ctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none}
 .ov-body{flex:1;min-height:0;display:flex;overflow:hidden}
 
 .read-files{flex:none;width:300px;overflow-y:auto;padding:10px 8px;border-right:1px solid var(--line);background:var(--surface)}
@@ -559,14 +587,10 @@ details.cfg-card>.json{margin:0 16px 16px;max-height:none}
 
 @media (max-width:1440px){
   .main{padding:16px 20px 28px}
-  .top{padding:10px 20px}
+  .top{padding:8px 20px}
 }
 @media (max-width:1100px){
-  .inspector{position:absolute;inset:0;z-index:6;width:auto;transition:none}
-  .inspector>*{width:auto}
-  .inspector[hidden]{width:auto;transition:visibility 0s}
-  .body-split.is-insp:not(.is-covered)>.main{visibility:hidden}
   .read-files{width:240px}
   .diff-files{width:220px}
-  .goal-text{flex-basis:100%}
+  .pagebar-side{max-width:none}
 }

@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
-from grove.api import ContextProtocol
+from grove.api import ContextProtocol, metric_entry, node_metrics, prepare_baseline
 
 from .prompts import (
     _FOCUS_LABELS,
@@ -21,10 +21,49 @@ from .prompts import (
     effective_direction,
     effective_score_key,
 )
+from .state import effective_max_total
 
 _PANEL_SAMPLE_CAP: Final[int] = 900
 _NODE_SAMPLE_CAP: Final[int] = 1800
 _START_ID: Final[str] = "start"
+
+
+def _baseline(ctx: ContextProtocol) -> Mapping[str, Any] | None:
+    """What the ``prepare`` task reported of the starting code, under the research contract; nothing without."""
+    research = ctx.state.get("research_ctx")
+    reported = research.get("baseline") if isinstance(research, Mapping) else None
+    return reported if isinstance(reported, Mapping) else None
+
+
+def _directions(ctx: ContextProtocol) -> dict[str, str]:
+    """Which way is better for every metric the research spec gives a direction to."""
+    research = ctx.state.get("research_ctx")
+    spec = research.get("spec") if isinstance(research, Mapping) else None
+    found = spec.get("directions") if isinstance(spec, Mapping) else None
+    return {str(k): str(v) for k, v in found.items()} if isinstance(found, Mapping) else {}
+
+
+def _measured(ctx: ContextProtocol, numbers: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What one evaluation measured, the way the base layer reads it: the score first, then every other
+    metric the research spec gives a direction to."""
+    out = [metric_entry(effective_score_key(ctx), numbers[effective_score_key(ctx)], effective_direction(ctx))]
+    wanted = [(key, way) for key, way in _directions(ctx).items() if key != out[0]["id"]]
+    return [*out, *node_metrics(numbers, wanted)]
+
+
+def _baseline_metrics(ctx: ContextProtocol) -> list[dict[str, Any]] | None:
+    """The starting code's metrics for the lineage's start node, where the run has a baseline."""
+    reported = _baseline(ctx)
+    numbers = prepare_baseline({"baseline": reported}) if reported is not None else {}
+    return _measured(ctx, numbers) if effective_score_key(ctx) in numbers else None
+
+
+def _candidate_metrics(ctx: ContextProtocol, cand: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """A candidate's metrics once it has a score; nothing before."""
+    if cand.get("score") is None:
+        return None
+    numbers = {**(cand.get("metrics") or {}), effective_score_key(ctx): cand["score"]}
+    return _measured(ctx, numbers)
 
 
 def _spine_of(cands_map: Mapping[str, Mapping[str, Any]], best_id: str | None) -> list[str]:
@@ -138,23 +177,26 @@ def panel_stats(ctx: ContextProtocol, *, in_flight: int, round_open: bool) -> di
     s = ctx.state
     score_key = effective_score_key(ctx)
     direction = effective_direction(ctx)
-    max_total = int(ctx.inputs["max_total_tasks"])
+    max_total = effective_max_total(ctx)
     size = max(1, int(ctx.inputs["max_concurrent_tasks"]))
     completed = int(s["completed"])
     improvements = int(s["improvements"])
     failed_cnt = sum(1 for cid in s["cand_order"] if s["candidates"][cid]["outcome"] in ("failed", "abandoned"))
     round_no = int(s["round_no"])
 
-    if s["best_score"] is None:
+    # Under the research contract the best is the baseline's until a candidate passes it
+    awaiting_baseline = s["best_cand_id"] is None and _baseline(ctx) is not None
+    if s["best_score"] is None or awaiting_baseline:
         best_val: float | str = "—"
     else:
         rounded_best = round(float(s["best_score"]), 6)
         best_val = str(rounded_best).replace("-", "\u2212") if rounded_best < 0 else rounded_best
-    best_cmp = (
-        f"根 {s['best_cand_id']} · 方向 {direction}"
-        if s["best_cand_id"] is not None
-        else f"等待首个有效评分 · 方向 {direction}"
-    )
+    if s["best_cand_id"] is not None:
+        best_cmp = f"根 {s['best_cand_id']} · 方向 {direction}"
+    elif awaiting_baseline:
+        best_cmp = "尚无候选超过基线"
+    else:
+        best_cmp = f"等待首个有效评分 · 方向 {direction}"
     acc_rate = f"{(100.0 * improvements / completed):.1f}%" if completed > 0 else "—"
 
     return {
@@ -170,11 +212,16 @@ def panel_stats(ctx: ContextProtocol, *, in_flight: int, round_open: bool) -> di
                     "value": best_val,
                     "caption": f"当前最优 ({score_key})",
                     "compare": best_cmp,
+                    "metric": score_key,
+                    "best": True,
                     "pin": True,
                 },
                 {
                     "id": "candidate_progress",
-                    "value": f"{completed}/{max_total}",
+                    "value": completed,
+                    "total": max_total,
+                    "unit": "个候选",
+                    "progress": True,
                     "caption": "候选进度",
                     "compare": (
                         f"第 {round_no} 轮进行中 · 每轮 {size} 个 · 在途 {in_flight}"
@@ -333,44 +380,48 @@ def panel_lineage(ctx: ContextProtocol) -> dict[str, Any]:
         else:
             quality = 0.5
 
-        nodes.append(
-            {
-                "id": cid,
-                "label": cid,
-                "name": focus_label(c),
-                "summary": node_summary(ctx, c),
-                "gen": int(c.get("col", c["gen"])) + 1,
-                "lane": "greedy",
-                "parent": parent_ref,
-                "order": int(c["order"]),
-                "quality": quality,
-                "state": node_state,
-                "outcome": outcome if outcome in ("accepted", "rejected") else None,
-                "badges": node_badges(c),
-                "insp": [],
-                "ref": {"meta": {"cand": cid}},
-            }
-        )
+        node = {
+            "id": cid,
+            "label": cid,
+            "name": focus_label(c),
+            "summary": node_summary(ctx, c),
+            "gen": int(c.get("col", c["gen"])) + 1,
+            "lane": "greedy",
+            "parent": parent_ref,
+            "order": int(c["order"]),
+            "quality": quality,
+            "state": node_state,
+            "outcome": outcome if outcome in ("accepted", "rejected") else None,
+            "badges": node_badges(c),
+            "insp": [],
+            "ref": {"meta": {"cand": cid}},
+        }
+        metrics = _candidate_metrics(ctx, c)
+        if metrics:
+            node["metrics"] = metrics
+        nodes.append(node)
 
     start_lbl = _start_label(ctx.inputs)
-    nodes.insert(
-        0,
-        {
-            "id": _START_ID,
-            "label": start_lbl,
-            "name": "起点：还没改过的初始代码",
-            "summary": f"{sum(1 for n in nodes if n['parent'] == _START_ID)} 个候选从这里出发 · 未评分",
-            "gen": 0,
-            "lane": "greedy",
-            "parent": None,
-            "order": 0,
-            "quality": None,
-            "state": "done",
-            "badges": [],
-            "insp": [],
-            "clickable": False,
-        },
-    )
+    start = {
+        "id": _START_ID,
+        "label": start_lbl,
+        "name": "起点：还没改过的初始代码",
+        "summary": f"{sum(1 for n in nodes if n['parent'] == _START_ID)} 个候选从这里出发 · 未评分",
+        "gen": 0,
+        "lane": "greedy",
+        "parent": None,
+        "order": 0,
+        "quality": None,
+        "state": "done",
+        "badges": [],
+        "insp": [],
+        "clickable": False,
+    }
+    metrics = _baseline_metrics(ctx)
+    if metrics:
+        start["metrics"] = metrics
+        start["summary"] = f"{sum(1 for n in nodes if n['parent'] == _START_ID)} 个候选从这里出发"
+    nodes.insert(0, start)
 
     caption = (
         "最左边是起点（第一轮出发时的代码）；每一列是一轮：从当时的最优同时派生几个不同角度的变异，"

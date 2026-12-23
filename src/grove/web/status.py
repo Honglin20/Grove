@@ -5,6 +5,7 @@ each status, a failure worded for a person, and durations."""
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -70,6 +71,17 @@ def build_status_sentence(
         detail = finish_summary or attention_message or "执行出错"
         return f"已失败：{detail}"
     return status
+
+
+# What a run that is not over and whose engine is gone is called (``runtime/engine_mark.py``): a run
+# that says ``running`` with nothing to push it is not running
+INTERRUPTED: str = "运行已中断"
+
+
+def interrupted_sentence(last_activity: float | None) -> str:
+    """The status sentence of a run whose engine is gone: said with when the run last changed."""
+    when = time.strftime("%m-%d %H:%M:%S", time.localtime(last_activity)) if last_activity else "未知"
+    return f"{INTERRUPTED}：推进它的引擎进程已不在（最后活动 {when}）"
 
 
 # What a failure is, in words (``grove.spec.FailReason``); the record keeps the engine's own message
@@ -140,6 +152,15 @@ def task_status(task: Mapping[str, Any]) -> str:
     return str(task.get("status") or "ready")
 
 
+# The statuses in which a task is over: nothing more is done or written for it
+TASK_OVER_STATUSES: frozenset[str] = frozenset({"done", "failed", "cancelled"})
+
+
+def task_is_over(task: Mapping[str, Any]) -> bool:
+    """Whether a task is over (it ended well or badly, or was cancelled): nothing more is written for it."""
+    return task_status(task) in TASK_OVER_STATUSES
+
+
 def count_tasks(statuses: Iterable[str]) -> dict[str, int]:
     """How many tasks are in each status, with ``total`` and ``in_flight``.
 
@@ -157,11 +178,13 @@ def count_tasks(statuses: Iterable[str]) -> dict[str, int]:
 __all__ = [
     "ACTIVE_STATUS_ORDER",
     "COUNTED_STATUSES",
+    "INTERRUPTED",
     "TERMINAL_RUN_STATUSES",
     "build_status_sentence",
     "count_tasks",
     "friendly_error",
     "friendly_task_error",
+    "interrupted_sentence",
     "short_duration",
     "task_status",
 ]

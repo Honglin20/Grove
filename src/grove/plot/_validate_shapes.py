@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Final
 
 from grove.spec import (
     VALID_AXIS_DIRECTIONS,
@@ -104,11 +104,7 @@ def _progress_bands_error(data: Mapping[str, Any]) -> tuple[str, str] | None:
         if not _is_seq(bands):
             return ("data.bands", "bands must be an array of {from, to} mappings")
         for b_idx, b in enumerate(bands):
-            if (
-                not isinstance(b, Mapping)
-                or not _is_finite_number(b.get("from"))
-                or not _is_finite_number(b.get("to"))
-            ):
+            if not isinstance(b, Mapping) or not _is_finite_number(b.get("from")) or not _is_finite_number(b.get("to")):
                 return (f"data.bands[{b_idx}]", "Each band requires finite numeric 'from' and 'to'")
     return None
 
@@ -120,11 +116,7 @@ def _progress_marks_error(data: Mapping[str, Any]) -> tuple[str, str] | None:
         if not _is_seq(marks):
             return ("data.marks", "marks must be an array of {x, y, label} mappings")
         for m_idx, mk in enumerate(marks):
-            if (
-                not isinstance(mk, Mapping)
-                or not _is_finite_number(mk.get("x"))
-                or not _is_finite_number(mk.get("y"))
-            ):
+            if not isinstance(mk, Mapping) or not _is_finite_number(mk.get("x")) or not _is_finite_number(mk.get("y")):
                 return (f"data.marks[{m_idx}]", "Each mark requires finite numeric 'x' and 'y'")
     return None
 
@@ -223,9 +215,23 @@ def _check_bars(data: Mapping[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+def _stats_extras_error(item: Mapping[str, Any], idx: int) -> tuple[str, str] | None:
+    """The flags a stats item may carry beside its value (``pin``, ``progress``, ``best``) and, for one that is
+    the run's progress, how much of it is planned (``total``)."""
+    for flag in ("pin", "progress", "best"):
+        if flag in item and item[flag] is not None and not isinstance(item[flag], bool):
+            return (f"data.items[{idx}].{flag}", f"stats item {flag!r} must be a boolean")
+    total = item.get("total")
+    if total is not None and (isinstance(total, bool) or not _is_finite_number(total)):
+        return (f"data.items[{idx}].total", "stats item 'total' must be a finite number")
+    return None
+
+
 def _check_stats(data: Mapping[str, Any]) -> tuple[str, str] | None:
     """A stats panel: items with fresh non-empty ids, a string or finite number value, a boolean pin, and the
-    name of the metric an item is a reading of when it says so."""
+    name of the metric an item is a reading of when it says so. An item that says it is the run's progress
+    (``progress``) may say how much is planned (``total``, a number); one that says it is the best says so
+    (``best``)."""
     items = data.get("items")
     if not _is_seq(items) or len(items) == 0:
         return ("data.items", "stats requires a non-empty 'items' array")
@@ -242,8 +248,9 @@ def _check_stats(data: Mapping[str, Any]) -> tuple[str, str] | None:
         val = item.get("value")
         if isinstance(val, bool) or not (isinstance(val, str) or _is_finite_number(val)):
             return (f"data.items[{idx}].value", "stats item 'value' must be a string or finite number")
-        if "pin" in item and item["pin"] is not None and not isinstance(item["pin"], bool):
-            return (f"data.items[{idx}].pin", "stats item 'pin' must be a boolean")
+        extras = _stats_extras_error(item, idx)
+        if extras is not None:
+            return extras
         metric = item.get("metric")
         if metric is not None and (not isinstance(metric, str) or not metric.strip()):
             return (f"data.items[{idx}].metric", "stats item 'metric' must be the name of a metric")
@@ -344,6 +351,76 @@ def _check_lineage(data: Mapping[str, Any]) -> tuple[str, str] | None:
                 f"data.nodes[{idx}].quality",
                 f"lineage node quality must be null or within [0, 1], got {quality!r}",
             )
+        err = _facts_error(node, f"data.nodes[{idx}]")
+        if err is not None:
+            return err
+    return None
+
+
+_METRIC_DIRECTIONS: Final[tuple[str, ...]] = ("min", "max")
+
+
+def _metric_error(metric: Any, spot: str) -> tuple[str, str] | None:
+    """One metric of a node or a step: a mapping with a name and a finite value, and its direction, baseline,
+    target, decimals and unit well formed where given."""
+    if not isinstance(metric, Mapping):
+        return (spot, "Each metric must be a mapping")
+    if not isinstance(metric.get("id"), str) or not metric["id"].strip():
+        return (f"{spot}.id", "Each metric requires a non-empty string 'id'")
+    if not _is_finite_number(metric.get("value")):
+        return (f"{spot}.value", "Each metric requires a finite numeric 'value'")
+    if metric.get("direction") is not None and metric["direction"] not in _METRIC_DIRECTIONS:
+        return (f"{spot}.direction", f"metric direction must be one of {_METRIC_DIRECTIONS}")
+    for key in ("baseline", "target"):
+        if metric.get(key) is not None and not _is_finite_number(metric[key]):
+            return (f"{spot}.{key}", f"metric '{key}' must be a finite number or null")
+    decimals = metric.get("decimals")
+    if decimals is not None and (isinstance(decimals, bool) or not isinstance(decimals, int) or decimals < 0):
+        return (f"{spot}.decimals", "metric 'decimals' must be a non-negative integer or null")
+    unit = metric.get("unit")
+    if unit is not None and (not isinstance(unit, str) or not unit.strip()):
+        return (f"{spot}.unit", "metric 'unit' must be a non-empty string or null")
+    return None
+
+
+def _metrics_error(metrics: Any, where: str) -> tuple[str, str] | None:
+    """A node's or a step's metrics: an array of well-formed metrics."""
+    if not _is_seq(metrics):
+        return (f"{where}.metrics", "metrics must be an array of {id, value, direction} mappings")
+    for idx, metric in enumerate(metrics):
+        err = _metric_error(metric, f"{where}.metrics[{idx}]")
+        if err is not None:
+            return err
+    return None
+
+
+def _stage_error(stage: Any, where: str) -> tuple[str, str] | None:
+    """``{label, index, total}``: where a node is in its procedure, ``index`` counted from one."""
+    if (
+        not isinstance(stage, Mapping)
+        or not isinstance(stage.get("label"), str)
+        or not stage["label"].strip()
+        or isinstance(stage.get("index"), bool)
+        or not isinstance(stage.get("index"), int)
+        or isinstance(stage.get("total"), bool)
+        or not isinstance(stage.get("total"), int)
+        or stage["index"] < 1
+        or stage["total"] < stage["index"]
+    ):
+        return (f"{where}.stage", "stage must be {label, index, total} with a string label and 1 <= index <= total")
+    return None
+
+
+def _facts_error(entry: Mapping[str, Any], where: str) -> tuple[str, str] | None:
+    """What a node of a tree or a step of a procedure may say about itself: its ``metrics``, its ``stage`` and its
+    ``activity``, each checked only where it is given."""
+    for key, check in (("metrics", _metrics_error), ("stage", _stage_error)):
+        if entry.get(key) is not None:
+            err = check(entry[key], where)
+            if err is not None:
+                return err
+    if entry.get("activity") is not None and not isinstance(entry["activity"], str):
+        return (f"{where}.activity", "activity must be a string")
     return None
 
 
@@ -371,6 +448,9 @@ def _check_step_entries(steps: Sequence[Any]) -> tuple[tuple[str, str] | None, s
             ), seen_ids
         if "title" in st and st["title"] is not None and not isinstance(st["title"], str):
             return (f"data.steps[{idx}].title", "step 'title' must be a string"), seen_ids
+        err = _facts_error(st, f"data.steps[{idx}]")
+        if err is not None:
+            return err, seen_ids
     return None, seen_ids
 
 

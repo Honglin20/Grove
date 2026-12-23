@@ -1,6 +1,6 @@
 # 面板接口
 
-2026-12-19 ｜ 状态：已实现（`grove.plot`），13 种图型都有渲染器；2026-12-19 按发起人当天的两条裁定修订 ｜ 配套 [chart-style.md](chart-style.md)（长什么样）、[pages.md](pages.md)（进哪个页面）
+2026-12-24 ｜ 状态：已实现（`grove.plot`），13 种图型都有渲染器；2026-12-19 按发起人当天的两条裁定修订；2026-12-24 按[节点页工单](../status/2026-12-23-node-page-work-order.md)第四节的契约补了节点的指标、阶段和活动、`stats` 的四个键、轴点名的指标和基线 ｜ 配套 [chart-style.md](chart-style.md)（长什么样）、[pages.md](pages.md)（进哪个页面）
 
 标〔已定〕的是发起人定过的，标〔拟议〕的是设计，标〔事实〕的有出处。
 
@@ -16,7 +16,7 @@
 
 〔定案〕渲染器用 Python 出 SVG，网页和导出的文件共用一套。图型集合是封闭的，所以绘图不引图表库。页面上和绘图无关的通用件用成熟库，不自己写（发起人 2026-12-19：「语法高亮，增量渲染。这些有成熟的库就直接用，不要自己从头造，其他的应该类似」）：增量渲染用 morphdom，语法高亮用 highlight.js（页面不自己维护扩展名表），工单和代理正文用 markdown-it 加 DOMPurify，图标用 Lucide；浏览器构建放在 `src/grove/web/static/vendor/`，和发布的文件逐字节一致，版本和许可证记在同一目录的 `LICENSES.md`，离线归档把它们一并内嵌。〔事实：12-09 讨论稿提议的是把原型移植成 JS，这里是随 v3「基座用 Python」改的〕
 
-渲染器只照数据画。它替方法算的只有三样：`bars` 排谁在前、`scatter` 的前沿阶梯、`stems` 的历史最优虚线，都按轴的方向算。历史最优线这类派生量由推数据的一方算好再给。
+渲染器只照数据画。它替方法算的只有三样：`bars` 排谁在前、`scatter` 的前沿阶梯、`stems` 的历史最优虚线，都按轴的方向算。历史最优线这类派生量由推数据的一方算好再给。基线也不是渲染器算的：它来自运行的 `baseline.json`，基座在收面板时按轴点名的指标补进去（第四节「基线」），方法自己给了的不动。
 
 ## 二、信封与推送
 
@@ -50,11 +50,11 @@
 
 ## 三、共同约定
 
-- `x`、`y` 是轴的配置 `{label, direction, range, kind}`；只写一个字符串时当作轴标题。
+- `x`、`y` 是轴的配置 `{label, direction, range, kind}`；只写一个字符串时当作轴标题。轴还可以用 `metric` 点名画的是哪个指标（指标名，可带单位后缀，如 `latency_us`、`accuracy`），用 `unit` 说明画图用的单位；`label` 只写指标名（`latency_us`、`accuracy`）时也算点名，写了别的字（「时延 (ms)」）就不算。点名是为了基线，见下面「基线」。
 - 方向一律写 `"min"` 或 `"max"`。
 - 时间是自运行开始的秒数。
 - 角色名是封闭集合，取值见 [chart-style.md](chart-style.md) 第一节。不认识的按灰色画。
-- 状态只有四个词：`pending`（还没轮到）、`running`（在跑，含等认领）、`done`、`failed`。`steps` 和 `lineage` 用同一套。
+- 状态只有四个词：`pending`（还没轮到）、`running`（在跑，含等认领）、`done`、`failed`。`steps` 和 `lineage` 用同一套。运行结束后，基座把还记着 `running` 的节点读成「未完成」给页面，不改方法推来的数据（2026-12-24）。
 - 格子里的 `null` 画成短横线。
 - 一张面板最多 2000 个点（各系列的点、尝试、行都算）。超了由方法先抽样，并在 `data` 里写 `"sampled": true`：图例里多一项「抽样显示」，读者知道点是被抽过的。表格不画这一项，它的「看全部（共 N 行）」已经说了。
 - 不认识的 `type` 显示 JSON，不报错。
@@ -68,10 +68,10 @@
 
 | 类型 | 一句话 | `data` 的形状 |
 |---|---|---|
-| `progress` | 目标值怎么走到现在 | `x`：`{label, kind, range?}`，`kind` 取 `index`（按次序，默认）或 `time`。`y`：`{label, direction, range?, tail?, tail_ticks?}`，`tail` 是断轴：`[断开处的值, 下界]`，`tail_ticks` 是压缩区里要标名字的刻度。`series[]`：`{id, name, role, draw, points}`，`draw` 取 `step` 或 `line`，`points` 是 `[[x, y], …]`。可选 `attempts[]`：`[[x, y 或 null], …]`；`refs[]`：`{value, label, role?}`；`bands[]`：`{from, to, label, role?}`；`marks[]`：`{x, y, label, role?}`；`stalls[]` |
-| `scatter` | 两个指标之间的取舍 | `x`、`y` 都要写方向。`points[]`：`{id, x, y, front}`，`front` 为真是记录在案的前沿成员。可选 `baseline`：`{x, y, label}`；`constraint`：`{at_most, value, label}` |
-| `bars` | 排名和参照 | `x`、`y`。`rows[]`：`{label, value, ref, role, delta}`。`direction` 决定谁排第一。可选 `sort`、`domain`、`dec`、`compact`（细条，一行一根） |
-| `stats` | 几个关键数字 | `items[]`：`{id, value, unit, caption, compare, pin}`。`value` 是数，也可以是排好版的字符串（如 `1h23m`）；`compare` 是同一个数的另一个读法（占比、基线、构成，如「接受 3 / 完成 12」），用正文字号写在标签下面，不是解释；`pin` 见第六节 |
+| `progress` | 目标值怎么走到现在 | `x`：`{label, kind, range?}`，`kind` 取 `index`（按次序，默认）或 `time`。`y`：`{label, direction, range?, tail?, tail_ticks?}`，`tail` 是断轴：`[断开处的值, 下界]`，`tail_ticks` 是压缩区里要标名字的刻度。`series[]`：`{id, name, role, draw, points, metric?, unit?}`，`draw` 取 `step` 或 `line`，`points` 是 `[[x, y], …]`，`metric` 点名这个系列画的是哪个指标（基线的参考线按它加）。可选 `attempts[]`：`[[x, y 或 null], …]`；`refs[]`：`{value, label, role?}`；`bands[]`：`{from, to, label, role?}`；`marks[]`：`{x, y, label, role?}`；`stalls[]` |
+| `scatter` | 两个指标之间的取舍 | `x`、`y` 都要写方向。`points[]`：`{id, x, y, front}`，`front` 为真是记录在案的前沿成员。可选 `baseline`：`{x, y, label}`（运行有基线且两个轴都对得上基线的指标时基座自动填）；`constraint`：`{at_most, value, label}` |
+| `bars` | 排名和参照 | `x`、`y`。`rows[]`：`{label, value, ref, role, delta}`。`direction` 决定谁排第一。可选 `sort`、`domain`、`dec`、`compact`（细条，一行一根）、`baseline`（数值，一条贯穿的虚线；纵轴对得上基线的指标时基座自动填）和 `baseline_label` |
+| `stats` | 几个关键数字 | `items[]`：`{id, value, unit, caption, compare, pin, metric, progress, total, best}`。`value` 是数，也可以是排好版的字符串（如 `1h23m`）；`compare` 是同一个数的另一个读法（占比、基线、构成，如「接受 3 / 完成 12」），用正文字号写在标签下面，不是解释；`pin`、`progress`、`total`、`best`、`metric` 见第六节 |
 | `table` | 谁好、好多少 | `columns` 是表头的字符串数组；`rows` 每行是一个数组，格子里只有标量。可选 `highlight`（排序依据那一列）、`delta`（增量列）、`direction_col` 加 `direction`、`sections`（分组标题插在第几行之前）。前两名的徽标由渲染器加 |
 | `markdown` | 说明文字 | `{text}` |
 
@@ -90,12 +90,21 @@
  "marks": [{"x": 11, "y": 0.0880, "label": "P1", "role": "good"}]}
 ```
 
+**基线**（2026-12-24）。运行有基线时（`<运行目录>/baseline.json`：`{"label", "metrics": {"accuracy": {"value", "unit"}, …}, "task_id", "at"}`，方法用 `ctx.set_baseline(label, metrics, task_id)` 记，一次运行以最后一次为准），基座在收面板时把它补到四类面板上，方法自己给了的不动：
+
+- `progress`：系列用 `metric` 点名了基线的指标时，自动加一条 `role: "baseline"` 的参考线（已经有一条带这个角色的就不加）；系列没点名的看纵轴；每个指标一条。
+- `scatter`：两个轴都对得上基线的指标时自动填 `baseline`，`label` 是基线的名字。
+- `bars`：先看纵轴 `y`、再看 `x`，对得上时填 `baseline`（换算到轴的单位）和 `baseline_label`。
+- `stats`：项写了 `metric` 又没写 `compare` 时补 `compare`，「基线 <值> <单位>」。
+
+基线按轴的单位换算（基线记的是 `latency_ms: 1.351`，轴画的是微秒，就画在 1351）。图上、图例里的标注一律带「基线」二字，方法自己起的名字跟在后面（「基线：未改动的代码」）；起的名字里已经有「基线」就照写。
+
 ### 有父子关系的运行（2 种）
 
 | 类型 | 一句话 | `data` 的形状 |
 |---|---|---|
 | `stems` | 每次尝试比父代好多少 | `x`、`y`。`rows[]`：`{x, from, to, band, kind, label, role}`，`kind` 取 `root`、`plain`、`good`、`bad`。可选 `zones[]`：`{to, label}`。`root` 表示没有父代；`from` 为空但不是 `root`，表示父代没评分 |
-| `lineage` | 候选从哪来、参考了谁 | `nodes[]`：`{id, label, name, summary, gen, lane, parent, order, quality, state, outcome, badges, insp, ref, clickable}`。`gen` 是第几代，`lane` 是所属谱系，`order` 是同一父代下的次序，`quality` 取 0 到 1（1 是当前最优，没评分是空），`state` 用第三节的四个词，`badges` 是短标签的数组，`insp` 是参考过的候选，`clickable` 为假时这一项没有任务可看、点不开。`lanes[]`：`{id, label, role?}`。`outcome` 取 `accepted`（方法采纳了它）或 `rejected`（方法留下了它、没有往前走），不写就不着色：卡片的边框和圆用它，图例里多「被采纳」「被淘汰」。`focus`：画谁的参考虚线。`best`：当前最优的节点，圆画最大。`col_label`：每一列是什么，可以是一个格式串（`{g}` 是从 0 数的代数，`{n}` 是从 1 数的）或者每列一个名字的数组；不写时列脚是 `G0`、`G1`… |
+| `lineage` | 候选从哪来、参考了谁 | `nodes[]`：`{id, label, name, summary, gen, lane, parent, order, quality, state, outcome, badges, insp, ref, clickable, metrics, stage, activity}`。`gen` 是第几代，`lane` 是所属谱系，`order` 是同一父代下的次序，`quality` 取 0 到 1（1 是当前最优，没评分是空），`state` 用第三节的四个词，`badges` 是短标签的数组，`insp` 是参考过的候选，`clickable` 为假时这一项没有任务可看、点不开。`lanes[]`：`{id, label, role?}`。`outcome` 取 `accepted`（方法采纳了它）或 `rejected`（方法留下了它、没有往前走），不写就不着色：卡片的边框和圆用它，图例里多「被采纳」「被淘汰」。`focus`：画谁的参考虚线。`best`：当前最优的节点，圆画最大。`col_label`：每一列是什么，可以是一个格式串（`{g}` 是从 0 数的代数，`{n}` 是从 1 数的）或者每列一个名字的数组；不写时列脚是 `G0`、`G1`… |
 
 〔发起人 2026-12-16〕`name` 和 `summary` 是可选的两句话：`name` 说这一步的目的，`summary` 说它的结果，都不是字符串时按没写处理。节点里有 `name` 或 `summary`、且节点不超过 240 个时，渲染器把每个节点画成卡片：名字在最上面，和 `label` 同一行放得下就这么放，放不下就折成两行占满整行宽度，`label` 挪到最后一行徽标的右边；徽标因此放不下时 `label` 让位，只在悬停提示里出现。名字下面依次是 `summary` 和 `badges`：`summary` 最多两行（发起人 2026-12-16：摘要要有信息量，所以先给它两行），`badges` 一行；还放不下的截断，悬停看全文。一行放两行摘要的卡片时，整棵树的行距随之加大，上下两张卡不碰。否则还是圆。`label` 始终是短编号。基座会在读面板时做一件事：节点的 `ref` 指向的任务里，代理开工前写过 `tasks/<任务>/plan.md` 的，用最先写下的那一行替掉 `name`（每个工单都要求写，修复工单也不例外；修复不改变这个候选当初要做的事）。
 
@@ -104,6 +113,18 @@
 〔发起人 2026-12-17〕一棵树只有一个起点时，起点要画出来。`greedy` 原来只画候选，第一轮的候选没有父代，于是每张卡各自成一个根；`mcts` 也把父代是 `root` 的节点一律画成没有父代。现在两个方法都把起点发布为第一个节点：`greedy` 是第一轮出发时的代码（`id` 为 `start`，`label` 是初始程序的名字，工作树模式下是 `HEAD`），第一轮的候选挂在它下面；`mcts` 是搜索树的 `root`，各条主分支挂在它下面。起点没有派发过任务，所以 `clickable` 为假，不计数，也不进总览的流程条；候选的 `gen` 整体加一，第 1 轮在第 1 列。抽样时起点占一个名额，父代被抽掉的候选挂到最近一个还画着的祖先上，一个也没有就挂到起点。`evotrias` 的多个根是多谱系的设计，不变。
 
 〔拟议〕新加的：节点的 `ref`（第六节）、`badges`、`state` 改用四个词。〔事实：12-09 讨论稿里还有 `cursor`、`capsule`、`events[]`，是回放用的，随「不做回放」去掉〕
+
+**节点的三样事实**（2026-12-24，随节点页工单）。节点可以带：
+
+| 键 | 形状 | 谁来填 |
+|---|---|---|
+| `metrics` | `[{id, label, value, unit?, direction, baseline?, target?, decimals?}]`。`id` 是指标名（可带单位后缀，`latency_ms`），`value` 是数，`direction` 是 `"max"` 或 `"min"`，`baseline`、`target` 是数，`decimals` 是小数位 | 方法；方法没给而基座能从节点的评测任务（完成的脚本任务的输出 JSON）读出数时由基座补，最多 8 个，这时没有方向（只说明是第几个的数不算：`number`、`index`、`id`、`attempt`、`run`、`seed`、`pid`、`port`） |
+| `stage` | `{label, index, total}`，`index` 从 1 数：它在自己的流程里走到第几步 | 方法；没给时不显示 |
+| `activity` | 一句话：它现在在做什么 | 方法可选；没给时基座按在跑的任务写（任务的标题、进度、最后输出的一行） |
+
+读了面板以后基座再补两样。`metrics` 的每一项：没有单位时按键名的后缀补（`latency_us` → `us`），没有 `baseline` 而运行有这个指标的基线时补上，再算一个 `verdict`（`达标`、`未达标`：先看目标，没有目标看基线，都按方向比；没有方向的不写）。值和基线差五百倍以上的（时间、字节），节点的 `warnings` 里记一条「疑似单位不一致」，节点页和任务页在结果下面把它写出来（`/api/task` 也带 `warnings`）；不改数值。`summary`：节点有了读数，那一句就是基座拼的读数句（`accuracy 0.9899（基线 0.9914）未达标 · latency_ms 1.354 ms（目标 0.675 ms）未达标`，最多 120 个字）——发起人 2026-12-23 定的顺序是标题、评测结果、没有结果时它在做什么、状态；还没有读数时用方法自己写的 `summary`，没有才是它正在做什么（2026-12-24 改：原来写的是方法给的优先，在真实运行上读数反而被一句修复说明、一句指标字典的原样文字占着）。旧版方法把指标字典的原文记成 `summary` 的（旧版 `evoresearch` 的 `{'spectral_efficiency': 3.352…}`），其中的数就是这个节点的读数，那句原文不显示（2026-12-24）。方法显式给的 `metrics`、`activity` 优先。
+
+这三样是公共能力：基座不认识方法，方法把数写进节点的指标，节点页、基线标记、趋势图和取舍图就都有了（[pages.md](pages.md) 第三、四节）。`steps` 的步带同样的三个键。
 
 `lineage` 只画现状。下面的数字是示意，不是真实运行：
 
@@ -132,7 +153,7 @@
 
 | 类型 | 一句话 | `data` 的形状 |
 |---|---|---|
-| `steps` | 顺序型的步骤流，只画现状 | `{steps: [{id, title, status, next, ref}]}`。`next` 是出口：写一个 `id` 表示只有一条、往下走；或者一张出口的表 `[{to, kind, label?}]`，`kind` 取 `exit`（往下走）、`loop`（回边）、`on_error`（出错才走）；空数组是终点 |
+| `steps` | 顺序型的步骤流，只画现状 | `{steps: [{id, title, status, next, ref, metrics, stage, activity}]}`（后三个键见上面「节点的三样事实」）。`next` 是出口：写一个 `id` 表示只有一条、往下走；或者一张出口的表 `[{to, kind, label?}]`，`kind` 取 `exit`（往下走）、`loop`（回边）、`on_error`（出错才走）；空数组是终点 |
 
 〔事实：`next` 写成带 `kind` 的表，是 12-09 讨论稿 5.5 节为 Orca 决策门的条件出口提的，这里采纳〕〔拟议〕出错才走的出口统一写成 `kind: "on_error"`，不再单独设 `on_error` 键。
 
@@ -158,13 +179,19 @@ prof_opt 推出来的样子（节选。提案节点自报失败，所以是 `fai
 
 〔拟议〕控件切换时要用的备用数据怎么带，做到控件时再定。
 
-## 六、钉上来的数，和指向任务的引用
+## 六、钉上来的数、进展与最佳，和指向任务的引用
 
-〔拟议〕两样都是这次新加的，为的是基座不必懂方法，页面又能点得下去。
+〔拟议〕两样都是这次新加的，为的是基座不必懂方法，页面又能点得下去。2026-12-24 随节点页工单改了钉的规矩（下面「进展」「最佳」两段）和引用的去向。
 
-**钉**。`stats` 的项可以标 `"pin": true`。钉上的项同时出现在三个地方：图表页的这张卡、总览的关键数字条（和基座的四项同一种卡片，最多四项）、主页的「进展」「当前最佳」两列。基座不知道什么是最优、什么是进度，这两列只能来自方法。
+**钉**。`stats` 的项可以标 `"pin": true`。钉上的项同时出现在三个地方：图表页的这张卡、总览的关键数字条（和基座的四项同一种卡片，最多四项）、主页的「进展」「当前最佳」两列。基座不知道什么是最优、什么算进展，这两列只能来自方法。
 
-**引用**。`steps` 的步和 `lineage` 的节点可以带 `ref`，值是一个筛任务的条件 `{name?, meta?}`：任务表里任务名和 `meta` 里对应的键值都对得上的任务。在流程页里点了这一项，右侧检查器按时间列出这些任务（[pages.md](pages.md) 第五节）。`steps` 的步不写 `ref` 时，按「任务名等于这一步的 `id`」找。
+**进展**：项写 `"progress": true`，`value` 是已做多少，`total` 是计划多少（没有就省略），`unit` 是数的单位（「个方案」「个候选」「轮」），`caption` 说明它是什么。进展只报方法自己的单位，主页和总览的进展只用这样的项；方法没有钉时，基座按「带结果的节点数」报已做多少，不报总数；都不行时显示「尚无进展」。任务数不算进展：`caption` 里带「任务」、或 `id` 是 `task`、`tasks`、`job` 这类词的项，基座不把它当进展。各方法的计划数从哪来见工单 4.9（`nas_agent` 的 `max_architectures`、`genesis_nas` 的 `max_rounds`、`evoresearch` 的 `research.md` 里的 limits 等）。
+
+**最佳**：项写 `"best": true`（或 `role: "best"`，或 `id` 里有 `best`、`top`、`opt` 这类词，或 `caption` 带「最优」「最佳」「最好」），就是「当前最佳」；没有这样的项时这一列空着，不拿别的数字顶替。值是数时主页写「指标 读数 · 比基线高/低 多少」，指标取项的 `metric`（指标名，如 `"accuracy"`），没有 `metric` 时取 `caption` 里的；`baseline.json` 里有这个指标的基线才算后半句。项写了 `metric` 又没写 `compare` 时，基座在卡片上补「基线 <值> <单位>」。
+
+**引用**。`steps` 的步和 `lineage` 的节点可以带 `ref`，值是一个筛任务的条件 `{name?, meta?}`：任务表里任务名和 `meta` 里对应的键值都对得上的任务。在流程页里点了这一项，进它的页面（[pages.md](pages.md) 第四节「节点页和任务页」）：谱系的候选、流程的步进节点页，`ref` 指向的任务在节点页的「步骤」里按时间列出，从一步进任务页；任务带或一组任务进其中最要紧的那个任务的页面。`steps` 的步不写 `ref` 时，按「任务名等于这一步的 `id`」找。
+
+形状检查（第七节）把关：`pin`、`progress`、`best` 是布尔值，`total` 是有限数，`metric` 是指标名。
 
 ## 七、校验
 
@@ -175,14 +202,17 @@ prof_opt 推出来的样子（节选。提案节点自报失败，所以是 `fai
 | 信封 | 键只能在第二节的表里；`id`、`type`、`data` 必须有；`id` 是字符串 |
 | 点数 | 加起来不超过 2000 |
 | `progress` | `x`、`y` 是轴的配置；`y` 写了方向；至少一个系列，每个系列有点数组 |
-| `scatter` | 两个轴都写了方向；至少一个点，每个点有 `x`、`y` |
-| `bars` | 至少一行，每行有 `label`、`value`；`direction` 是 `min` 或 `max` |
-| `stats` | 至少一项，每项有 `id`、`value`；`id` 不重复 |
+| `scatter` | 两个轴都写了方向；至少一个点，每个点有 `x`、`y`；写了 `baseline` 时它有 `x`、`y`，写了 `constraint` 时它有 `value` |
+| `bars` | 至少一行，每行有 `label`（字符串）、`value`（数）；`direction` 是 `min` 或 `max`；写了 `baseline` 时它是数 |
+| `stats` | 至少一项，每项有 `id`、`value`；`id` 不重复；`pin`、`progress`、`best` 是布尔值，`total` 是有限数，`metric` 是指标名（2026-12-24） |
 | `table` | 有 `columns` 和 `rows`；每行的格数和列数一致；格子只能是标量 |
 | `markdown` | `text` 是字符串 |
 | `stems` | `rows` 是数组 |
-| `lineage` | `nodes` 是数组；`id` 不重复；`state` 是四个词之一；`quality` 是空或 0 到 1 |
-| `steps` | `steps` 是非空数组；`id` 不重复；`status` 是四个词之一；每个出口的 `to` 是表里已有的 `id`，`kind` 是三个词之一 |
+| `lineage` | `nodes` 是数组；`id` 不重复；`state` 是四个词之一；`quality` 是空或 0 到 1；每个节点的 `metrics`、`stage`、`activity` 写了才查（下面三行，每个节点都查） |
+| `steps` | `steps` 是非空数组；`id` 不重复；`status` 是四个词之一；每个出口的 `to` 是表里已有的 `id`，`kind` 是三个词之一；每一步的 `metrics`、`stage`、`activity` 同 `lineage` |
+| 节点的 `metrics` | 数组；每项有非空的 `id` 和有限数 `value`；`direction` 写了要是 `min` 或 `max`；`baseline`、`target` 是有限数或空；`decimals` 是不负的整数；`unit` 是非空字符串 |
+| 节点的 `stage` | `{label, index, total}`：`label` 是非空字符串，`index`、`total` 是整数，`1 ≤ index ≤ total` |
+| 节点的 `activity` | 字符串 |
 | `grouped`、`tradeoff`、`deviation`、`slope` | 还没有渲染器，现在只查信封。实现渲染器时再按第四节的形状查行数组 |
 | 其余 | 不认识的类型只查信封 |
 

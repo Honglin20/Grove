@@ -7,7 +7,7 @@ A part of ``grove.api``, held to its rule of importing ``spec`` alone
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 from grove.spec import convert_metric_value, split_metric_key
@@ -86,4 +86,90 @@ def resolve_metric(output: Mapping[str, Any], wanted: str) -> ResolvedMetric | N
     return unknown
 
 
-__all__ = ["ResolvedMetric", "resolve_metric"]
+# Whether more of a metric is better (``max``) or less (``min``)
+DIRECTIONS: frozenset[str] = frozenset({"max", "min"})
+
+
+def metric_entry(
+    metric: str,
+    value: float,
+    direction: str,
+    *,
+    unit: str | None = None,
+    label: str | None = None,
+    baseline: float | None = None,
+    target: float | None = None,
+    decimals: int | None = None,
+) -> dict[str, Any]:
+    """One metric the way a lineage node or a step carries it (``metrics``): its name, its value, and whether
+    more of it is better. What is not given is left out; where the method gives no ``baseline``, the base
+    layer reads the run's baseline in. ``label`` says where a converted value came from
+    (``latency_ms（由 latency_us 换算）``).
+    """
+    way = str(direction).strip().lower()
+    if way not in DIRECTIONS:
+        raise ValueError(f'the direction of {metric!r} is "max" or "min", not {direction!r}')
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"the value of {metric!r} is a finite number, not {value!r}")
+    entry: dict[str, Any] = {
+        "id": str(metric),
+        "label": str(label) if label else str(metric),
+        "value": number,
+        "direction": way,
+    }
+    if unit is not None:
+        entry["unit"] = unit
+    if baseline is not None:
+        entry["baseline"] = float(baseline)
+    if target is not None:
+        entry["target"] = float(target)
+    if decimals is not None:
+        entry["decimals"] = int(decimals)
+    return entry
+
+
+def node_metrics(output: Mapping[str, Any], wanted: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
+    """The metrics ``wanted`` names in what one evaluation ``output`` gave, each as ``metric_entry`` writes it.
+
+    ``wanted`` is ``(name, direction)`` pairs. A name is taken as ``resolve_metric`` takes it, so an output
+    that reports ``latency_us`` serves a wanted ``latency_ms``, and the entry's label says so. A metric the
+    output does not have is left out, as is a second asking for one already taken: a node says each thing
+    it measured once.
+    """
+    out: list[dict[str, Any]] = []
+    for raw, direction in wanted:
+        name = str(raw)
+        if any(entry["id"] == name for entry in out):
+            continue
+        found = resolve_metric(output, name)
+        if found is None:
+            continue
+        label = f"{name}（由 {found.key} 换算）" if found.converted else name
+        out.append(metric_entry(name, found.value, direction, unit=found.unit, label=label))
+    return out
+
+
+def _means(raw: Any) -> dict[str, float]:
+    """``{metric: number}`` of what a ``prepare`` task reports for one group of metrics: a number each, or
+    ``{"value": number}``. Nothing else is taken."""
+    out: dict[str, float] = {}
+    for key, value in raw.items() if isinstance(raw, Mapping) else ():
+        found = _reported(value)
+        if found is not None:
+            out[str(key)] = found[0]
+    return out
+
+
+def prepare_baseline(data: Mapping[str, Any]) -> dict[str, float]:
+    """What was measured of the starting code before the run, as a ``prepare`` task reports it: the means
+    under ``baseline.primary``, then those under ``baseline.auxiliary``, as ``{metric: value}``. What the task
+    does not report is an empty mapping.
+    """
+    reported = data.get("baseline")
+    if not isinstance(reported, Mapping):
+        return {}
+    return {**_means(reported.get("primary")), **_means(reported.get("auxiliary"))}
+
+
+__all__ = ["DIRECTIONS", "ResolvedMetric", "metric_entry", "node_metrics", "prepare_baseline", "resolve_metric"]

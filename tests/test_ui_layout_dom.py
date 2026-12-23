@@ -19,8 +19,8 @@ Enforces ``docs/architecture/master-plan.md`` §6.1–§6.3, ``docs/web/pages.md
    overlap (``overlap > 0``), SVG label/marker collision (``svg > 0``), and untitled horizontal
    text clipping (``trunc > 0``).
 2. Zero-defect product threshold (``overlap == 0``, ``svg == 0``, ``trunc == 0``) across every
-   page, tab, theme, viewport, interactive Task Inspector state, Unified & Side-by-Side Code Diff
-   mode, and offline ``run-page.html`` archive.
+   page, tab, theme, viewport, a node's page, a task's page, the reading views, the goal view, Unified &
+   Side-by-Side Code Diff mode, and offline ``run-page.html`` archive.
 3. First-2-screens Overview budget (``<= 1600px`` at ``1280x800``), topbar non-overflow, multi-project
    routing isolation even when two projects share a ``run_id``, typography/token verification, and
    ground-truth numerical recomputation directly against ``grove.db`` and ``views.json``.
@@ -36,8 +36,11 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import weakref
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -45,13 +48,15 @@ import pytest
 
 pytest.importorskip("playwright", reason="the Web UI audit needs Playwright (pip install playwright)")
 
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Page, Route, sync_playwright
 
-from grove.host.transcripts import project_key
+from grove.host.transcripts import forget_transcripts, project_key
 from grove.runtime.run import RuntimeEngine
 from grove.spec import PANEL_TYPES
+from grove.web.documents import goal_short
 from grove.web.export import WebExporter
 from grove.web.files import open_db_readonly
+from grove.web.joblog import forget_job_outputs
 from grove.web.payload import build_run_payload
 from grove.web.server import create_server
 
@@ -1197,6 +1202,9 @@ def _give_an_agent_task_its_conversation(root: Path, built: tuple[Path, str]) ->
         root / "claude_home" / "projects" / project_key(proj) / "s-ui-audit" / "subagents" / "agent-evo1.jsonl",
         _conversation(task_id, run_id=run_id),
     )
+    # What was looked for is remembered for a task that is over (``host/transcripts.py``): the conversation
+    # planted here came after the task ended, as in a new reading of the server
+    forget_transcripts()
     # The engine exported the archive the moment the run finished, when no conversation existed yet:
     # make it again so the offline page carries this conversation too
     WebExporter().export_run_archive(proj / ".grove" / "runs" / run_id)
@@ -1278,6 +1286,15 @@ def audit_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[AuditEnviron
                 os.environ[name] = prev
 
 
+# The pages whose documents record what they throw (``_open_ready``)
+_NOTED_PAGES: weakref.WeakSet[Page] = weakref.WeakSet()
+
+
+def _tail(request: Any) -> str:
+    """The end of what a request asked for, as a failure names it."""
+    return str(request.url).split("/", 3)[-1][-90:]
+
+
 def _open_ready(page: Page, url: str, theme: str) -> dict[str, Any]:
     """Navigate cleanly (forcing a full hash reload through about:blank when needed), set theme, wait for fonts, and
     verify the DOM.
@@ -1285,12 +1302,67 @@ def _open_ready(page: Page, url: str, theme: str) -> dict[str, Any]:
     The page is drawn at once and filled in when its data has come (the root carries ``data-loading`` until
     then): what is looked at is the page with its data."""
     page.goto("about:blank")
-    page.goto(url)
-    page.wait_for_function(
-        "() => document.readyState === 'complete' && document.fonts.status === 'loaded' && "
-        "document.querySelector('#app') && document.querySelector('#app').children.length > 0 && "
-        "!document.documentElement.hasAttribute('data-loading')"
-    )
+    # What a page that does not become ready was waiting for is gone with the timeout; keep what was still asked
+    # and what the page threw
+    pending: dict[str, float] = {}
+    slowest: list[tuple[float, str]] = []
+    errors: list[str] = []
+    if page not in _NOTED_PAGES:
+        _NOTED_PAGES.add(page)
+        # What the page throws, kept in the page from its first script on: an error while a page is being
+        # loaded leaves no trace by the time the wait for it has run out
+        page.add_init_script(
+            "window.__groveNotes = []; for (const [kind, read] of [['error', (e) => e.message || e], "
+            "['unhandledrejection', (e) => 'rejection: ' + ((e.reason && e.reason.stack) || e.reason)]]) "
+            "addEventListener(kind, (e) => window.__groveNotes.push(String(read(e)).slice(0, 600)));"
+        )
+
+    def note(request: Any) -> None:
+        pending[_tail(request)] = time.perf_counter()
+
+    def answered(request: Any) -> None:
+        started = pending.pop(_tail(request), None)
+        if started is not None:
+            slowest.append((round((time.perf_counter() - started) * 1000), _tail(request)))
+
+    def failed(error: Any) -> None:
+        errors.append(str(error)[:200])
+
+    def said(message: Any) -> None:
+        if message.type == "error":
+            where = f" {message.location.get('url', '')[-50:]}" if message.location else ""
+            errors.append(f"console: {message.text[:160]}{where}")
+
+    page.on("request", note)
+    page.on("requestfinished", answered)
+    page.on("requestfailed", answered)
+    page.on("pageerror", failed)
+    page.on("console", said)
+    try:
+        page.goto(url)
+        page.wait_for_function(
+            "() => document.readyState === 'complete' && document.fonts.status === 'loaded' && "
+            "document.querySelector('#app') && document.querySelector('#app').children.length > 0 && "
+            "!document.documentElement.hasAttribute('data-loading')"
+        )
+    except Exception:
+        state = page.evaluate(
+            "() => ({ready: document.readyState, fonts: document.fonts.status, loading: "
+            "document.documentElement.hasAttribute('data-loading'), hash: location.hash.slice(1, 60), "
+            "children: document.querySelector('#app') ? document.querySelector('#app').children.length : -1, "
+            "notes: (window.__groveNotes || []).slice(0, 6)})"
+        )
+        waited = sorted(slowest, reverse=True)[:4]
+        raise AssertionError(
+            f"the page did not become ready: {state}; unanswered: {sorted(pending)}; "
+            f"slowest (ms): {waited}; errors: {errors}"
+        ) from None
+    finally:
+        page.remove_listener("request", note)
+        page.remove_listener("requestfinished", answered)
+        page.remove_listener("requestfailed", answered)
+        page.remove_listener("pageerror", failed)
+        page.remove_listener("console", said)
     page.evaluate(f"document.documentElement.setAttribute('data-theme', '{theme}')")
     page.wait_for_timeout(120)
     return page.evaluate(CHECK_DOM_GEOMETRY_JS)
@@ -1515,41 +1587,376 @@ def test_code_in_a_markdown_panel_is_coloured_and_stays_coloured(
         ctx.close()
 
 
-def test_inspector_slides_with_canvas(playwright_browser: Browser, audit_env: AuditEnvironment) -> None:
+# ---- WP6: a node's page, a task's page, and 返回
+
+
+def _hash(page: Page) -> str:
+    return str(page.evaluate("() => location.hash"))
+
+
+def _boxes(page: Page, selectors: list[str]) -> dict[str, Any]:
+    """The box of the first element each selector names, in pixels of the viewport (``None`` for one not there)."""
+    return page.evaluate(
+        """(selectors) => Object.fromEntries(selectors.map((sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return [sel, null];
+          const r = el.getBoundingClientRect();
+          return [sel, {left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height}];
+        }))""",
+        selectors,
+    )
+
+
+def _wait_drawn(page: Page, selector: str) -> None:
+    """Wait until the page shows ``selector`` and nothing more is being read for its address."""
+    page.wait_for_selector(selector)
+    page.wait_for_function("() => !document.documentElement.hasAttribute('data-loading')")
+    page.wait_for_timeout(150)
+
+
+def _leave_page(page: Page) -> None:
+    """Press a page's 返回."""
+    page.locator(".pagebar [data-back]").first.click()
+
+
+def _code_step(page: Page) -> Any:
+    """The step of a node's page that is its code task."""
+    step = page.locator('[data-key^="step:"]').filter(has_text="debug")
+    return step.first if step.count() else page.locator('[data-key^="step:"]').filter(has_text="implement").first
+
+
+def _assert_back_at_top_left(page: Page, button: str) -> None:
+    """WP6 A6.4 for a page or a view: 返回 is within 24 px of the content area's left edge, within 16 px under
+    the run's top bar, and at least 24 px each way."""
+    boxes = _boxes(page, ["header.top", "main.main", button])
+    back, main, top = boxes[button], boxes["main.main"], boxes["header.top"]
+    assert back and main and top, boxes
+    assert back["left"] - main["left"] <= 24 and back["top"] - top["bottom"] <= 16, boxes
+    assert back["w"] >= 24 and back["h"] >= 24, back
+
+
+def _assert_view_bar(page: Page, overlay: str, title: str, view: str) -> None:
+    """WP6 A6.6 for a reading view: 返回 at the top left where a page's is, no 收起, the crumb ``title › view``."""
+    top = page.locator(f"{overlay} .ov-top")
+    assert top.locator("[data-back]").count() == 1
+    assert "收起" not in page.locator(overlay).inner_text()
+    assert top.locator(".ov-name").inner_text().strip() == title
+    assert top.locator(".ov-title").inner_text().strip() == view
+    _assert_back_at_top_left(page, f"{overlay} .btn-back")
+
+
+@pytest.mark.parametrize("viewport", [(1280, 800), (1600, 900)])
+def test_a_node_opens_a_page_of_its_own_and_back_returns_to_where_the_person_was(
+    playwright_browser: Browser, audit_env: AuditEnvironment, viewport: tuple[int, int]
+) -> None:
+    """WP6 A6.2-A6.5 and A6.11. A node of the lineage opens a page of its own: 返回 at the top left, the node's
+    title, status and result in the first screen, its steps under them, no tab strip and no side panel. 返回,
+    Esc and the browser's Back come back to the tab and the place the person left. The address carries the page
+    through a reload; opened by its address, a page's 返回 goes to the process tab."""
+    vw, vh = viewport
     evo = audit_env.runs["evotrias"]
-    page = playwright_browser.new_page(reduced_motion="no-preference")
+    base = audit_env.base_url
+    run_at = f"{base}/#/run/{evo.run_id}"
+    query = f"?project={evo.project_id}"
+    process = f"#/run/{evo.run_id}/process{query}"
+    node_at = f"#/run/{evo.run_id}/node/c0002{query}"
+    ctx = playwright_browser.new_context(viewport={"width": vw, "height": vh})
+    page = ctx.new_page()
+    page.set_default_timeout(60_000)
     try:
-        page.goto(f"{audit_env.base_url}/#/run/{evo.run_id}/process?project={evo.project_id}")
-        node = page.locator('.lineage-node[data-node-id="c0002"]')
-        panel = page.locator("#inspector")
-        # Sample the actual transition at a fixed time, independent of browser/frame speed.
-        slide = """trigger => {
-          const panel = document.querySelector('#inspector');
-          const main = document.querySelector('.main');
-          const left = () => panel.getBoundingClientRect().left;
-          const start = left();
-          trigger.dispatchEvent(new MouseEvent('click', {bubbles: true}));
-          const motion = panel.getAnimations().find(a => a.transitionProperty === 'width');
-          motion.pause();
-          motion.currentTime = motion.effect.getTiming().duration / 2;
-          const middle = left();
-          const gap = middle - main.getBoundingClientRect().right;
-          const visible = getComputedStyle(panel).visibility;
-          panel.getAnimations().forEach(a => a.finish());
-          return [start, middle, left(), gap, visible];
-        }"""
-        right, mid, left, gap, visible = node.evaluate(slide)
-        assert right > mid > left and abs(gap) < 1 and visible == "visible"
-        panel.locator(".insp-sec").first.wait_for()
-        node.evaluate("el => el.dispatchEvent(new MouseEvent('click', {bubbles: true}))")
-        assert panel.evaluate("el => el.getAnimations().length") == 0
-        start, mid, end, gap, visible = panel.locator("[data-close-inspector]").evaluate(slide)
-        assert left == start < mid < end == right and abs(gap) < 1 and visible == "visible"
-        panel.wait_for(state="hidden")
-        page.emulate_media(reduced_motion="reduce")
-        node.click()
-        assert panel.evaluate("el => el.getAnimations().length") == 0
-        assert panel.is_visible()
+        # 1. The task a row of the table names: its page, and back to the tables as they were left
+        _open_ready(page, f"{run_at}/tables{query}", "light")
+        page.locator("main.main").evaluate("el => { el.scrollTop = 200; }")
+        page.wait_for_timeout(120)
+        left_at = page.locator("main.main").evaluate("el => el.scrollTop")
+        assert left_at > 0, "the tables tab has nothing to scroll at this viewport"
+        tables_at = _hash(page)
+        page.locator("tr[data-open-task]").first.evaluate(
+            "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true}))"
+        )
+        _wait_drawn(page, '[data-key="page:task"]')
+        task_at = _hash(page)
+        assert task_at.startswith(f"#/run/{evo.run_id}/task/") and task_at.endswith(query), task_at
+        _leave_page(page)
+        _wait_drawn(page, "nav.tabs")
+        assert _hash(page) == tables_at, _hash(page)
+        page.wait_for_timeout(300)
+        assert page.locator("main.main").evaluate("el => el.scrollTop") == left_at
+
+        # 2. A node of the lineage: its page, drawn from what the page already has
+        payload = _run_payload(page, base, evo)
+        node = next(n for n in payload["nodes"] if n["id"] == "c0002")
+        _open_ready(page, f"{run_at}/process{query}", "light")
+        page.locator('.lineage-node[data-node-id="c0002"]').click()
+        _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
+        assert _hash(page) == node_at, _hash(page)
+        assert page.locator("#inspector, nav.tabs").count() == 0
+        assert page.locator(".pagebar [data-back]").count() == 1
+        assert page.locator(".page-title").inner_text().strip() == (node["title"] or node["label"] or node["id"])
+        assert page.locator(".pagebar-side .chip").first.inner_text().strip() == "完成"
+        result = page.locator('[data-key="node-result"]')
+        heads = [head.strip() for head in result.locator("th").all_inner_texts()]
+        assert heads == ["指标", "本方案", "基线", "目标", "判定"], heads
+        assert result.locator("tbody tr").count() == len(node["metrics"])
+        assert page.locator('[data-key^="step:"]').count() == len(node["task_ids"])
+        # A6.3: title, status and result in the first screen; A6.4: 返回 at the top left
+        boxes = _boxes(page, [".page-title", ".pagebar-side", '[data-key="node-result"]'])
+        for name, box in boxes.items():
+            assert box and box["top"] >= 0 and box["bottom"] <= vh and box["left"] >= 0 and box["right"] <= vw, (
+                name,
+                box,
+            )
+        _assert_back_at_top_left(page, ".pagebar .btn-back")
+
+        # 3. 返回, Esc and the browser's Back: each comes back to the process tab
+        def back_by_esc() -> None:
+            page.keyboard.press("Escape")
+
+        def back_by_browser() -> None:
+            page.go_back()
+
+        for leave in (partial(_leave_page, page), back_by_esc, back_by_browser):
+            _open_ready(page, f"{run_at}/process{query}", "light")
+            page.locator('.lineage-node[data-node-id="c0002"]').click()
+            _wait_drawn(page, '[data-key="page:node"]')
+            leave()
+            _wait_drawn(page, ".cv-scale")
+            assert _hash(page) == process, _hash(page)
+            assert page.locator("nav.tabs .tab-link").count() == 5
+
+        # The process tab scrolled, then a node (a click that does not scroll the canvas to it), then 返回
+        _open_ready(page, f"{run_at}/process{query}", "light")
+        page.locator("main.main").evaluate("el => { el.scrollTop = 400; }")
+        page.wait_for_timeout(120)
+        scrolled = page.locator("main.main").evaluate("el => el.scrollTop")
+        page.locator('.lineage-node[data-node-id="c0002"]').evaluate(
+            "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true}))"
+        )
+        _wait_drawn(page, '[data-key="page:node"]')
+        _leave_page(page)
+        _wait_drawn(page, ".cv-scale")
+        page.wait_for_timeout(400)
+        assert page.locator("main.main").evaluate("el => el.scrollTop") == scrolled
+
+        # 4. The addresses on their own, and through a reload: the pages stay, and 返回 goes to the process tab
+        for address, shown in ((node_at, '[data-key="node-result"]'), (task_at, '[data-key="task-reading"]')):
+            page.goto("about:blank")
+            page.goto(f"{base}/{address}")
+            _wait_drawn(page, shown)
+            page.reload()
+            _wait_drawn(page, shown)
+            assert _hash(page) == address, _hash(page)
+            assert page.locator(".pagebar [data-back]").count() == 1
+        _leave_page(page)
+        _wait_drawn(page, ".cv-scale")
+        assert _hash(page) == process, _hash(page)
+    finally:
+        ctx.close()
+
+
+# What a page asks the server for from the moment it is installed, each ask with the page as it is then; and the
+# first frame in which the node's page can be seen, with its title, whether it is still loading and how many
+# asks were made by then. Polling is stopped: its periodic reading of the run is not the node page's doing.
+_NODE_PAGE_ASKS_JS = """
+() => {
+  const asks = [];
+  const realFetch = window.fetch;
+  window.fetch = function (input, init) {
+    asks.push({
+      url: typeof input === "string" ? input : input.url,
+      node: !!document.querySelector('[data-key="page:node"]'),
+      loading: document.documentElement.hasAttribute("data-loading"),
+      frame: frames,
+    });
+    return realFetch.call(this, input, init);
+  };
+  let frames = 0;
+  const first = { seen: false };
+  const loop = () => {
+    frames += 1;
+    if (!first.seen && document.querySelector('[data-key="page:node"]')) {
+      first.seen = true;
+      first.frame = frames;
+      first.loading = document.documentElement.hasAttribute("data-loading");
+      first.title = ((document.querySelector(".page-title") || {}).textContent || "").trim();
+      first.asks = asks.length;
+      first.at = performance.now();
+    }
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+  window.Grove.poll.stop();
+  window.__nodeOpens = { asks, first, clickedAt: null };
+}
+"""
+
+
+def test_a_node_opens_its_page_from_what_the_page_has_and_waits_for_nothing_from_the_server(
+    playwright_browser: Browser, audit_env: AuditEnvironment
+) -> None:
+    """WP7 A7.1. A click on a node draws its page from what the page already has: in the first frame in which
+    the page can be seen its title is there, nothing is loading and nothing has been asked for, and no run
+    data is asked for at all. What is asked for, once the page is on screen, is the one task whose curves the
+    node's page shows in the background (WP6): a placeholder until they come, the page complete meanwhile."""
+    evo = audit_env.runs["evotrias"]
+    base = audit_env.base_url
+    query = f"?project={evo.project_id}"
+    ctx = playwright_browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    page.set_default_timeout(60_000)
+    held: list[Route] = []
+    try:
+        _open_ready(page, f"{base}/#/run/{evo.run_id}/process{query}", "light")
+        payload = _run_payload(page, base, evo)
+        node = next(n for n in payload["nodes"] if n["id"] == "c0002")
+        by_id = {task["task_id"]: task for task in payload["all_tasks"]}
+        evaluated = [
+            by_id[task_id]
+            for task_id in node["task_ids"]
+            if by_id[task_id]["kind"] == "script" and by_id[task_id]["status"] == "done" and by_id[task_id]["result"]
+        ]
+        assert evaluated, "the node has an evaluation whose curves its page reads in the background"
+        page.route("**/api/task?*", held.append)  # the curves' answer is kept back until the page was looked at
+        page.evaluate(_NODE_PAGE_ASKS_JS)
+        page.evaluate(
+            """() => {
+              window.__nodeOpens.clickedAt = performance.now();
+              document
+                .querySelector('.lineage-node[data-node-id="c0002"]')
+                .dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+            }"""
+        )
+        page.wait_for_function("() => window.__nodeOpens.first.seen")
+        first = page.evaluate("window.__nodeOpens.first")
+        title = node["title"] or node["label"] or node["id"]
+        assert first["title"] == title, first
+        assert first["loading"] is False, "the node's page is not held as loading for anything"
+        assert first["asks"] == 0, "nothing was asked for before the node's page could be seen"
+        assert first["at"] - page.evaluate("window.__nodeOpens.clickedAt") < 1000.0, first
+
+        # The page is complete while the curves' answer is still kept back
+        page.wait_for_timeout(400)
+        assert page.locator("html[data-loading]").count() == 0
+        assert page.locator(".page-title").inner_text().strip() == title
+        assert page.locator('[data-key="node-result"] tbody tr').count() == len(node["metrics"])
+        assert page.locator('[data-key^="step:"]').count() == len(node["task_ids"])
+        assert page.locator('[data-key="charts-waiting"]').count() == 1
+        asks = page.evaluate("window.__nodeOpens.asks")
+        assert not [ask for ask in asks if "/api/run" in ask["url"]], asks
+        assert len(asks) == 1 and asks[0]["url"].startswith("/api/task?"), asks
+        asked = dict(part.split("=", 1) for part in asks[0]["url"].split("?", 1)[1].split("&"))
+        assert asked["task_id"] == evaluated[-1]["task_id"], asks
+        assert asks[0]["node"] and not asks[0]["loading"], asks
+        assert asks[0]["frame"] >= first["frame"], "the curves are asked for once the page is on screen"
+
+        # The answer comes: the curves are drawn where the placeholder was (the section goes when the job
+        # printed none), and nothing more is asked for
+        assert len(held) == 1
+        held[0].continue_()
+        page.wait_for_selector('[data-key="charts-waiting"]', state="detached")
+        page.wait_for_timeout(300)
+        assert page.evaluate("window.__nodeOpens.asks.length") == 1, "the curves are asked for once"
+    finally:
+        page.unroute_all(behavior="ignoreErrors")
+        ctx.close()
+
+
+def test_the_reading_views_and_the_goal_view_open_over_their_pages_and_keep_their_addresses(
+    playwright_browser: Browser, audit_env: AuditEnvironment
+) -> None:
+    """WP6 A6.6 and A6.11. The order, the conversation, the log and the diff open over a task's page; each is an
+    address, kept through a reload, and 返回 or Esc takes the view off and leaves the task's page as it was.
+    The goal view is an address too, and 返回 goes back to the overview it was opened from."""
+    evo = audit_env.runs["evotrias"]
+    base = audit_env.base_url
+    run_at = f"{base}/#/run/{evo.run_id}"
+    query = f"?project={evo.project_id}"
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        page.set_default_timeout(60_000)
+        _open_ready(page, f"{run_at}/process{query}", "light")
+        page.locator('.lineage-node[data-node-id="c0002"]').click()
+        _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
+        _code_step(page).click()
+        _wait_drawn(page, '[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
+        task_at = _hash(page)
+        task_title = page.locator(".page-title").inner_text().strip()
+        for kind, view, said in (
+            ("order", "order", "工单 · 第 1 次执行"),
+            ("transcript", "transcript", "代理会话 · 第 1 次执行"),
+        ):
+            page.locator(f'[data-read-open="{kind}"]').first.click()
+            page.wait_for_selector("#read-overlay:not([hidden]) .ov-title")
+            page.wait_for_timeout(200)
+            assert f"view={view}" in _hash(page), _hash(page)
+            _assert_view_bar(page, "#read-overlay", task_title, said)
+            _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:{view}")
+            # A reload keeps the view: it is where the address says
+            page.reload()
+            page.wait_for_selector("#read-overlay:not([hidden]) .ov-title")
+            page.wait_for_timeout(300)
+            assert f"view={view}" in _hash(page), _hash(page)
+            _assert_view_bar(page, "#read-overlay", task_title, said)
+            # 返回 takes the view off a page opened by its address too, and leaves the task's page
+            page.locator("#read-overlay [data-back]").click()
+            page.wait_for_timeout(150)
+            assert page.locator("#read-overlay").is_hidden()
+            assert _hash(page) == task_at, _hash(page)
+        # Esc does the same
+        page.locator('[data-read-open="order"]').first.click()
+        page.wait_for_selector("#read-overlay:not([hidden])")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        assert page.locator("#read-overlay").is_hidden()
+        assert _hash(page) == task_at, _hash(page)
+
+        # The code diff over the same page
+        page.locator("[data-open-diff]").first.click()
+        page.wait_for_selector("#diff-overlay:not([hidden]) .ov-title")
+        page.wait_for_timeout(200)
+        assert "view=diff" in _hash(page), _hash(page)
+        _assert_view_bar(page, "#diff-overlay", task_title, "代码改动")
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "diff:over-task")
+        page.locator("#diff-overlay [data-back]").click()
+        page.wait_for_timeout(150)
+        assert page.locator("#diff-overlay").is_hidden()
+        assert _hash(page) == task_at, _hash(page)
+
+        # The log of a script task: the view of the whole of it. (A page that was reloaded is one opened by
+        # its address, and its 返回 goes to the process tab: the evaluation's page is opened from the node's.)
+        page.goto("about:blank")
+        page.goto(f"{base}/#/run/{evo.run_id}/node/c0002{query}")
+        _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
+        page.locator('[data-key^="step:"]').filter(has_text="evaluate").last.click()
+        page.wait_for_selector('[data-key="page:task"] [data-read-open="log"]')
+        log_at = _hash(page)
+        page.locator('[data-read-open="log"]').click()
+        page.wait_for_selector("#read-overlay:not([hidden]) .ov-title")
+        page.wait_for_timeout(200)
+        assert "view=log" in _hash(page), _hash(page)
+        _assert_view_bar(page, "#read-overlay", "evaluate", "日志")
+        page.locator("#read-overlay [data-back]").click()
+        page.wait_for_timeout(150)
+        assert page.locator("#read-overlay").is_hidden()
+        assert _hash(page) == log_at, _hash(page)
+
+        # The goal view: opened from the top bar, kept through a reload, left by 返回 to the overview
+        overview = f"#/run/{evo.run_id}/overview{query}"
+        goal_at = f"#/run/{evo.run_id}/goal{query}"
+        _open_ready(page, f"{run_at}/overview{query}", "light")
+        page.locator("[data-open-goal]").click()
+        _wait_drawn(page, '[data-key="page:goal"]')
+        assert _hash(page) == goal_at, _hash(page)
+        assert page.locator(".pagebar [data-back]").count() == 1
+        assert "收起" not in page.locator("main.main").inner_text()
+        _assert_back_at_top_left(page, ".pagebar .btn-back")
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "goal:evotrias")
+        page.reload()
+        _wait_drawn(page, '[data-key="page:goal"]')
+        assert _hash(page) == goal_at, _hash(page)
+        _leave_page(page)
+        _wait_drawn(page, ".ov-card")
+        assert _hash(page) == overview, _hash(page)
     finally:
         page.close()
 
@@ -1562,7 +1969,8 @@ def test_full_matrix_live_server_views_and_interactions(
     theme: str,
     viewport: tuple[int, int],
 ) -> None:
-    """Sweep Light & Dark × 1280x800 & 1600x1000 across Home, all 5 tabs, 7 runs, Inspector, and Code Diff."""
+    """Sweep Light & Dark × 1280x800 & 1600x1000 across Home, all 5 tabs, 7 runs, a node's page, a task's page,
+    the reading views, and Code Diff."""
     vw, vh = viewport
     ctx = playwright_browser.new_context(viewport={"width": vw, "height": vh}, color_scheme=theme)
     page = ctx.new_page()
@@ -1693,37 +2101,49 @@ def test_full_matrix_live_server_views_and_interactions(
                     elif key == "fallback_strip":
                         assert page.locator(".task-band-node").count() == 2
 
-        # 3. Interactive Task Inspector & Unified + Side-by-Side Code Diff on real Git worktree (`evotrias`)
+        # 3. A node's page, a task's page, the reading views and the code diff on real Git worktree (`evotrias`)
         evo = audit_env.runs["evotrias"]
+        node_at = f"#/run/{evo.run_id}/node/c0002?project={evo.project_id}"
         _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/process?project={evo.project_id}", theme)
-        # Click repaired candidate c0002 in lineage -> must open Inspector defaulting to its agent code task!
-        # The inspector answers at once and re-renders when the task detail has arrived: wait for that content
+        # Click repaired candidate c0002 in lineage -> its own page, drawn at once from what the page has
         page.locator('.lineage-node[data-node-id="c0002"]').click()
-        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
-        page.wait_for_selector('#inspector .doc-entry[data-read-open="order"]')
+        _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
+        assert _hash(page) == node_at, _hash(page)
+        assert page.locator("#inspector, nav.tabs").count() == 0
+        node_text = page.locator('[data-key="page:node"]').inner_text()
+        assert "本方案" in node_text and "基线" in node_text, "the node's page does not show its figures"
+        # Geometry gate on the node's page (after the click, so a defect never hides the behavioural assertions)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"node:evotrias:c0002:{tag}")
 
-        # The order is an entry card now: the inspector shows what it is and hands it to the reading view,
-        # it no longer prints the order inline
-        insp_text = page.locator("#inspector").inner_text()
-        order_card = page.locator('#inspector .doc-entry[data-read-open="order"]')
-        assert order_card.count() >= 1, "Expected the work-order entry card in the inspector"
-        assert page.locator("#inspector .insp-sec-t").filter(has_text="工单").count() >= 1
-        assert "pkg/solver.py" in insp_text, "Expected agent worktree changed file in Inspector"
+        # Its code task, the way a person opens it: the step of the node's page
+        _code_step(page).click()
+        _wait_drawn(page, '[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
+        task_at = _hash(page)
+        assert task_at.startswith(f"#/run/{evo.run_id}/task/") and task_at.endswith("&node=c0002"), task_at
+        task_text = page.locator('[data-key="page:task"]').inner_text()
+        assert "pkg/solver.py" in task_text, "Expected the agent worktree's changed file on the task's page"
+        # The order is an entry card: the page says what it is and hands it to the reading view, it does not
+        # print the order inline
+        order_card = page.locator('[data-key="page:task"] .doc-entry[data-read-open="order"]')
+        transcript_card = page.locator('[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
+        assert order_card.count() >= 1, "Expected the work-order entry card on the task's page"
+        assert "工单" in order_card.first.inner_text()
         # The agent conversation is on file for this candidate's code task: its card is there too
-        transcript_card = page.locator('#inspector .doc-entry[data-read-open="transcript"]')
-        assert transcript_card.count() >= 1, "Expected the agent conversation entry card in the inspector"
-        assert page.locator("#inspector .insp-sec-t").filter(has_text="代理记录").count() >= 1
+        assert transcript_card.count() >= 1, "Expected the agent conversation entry card on the task's page"
+        assert "代理会话" in transcript_card.first.inner_text()
         assert page.locator("[data-toggle-agent-record], [data-load-full-log]").count() == 0
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"task:evotrias:c0002:{tag}")
 
         # Clicking the order card opens the reading view with the order set out as a document
         order_card.first.click()
         page.wait_for_selector("#read-overlay:not([hidden])")
         page.wait_for_selector("#read-pane .doc h1")
+        assert "view=order" in _hash(page)
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:order:{tag}")
         page.keyboard.press("Escape")
         page.wait_for_timeout(120)
         assert page.locator("#read-overlay").is_hidden()
-        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+        assert _hash(page) == task_at, _hash(page)
 
         # The conversation card opens the transcript: one entry per message, an outline to jump with
         transcript_card.first.click()
@@ -1731,52 +2151,39 @@ def test_full_matrix_live_server_views_and_interactions(
         page.wait_for_selector("#read-pane .ag-list .ag-item")
         assert page.locator(".read-files .read-step").count() >= 1
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:transcript:{tag}")
-        page.keyboard.press("Escape")
+        page.locator("#read-overlay [data-back]").click()
         page.wait_for_timeout(120)
         assert page.locator("#read-overlay").is_hidden()
-        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
+        assert _hash(page) == task_at, _hash(page)
 
-        # Geometry gate on the page with the open inspector (runs after the interactions above so a defect
-        # here never hides the behavioural assertions from this section)
-        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:evotrias:c0002:{tag}")
-
-        # Switch to evaluate task chip inside Inspector to verify 40-line log tail + the reading view's full log
-        # (the switch re-renders after the task detail is fetched, so wait for the log tail, don't sleep)
-        eval_chip = page.locator("#inspector [data-open-task]").filter(has_text="evaluate")
-        assert eval_chip.count() >= 1
-        eval_chip.last.click()
+        # The evaluation's page: the last lines of its log are on it, the whole log in the reading view
+        _leave_page(page)
+        page.wait_for_selector('[data-key="node-steps"] [data-key^="step:"]')
+        assert _hash(page) == node_at, _hash(page)
+        page.locator('[data-key^="step:"]').filter(has_text="evaluate").last.click()
         page.wait_for_function(
-            "() => (document.querySelector('#inspector')?.innerText || '').includes('[eval] step=')"
+            "() => (document.querySelector('[data-key=\"page:task\"]')?.innerText || '').includes('[eval] step=')"
         )
-        full_log_btn = page.locator('#inspector [data-read-open="log"]')
-        if full_log_btn.count() > 0:
-            full_log_btn.click()
-            page.wait_for_selector("#read-overlay:not([hidden])")
-            page.wait_for_function(
-                "() => document.querySelector('#read-pane') && "
-                "document.querySelector('#read-pane').textContent.includes('[eval] step=01')"
-            )
-            _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:fulllog:{tag}")
-            page.locator("[data-close-read]").click()
-            page.wait_for_timeout(120)
-            assert page.locator("#read-overlay").is_hidden()
-
-        # Switch back to debug/implement code task and open Unified & Side-by-Side Code Diff + Full File!
-        code_chip = page.locator("#inspector [data-open-task]").filter(has_text="debug")
-        if code_chip.count() == 0:
-            code_chip = page.locator("#inspector [data-open-task]").filter(has_text="implement")
-        code_chip.first.click()
-        # The switch re-renders once the task detail is fetched: wait until the clicked chip is the selected one
-        chip_text = code_chip.first.inner_text()
+        page.locator('[data-read-open="log"]').click()
+        page.wait_for_selector("#read-overlay:not([hidden])")
         page.wait_for_function(
-            "([t]) => (document.querySelector('#inspector [data-open-task].on')?.textContent || '').includes(t)",
-            arg=chip_text,
+            "() => document.querySelector('#read-pane') && "
+            "document.querySelector('#read-pane').textContent.includes('[eval] step=01')"
         )
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"read:fulllog:{tag}")
+        page.locator("#read-overlay [data-back]").click()
+        page.wait_for_timeout(120)
+        assert page.locator("#read-overlay").is_hidden()
+
+        # Back to the node's page, then the code task's page: Unified & Side-by-Side Code Diff + Full File
+        _leave_page(page)
+        page.wait_for_selector('[data-key="node-steps"] [data-key^="step:"]')
+        _code_step(page).click()
+        page.wait_for_selector("[data-open-diff]")
         page.locator("[data-open-diff]").first.click()
         page.wait_for_selector("#diff-overlay:not([hidden])")
-        page.wait_for_function(
-            "() => (document.querySelector('#diff-overlay')?.innerText || '').includes('COEFF_A')"
-        )
+        page.wait_for_function("() => (document.querySelector('#diff-overlay')?.innerText || '').includes('COEFF_A')")
+        assert "view=diff" in _hash(page)
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:unified:{tag}")
         assert "COEFF_A" in page.locator("#diff-overlay").inner_text()
 
@@ -1785,25 +2192,33 @@ def test_full_matrix_live_server_views_and_interactions(
         assert page.locator("#diff-overlay .sbs-row").count() > 0
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:split:{tag}")
 
+        # The whole file is asked for first and its address comes when it has been read; the text alone is no
+        # sign, as the diff shows the line ``def predict`` in its context
         page.locator("[data-open-full-file]").first.click()
+        page.wait_for_function("() => location.hash.includes('full=1')")
         page.wait_for_function(
             "() => (document.querySelector('#diff-overlay')?.innerText || '').includes('def predict')"
         )
         assert "def predict" in page.locator("#diff-overlay").inner_text()
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"diff:fullfile:{tag}")
+        # 返回 takes the diff off and leaves the task's page
+        page.locator("#diff-overlay [data-back]").click()
+        page.wait_for_timeout(120)
+        assert page.locator("#diff-overlay").is_hidden()
+        assert _hash(page) == task_at, _hash(page)
 
-        # 4. Interactive Task Inspector on `steps` node (`steps_flow` `sf_propose`)
+        # 4. A step of a procedure opens the same kind of page (`steps_flow` `sf_propose`), and its task's page
+        # shows what the task delivered
         sf = audit_env.runs["steps_flow"]
         _open_ready(page, f"{audit_env.base_url}/#/run/{sf.run_id}/process?project={sf.project_id}", theme)
         page.locator('.step-node[data-step-id="sf_propose"]').click()
-        page.wait_for_selector("#inspector:not([hidden]) .insp-body")
-        page.locator("#inspector").evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
-        page.wait_for_function(
-            "() => (document.querySelector('#inspector')?.innerText || '').includes('output.json')"
-        )
-        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"inspector:steps_flow:steps:{tag}")
-        assert "output.json" in page.locator("#inspector").inner_text()
-
+        _wait_drawn(page, '[data-key="node-steps"]')
+        assert _hash(page) == f"#/run/{sf.run_id}/node/sf_propose?project={sf.project_id}", _hash(page)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"node:steps_flow:sf_propose:{tag}")
+        page.locator('[data-key^="step:"]').first.click()
+        _wait_drawn(page, '[data-key="task-reading"]')
+        assert "output.json" in page.locator('[data-key="page:task"]').inner_text()
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"task:steps_flow:sf_propose:{tag}")
         # 5. Tables status filter, >10-row "看全部" toggle, empty table row, unified float decimals & Records config
         _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/tables?project={evo.project_id}", theme)
         assert "暂无记录" in page.locator('.gcard[data-panel-id="evo-guidance"]').inner_text()
@@ -1884,12 +2299,29 @@ def test_exported_offline_run_page_archives_matrix(
                 _assert_zero_dom_defects(res, f"{tag}:{key}:{tab}")
 
             if key == "evotrias":
+                # The node's page, the task's page, a reading view, the diff and the goal view, offline
                 _open_ready(page, f"{uri}#/run/{ar.run_id}/process", theme)
                 page.locator('.lineage-node[data-node-id="c0002"]').click()
-                page.wait_for_selector("#inspector:not([hidden]) .insp-body")
-                page.wait_for_selector('#inspector .doc-entry[data-read-open="order"]')
+                _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
+                # An archive's own addresses name the page; the project the archive carries may follow
+                assert _hash(page).split("?")[0] == f"#/run/{ar.run_id}/node/c0002", _hash(page)
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:node")
+                _code_step(page).click()
+                _wait_drawn(page, '[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
                 # The archive carries the agent conversation too: its entry card sits next to the order's
-                assert page.locator('#inspector .doc-entry[data-read-open="transcript"]').count() >= 1
+                assert page.locator('[data-key="page:task"] .doc-entry[data-read-open="order"]').count() >= 1
+                task_at = _hash(page)
+                assert "/task/" in task_at and task_at.endswith("&node=c0002"), task_at
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:task")
+                page.locator('[data-read-open="order"]').first.click()
+                page.wait_for_selector("#read-overlay:not([hidden]) .ov-title")
+                page.wait_for_timeout(120)
+                assert "view=order" in _hash(page)
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:read_order")
+                page.locator("#read-overlay [data-back]").click()
+                page.wait_for_timeout(120)
+                assert page.locator("#read-overlay").is_hidden()
+                assert _hash(page) == task_at, _hash(page)
                 page.locator("[data-open-diff]").first.click()
                 page.wait_for_selector("#diff-overlay:not([hidden])")
                 page.wait_for_function(
@@ -1899,15 +2331,757 @@ def test_exported_offline_run_page_archives_matrix(
                 page.locator('[data-diff-mode="split"]').click()
                 page.wait_for_timeout(100)
                 _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:diff_split")
-                # Back from the diff: the inspector is where it was (geometry gate after the interactions,
-                # so a defect here never hides the behavioural ones)
-                page.locator('[data-close-diff="1"]').click()
-                page.wait_for_timeout(100)
+                # Back from the diff: the task's page is where it was
+                page.locator("#diff-overlay [data-back]").click()
+                page.wait_for_timeout(120)
                 assert page.locator("#diff-overlay").is_hidden()
-                page.wait_for_selector("#inspector:not([hidden]) .insp-body")
-                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:inspector")
+                assert _hash(page) == task_at, _hash(page)
+                # The goal view shows what the archive carries of the documents the run was started from
+                page.locator("[data-open-goal]").click()
+                _wait_drawn(page, '[data-key="page:goal"]')
+                assert _hash(page).split("?")[0] == f"#/run/{ar.run_id}/goal", _hash(page)
+                assert page.locator("#read-pane").inner_text().strip()
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:goal")
+                # 返回 from the goal view is the browser's Back: the task's page the person came from
+                page.locator(".pagebar [data-back]").click()
+                page.wait_for_timeout(120)
+                assert _hash(page) == task_at, _hash(page)
     finally:
         ctx.close()
+
+
+# ---- WP6: the top bar, the overview's two cards, every page as a picture, the goal view, a node at work
+
+
+def _api_json(page: Page, url: str) -> dict[str, Any]:
+    answer = page.request.get(url)
+    assert answer.ok, f"{url} answered {answer.status}"
+    return dict(answer.json())
+
+
+def _fetch_json(url: str) -> dict[str, Any]:
+    """What the server answers ``url``, read by this test and not by the page: the page's request may be
+    answered "not modified" and carry nothing."""
+    with urllib.request.urlopen(url, timeout=15) as answer:
+        return dict(json.loads(answer.read().decode("utf-8")))
+
+
+def _run_payload(page: Page, base: str, run: AuditedRun) -> dict[str, Any]:
+    """What the server sends a page for a run, as the page asks for it (none of it goes through ``page.route``)."""
+    return _api_json(page, f"{base}/api/run?run_id={run.run_id}&project={run.project_id}&w=1000&hw=492")
+
+
+def _open_overview(page: Page, base: str, run: AuditedRun) -> None:
+    # This machine is slow at times: a page gets a minute to become ready before a test calls it broken
+    page.set_default_timeout(60_000)
+    _open_ready(page, f"{base}/#/run/{run.run_id}/overview?project={run.project_id}", "light")
+
+
+def _card_rows(page: Page, key: str) -> list[list[dict[str, Any]]]:
+    """The rows of one of the overview's two cards: each of a row's two texts, and how tall it is in lines."""
+    return page.evaluate(
+        """(key) => [...document.querySelectorAll(`[data-key="${key}"] .ov-row`)].map((row) =>
+          [...row.querySelectorAll('.ov-row-t, .ov-row-s')].map((el) => ({
+            text: el.textContent,
+            lines: el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)
+          })))""",
+        key,
+    )
+
+
+def _card_boxes(page: Page) -> list[dict[str, Any]]:
+    """The two cards: where each starts, how tall it is, and how tall the scrolling part inside is and what it holds."""
+    return page.evaluate(
+        """() => ['ov-results', 'ov-active'].map((key) => {
+          const card = document.querySelector(`[data-key="${key}"]`);
+          const scroll = card.querySelector('.card-scroll');
+          const r = card.getBoundingClientRect();
+          return {key, top: r.top, h: r.height, inner: scroll.clientHeight, content: scroll.scrollHeight};
+        })"""
+    )
+
+
+def test_the_overviews_two_cards_say_what_each_node_did(
+    playwright_browser: Browser, audit_env: AuditEnvironment
+) -> None:
+    """WP6 A6.9. 「已出结果」 has a row for each node with a result: its title, then what it measured with the
+    verdict; 「进行中」 a row for each node at work: its title, then what it is doing and for how long. A row
+    opens the node's page."""
+    base = audit_env.base_url
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        for key in ("evotrias", "showcase_13"):
+            run = audit_env.runs[key]
+            payload = _run_payload(page, base, run)
+            results = [n for n in payload["nodes"] if (n.get("metrics") or [])]
+            active = [n for n in payload["nodes"] if n["state"] == "running" and not (n.get("metrics") or [])]
+            assert results or active, key
+            _open_overview(page, base, run)
+            shown = {card: _card_rows(page, card) for card in ("ov-results", "ov-active")}
+            assert len(shown["ov-results"]) == len(results), (key, len(shown["ov-results"]), len(results))
+            assert len(shown["ov-active"]) == len(active), (key, len(shown["ov-active"]), len(active))
+            for node, row in zip(results, shown["ov-results"], strict=True):
+                assert row[0]["text"] == (node.get("title") or node.get("label") or node["id"]), row
+                assert row[1]["text"] == (node["summary"] or "—"), row
+                first = node["metrics"][0]
+                assert first.get("label") or first["id"] in row[1]["text"], row
+                assert not first.get("verdict") or first["verdict"] in row[1]["text"], row
+            for node, row in zip(active, shown["ov-active"], strict=True):
+                assert row[0]["text"] == (node.get("title") or node.get("label") or node["id"]), row
+                said = (node.get("stage") or {}).get("label") or node.get("activity") or ""
+                assert row[1]["text"].startswith(said) and "已用" in row[1]["text"], row
+            # A row opens the page of the node it names
+            card, node = ("ov-results", results[0]) if results else ("ov-active", active[0])
+            page.locator(f'[data-key="{card}"] .ov-row').first.click()
+            _wait_drawn(page, '[data-key="page:node"]')
+            assert _hash(page) == f"#/run/{run.run_id}/node/{node['id']}?project={run.project_id}", _hash(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("viewport", [(1100, 800), (1280, 800), (1600, 900)])
+@pytest.mark.parametrize("key", ["evotrias", "showcase_13"])
+def test_the_overviews_two_cards_are_as_tall_as_each_other(
+    playwright_browser: Browser, audit_env: AuditEnvironment, key: str, viewport: tuple[int, int]
+) -> None:
+    """WP6 A6.14. 「已出结果」 and 「进行中」 start at one height and end at one height, the one with less in it
+    stretching to the other's, at the width where the sidebar folds by itself, at the usual width and at a wide
+    one; ``showcase_13`` is the run whose one card has a single row."""
+    vw, vh = viewport
+    run = audit_env.runs[key]
+    ctx = playwright_browser.new_context(viewport={"width": vw, "height": vh})
+    page = ctx.new_page()
+    try:
+        _open_overview(page, audit_env.base_url, run)
+        boxes = _card_boxes(page)
+        assert abs(boxes[0]["top"] - boxes[1]["top"]) <= 1 and abs(boxes[0]["h"] - boxes[1]["h"]) <= 1, (key, vw, boxes)
+        assert boxes[0]["inner"] <= 441 and boxes[1]["inner"] <= 441, boxes
+    finally:
+        ctx.close()
+
+
+def test_the_overview_does_not_grow_with_a_long_summary(
+    playwright_browser: Browser, audit_env: AuditEnvironment
+) -> None:
+    """WP6 A6.15. Every node's summary 400 characters, and one card with twice the rows of the other: no text of
+    a row is taller than two lines, the inside of a card is at most 440 px and scrolls, and the two cards are
+    still as tall as each other. A run listed by task does not repeat what a task wrote of itself."""
+    base = audit_env.base_url
+    long_text = "这一步把第一层卷积的通道数减半，同时在残差支路上加了一个一乘一的卷积来对齐通道数，" * 12
+    assert len(long_text) >= 400
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        evo = audit_env.runs["evotrias"]
+        results = [n for n in _run_payload(page, base, evo)["nodes"] if (n.get("metrics") or [])]
+        assert results, "the evotrias run was to have nodes with a result"
+
+        def lengthen(route: Route) -> None:
+            payload = _fetch_json(route.request.url)
+            for node in payload["nodes"]:
+                node["summary"] = long_text
+            payload["nodes"] += [
+                {
+                    "id": f"running-{index}",
+                    "label": f"在跑的方案 {index}",
+                    "state": "running",
+                    "activity": long_text,
+                    "summary": long_text,
+                    "task_ids": [],
+                    "metrics": [],
+                }
+                for index in range(len(results) // 2)
+            ]
+            for task in payload.get("all_tasks", []):
+                task["summary"] = "自己写的摘要" + long_text
+            route.fulfill(status=200, json=payload)
+
+        page.route("**/api/run?*", lengthen)
+        _open_overview(page, base, evo)
+        shown = {card: _card_rows(page, card) for card in ("ov-results", "ov-active")}
+        assert len(shown["ov-results"]) == 2 * len(shown["ov-active"]) > 0, {card: len(v) for card, v in shown.items()}
+        for card, rows in shown.items():
+            for row in rows:
+                for text in row:
+                    assert text["lines"] <= 2.01, (card, text)
+        boxes = _card_boxes(page)
+        assert abs(boxes[0]["h"] - boxes[1]["h"]) <= 1 and abs(boxes[0]["top"] - boxes[1]["top"]) <= 1, boxes
+        assert all(card["inner"] <= 441 for card in boxes), boxes
+        assert boxes[0]["content"] > boxes[0]["inner"], "six rows of two lines do not make the card scroll"
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "overview:long-summaries")
+
+        # A run without nodes lists its tasks by what they are for, never by their own summary
+        page.unroute("**/api/run?*")
+        raw = "任务自己写的摘要"
+
+        def summaries(route: Route) -> None:
+            payload = _fetch_json(route.request.url)
+            for task in payload.get("recent_done_tasks", []) + payload.get("active_tasks", []):
+                task["summary"] = raw + long_text
+            route.fulfill(status=200, json=payload)
+
+        page.route("**/api/run?*", summaries)
+        _open_overview(page, base, audit_env.runs["fallback_strip"])
+        assert raw not in page.locator("main.main").inner_text()
+        assert page.locator('[data-key="ov-results"] .ov-row').count() >= 1
+    finally:
+        page.close()
+
+
+# A goal as long as the one the owner of Grove starts runs with: 400-odd characters, its first sentence alone
+# longer than two lines, so that the top bar has to cut it
+LONG_GOAL = (
+    "在不改变现有训练流程和数据管道的前提下把候选结构的搜索空间从固定的几组卷积层数扩展到深度宽度卷积核大小"
+    "残差连接位置和下采样方式五个维度同时变化的组合空间并让每一轮提出的结构都能在同一份训练预算同一份验证集划分"
+    "和同一个随机种子下与基线结构公平比较其中验证集准确率作为主指标必须在下降不超过零点二个百分点的前提下尽量"
+    "提高而推理时延参数量和训练一轮所需的显存作为副指标分别给出帕累托前沿上的全部候选而不是只给出一个加权的总分。"
+    "第二轮起把搜索范围收窄到第一轮帕累托前沿附近的结构，同时把每一步的随机种子固定下来，"
+    "以便同样的结构改动重复两次得到同样的数字。"
+    "每一步都要留下代码改动记录、评测日志和与基线的对照，对照里写清楚是哪一处结构变化带来了哪一项指标的变化。"
+    "第三轮起只保留副指标不劣于基线的结构继续搜索，并把每一轮的最优结构单独存档，"
+    "方便之后在真实硬件上复测时延和显存。"
+    "第四轮只在副指标全部达标的结构里做最后的微调，并把微调前后的数字并排写进对照表。"
+)
+
+
+@pytest.mark.parametrize("width", [1100, 1280])
+def test_the_top_bar_keeps_to_two_rows_however_long_the_goal(
+    playwright_browser: Browser, audit_env: AuditEnvironment, width: int
+) -> None:
+    """WP6 A6.7. With a goal as long as the owner's: the top bar is at most 112 px tall, the goal two lines at
+    the most (the whole of it on hover) and the 「目标与输入」 entry is there; with the sidebar as the width has
+    it and with it the other way, at the width where it folds by itself and at the usual one."""
+    assert len(LONG_GOAL) >= 400
+    evo = audit_env.runs["evotrias"]
+
+    def lengthen(route: Route) -> None:
+        payload = _fetch_json(route.request.url)
+        payload["goal"] = LONG_GOAL
+        payload["goal_short"] = goal_short(LONG_GOAL)
+        route.fulfill(status=200, json=payload)
+
+    ctx = playwright_browser.new_context(viewport={"width": width, "height": 800})
+    page = ctx.new_page()
+    page.route("**/api/run?*", lengthen)
+    try:
+        _open_overview(page, audit_env.base_url, evo)
+        measured = []
+        for _ in range(2):
+            page.wait_for_timeout(250)
+            boxes = _boxes(page, ["header.top", ".goal-text"])
+            measured.append((boxes["header.top"]["h"], boxes[".goal-text"]["h"]))
+            assert page.locator("[data-open-goal]").count() == 1
+            assert page.locator(".goal-text").get_attribute("title") == LONG_GOAL
+            assert page.locator(".goal-text").inner_text().startswith("在不改变现有训练流程")
+            page.locator("[data-toggle-side]").first.click()
+        for top, goal in measured:
+            assert top <= 112 and goal <= 2 * 1.45 * 14 + 1, (width, measured)
+    finally:
+        ctx.close()
+
+
+WP6_PAGES = ("home", "overview", "process", "charts", "tables", "records", "node", "task", "goal")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize("viewport", [(1100, 800), (1280, 800), (1600, 900)])
+def test_every_page_is_shot_at_three_widths_in_both_themes(
+    playwright_browser: Browser,
+    audit_env: AuditEnvironment,
+    theme: str,
+    viewport: tuple[int, int],
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """WP6 A6.13. The home page, a run's five tabs, a node's page, a task's page and the goal view at 1100,
+    1280 and 1600 px, light and dark: each is drawn with nothing overlapping or cut, and kept as a picture
+    (under ``GROVE_UI_SHOTS`` when it is set, else under pytest's temporary directory). The three pages are
+    looked at again in a window as tall as the whole of them."""
+    vw, vh = viewport
+    base = audit_env.base_url
+    evo = audit_env.runs["evotrias"]
+    query = f"?project={evo.project_id}"
+    run_at = f"{base}/#/run/{evo.run_id}"
+    shots = (
+        Path(os.environ["GROVE_UI_SHOTS"])
+        if os.environ.get("GROVE_UI_SHOTS")
+        else tmp_path_factory.mktemp("grove_wp6_shots")
+    )
+    shots.mkdir(parents=True, exist_ok=True)
+    ctx = playwright_browser.new_context(viewport={"width": vw, "height": vh}, color_scheme=theme)
+    page = ctx.new_page()
+    page.add_init_script(f"localStorage.setItem('grove-theme', '{theme}');")
+    # The code task of candidate c0002: its page is one of the pages looked at
+    payload = _run_payload(page, base, evo)
+    code = next(
+        t for t in payload["all_tasks"] if t["kind"] == "agent" and (t.get("meta") or {}).get("cand") == "c0002"
+    )
+    pages = {
+        "home": f"{base}/#/home",
+        "overview": f"{run_at}/overview{query}",
+        "process": f"{run_at}/process{query}",
+        "charts": f"{run_at}/charts{query}",
+        "tables": f"{run_at}/tables{query}",
+        "records": f"{run_at}/records{query}",
+        "node": f"{run_at}/node/c0002{query}",
+        "task": f"{run_at}/task/{code['task_id']}{query}&node=c0002",
+        "goal": f"{run_at}/goal{query}&doc=config",
+    }
+    try:
+        for name, url in pages.items():
+            res = _open_ready(page, url, theme)
+            _assert_zero_dom_defects(res, f"wp6:{name}:{theme}:{vw}x{vh}")
+            assert page.locator("#inspector").count() == 0
+            page.screenshot(path=str(shots / f"{name}-{theme}-{vw}x{vh}.png"))
+            if name in ("node", "task", "goal"):
+                page.set_viewport_size({"width": vw, "height": 3200})
+                page.wait_for_timeout(250)
+                _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"wp6:{name}:{theme}:{vw}-whole")
+                page.screenshot(path=str(shots / f"{name}-{theme}-{vw}-whole.png"))
+                page.set_viewport_size({"width": vw, "height": vh})
+        print(f"\nWP6 pictures: {shots}")
+    finally:
+        ctx.close()
+
+
+@pytest.fixture
+def running_run(tmp_path: Path) -> Iterator[tuple[str, str, Path]]:
+    """``(base url, project id, project dir)`` of a read-only server on a run that is going: its one node
+    (``a0001``) is being trained by a task that started five seconds ago and has printed that it is in the
+    second of two epochs. The project has a research note, a spec, an evaluator script and a configuration."""
+    from test_node_facts import CONFIG, _lineage, _node
+
+    from grove.runtime._contracts import RunRow, TaskRow
+    from grove.runtime.store import SQLiteStore
+
+    forget_job_outputs()
+    home, project = tmp_path / "grove_home", tmp_path / "proj"
+    run_dir = project / ".grove" / "runs" / "r-1"
+    log = run_dir / "tasks" / "t-0001" / "job.log"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"Epoch 1/2\nepoch 2/2 step 100/500 loss=0.3123\n")
+    (project / "research.md").write_text("# 研究\n\n在 TinyNet 上找更小更准的结构。\n", encoding="utf-8")
+    (project / "research_spec.json").write_text('{"directions": {"accuracy": "max"}}', encoding="utf-8")
+    (project / "scripts").mkdir()
+    (project / "scripts" / "probe.py").write_text("print('accuracy', 0.99)\n", encoding="utf-8")
+    (project / "grove.yml").write_text("method: nas_agent\ninputs:\n  goal: 目标：时延减半。\n", encoding="utf-8")
+    (home / "projects").mkdir(parents=True)
+    (home / "projects" / "proj.json").write_text(
+        json.dumps({"project_name": "proj", "project_dir": str(project), "updated_at": 1.0, "latest_run_id": "r-1"}),
+        encoding="utf-8",
+    )
+    started = time.time() - 5
+    with SQLiteStore(run_dir / "grove.db") as store:
+        store.insert_run(
+            RunRow(
+                run_id="r-1",
+                method_name="nas_agent",
+                method_dir="methods/nas_agent",
+                project_dir=str(project),
+                status="running",
+                seed=0,
+                config_json=json.dumps(CONFIG),
+                created_at=started - 1,
+            )
+        )
+        store.insert_task(
+            TaskRow(
+                task_id="t-0001",
+                run_id="r-1",
+                name="train",
+                title="训练方案 1",
+                kind="script",
+                status="running",
+                log_path=str(log),
+                meta_json=json.dumps({"cand": "a0001"}),
+                created_at=started - 1,
+                started_at=started,
+            )
+        )
+    (run_dir / "views.json").write_text(
+        json.dumps([_lineage(_node("a0001", name="通道减半", state="running"))]), encoding="utf-8"
+    )
+    srv = create_server(project_dir=project, host="127.0.0.1", port=0, grove_home=home)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        projects, _ = srv.registry.list_runs()
+        yield f"http://127.0.0.1:{srv.port}", str(projects[0]["project_id"]), project
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_the_goal_view_shows_each_document_as_it_is_on_file_and_keeps_its_address(
+    playwright_browser: Browser, running_run: tuple[str, str, Path]
+) -> None:
+    """WP6 A6.8. The goal view lists the goal and every document the run was started from; each opens by its
+    own address (``doc=``) and shows what is on file, rendered or coloured; a reload keeps the one chosen, and
+    返回 works."""
+    base, project_id, project = running_run
+    goal_at = f"#/run/r-1/goal?project={project_id}"
+    on_file = {
+        "research": (project / "research.md").read_text(encoding="utf-8"),
+        "spec": (project / "research_spec.json").read_text(encoding="utf-8"),
+        "evaluator": (project / "scripts" / "probe.py").read_text(encoding="utf-8"),
+        "config": (project / "grove.yml").read_text(encoding="utf-8"),
+    }
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        _open_ready(page, f"{base}/{goal_at}", "light")
+        _wait_drawn(page, '[data-key="page:goal"]')
+        listed = sorted(
+            page.evaluate("() => [...document.querySelectorAll('[data-select-doc]')].map((el) => el.dataset.selectDoc)")
+        )
+        assert listed == ["config", "evaluator", "goal", "research", "spec"], listed
+        assert "时延减半" in page.locator("#read-pane").inner_text()
+        for doc_id, text in on_file.items():
+            page.locator(f'[data-select-doc="{doc_id}"]').click()
+            page.wait_for_function("(id) => location.hash.endsWith('doc=' + id)", arg=doc_id)
+            page.wait_for_timeout(200)
+            shown = page.locator("#read-pane").inner_text()
+            for line in (part.strip() for part in text.splitlines() if part.strip()):
+                assert line.lstrip("# ").strip() in shown, (doc_id, line)
+            page.reload()
+            _wait_drawn(page, '[data-key="page:goal"]')
+            assert _hash(page) == f"{goal_at}&doc={doc_id}", _hash(page)
+        _leave_page(page)
+        _wait_drawn(page, ".ov-card")
+        assert _hash(page) == f"#/run/r-1/overview?project={project_id}", _hash(page)
+    finally:
+        page.close()
+
+
+def test_a_node_at_work_shows_what_it_is_doing_how_far_it_is_and_for_how_long(
+    playwright_browser: Browser, running_run: tuple[str, str, Path]
+) -> None:
+    """WP6 A6.16. The page of a node whose task has started and printed ``epoch 2/2`` shows, where a result
+    would be, what it is doing, a progress bar half way and how long it has been going, counting."""
+    base, project_id, _ = running_run
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        _open_ready(page, f"{base}/#/run/r-1/node/a0001?project={project_id}", "light")
+        _wait_drawn(page, '[data-key="node-result"] [data-elapsed]')
+        card = page.locator('[data-key="node-result"]')
+        assert "当前活动" in card.inner_text()
+        doing = card.locator(".activity-text").inner_text()
+        assert doing.startswith("训练方案 1") and "epoch 2/2" in doing, doing
+        fill = card.locator(".pgbar-track i").evaluate(
+            "el => el.getBoundingClientRect().width / el.parentElement.getBoundingClientRect().width"
+        )
+        assert fill == pytest.approx(0.5, abs=0.02), fill
+        first = card.locator("[data-elapsed]").inner_text()
+        page.wait_for_timeout(1500)
+        assert card.locator("[data-elapsed]").inner_text() != first, "the time gone by does not count"
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "node:at-work")
+    finally:
+        page.close()
+
+
+# ---- WP8: a run whose engine is gone
+
+
+def _dead_pid() -> int:
+    """A process number nothing runs under just now."""
+    from grove.runtime.jobs import _is_alive_cross_platform
+
+    for pid in (2147483000, 1999999999, 4194300, 999999):
+        if not _is_alive_cross_platform(pid):
+            return pid
+    raise AssertionError("no process number found that nothing runs under")
+
+
+def test_a_page_says_when_the_engine_is_gone_and_its_clock_stands(
+    playwright_browser: Browser, running_run: tuple[str, str, Path]
+) -> None:
+    """WP8 A8.5 (and A8.4 on the page). A run that states no engine is shown as before: 运行中, its clock
+    counting. The pages of a run that is not over and whose engine is gone say so instead: a banner across the
+    top with when the run last changed, the status chip reads 运行已中断, and the run's clock stands where it
+    last changed instead of counting."""
+    from grove.runtime.engine_mark import ENGINE_FILE
+
+    base, project_id, project = running_run
+    run_dir = project / ".grove" / "runs" / "r-1"
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        _open_ready(page, f"{base}/#/run/r-1/overview?project={project_id}", "light")
+        assert page.locator('[data-key="engine-gone"]').count() == 0, "a run that states nothing is not interrupted"
+        assert page.locator(".top-status .chip-txt").inner_text().strip() == "运行中"
+        assert page.locator("header.top [data-elapsed]").count() == 1, "its clock counts"
+
+        # The engine is gone (a mark naming a process that is not there)
+        (run_dir / ENGINE_FILE).write_text(
+            json.dumps({"pid": _dead_pid(), "create_time": 1.0, "since": time.time() - 60}), encoding="utf-8"
+        )
+        page.reload()
+        _wait_drawn(page, '[data-key="engine-gone"]')
+        banner = page.locator('[data-key="engine-gone"]')
+        said = banner.inner_text()
+        assert "运行已中断" in said and "推进它的引擎进程已不在" in said and "最后活动" in said, said
+        assert "grove start r-1" in said, said
+        chip = page.locator(".top-status")
+        assert chip.locator(".chip-txt").inner_text().strip() == "运行已中断"
+        assert chip.get_attribute("data-tone") == "bad"
+        assert "运行已中断：推进它的引擎进程已不在" in chip.get_attribute("title"), chip.get_attribute("title")
+        # The clock stands where the run last changed: nothing of the run counts on, here or in the overview
+        assert page.locator("header.top [data-elapsed], .base-kpis [data-elapsed]").count() == 0
+        changed = float(page.evaluate("() => window.Grove.store.run.last_activity"))
+        created = float(page.evaluate("() => window.Grove.store.run.created_at"))
+        assert changed > created, "when the job last printed is after the run began"
+        took = page.locator("header.top .top-time").first.inner_text()
+        page.wait_for_timeout(1600)
+        assert page.locator("header.top .top-time").first.inner_text() == took, "an interrupted run's clock counts on"
+        assert "更新于" in page.locator("header.top .top-time").nth(1).inner_text()
+        box = banner.bounding_box()
+        assert box and box["y"] >= 0 and box["y"] + box["height"] <= 800, box
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "engine-gone:overview")
+
+        # The node's page, under the same top bar
+        page.goto(f"{base}/#/run/r-1/node/a0001?project={project_id}")
+        _wait_drawn(page, '[data-key="engine-gone"]')
+        assert page.locator(".top-status .chip-txt").inner_text().strip() == "运行已中断"
+        assert page.locator("header.top [data-elapsed]").count() == 0
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "engine-gone:node")
+    finally:
+        page.close()
+
+
+# ---- WP6 A6.17: a reading that is not in the units of the run's baseline
+
+
+@pytest.fixture
+def mixed_units_run(tmp_path: Path) -> Iterator[tuple[str, str, Path]]:
+    """``(base url, project id, project dir)`` of a read-only server on a run that is over and whose baseline
+    and one of its evaluations disagree a thousand times over: the baseline has the latency as 1351.3 ms, the
+    evaluation of ``a0001`` reported 1354 us, the evaluation of ``a0002`` reported only its accuracy."""
+    from test_node_facts import CONFIG, _lineage, _node
+
+    from grove.runtime._contracts import RunRow, TaskRow
+    from grove.runtime.store import SQLiteStore
+
+    home, project = tmp_path / "grove_home", tmp_path / "proj"
+    run_dir = project / ".grove" / "runs" / "r-1"
+    run_dir.mkdir(parents=True)
+    (project / "grove.yml").write_text("method: nas_agent\ninputs:\n  goal: 目标：时延减半。\n", encoding="utf-8")
+    (home / "projects").mkdir(parents=True)
+    (home / "projects" / "proj.json").write_text(
+        json.dumps({"project_name": "proj", "project_dir": str(project), "updated_at": 1.0, "latest_run_id": "r-1"}),
+        encoding="utf-8",
+    )
+    with SQLiteStore(run_dir / "grove.db") as store:
+        store.insert_run(
+            RunRow(
+                run_id="r-1",
+                method_name="nas_agent",
+                method_dir="methods/nas_agent",
+                project_dir=str(project),
+                status="finished",
+                seed=0,
+                config_json=json.dumps(CONFIG),
+                created_at=1.0,
+            )
+        )
+        for task_id, cand, output in (
+            ("t-0001", "a0001", {"accuracy": 0.9899, "latency_us": 1354.0}),
+            ("t-0002", "a0002", {"accuracy": 0.9905}),
+        ):
+            store.insert_task(
+                TaskRow(
+                    task_id=task_id,
+                    run_id="r-1",
+                    name="probe",
+                    kind="script",
+                    status="done",
+                    output_json=json.dumps(output),
+                    meta_json=json.dumps({"cand": cand}),
+                    created_at=10.0,
+                    started_at=11.0,
+                    finished_at=12.0,
+                )
+            )
+    nodes = [_node("a0001", name="通道减半", state="done"), _node("a0002", name="换激活函数", state="done")]
+    (run_dir / "views.json").write_text(json.dumps([_lineage(*nodes)]), encoding="utf-8")
+    baseline = {
+        "label": "基线：未改动的代码",
+        "metrics": {
+            "accuracy": {"value": 0.9914, "unit": None},
+            "latency_ms": {"value": 1351.3, "unit": "ms"},
+        },
+        "task_id": "t-0000",
+        "at": 1.0,
+    }
+    (run_dir / "baseline.json").write_text(json.dumps(baseline), encoding="utf-8")
+    srv = create_server(project_dir=project, host="127.0.0.1", port=0, grove_home=home)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        projects, _ = srv.registry.list_runs()
+        yield f"http://127.0.0.1:{srv.port}", str(projects[0]["project_id"]), project
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_a_reading_not_in_the_units_of_the_baseline_is_said_on_the_pages(
+    playwright_browser: Browser, mixed_units_run: tuple[str, str, Path]
+) -> None:
+    """WP6 A6.17. Under the readings of a node whose evaluation is not in the unit of the run's baseline, its
+    page says so in full, in the colour of what needs a person and at the size of the page's text; so does the
+    page of the task that reported it. A node and a task with nothing to flag have no such line."""
+    base, project_id, _ = mixed_units_run
+    attention_colour = """() => {
+        const probe = document.createElement("span");
+        probe.style.color = "var(--attention)";
+        document.body.appendChild(probe);
+        const colour = getComputedStyle(probe).color;
+        probe.remove();
+        return colour;
+    }"""
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        _open_ready(page, f"{base}/#/run/r-1/node/a0001?project={project_id}", "light")
+        _wait_drawn(page, '[data-key="node-result"] [data-key="result-warning"]')
+        assert page.locator('[data-key="result-warning"]').count() == 1
+        said = page.locator('[data-key="result-warning"]')
+        text = said.inner_text()
+        assert text.startswith("疑似单位不一致") and "latency_us" in text, text
+        assert said.evaluate("el => getComputedStyle(el).color") == page.evaluate(attention_colour)
+        assert said.evaluate("el => getComputedStyle(el).fontSize") == "14px"
+        table = page.locator('[data-key="node-result"] table').bounding_box()
+        line = said.bounding_box()
+        assert table and line and line["y"] >= table["y"] + table["height"], (table, line)
+        assert said.locator("svg.ic").count() == 1
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "result-warning:node")
+
+        # The task that reported it says the same under its readings
+        page.goto(f"{base}/#/run/r-1/task/t-0001?project={project_id}")
+        _wait_drawn(page, '[data-key="task-result"] [data-key="result-warning"]')
+        assert "疑似单位不一致" in page.locator('[data-key="task-result"] [data-key="result-warning"]').inner_text()
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "result-warning:task")
+
+        # A node and a task whose readings are in the baseline's unit have no such line
+        page.goto(f"{base}/#/run/r-1/node/a0002?project={project_id}")
+        _wait_drawn(page, '[data-key="node-result"] table')
+        assert "疑似单位不一致" not in page.locator('[data-key="node-result"]').inner_text()
+        assert page.locator('[data-key="result-warning"]').count() == 0
+        page.goto(f"{base}/#/run/r-1/task/t-0002?project={project_id}")
+        _wait_drawn(page, '[data-key="task-result"]')
+        assert "疑似单位不一致" not in page.locator('[data-key="task-result"]').inner_text()
+        assert page.locator('[data-key="result-warning"]').count() == 0
+    finally:
+        page.close()
+
+
+# ---- WP8 A8.6: a run that is over has nothing at work
+
+
+@pytest.fixture
+def stopped_run(tmp_path: Path) -> Iterator[tuple[str, str, Path]]:
+    """``(base url, project id, project dir)`` of a read-only server on a run that was stopped an hour ago. The
+    method's last drawing has ``a0001`` done (it measured) and ``a0002`` still running, as a stopped run's
+    drawing does: nothing has rewritten it since."""
+    from test_node_facts import CONFIG, _lineage, _node
+
+    from grove.runtime._contracts import RunRow, TaskRow
+    from grove.runtime.store import SQLiteStore
+
+    home, project = tmp_path / "grove_home", tmp_path / "proj"
+    run_dir = project / ".grove" / "runs" / "r-1"
+    run_dir.mkdir(parents=True)
+    (project / "grove.yml").write_text("method: nas_agent\ninputs:\n  goal: 目标：时延减半。\n", encoding="utf-8")
+    (home / "projects").mkdir(parents=True)
+    (home / "projects" / "proj.json").write_text(
+        json.dumps({"project_name": "proj", "project_dir": str(project), "updated_at": 1.0, "latest_run_id": "r-1"}),
+        encoding="utf-8",
+    )
+    stopped = time.time() - 3600
+    with SQLiteStore(run_dir / "grove.db") as store:
+        store.insert_run(
+            RunRow(
+                run_id="r-1",
+                method_name="nas_agent",
+                method_dir="methods/nas_agent",
+                project_dir=str(project),
+                status="stopped",
+                seed=0,
+                config_json=json.dumps(CONFIG),
+                created_at=stopped - 7200,
+                updated_at=stopped,
+                finished_at=stopped,
+            )
+        )
+        store.insert_task(
+            TaskRow(
+                task_id="t-0001",
+                run_id="r-1",
+                name="probe",
+                kind="script",
+                status="done",
+                output_json=json.dumps({"accuracy": 0.9899}),
+                meta_json=json.dumps({"cand": "a0001"}),
+                created_at=stopped - 1800,
+                started_at=stopped - 1700,
+                finished_at=stopped - 1690,
+            )
+        )
+        store.insert_task(
+            TaskRow(
+                task_id="t-0002",
+                run_id="r-1",
+                name="architect",
+                kind="agent",
+                role="architect",
+                status="cancelled",
+                meta_json=json.dumps({"cand": "a0002"}),
+                created_at=stopped - 700,
+                started_at=stopped - 600,
+                finished_at=stopped - 300,
+            )
+        )
+    nodes = [_node("a0001", name="通道减半", state="done"), _node("a0002", name="早池化加深可分离", state="running")]
+    (run_dir / "views.json").write_text(json.dumps([_lineage(*nodes)]), encoding="utf-8")
+    srv = create_server(project_dir=project, host="127.0.0.1", port=0, grove_home=home)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        projects, _ = srv.registry.list_runs()
+        yield f"http://127.0.0.1:{srv.port}", str(projects[0]["project_id"]), project
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_a_run_that_is_over_shows_nothing_at_work(
+    playwright_browser: Browser, stopped_run: tuple[str, str, Path]
+) -> None:
+    """WP8 A8.6. A run that was stopped has nothing at work: the node its method last drew as running is
+    未完成, its page does not say it is at work and its time stands where the run ended, the overview's second
+    card says what was left unfinished instead of 进行中, and the canvas does not count it as going on."""
+    base, project_id, _ = stopped_run
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        _open_ready(page, f"{base}/#/run/r-1/overview?project={project_id}", "light")
+        second = page.locator('[data-key="ov-active"]')
+        assert second.locator(".card-title").inner_text().strip() == "未完成"
+        assert second.locator(".ov-row-t").all_inner_texts() == ["早池化加深可分离"]
+        assert "进行中" not in second.inner_text() and "没有做完" in second.inner_text()
+        assert page.locator(".ov-two-col [data-elapsed]").count() == 0, "nothing of a stopped run counts on"
+        assert page.locator('[data-key="ov-results"] .ov-row-t').all_inner_texts() == ["通道减半"]
+        page.goto(f"{base}/#/run/r-1/process?project={project_id}")
+        _wait_drawn(page, "[data-node-id]")
+        now = page.locator(".cv-now-v").inner_text()
+        assert "1 个未完成" in now and "进行中" not in now, now
+        assert page.locator("[data-node-id='a0002']").get_attribute("data-node-state") == "unfinished"
+        page.goto(f"{base}/#/run/r-1/node/a0002?project={project_id}")
+        _wait_drawn(page, '[data-key="node-result"]')
+        chip = page.locator(".pagebar-side .chip")
+        assert chip.inner_text().strip() == "未完成", chip.inner_text()
+        assert chip.get_attribute("data-tone") == "neutral"
+        card = page.locator('[data-key="node-result"]')
+        assert "未完成" in card.locator(".card-title").inner_text()
+        assert "正在执行" not in card.inner_text() and "没有做完" in card.inner_text()
+        assert card.locator("[data-elapsed]").count() == 0, "an unfinished node's time does not count on"
+        took = card.locator(".kv-elapsed dd").inner_text()
+        page.wait_for_timeout(1500)
+        assert card.locator(".kv-elapsed dd").inner_text() == took
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "unfinished:node")
+    finally:
+        page.close()
 
 
 def test_ground_truth_numerical_recomputation_and_style_tokens(
@@ -1981,8 +3155,9 @@ def test_ground_truth_numerical_recomputation_and_style_tokens(
             )
 
         elif key == "fallback_strip":
+            # Nothing of the method's own says how far this run is: said so, not replaced by a task count
             assert payload["best_text"] == ""
-            assert f"{payload['task_counts']['done']} / {payload['task_counts']['total']}" in payload["progress_text"]
+            assert payload["progress"] is None and payload["progress_text"] == "尚无进展"
 
         # The page writes a figure with no more digits than it needs (1.0 is 1), as it does for a pinned card
         expected_home_best[ar.project_dir.name] = _figure_as_shown(payload["best_text"])
@@ -1993,17 +3168,21 @@ def test_ground_truth_numerical_recomputation_and_style_tokens(
         _open_ready(page, f"{audit_env.base_url}/#/home", "light")
         home_rows = page.evaluate(
             """() => [...document.querySelectorAll('table.bt tbody tr')].map((tr) => {
-              const tds = tr.querySelectorAll('td');
               const pname = tr.querySelector('.pname')?.textContent?.trim() || '';
-              return {pname, bestCell: tds[4] ? tds[4].textContent.trim() : ''};
+                  return {pname, bestCell: tr.querySelector('td.best')?.textContent?.trim() || '',
+                          // How far the run is, not the line under it that says what was used of a task budget
+                          progressCell: tr.querySelector('td .prog > span')?.textContent?.trim() || ''};
             })"""
         )
         assert len(home_rows) == 7
         for row in home_rows:
-            assert row["bestCell"] == expected_home_best[row["pname"]], (
+            # The cell names the metric before its reading (「fitness 0.99986」); the figure is the one the page writes
+            assert expected_home_best[row["pname"]] in row["bestCell"], (
                 f"Home DOM best mismatch for {row['pname']}: got {row['bestCell']!r}, "
-                f"expected {expected_home_best[row['pname']]!r}"
+                f"expected the figure {expected_home_best[row['pname']]!r}"
             )
+            # How far a run is is never said in task counts (§4.9)
+            assert "任务" not in row["progressCell"], (row["pname"], row["progressCell"])
 
         evo = audit_env.runs["evotrias"]
         _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/overview?project={evo.project_id}", "light")

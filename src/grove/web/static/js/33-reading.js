@@ -32,6 +32,9 @@
     return items;
   }
 
+  // The task's page lists the same things as the entries that open the reading view
+  detail.readItems = readItems;
+
   // ---------- the conversation, item by item ----------
 
   // A tool call's input as a person reads it: JSON becomes ``key: value`` lines, a long string keeps its lines
@@ -242,7 +245,7 @@
     return items
       .map((it) => {
         const on = it.kind === kind && String(it.dispatch) === String(dispatch);
-        const tr = detail.transcriptOf(route.current.get("task"), it.dispatch);
+        const tr = detail.transcriptOf(route.current.taskId, it.dispatch);
         const outline = on && it.kind === "transcript" ? transcriptOutline(tr) : "";
         const no =
           it.dispatch !== null && it.dispatch !== "" ? `<span class="ri-no">第 ${esc(it.dispatch)} 次</span>` : "";
@@ -270,7 +273,7 @@
   // The conversation of a dispatch, as a document to be read
   function transcriptPane(r, _d, dispatch) {
     const title = `代理会话 · 第 ${dispatch} 次执行`;
-    const tr = detail.transcriptOf(r.get("task"), dispatch);
+    const tr = detail.transcriptOf(r.taskId, dispatch);
     const nothing = (heading, text) => ({
       title,
       controls: "",
@@ -301,23 +304,27 @@
   // What the reading view shows in its pane, by the kind of document open; the log viewer brings its own
   detail.readingPanes = { order: orderPane, transcript: transcriptPane };
 
+  // What covers the task's page: at the left of its bar 「← 返回」, then where this is (the task, the view of
+  // it that is open), and the view's own controls at the right
   function readOverlayHTML() {
     const r = route.current;
     const kind = r.get("view");
-    const open = detail.isOpen() && Object.hasOwn(detail.readingPanes, kind);
+    const open = detail.covered() && Object.hasOwn(detail.readingPanes, kind);
     const shell = `<div id="read-overlay" class="overlay read-view" role="dialog" aria-label="阅读视图"${open ? "" : " hidden"}>`;
     if (!open) return `${shell}</div>`;
-    const taskId = r.get("task");
+    const taskId = r.taskId;
     const dispatch = r.get("dispatch") ? Number(r.get("dispatch")) : null;
     const d = detail.taskOf(taskId);
     const listHtml = d ? readingList(readItems(d), kind, dispatch) : "";
     const { title, controls, pane } = d
       ? detail.readingPanes[kind](r, d, dispatch)
       : { title: "", controls: "", pane: readPad(detail.skeleton(6)) };
+    const named = d ? views.taskLabel(d) : taskId;
     return `${shell}
       <div class="ov-top">
-        <div class="ov-crumb"><b class="mono">${esc(taskId)}</b><span class="ov-name">${d ? esc(views.taskLabel(d)) : ""}</span><span class="ov-sep" aria-hidden="true">›</span><h2 class="ov-title" title="${esc(title)}">${esc(title)}</h2></div>
-        <div class="ov-ctl">${controls}<button type="button" class="btn-ctl" data-close-read title="回到页面（Esc）">${icon("collapse", 14)}收起</button></div>
+        ${detail.backButton()}
+        <div class="ov-crumb"><span class="ov-name" title="${esc(named)}">${esc(named)}</span><span class="ov-sep" aria-hidden="true">›</span><h2 class="ov-title" title="${esc(title)}">${esc(title)}</h2></div>
+        <div class="ov-ctl">${controls}${copyLinkBtn()}</div>
       </div>
       <div class="ov-body">
         <aside class="read-files" aria-label="这份任务可以读的内容">${listHtml || '<div class="sec-empty">没有可读的内容</div>'}</aside>
@@ -384,7 +391,7 @@
   }
 
   async function copyMessage(el) {
-    const tr = detail.transcriptOf(route.current.get("task"), route.current.get("dispatch"));
+    const tr = detail.transcriptOf(route.current.taskId, route.current.get("dispatch"));
     const m = tr && tr.messages ? tr.messages[Number(el.getAttribute("data-copy-msg"))] : null;
     if (m) G.toast((await G.copyText(m.text || "")) ? "已复制" : "没有复制成功");
   }
@@ -395,7 +402,6 @@
 
   for (const [selector, action] of [
     ["[data-read-open]", openReading],
-    ["[data-close-read]", () => detail.closeView()],
     ["[data-read-raw]", setRaw],
     ["[data-read-expand]", setExpand],
     ["[data-read-jump]", jumpToMessage],

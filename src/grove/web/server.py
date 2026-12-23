@@ -39,12 +39,15 @@ from grove.web.detail import (
     task_log_file,
 )
 from grove.web.diffs import read_task_file
+from grove.web.documents import read_run_document
 from grove.web.files import atomic_write_text, file_stamp
-from grove.web.payload import build_run_payload, build_run_summary
+from grove.web.payload import build_run_payload, build_run_summary, run_config
 from grove.web.registry import ProjectRegistryReader
 
 # A JSON body is gzipped from this size, for a caller that says it takes gzip
 _GZIP_MIN_BYTES: int = 1024
+# Level 3: a run's answer of 1 MB gzips in 7 ms instead of 13, for 64 KB on the wire instead of 57
+_GZIP_LEVEL: int = 3
 
 
 # How many runs the comparison page puts side by side at most
@@ -72,6 +75,11 @@ class GroveWebServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    # A page asks for its scripts, styles and fonts over connections of their own, several at a time, while the
+    # server may be busy reading a run for another request. The standard queue of five pending connections is
+    # too small for that: a connection beyond it is refused, and the page comes up without what it was asking
+    # for (``ERR_CONNECTION_REFUSED`` on a script, then a page that never draws itself).
+    request_queue_size = 128
 
     def __init__(
         self,
@@ -230,14 +238,37 @@ def _api_run(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     (run_id,) = request.require("run_id")
     run_dir, _, project_name, pid = _locate(reg, request, run_id)
     full_width, half_width = chart_widths(request.param("w"), request.param("hw"))
-    etag = _etag_of((reg.run_stamp(run_dir), full_width, half_width))
+    stamp = reg.run_stamp(run_dir)
+    etag = _etag_of((stamp, full_width, half_width))
     if request.has(etag):
         return _Reply.unchanged(etag)
+    # The logs of the running jobs say how far along they are; the registry watches them from now on
+    job_logs: list[str] = []
     payload = build_run_payload(
-        run_dir, project_name=project_name, project_id=pid, chart_width=full_width, chart_half_width=half_width
+        run_dir,
+        project_name=project_name,
+        project_id=pid,
+        chart_width=full_width,
+        chart_half_width=half_width,
+        job_logs=job_logs,
+        plans_stamp=stamp[1],
     )
     reg.note_status(run_dir, str(payload.get("status") or ""))
+    reg.note_job_logs(run_dir, job_logs)
+    # The stamp now holds the logs just read: it is what the next unchanged answer is known by. The plans
+    # were looked at a moment ago in this same answer and are not walked again
+    etag = _etag_of((reg.run_stamp(run_dir, plans=stamp[1]), full_width, half_width))
     return _Reply.json(payload, etag=etag)
+
+
+def _api_run_doc(reg: ProjectRegistryReader, request: _Request) -> _Reply:
+    # One of the documents a run was started from: what it is for, its research note, spec, evaluator, config
+    (run_id, doc_id) = request.require("run_id", "doc")
+    run_dir, proj_dir, _, _ = _locate(reg, request, run_id)
+    document = read_run_document(run_config(run_dir), proj_dir, doc_id)
+    if document is None:
+        raise KeyError(f"Run {run_id} has no document {doc_id!r}")
+    return _Reply.json(document)
 
 
 def _api_archive(reg: ProjectRegistryReader, request: _Request) -> _Reply:
@@ -251,10 +282,16 @@ def _api_archive(reg: ProjectRegistryReader, request: _Request) -> _Reply:
 def _api_task(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     run_id, task_id = request.require("run_id", "task_id")
     run_dir, proj_dir, _, _ = _locate(reg, request, run_id)
-    etag = _etag_of(("task", task_id, reg.task_stamp(run_dir, task_id)))
+    width, _ = chart_widths(request.param("w"), None)
+    # The job's log is among the files the answer is read from, whoever asks first: the run page notes the logs
+    # of the running jobs, a task page opened on its own does not
+    log_file = task_log_file(run_dir, task_id)
+    etag = _etag_of(
+        ("task", task_id, width, reg.task_stamp(run_dir, task_id), file_stamp(log_file) if log_file else (0, 0))
+    )
     if request.has(etag):
         return _Reply.unchanged(etag)
-    return _Reply.json(build_task_detail(run_dir, proj_dir, run_id, task_id), etag=etag)
+    return _Reply.json(build_task_detail(run_dir, proj_dir, run_id, task_id, chart_width=width), etag=etag)
 
 
 def _api_job_log(reg: ProjectRegistryReader, request: _Request) -> _Reply:
@@ -298,6 +335,7 @@ _ENDPOINTS: dict[str, Callable[[ProjectRegistryReader, _Request], _Reply]] = {
     "/api/run": _api_run,
     "/api/archive": _api_archive,
     "/api/task": _api_task,
+    "/api/run-doc": _api_run_doc,
     "/api/job-log": _api_job_log,
     "/api/agent-transcript": _api_agent_transcript,
     "/api/file": _api_file,
@@ -306,6 +344,9 @@ _ENDPOINTS: dict[str, Callable[[ProjectRegistryReader, _Request], _Reply]] = {
 
 class _GroveRequestHandler(BaseHTTPRequestHandler):
     server: GroveWebServer  # type: ignore[assignment]
+    # Headers and body go out as they are written: waiting for the other side's acknowledgement of the
+    # headers (Nagle's algorithm) held every small answer back by tens of milliseconds
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -332,7 +373,7 @@ class _GroveRequestHandler(BaseHTTPRequestHandler):
         body, encoding = reply.body, None
         accepts_gzip = "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
         if reply.compressible and len(body) > _GZIP_MIN_BYTES and accepts_gzip:
-            body, encoding = gzip.compress(body, 5), "gzip"
+            body, encoding = gzip.compress(body, _GZIP_LEVEL), "gzip"
         self.send_response(reply.status)
         self._base_headers(document=reply.document)
         if reply.status != HTTPStatus.NOT_MODIFIED:

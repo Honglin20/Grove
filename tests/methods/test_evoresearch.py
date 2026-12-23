@@ -27,7 +27,7 @@ def proposal(name, parent=None):
 
 
 class Loop:
-    def __init__(self, project):
+    def __init__(self, project, max_proposals=8):
         loaded = load_method(ROOT, "evoresearch")
         self.method = loaded.method_cls()
         self.inputs = loaded.validate_inputs({})
@@ -41,7 +41,9 @@ class Loop:
         self.runner = importlib.import_module(self.module + ".experiment")
         self.scoring = importlib.import_module(self.module + ".measurements")
         self.limits = self.runner.limits((EXAMPLE / "research.md").read_text(encoding="utf-8"))
-        self.limits.update(max_proposals=8, max_concurrent_workers=3)
+        self.limits.update(max_proposals=max_proposals, max_concurrent_workers=3)
+        self.baselines = []
+        self.set_baseline = lambda label, metrics, task_id=None: self.baselines.append((label, metrics, task_id))
         (prep,) = self.send(Started())
         (self.research,) = self.done(
             prep,
@@ -57,6 +59,7 @@ class Loop:
     def publish(self, panels):
         _, issues = PanelValidator().validate_panels(panels)
         assert not issues, issues
+        self.panels = {panel["id"]: panel["data"] for panel in panels}
 
     def headline(self, text, notify=False):
         self.logs.append(text)
@@ -319,3 +322,93 @@ def test_no_completion_without_current_measurement(loop):
     w = loop.state["workers"]["W0001"]
     assert w["pending"]["result"]["selected_runs"] == [2]
     assert len(w["runs"]) == 2
+
+
+# ---------- WP10: the start point as the baseline, what each node measured, progress ----------
+
+
+def _cards(loop):
+    return {node["id"]: node for node in loop.panels["population"]["nodes"]}
+
+
+def _items(loop):
+    return {item["id"]: item for item in loop.panels["research"]["items"]}
+
+
+def _readings(node):
+    return [(metric["id"], metric["value"], metric["direction"]) for metric in node.get("metrics", [])]
+
+
+def _work_on(loop, name):
+    """Take one proposal from the researcher's word to its running evaluation."""
+    (one,) = loop.done(loop.research, {"actions": [proposal(name)]})
+    decision = loop.approve(loop.review(one, "d" * 40))
+    (run,) = loop.done(decision, {"action": "evaluate"})
+    return one, run
+
+
+def test_the_start_point_is_reported_as_the_baseline(loop):
+    # What the prepare task brought: what was measured of the starting code before the run, once
+    assert loop.baselines == [("基线：起始代码", {"mse": 6.8}, "task-1")]
+
+
+def test_nodes_carry_what_they_measured(loop):
+    (one, two) = loop.done(loop.research, {"actions": [proposal("A"), proposal("B")]})
+    decision = loop.approve(loop.review(one, "d" * 40))
+    (run,) = loop.done(decision, {"action": "evaluate"})
+    cards = _cards(loop)
+    # The starting code carries what was measured of it; a proposal still being worked on says nothing
+    assert _readings(cards["baseline"]) == [("mse", 6.8, "min")]
+    assert "metrics" not in cards[one.meta["worker"]] and "metrics" not in cards[two.meta["worker"]]
+    (again,) = loop.measured(run, 5.5)
+    (archive,) = loop.done(again, {"action": "complete_worker", "status": "completed", "report": "better"})
+    loop.done(archive, {"status": "completed"})
+    cards = _cards(loop)
+    assert _readings(cards[one.meta["worker"]]) == [("mse", 5.5, "min")]
+    assert "metrics" not in cards[two.meta["worker"]]
+
+
+def test_what_a_node_says_of_itself_is_text_not_its_readings(loop):
+    """A10.7 (2026-12-24). A node's ``summary`` used to be its readings as Python writes a dict
+    (``{'mse': 5.5}``); what it says of itself is text now, and its readings are its ``metrics``."""
+    (one, _two) = loop.done(loop.research, {"actions": [proposal("A"), proposal("B")]})
+    decision = loop.approve(loop.review(one, "d" * 40))
+    (run,) = loop.done(decision, {"action": "evaluate"})
+    (again,) = loop.measured(run, 5.5)
+    (archive,) = loop.done(again, {"action": "complete_worker", "status": "completed", "report": "better"})
+    loop.done(archive, {"status": "completed"})
+    for card in _cards(loop).values():
+        assert not card["summary"].startswith("{"), card["summary"]
+    assert _readings(_cards(loop)[one.meta["worker"]]) == [("mse", 5.5, "min")]
+
+
+def test_progress_is_counted_in_the_methods_own_units(loop):
+    items = _items(loop)
+    assert items["proposals"] == {
+        "id": "proposals",
+        "caption": "提案进度",
+        "value": 0,
+        "total": 8,
+        "unit": "个提案",
+        "progress": True,
+        "compare": "已完成 0 个 · 在研 0 个",
+        "pin": True,
+    }
+    assert "任务" not in json.dumps(items, ensure_ascii=False)
+    # The best is declared the best, and is nobody's while no proposal has passed the baseline
+    assert items["best"]["best"] is True and items["best"]["value"] == "—"
+    assert items["best"]["compare"] == "尚无提案超过基线"
+    assert items["frontier"]["value"] == "baseline"
+    _, run = _work_on(loop, "A")
+    assert _items(loop)["proposals"]["compare"] == "已完成 0 个 · 在研 1 个"
+    (again,) = loop.measured(run, 5.5)
+    (archive,) = loop.done(again, {"action": "complete_worker", "status": "completed", "report": "better"})
+    loop.done(archive, {"status": "completed"})
+    after = _items(loop)
+    assert (after["proposals"]["value"], after["proposals"]["compare"]) == (1, "已完成 1 个 · 在研 0 个")
+    assert (after["best"]["value"], after["best"]["compare"]) == (5.5, "W0001 · 比基线低 1.3")
+
+
+def test_without_a_quota_the_progress_says_how_many_not_out_of_how_many(tmp_path):
+    loop = Loop(tmp_path, max_proposals=None)
+    assert "total" not in _items(loop)["proposals"]

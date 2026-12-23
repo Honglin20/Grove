@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from grove.api import ContextProtocol
+from grove.api import ContextProtocol, metric_entry, node_metrics, prepare_baseline
 
 from . import tree
 from .prompts import (
@@ -22,6 +22,36 @@ from .prompts import (
 
 _PROGRESS_SAMPLE_CAP = 950
 _NODE_SAMPLE_CAP = 1950
+
+
+def _directions(ctx: ContextProtocol) -> dict[str, str]:
+    """Which way is better for every metric a direction was given to; the score's way always is."""
+    given = dict(ctx.state["tree"].get("metric_directions") or {})
+    return {effective_score_key(ctx): effective_direction(ctx), **given}
+
+
+def _measured(ctx: ContextProtocol, numbers: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What one evaluation measured, the way the base layer reads it: the score first, then every other
+    metric a direction was given to."""
+    score_key = effective_score_key(ctx)
+    out = [metric_entry(score_key, numbers[score_key], effective_direction(ctx))]
+    wanted = [(key, way) for key, way in _directions(ctx).items() if key != score_key]
+    return [*out, *node_metrics(numbers, wanted)]
+
+
+def _node_metrics(ctx: ContextProtocol, nd: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """A node's metrics once it has a score; nothing before."""
+    score = nd.get("raw_score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return None
+    return _measured(ctx, {**(nd.get("metrics") or {}), effective_score_key(ctx): score})
+
+
+def _root_metrics(ctx: ContextProtocol) -> list[dict[str, Any]] | None:
+    """The starting code's metrics for the lineage's root, where the run is under the research contract."""
+    reported = ctx.state["tree"]["nodes"]["root"].get("metrics")
+    numbers = prepare_baseline({"baseline": {"primary": reported}}) if isinstance(reported, Mapping) else {}
+    return _measured(ctx, numbers) if effective_score_key(ctx) in numbers else None
 
 
 def _downsample_indices(total: int, cap: int, must_keep: set[int]) -> list[int]:
@@ -82,7 +112,16 @@ def _build_stats_panel(
     failed_cnt = sum(1 for n in search_nodes if n.get("state") == "failed")
     max_depth = max((int(n["depth"]) for n in search_nodes), default=0)
     top_branch_val, top_branch_cmp = _top_branch_summary(root_branches)
-    best_stat_val: float | str = round(float(best_score), 6) if isinstance(best_score, (int, float)) else "—"
+    # Under the research contract the best is the baseline's until a node passes it
+    awaiting_baseline = best_node_id is None and s.get("research_mode") is True
+    scored = isinstance(best_score, (int, float)) and best_node_id is not None
+    best_stat_val: float | str = round(float(best_score), 6) if scored else "—"
+    if best_node_id:
+        best_cmp = f"节点 {best_node_id} · 方向 {direction}"
+    elif awaiting_baseline:
+        best_cmp = "尚无候选超过基线"
+    else:
+        best_cmp = f"方向 {direction} · 等待首个评分"
 
     return {
         "id": "mcts-stats",
@@ -97,17 +136,17 @@ def _build_stats_panel(
                     "value": best_stat_val,
                     "unit": "",
                     "caption": f"当前最优 ({score_key})",
-                    "compare": (
-                        f"节点 {best_node_id} · 方向 {direction}"
-                        if best_node_id
-                        else f"方向 {direction} · 等待首个评分"
-                    ),
+                    "compare": best_cmp,
+                    "metric": score_key,
+                    "best": True,
                     "pin": True,
                 },
                 {
                     "id": "rollout_progress",
-                    "value": f"{completed}/{max_total}",
-                    "unit": "",
+                    "value": completed,
+                    "total": max_total,
+                    "unit": "次模拟",
+                    "progress": True,
                     "caption": "模拟进度",
                     "compare": f"计划已铸 {minted} · 在途 {inflight_cnt}",
                     "pin": True,
@@ -203,7 +242,7 @@ def _build_progress_panel(ctx: ContextProtocol) -> dict[str, Any]:
     }
 
 
-def _to_lineage_node(nd: Mapping[str, Any], kept_ids: set[str]) -> dict[str, Any]:
+def _to_lineage_node(ctx: ContextProtocol, nd: Mapping[str, Any], kept_ids: set[str]) -> dict[str, Any]:
     nid = str(nd["id"])
     raw_parent = nd.get("parent")
     lin_parent = (
@@ -226,7 +265,7 @@ def _to_lineage_node(nd: Mapping[str, Any], kept_ids: set[str]) -> dict[str, Any
         if (nd.get("state") == "done" and isinstance(self_q, (int, float)))
         else None
     )
-    return {
+    node = {
         "id": nid,
         "label": nid,
         "name": _node_name(nd),
@@ -241,6 +280,10 @@ def _to_lineage_node(nd: Mapping[str, Any], kept_ids: set[str]) -> dict[str, Any
         "insp": [],
         "ref": {"meta": {"node": nid}},
     }
+    metrics = _node_metrics(ctx, nd)
+    if metrics:
+        node["metrics"] = metrics
+    return node
 
 
 def _build_lineage_panel(
@@ -275,24 +318,26 @@ def _build_lineage_panel(
         for b in root_branches
         if str(b["id"]) in kept_ids
     )
-    lineage_nodes: list[dict[str, Any]] = [
-        {
-            "id": "root",
-            "label": start_lbl,
-            "name": start_name,
-            "summary": f"{len(lanes) - 1} 条主分支从这里展开 · 未评分",
-            "gen": 0,
-            "lane": "root",
-            "parent": None,
-            "order": 0,
-            "quality": None,
-            "state": "done",
-            "badges": [],
-            "insp": [],
-            "clickable": False,
-        },
-        *(_to_lineage_node(nd, kept_ids) for nd in kept_nodes),
-    ]
+    root: dict[str, Any] = {
+        "id": "root",
+        "label": start_lbl,
+        "name": start_name,
+        "summary": f"{len(lanes) - 1} 条主分支从这里展开 · 未评分",
+        "gen": 0,
+        "lane": "root",
+        "parent": None,
+        "order": 0,
+        "quality": None,
+        "state": "done",
+        "badges": [],
+        "insp": [],
+        "clickable": False,
+    }
+    root_metrics = _root_metrics(ctx)
+    if root_metrics:
+        root["metrics"] = root_metrics
+        root["summary"] = f"{len(lanes) - 1} 条主分支从这里展开"
+    lineage_nodes: list[dict[str, Any]] = [root, *(_to_lineage_node(ctx, nd, kept_ids) for nd in kept_nodes)]
 
     lineage_caption = (
         "按顶层主分支与树深度展开 MCTS 搜索树；徽标展示子树访问次数 n 与归一化价值均值 Q，点击节点可检视关联工单。"

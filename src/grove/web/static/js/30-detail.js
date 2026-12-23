@@ -1,20 +1,22 @@
-/* Grove dashboard: the open task.
-   Which task of the run the page has open (the inspector and the reading views all follow the address), what
-   has been read about it and when that is read again, and how the inspector and a reading view open and close. */
+/* Grove dashboard: the open pages.
+   Which node, task or view of a run the page has open (the node page, the task page and the reading views all
+   follow the address), what has been read about them and when that is read again, and how a page opens and how
+   「← 返回」 closes it: it is the browser's Back. */
 (function (G) {
   "use strict";
-  const { route, store, api, TASK_TERMINAL } = G;
+  const { route, store, api, icon, TASK_TERMINAL } = G;
   const detail = (G.detail = G.detail || {});
 
   // Every reading is kept under the run it belongs to, so one run's page never shows another run's readings
   const k = (id) => `${store.runKey}|${id}`;
 
-  // ---------- the tasks a canvas item or an address names ----------
+  // ---------- the tasks a canvas item, a node or an address names ----------
+
+  const allTasks = () => (store.run && store.run.all_tasks) || [];
 
   function matchTasksByRef(refObj) {
-    const all = (store.run && store.run.all_tasks) || [];
     if (!refObj || typeof refObj !== "object") return [];
-    return all.filter((t) => {
+    return allTasks().filter((t) => {
       if (refObj.name && t.name !== refObj.name) return false;
       if (refObj.meta && typeof refObj.meta === "object") {
         const tm = t.meta || {};
@@ -26,9 +28,9 @@
     });
   }
 
+  // A node of the run as ``/api/run`` lists its nodes: what it did, what it measured, what it is doing
   function nodeData(id) {
-    const cv = (store.run && store.run.process_canvas) || {};
-    return id ? (cv.nodes || []).find((n) => n.id === id) || null : null;
+    return id ? ((store.run && store.run.nodes) || []).find((n) => n.id === id) || null : null;
   }
 
   function taskChronoKey(t) {
@@ -37,9 +39,31 @@
     return [Number.isFinite(ts) ? ts : 0, m ? Number(m[1]) : 0, String(t.task_id || "")];
   }
 
-  // The task the inspector opens on: what is under way or broken, else the latest agent task (its order, its
+  const byTime = (a, b) => {
+    const ka = taskChronoKey(a);
+    const kb = taskChronoKey(b);
+    return ka[0] - kb[0] || ka[1] - kb[1] || (ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0);
+  };
+
+  // The tasks of a node, oldest first
+  function tasksOfNode(node) {
+    if (!node) return [];
+    const ids = new Set(node.task_ids || []);
+    return allTasks()
+      .filter((t) => ids.has(t.task_id))
+      .sort(byTime);
+  }
+
+  // The task whose numbers are a node's evaluation: of its script tasks that finished and reported numbers, the
+  // last one. Its curves are what the node's page draws.
+  function evaluationOf(node) {
+    const done = tasksOfNode(node).filter((t) => t.kind === "script" && t.status === "done" && (t.result || []).length);
+    return done.length ? done[done.length - 1] : null;
+  }
+
+  // The task a group of tasks opens on: what is under way or broken, else the latest agent task (its order, its
   // files and its diff are what a person comes for)
-  function chooseInspectorTask(tasks, preferredStatus) {
+  function chooseTask(tasks, preferredStatus) {
     if (preferredStatus === "running" || preferredStatus === "failed") {
       const hit = tasks.filter((x) => x.status === preferredStatus);
       if (hit.length > 0) return hit[hit.length - 1];
@@ -52,29 +76,6 @@
     }
     const matched = preferredStatus ? tasks.filter((x) => x.status === preferredStatus) : [];
     return matched.length > 0 ? matched[matched.length - 1] : tasks[tasks.length - 1];
-  }
-
-  // From the address alone: the tasks the inspector lists for the task and the node it names
-  function rebuildTaskList(r) {
-    const taskId = r.get("task");
-    const all = (store.run && store.run.all_tasks) || [];
-    if (!taskId) {
-      store.taskList = [];
-      return;
-    }
-    const node = nodeData(r.get("node"));
-    if (node && node.ref) {
-      const matched = matchTasksByRef(node.ref);
-      if (matched.some((t) => t.task_id === taskId)) {
-        store.taskList = matched.slice().sort((a, b) => {
-          const ka = taskChronoKey(a);
-          const kb = taskChronoKey(b);
-          return ka[0] - kb[0] || ka[1] - kb[1] || (ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0);
-        });
-        return;
-      }
-    }
-    store.taskList = all.filter((t) => t.task_id === taskId);
   }
 
   // ---------- what has been read, and when it is read again ----------
@@ -102,23 +103,79 @@
     store.logs.set(key, log || { log: "", total_lines: 0, start_line: 1 });
     return log;
   }
+  async function ensureDoc(docId, seq) {
+    if (store.docs.has(k(docId))) return store.docs.get(k(docId));
+    const doc = await api.runDoc(docId);
+    if (store.loadSeq !== seq) return null;
+    if (doc) store.docs.set(k(docId), doc);
+    return doc;
+  }
 
-  detail.isOpen = () => route.current.view === "run" && Boolean(route.current.get("task"));
-  detail.covered = () => detail.isOpen() && ["order", "transcript", "log", "diff"].includes(route.current.get("view"));
+  const VIEWS = ["order", "transcript", "log", "diff"];
 
+  // A reading view (a work order, a conversation, the log, the diff) covers the page of the task it belongs to
+  detail.covered = () => route.current.view === "task" && VIEWS.includes(route.current.get("view"));
+
+  // The task whose detail the page reads: the task of a task's page, or the task whose numbers are a node's
+  function taskRead(r) {
+    if (r.view === "task") return r.taskId;
+    if (r.view === "node") return (evaluationOf(nodeData(r.nodeId)) || {}).task_id || null;
+    return null;
+  }
+
+  // Which document the goal view shows: the one the address names, else what the run is for, else the first
+  function docShown(r) {
+    const docs = (store.run && store.run.docs) || [];
+    return docs.find((d) => d.id === r.get("doc")) || docs[0] || null;
+  }
+
+  // How many readings the page holds. Compared before and after a load, it says whether anything was read.
+  const readings = () =>
+    store.tasks.size + store.transcripts.size + store.logs.size + store.docs.size + detail.filesRead();
+
+  // Reads what the open page reads besides the run. Whether anything was read, for the page to be drawn then.
+  // A node's page is drawn from the run's data the page already has; the curves of its evaluation are read
+  // after that first drawing (``readAfterPaint``): opening a node's page waits on nothing from the server.
   detail.load = async function load(seq) {
+    const before = readings();
     const r = route.current;
-    rebuildTaskList(r);
-    const taskId = r.get("task");
-    if (!taskId) return;
+    if (r.view === "goal") {
+      const doc = docShown(r);
+      if (doc) await ensureDoc(doc.id, seq);
+    } else if (r.view === "node") {
+      const curvesOf = taskRead(r);
+      if (curvesOf) readAfterPaint(seq, curvesOf, r);
+      return false;
+    } else {
+      const taskId = taskRead(r);
+      if (taskId) await loadTask(taskId, r, seq);
+    }
+    return readings() > before;
+  };
+
+  // The curves of a node's evaluation, read once the page is on screen and drawn when they have come: the
+  // page is not held as loading for them, and a page that was left meanwhile is not drawn
+  function readAfterPaint(seq, taskId, r) {
+    requestAnimationFrame(() =>
+      setTimeout(async () => {
+        if (store.loadSeq !== seq) return;
+        const before = readings();
+        await loadTask(taskId, r, seq);
+        if (store.loadSeq === seq && readings() > before) G.redraw();
+      }, 0),
+    );
+  }
+
+  // What the page of a task reads: its detail, and what the view open over it shows
+  async function loadTask(taskId, r, seq) {
     const d = await ensureTask(taskId, seq);
-    if (!d) return;
+    if (!d || r.view !== "task") return;
     const view = r.get("view");
     if (view === "transcript") await ensureTranscript(taskId, r.get("dispatch"), seq);
     else if (view === "log") await ensureLog(taskId, seq);
     else if (view === "diff" && r.get("diff") && (r.get("file") === "1" || r.get("full") === "1"))
       await detail.loadFullFile(taskId, r.get("diff"), seq);
-  };
+  }
 
   // Reads a source again and keeps what it says. Whether that is new: an answer the server did not change is
   // the object the page already has (``getJSON`` hands back its cache on ``304``).
@@ -129,48 +186,79 @@
     return true;
   }
 
+  // How the run's data described a task the last time its detail was read, by task
   const lastRowSig = new Map();
 
-  // Once a tick: what is open reads its source again. Returns whether anything it shows changed.
-  detail.refresh = async function refresh() {
-    const r = route.current;
-    let changed = false;
-    const taskId = r.get("task");
-    if (!taskId) return changed;
-    const row = ((store.run && store.run.all_tasks) || []).find((t) => t.task_id === taskId);
-    const rowSig = JSON.stringify(row || null);
+  // The task's detail reads its source again while the task has not finished, and once more when its row in
+  // the run's data changed. Returns whether what it shows changed.
+  async function refreshTask(taskId) {
+    const row = allTasks().find((t) => t.task_id === taskId);
+    if (!row) return false;
+    const rowSig = JSON.stringify(row);
     // A task that has not finished keeps changing; one that has ends changes when its row does
     const unread = !store.tasks.has(k(taskId)) || rowSig !== lastRowSig.get(k(taskId));
-    if (unread || (row && !TASK_TERMINAL.has(row.status))) {
-      changed = await refreshEntry(store.tasks, k(taskId), () => api.task(taskId));
-      lastRowSig.set(k(taskId), rowSig);
-    }
-    rebuildTaskList(r);
-    const view = r.get("view");
-    if (view === "transcript") {
-      const fresh = await refreshEntry(store.transcripts, k(`${taskId}#${r.get("dispatch")}`), () =>
+    if (!(unread || !TASK_TERMINAL.has(row.status))) return false;
+    const changed = await refreshEntry(store.tasks, k(taskId), () => api.task(taskId));
+    lastRowSig.set(k(taskId), rowSig);
+    return changed;
+  }
+
+  // The conversation or the log a reading view shows reads its source again
+  async function refreshView(taskId, r) {
+    if (r.get("view") === "transcript")
+      return refreshEntry(store.transcripts, k(`${taskId}#${r.get("dispatch")}`), () =>
         api.transcript(taskId, r.get("dispatch")),
       );
-      changed = fresh || changed;
-    } else if (view === "log") {
-      const fresh = await refreshEntry(store.logs, k(`${taskId}#log`), () => api.log(taskId));
-      changed = fresh || changed;
-    }
-    return changed;
+    if (r.get("view") === "log") return refreshEntry(store.logs, k(`${taskId}#log`), () => api.log(taskId));
+    return false;
+  }
+
+  detail.refresh = async function refresh() {
+    const r = route.current;
+    const taskId = taskRead(r);
+    if (!taskId) return false;
+    const changed = await refreshTask(taskId);
+    if (r.view !== "task") return changed;
+    return (await refreshView(taskId, r)) || changed;
   };
 
-  // ---------- opening and closing: the page answers at once, the address follows ----------
+  // ---------- opening and closing: 「← 返回」 is the browser's Back ----------
 
-  // Opening the inspector, or a reading view over the page, adds an entry to history, so Back closes it. These
-  // say that entry is still there to go back from; ``forgetOnLeave`` drops them when the person moves on
-  let pushedForInspector = false;
-  let pushedForView = false;
+  // The project of the page the person is on, for the address of a page opened from it
+  const projectOf = (r) => r.project || (store.run && store.run.project_id) || null;
 
-  detail.forgetOnLeave = function forgetOnLeave() {
-    const r = route.parse();
-    if (!r.get("task")) pushedForInspector = false;
-    if (!["order", "transcript", "log", "diff"].includes(r.get("view"))) pushedForView = false;
+  // The address of a node's page and of a task's page, opened from the page the person is on; ``nodeId`` of a
+  // task's page is the node whose page it is opened from, which the address keeps
+  detail.nodeHref = (nodeId) => {
+    const r = route.current;
+    return route.build({ view: "node", runId: r.runId, nodeId }, { params: { project: projectOf(r) } });
   };
+  detail.taskHref = (taskId, nodeId) => {
+    const r = route.current;
+    return route.build(
+      { view: "task", runId: r.runId, taskId },
+      { params: { project: projectOf(r), node: nodeId || null } },
+    );
+  };
+
+  // A node's page
+  function openNode(nodeId) {
+    const r = route.current;
+    if (G.isRunPage(r)) route.go(detail.nodeHref(nodeId));
+  }
+
+  // A task's page
+  function openTask(taskId, nodeId) {
+    const r = route.current;
+    if (G.isRunPage(r)) route.go(detail.taskHref(taskId, nodeId));
+  }
+
+  // Where a page opened by its address goes back to: a node's or a task's page to the procedure, the goal to
+  // the overview
+  function homeOfPage(r) {
+    const tab = r.view === "goal" ? "overview" : "process";
+    return route.build({ runId: r.runId, tab }, { params: { project: projectOf(r) } });
+  }
 
   // Placeholder rows for something that is being read
   function skeleton(rows, widths = [60, 40]) {
@@ -188,67 +276,41 @@
     return out;
   }
 
-  async function openInspectorForTasks(rawTasks, preferredStatus, nodeId) {
-    if (!rawTasks || rawTasks.length === 0) return;
-    const tasks = rawTasks.slice().sort((a, b) => {
-      const ka = taskChronoKey(a);
-      const kb = taskChronoKey(b);
-      return ka[0] - kb[0] || ka[1] - kb[1] || (ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0);
-    });
-    store.taskList = tasks;
-    const chosen = chooseInspectorTask(tasks, preferredStatus);
-    showTask(chosen.task_id, nodeId);
-  }
-
-  function showTask(taskId, nodeId) {
-    const was = detail.isOpen();
-    detail.setPanelOpen(true, taskId);
-    // Opening pushes a history entry, so Back closes it; choosing another task inside the panel replaces it
-    if (!was) pushedForInspector = true;
-    route.go(route.with({ task: taskId, node: nodeId || null, ...clearView() }), { replace: was });
-  }
-
-  function closeInspector() {
-    detail.setPanelOpen(false);
-    if (pushedForInspector) {
-      pushedForInspector = false;
-      history.back();
-      return;
-    }
-    route.go(route.with({ task: null, node: null, dispatch: null, ...clearView() }), { replace: true });
-  }
-
-  // A reading view or the diff covers the page
+  // A reading view over the task's page: opened, it adds an entry to the history; while one is open, choosing
+  // another view replaces it, so that one Back closes them all
   function openView(change) {
-    if (!detail.covered()) pushedForView = true;
-    route.go(route.with(change), { replace: detail.covered() && !change.__push });
+    route.go(route.with(change), { replace: detail.covered() });
   }
 
-  function closeView() {
-    if (pushedForView) {
-      pushedForView = false;
+  // 「← 返回」: on a node's page, a task's page or the goal, and on a reading view over a task's page
+  function back() {
+    const r = route.current;
+    if (!G.isRunPage(r) || r.view === "run") return;
+    // Arrived at from another page of this app: the entry before it is that page, as it was left
+    if (route.cameFromApp()) {
       history.back();
       return;
     }
-    route.go(route.with(clearView()), { replace: true });
+    // Opened by its address: a reading view gives way to the task's page under it, and a page goes to where
+    // it is opened from. Either takes the entry's place: the browser's Back does not lead into it again.
+    if (detail.covered()) route.go(route.with(clearView()), { replace: true });
+    else route.go(homeOfPage(r), { replace: true });
   }
+
+  // The button itself, the first thing on the bar of every page that has one
+  detail.backButton = () =>
+    `<button type="button" class="btn-back" data-back title="返回（Esc）" aria-label="返回">${icon("chevron-left", 16)}<span>返回</span></button>`;
 
   // ---------- after each drawing: where the page has to be scrolled ----------
 
   // What was drawn the time before, to tell what changed
-  const last = { task: null, view: "" };
+  const last = { view: "" };
 
-  // A task newly opened starts at the top of the inspector, and a reading view newly opened at the top of its
-  // pane; a file chosen in the diff's tree is brought into view
+  // A reading view newly opened starts at the top of its pane; a file chosen in the diff's tree is brought into
+  // view
   function backToTop(r) {
-    const taskId = r.get("task");
-    if (taskId !== last.task) {
-      const body = document.querySelector("#inspector .insp-body");
-      if (body) body.scrollTop = 0;
-      last.task = taskId;
-    }
     const view = ["task", "view", "dispatch", "raw", "diff", "mode", "full", "all", "file"]
-      .map((key) => r.get(key))
+      .map((key) => (key === "task" ? r.taskId : r.get(key)))
       .join("|");
     if (view !== last.view) {
       const pane = document.getElementById("read-pane") || document.querySelector("[data-diff-pane]");
@@ -261,18 +323,16 @@
 
   // ---------- the keyboard ----------
 
-  // Esc closes what covers the page first, then the inspector
+  // Esc does what 「← 返回」 does
   function onEscape() {
-    if (detail.covered()) {
-      closeView();
-      return;
-    }
-    if (detail.isOpen()) closeInspector();
+    back();
   }
 
   // Rows, entry cards and file rows that are not buttons by nature are pressed with the keyboard the same way
   function pressWithKeyboard(ev) {
-    const el = ev.target.closest('[data-open-task][tabindex="0"], .doc-entry[role="button"]');
+    const el = ev.target.closest(
+      '[data-open-task][tabindex="0"], [data-open-node][tabindex="0"], .doc-entry[role="button"]',
+    );
     if (!el || ev.target !== el) return false;
     ev.preventDefault();
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
@@ -292,18 +352,24 @@
   // ---------- what the views share ----------
 
   detail.keyOf = k;
+  detail.allTasks = allTasks;
   detail.taskOf = (taskId) => store.tasks.get(k(taskId));
   detail.transcriptOf = (taskId, dispatch) => store.transcripts.get(k(`${taskId}#${dispatch}`));
   detail.logOf = (taskId) => store.logs.get(k(`${taskId}#log`));
+  detail.docOf = (docId) => store.docs.get(k(docId));
+  detail.docShown = docShown;
   detail.skeleton = skeleton;
   detail.matchTasksByRef = matchTasksByRef;
   detail.nodeData = nodeData;
+  detail.tasksOfNode = tasksOfNode;
+  detail.evaluationOf = evaluationOf;
+  detail.chooseTask = chooseTask;
+  detail.byTime = byTime;
   detail.clearView = clearView;
-  detail.showTask = showTask;
-  detail.closeInspector = closeInspector;
-  detail.openInspectorForTasks = openInspectorForTasks;
+  detail.openNode = openNode;
+  detail.openTask = openTask;
   detail.openView = openView;
-  detail.closeView = closeView;
+  detail.back = back;
 
   // Once the page is on screen: back to the top on another task or view
   G.afterDraw(() => backToTop(route.current));

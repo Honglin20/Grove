@@ -1,7 +1,7 @@
 /* Grove dashboard: a run's column.
-   The five tabs of a run and the column they stand in, the table a tab asks for (searched, sorted, paged, and
-   saved as a file), the legend that switches a drawing's layers, and what stays open as the person moves
-   between the tabs. The tabs themselves are the parts after this one. */
+   The five tabs of a run and the column they stand in (the pages opened from them share it), the table a tab
+   asks for (searched, sorted, paged, and saved as a file), and the legend that switches a drawing's layers.
+   The tabs themselves are the parts after this one. */
 (function (G) {
   "use strict";
   const { esc, route, store, icon } = G;
@@ -14,8 +14,9 @@
   // ---------- a table that can be searched, sorted, paged and saved ----------
 
   // ``cfg``: ``id``, ``cols`` (``k``, ``label``, ``sort`` function or null, ``render``, ``align``, ``first`` sort
-  // direction), ``rows`` (already filtered), ``key``, ``rowAttrs``, ``empty``, ``csvName``, ``pageSize``.
-  // Sort and page live in the address (``sort``, ``dir``, ``page``).
+  // direction), ``rows`` (already filtered), ``key``, ``rowAttrs``, ``empty``, ``csvName``, ``pageSize``,
+  // ``extraCsv`` (``[{label, value}]``: what the table keeps in small print, a column each in the file). Sort and
+  // page live in the address (``sort``, ``dir``, ``page``).
   function tableBodyHtml(cfg, rows) {
     if (!rows.length)
       return `<tr class="dt-empty"><td colspan="${cfg.cols.length}">${cfg.empty || '<span class="empty">暂无记录</span>'}</td></tr>`;
@@ -70,19 +71,10 @@
 
   // ---------- the column ----------
 
-  // The parameters that stay when the person moves to another tab of the run: what is open in the inspector
-  function openParams(r) {
-    const keep = {};
-    for (const key of ["task", "node", "dispatch"]) {
-      if (r.get(key)) keep[key] = r.get(key);
-    }
-    return keep;
-  }
-
   function tabLinks(r, run, project) {
     return G.TABS.map(([key, label]) => {
       const on = r.tab === key;
-      return `<a class="tab-link${on ? " on" : ""}" href="${esc(shell.runHref(run.run_id, key, { project, ...openParams(r) }))}" data-tab-key="${key}" role="tab" aria-selected="${on}"${on ? ' aria-current="page"' : ""}>${label}</a>`;
+      return `<a class="tab-link${on ? " on" : ""}" href="${esc(shell.runHref(run.run_id, key, { project }))}" data-tab-key="${key}" role="tab" aria-selected="${on}"${on ? ' aria-current="page"' : ""}>${label}</a>`;
     }).join("");
   }
 
@@ -91,14 +83,22 @@
     return `<button type="button" class="btn-ctl" style="margin-left:auto;align-self:center" data-open-task="${esc(run.finish_task_id)}" title="${esc(run.apply_command)}">优选结果落地${icon("arrow-right", 13)}</button>`;
   }
 
-  function columnShell(run, body) {
+  // The column of a page of the run: the top bar; the tabs, on a tab's page; and the page itself. A page that
+  // was opened from another one (a node's, a task's, the goal) carries a bar of its own over it, in place of
+  // the tabs. What covers the page (a reading view, the diff) covers the bar with it. ``full`` is a page laid
+  // out edge to edge in its own panes (the goal view).
+  function columnShell(run, bar, body, full) {
     const covered = G.detail.covered();
+    const quiet = covered ? ' inert="inert"' : "";
+    const tabs = bar
+      ? ""
+      : `<nav class="tabs" role="tablist" aria-label="这次运行的页面">${tabLinks(route.current, run, route.current.project || run.project_id || null)}${applyActionBtn(run)}</nav>`;
     return `<div class="col" data-key="col">
       ${shell.topHTML(run)}
-      <nav class="tabs" role="tablist" aria-label="这次运行的页面">${tabLinks(route.current, run, route.current.project || run.project_id || null)}${applyActionBtn(run)}</nav>
-      <div class="body-split${covered ? " is-covered" : ""}${G.detail.isOpen() ? " is-insp" : ""}">
-        <main class="main" ${covered ? 'inert="inert"' : ""}>${body}</main>
-        ${views.inspector()}
+      ${tabs}
+      <div class="body-split${covered ? " is-read" : ""}">
+        ${bar ? `<div class="pagebar"${quiet}>${bar}</div>` : ""}
+        <main class="main${full ? " main-flush" : ""}"${quiet}>${body}</main>
         ${views.readOverlay()}
         ${views.diffOverlay()}
       </div>
@@ -107,6 +107,9 @@
 
   // A tab registers itself as ``views.runTab.<name>`` when its part loads; an unknown name is the overview
   const runTab = (views.runTab = views.runTab || {});
+  // A page of the run that is not a tab (a node's page, a task's page, the goal) registers itself as
+  // ``views.opened.<view>``: its bar and its body
+  const opened = () => views.opened[route.current.view];
 
   function runColumn() {
     const run = store.run;
@@ -127,7 +130,9 @@
         `<div class="sk-wrap" aria-busy="true" aria-label="正在读取"><div class="sk sk-title"></div>${rows}</div>`,
       );
     }
-    return columnShell(run, (runTab[route.current.tab] || runTab.overview)(run));
+    const page = opened();
+    if (page) return columnShell(run, page.bar(), page.body(), Boolean(page.flush));
+    return columnShell(run, "", (runTab[route.current.tab] || runTab.overview)(run), false);
   }
   views.runColumn = runColumn;
 
@@ -189,21 +194,21 @@
     const entry = tables[el.getAttribute("data-dt-csv")];
     if (!entry) return;
     const name = `${(store.run && store.run.run_id) || "run"}-${entry.cfg.id}.csv`;
-    const lines = entry.rows.map((row) => entry.cfg.cols.map((col) => (col.csv ? col.csv(row) : "")));
-    shell.downloadCsv(name, [entry.cfg.cols.map((col) => col.label), ...lines]);
+    const extra = entry.cfg.extraCsv || [];
+    const head = [...entry.cfg.cols.map((col) => col.label), ...extra.map((col) => col.label)];
+    const lines = entry.rows.map((row) => [
+      ...entry.cfg.cols.map((col) => (col.csv ? col.csv(row) : "")),
+      ...extra.map((col) => col.value(row)),
+    ]);
+    shell.downloadCsv(name, [head, ...lines]);
   }
 
-  // The task, the node and the dispatch that are open stay open on the tab the person switches to
+  // A button on a tab that leads to another tab of the run
   function switchTab(el, _t, ev) {
     ev.preventDefault();
-    const carry = {};
-    for (const key of ["task", "node", "dispatch"]) {
-      if (route.current.get(key)) carry[key] = route.current.get(key);
-    }
     route.go(
       shell.runHref(route.current.runId, el.getAttribute("data-switch-tab"), {
         project: route.current.project,
-        ...carry,
       }),
     );
   }

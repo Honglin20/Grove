@@ -268,7 +268,12 @@ def test_a_real_job_survives_one_failed_read_of_its_heartbeat_and_is_not_lost(tm
         output_json_path=paths["out.json"],
     )
     try:
+        # The job is starting until its first heartbeat, which on a loaded machine takes a moment
         seen = sup.inspect_job(job)
+        deadline = time.monotonic() + 30.0
+        while seen.status is JobStatus.STARTING and time.monotonic() < deadline:
+            time.sleep(0.05)
+            seen = sup.inspect_job(job)
         assert seen.status is JobStatus.RUNNING, seen.status
 
         real_read = jobs_module._read_heartbeat_raw

@@ -200,7 +200,9 @@ class TestFinding:
         assert tx.find_transcript(tmp_path / "proj", "", "t-0001", homes=homes) is None
 
 
-    def test_a_long_working_directory_or_prompt_does_not_hide_the_first_record(self, tmp_path: Path, homes) -> None:
+    def test_a_long_working_directory_or_prompt_does_not_hide_the_first_record(
+        self, tmp_path: Path, homes, require_long_paths: None
+    ) -> None:
         """A real record starts with an escaped ``cwd``; the longer the path, the later its ``type`` field comes."""
         project = Path(
             r"C:\Users\someone-with-a-long-name\AppData\Local\Temp\grove-review\demo-git\an-even-longer-project-directory-name-number-one"

@@ -10,6 +10,7 @@ from typing import Any
 from grove.api import CommitInfo, ContextProtocol, Task, thaw_json_value
 
 from . import memory, pareto
+from .metrics import target_rules, targets_text
 
 PROBE_ABORT_REGEX: tuple[str, ...] = (
     r"CUDA out of memory",
@@ -21,6 +22,38 @@ PROBE_ABORT_REGEX: tuple[str, ...] = (
 _ARCH_ID_MENTION_RE = re.compile(r"\b(a[0-9]{4})\b", re.IGNORECASE)
 _RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
 _POISON_OUTCOMES = frozenset({"probe_failed", "coder_failed", "train_failed", "abandoned", "architect_failed"})
+
+# How the run's baseline is named by where it was measured
+BASELINE_LABELS: dict[str, str] = {
+    "probe": "基线：未改动的代码",
+    "prepare": "基线：起始代码",
+}
+
+
+def _watch_of(ctx: ContextProtocol, patterns_key: str) -> dict[str, Any]:
+    """What every evaluation job is watched for: the aborts that end it, when it has gone quiet, and the metric
+    patterns the run declared for what it prints."""
+    watch: dict[str, Any] = {"abort_regex": list(PROBE_ABORT_REGEX), "idle_timeout": str(ctx.inputs["idle_timeout"])}
+    patterns = [str(item) for item in thaw_json_value(ctx.inputs.get(patterns_key) or ())]
+    if patterns:
+        watch["metrics_regex"] = patterns
+    return watch
+
+
+def _targets_section(ctx: ContextProtocol, state: Mapping[str, Any]) -> str:
+    """What a candidate has to reach beyond the fixed limits: the baseline's line and the two rules, as written
+    for the agents who propose and implement one."""
+    baseline = state.get("baseline")
+    lines: list[str] = []
+    said = targets_text(baseline)
+    if said:
+        lines.append(f"- Baseline (the code the run started from): {said}")
+    p_metric, p_dir, s_metric, s_dir = effective_metrics(ctx, state)
+    rules = target_rules(baseline, ctx.inputs, p_metric, p_dir, s_metric, s_dir)
+    for _, (metric, target, direction, why) in rules.items():
+        sign = ">=" if direction == "max" else "<="
+        lines.append(f"- {metric} {sign} {target:.6g} (must reach; {why})")
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 def is_research_contract(inputs: Mapping[str, Any]) -> bool:
@@ -128,7 +161,7 @@ def _format_explored_history_block(
         if prev.get("id") == current_id:
             continue
         pid = prev.get("id")
-        pname = prev.get("arch_name") or "pending"
+        pname = prev.get("arch_name") or "unnamed"
         pbase = prev.get("base_arch_id") or "HEAD"
         pstage = prev.get("stage")
         has_wt = "yes" if _is_branchable_arch(prev) else "no"
@@ -229,6 +262,7 @@ def _build_architect_brief(ctx: ContextProtocol, state: Mapping[str, Any], arch:
         f"- Primary Objective: `{p_metric}` (direction: `{p_dir}`)\n"
         f"- Secondary Objective: `{s_metric}` (direction: `{s_dir}`)\n"
         f"- Hardware & Proxy Gates: {', '.join(constraints)}\n"
+        f"{_targets_section(ctx, state)}"
         f"{_research_context_section(ctx, state)}{note_section}{retry_note}\n"
         f"## 2D Pareto Frontier Summary\n{pareto_txt}\n\n"
         f"## Stepping-Stone Breakthrough Pool\n{stones_txt}\n\n"
@@ -448,9 +482,10 @@ def _build_coder_task(
         f"- Hypothesis: {arch.get('hypothesis')}\n"
         f"- Expected Trade-off: {arch.get('expected_tradeoff')}\n"
         f"- Hardware & Proxy Constraints: {', '.join(constraints)}\n"
-        f"{_inspiration_section(state, arch)}\n"
-        f"## Required Structural Changes\n{changes_bullet}\n"
-        f"{debug_block}\n"
+        f"{_inspiration_section(state, arch)}"
+        f"{_targets_section(ctx, state).rstrip()}"
+        f"\n## Required Structural Changes\n{changes_bullet}\n"
+        f"{debug_block}"
         f"## Deliverable Contract\n"
         f"1. Edit source code cleanly inside your isolated Git worktree "
         f"(leave zero untracked temporary files; never edit frozen evaluation files).\n"
@@ -463,12 +498,19 @@ def _build_coder_task(
         kind="agent",
         name="coder",
         role="coder",
+        title=_coder_title(arch, mode),
         brief=brief,
         deliverables=["impl.json"],
         workdir=workdir,
         meta={"arch": arch["id"], "stage": "coder", "mode": mode, "retry": int(arch.get("retry", 0))},
         tag=arch.get("tag"),
     )
+
+
+def _coder_title(arch: Mapping[str, Any], mode: str) -> str:
+    if mode == "debug":
+        return f"修复方案 {arch.get('order', 0)} 的实现（第 {int(arch.get('retry', 0))} 次）"
+    return f"实现方案 {arch.get('order', 0)}（{arch.get('arch_name')}）"
 
 
 def _runner_eval_task(
@@ -498,15 +540,27 @@ def _runner_eval_task(
     return Task(
         kind="script",
         name=task_name,
+        title=_evaluation_title(arch, task_name),
         argv=[*_RUNNER_ARGV, "evaluate"],
         workdir={"from": f"task:{coder_tid}", "parents": [coder_tid]},
         resources=resources if resources else None,
         timeout=timeout,
-        watch={"abort_regex": list(PROBE_ABORT_REGEX), "idle_timeout": str(ctx.inputs["idle_timeout"])},
+        watch=_watch_of(ctx, "probe_metrics_regex" if task_name == "probe" else "train_metrics_regex"),
         env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
         meta={"arch": arch["id"], "stage": task_name, "retry": int(arch.get("retry", 0)), "coder_task_id": coder_tid},
         tag=arch.get("tag"),
     )
+
+
+def _evaluation_title(arch: Mapping[str, Any], task_name: str) -> str:
+    """``评估方案 3（第 2 次）`` or ``训练方案 3（name）``: what this evaluation of a candidate is."""
+    order = int(arch.get("order") or 0)
+    if task_name == "train":
+        return f"训练方案 {order}（{arch.get('arch_name')}）"
+    started = int(arch.get("probes_started") or 0) + 1
+    if isinstance(arch, dict):
+        arch["probes_started"] = started
+    return f"评估方案 {order}（第 {started} 次）"
 
 
 def _build_probe_task(ctx: ContextProtocol, arch: Mapping[str, Any]) -> Task:
@@ -532,11 +586,12 @@ def _build_probe_task(ctx: ContextProtocol, arch: Mapping[str, Any]) -> Task:
     return Task(
         kind="script",
         name="probe",
+        title=_evaluation_title(arch, "probe"),
         argv=[str(x) for x in inp["probe_cmd"]],
         cwd=f"task:{coder_tid}",
         resources=legacy_res,
         timeout=str(inp["probe_timeout"]),
-        watch={"abort_regex": list(PROBE_ABORT_REGEX), "idle_timeout": str(inp["idle_timeout"])},
+        watch=_watch_of(ctx, "probe_metrics_regex"),
         meta={"arch": arch["id"], "stage": "probe", "retry": int(arch.get("retry", 0)), "coder_task_id": coder_tid},
         tag=arch.get("tag"),
     )
@@ -563,7 +618,7 @@ def _build_train_task(ctx: ContextProtocol, arch: Mapping[str, Any]) -> Task:
         )
     coder_tid = str(arch["coder_task_id"])
     train_res_leg = dict(inp["train_resources"]) if inp.get("train_resources") else None
-    watch_cfg: dict[str, Any] = {"abort_regex": list(PROBE_ABORT_REGEX), "idle_timeout": str(inp["idle_timeout"])}
+    watch_cfg = _watch_of(ctx, "train_metrics_regex")
     out_regex = str(inp.get("train_output_regex") or "").strip()
     if out_regex:
         watch_cfg["output_regex"] = out_regex
@@ -571,6 +626,7 @@ def _build_train_task(ctx: ContextProtocol, arch: Mapping[str, Any]) -> Task:
     return Task(
         kind="script",
         name="train",
+        title=_evaluation_title(arch, "train"),
         argv=[str(x) for x in inp["train_cmd"]],
         cwd=f"task:{coder_tid}",
         resources=train_res_leg,
@@ -647,6 +703,7 @@ def _build_reflector_task(
         kind="agent",
         name="reflector",
         role="reflector",
+        title=f"复盘方案 {int(arch.get('order') or 0)}",
         brief=brief,
         deliverables=["reflection.json"],
         meta={"arch": arch["id"], "stage": "reflector"},

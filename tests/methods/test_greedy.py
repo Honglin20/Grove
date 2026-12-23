@@ -140,6 +140,7 @@ class _Harness:
         self.panel_issues: list[Any] = []
         self.headlines: list[tuple[str, bool]] = []
         self.logs: list[str] = []
+        self.baselines: list[tuple[str | None, dict[str, Any], str | None]] = []
 
     def _make_ctx(self) -> ContextProtocol:
         harness = self
@@ -155,6 +156,9 @@ class _Harness:
                 self.commits = _FakeCommitQuery(harness.commits_map)
                 self.rng = rng
                 self.wall_seconds = 0.0
+
+            def set_baseline(self, label: str | None, metrics: Any, task_id: str | None = None) -> None:
+                harness.baselines.append((label, dict(metrics), task_id))
 
             def publish(self, panels: Sequence[Mapping[str, Any]]) -> list[Any]:
                 valid, issues = harness.validator.validate_panels(panels)
@@ -1408,6 +1412,135 @@ class TestPanelsAndSvgRendering:
         assert start_label({}) == "起点"
 
 
+# ---------------------------------------------------------------------------
+# 8b. WP10: the start point as the baseline, what each node measured, progress in the method's own units
+# ---------------------------------------------------------------------------
+
+# What the prepare task brings under the research contract
+PREPARED: dict[str, Any] = {
+    "root": "a" * 40,
+    "limits": {"max_proposals": 4, "max_concurrent_workers": 1},
+    "spec": {
+        "directions": {"fitness": "max", "latency_ms": "min"},
+        "metrics_schema": {
+            "properties": {
+                "primary": {"properties": {"fitness": {"type": "number"}, "latency_ms": {"type": "number"}}},
+                "auxiliary": {"properties": {}},
+            }
+        },
+        "result_schema": {},
+    },
+    "baseline": {"selected_runs": [1], "primary": {"fitness": 0.6, "latency_ms": 2.0}, "auxiliary": {}},
+    "fixed": ["evaluator.py"],
+}
+
+
+def _greedy_panels(h: _Harness) -> dict[str, Any]:
+    return {panel["id"]: panel["data"] for panel in h.latest_panels}
+
+
+def _greedy_items(h: _Harness) -> dict[str, Any]:
+    return {item["id"]: item for item in _greedy_panels(h)["greedy-stats"]["items"]}
+
+
+def _greedy_nodes(h: _Harness) -> dict[str, Any]:
+    return {node["id"]: node for node in _greedy_panels(h)["greedy-lineage"]["nodes"]}
+
+
+def _readings(node: Mapping[str, Any]) -> list[tuple[str, float, str]]:
+    return [(metric["id"], metric["value"], metric["direction"]) for metric in node.get("metrics", [])]
+
+
+def _running(h: _Harness, name: str) -> str:
+    """The one task named ``name`` that is running."""
+    [tid] = [tid for tid, view in h.tasks_map.items() if view.status is TaskStatus.RUNNING and view.name == name]
+    return tid
+
+
+def _through(h: _Harness, output: Mapping[str, Any]) -> list[Any]:
+    """Take the candidate being worked on through its evaluation."""
+    h.finish_done(_running(h, "implement"))
+    return h.finish_done(_running(h, "evaluate"), output_json=dict(output))
+
+
+class TestStartPointFactsAndProgress:
+    def test_the_start_point_is_reported_as_the_baseline(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        # Under the research contract the prepare task brings what was measured of the starting code
+        h = _Harness(tmp_path, raw_inputs={"evaluator": ["python3", "evaluator.py", "{output_dir}"]})
+        [(prep, task)] = h.send(Started())
+        assert task.name == "prepare" and h.baselines == []
+        h.finish_done(prep, output_json=PREPARED)
+        assert h.baselines == [("基线：起始代码", {"fitness": 0.6, "latency_ms": 2.0}, prep)]
+        # In the light mode there is no start point, so nothing is ever reported as one
+        light = _Harness(tmp_path / "light", raw_inputs={"max_total_tasks": 3, "max_concurrent_tasks": 1})
+        [(t1, _)] = light.send(Started())
+        [(e1, _)] = light.finish_done(t1)
+        light.finish_done(e1, output_json={"fitness": 0.5})
+        assert light.baselines == []
+
+    def test_nodes_carry_what_they_measured(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        h = _Harness(tmp_path, raw_inputs={"max_total_tasks": 3, "max_concurrent_tasks": 1})
+        [(t1, _)] = h.send(Started())
+        [(e1, _)] = h.finish_done(t1)
+        # Before a score a candidate says nothing, and so does a start that was never measured
+        assert "metrics" not in _greedy_nodes(h)["c0001"] and "metrics" not in _greedy_nodes(h)["start"]
+        h.finish_done(e1, output_json={"fitness": 0.5, "metrics": {"latency_us": 1500}})
+        nodes = _greedy_nodes(h)
+        # The light mode gives a direction to the score alone
+        assert _readings(nodes["c0001"]) == [("fitness", 0.5, "max")]
+        assert "metrics" not in nodes["c0002"] and "metrics" not in nodes["start"]
+        # Under the research contract every metric the spec gives a direction to is read, converted where due
+        research = _Harness(
+            tmp_path / "r",
+            raw_inputs={
+                "evaluator": ["python3", "evaluator.py", "{output_dir}"],
+                "max_concurrent_tasks": 1,
+            },
+        )
+        [(prep, _)] = research.send(Started())
+        research.finish_done(prep, output_json=PREPARED)
+        _through(research, {"metrics": {"primary": {"fitness": 0.7, "latency_us": 1500}, "auxiliary": {}}})
+        nodes = _greedy_nodes(research)
+        assert _readings(nodes["start"]) == [("fitness", 0.6, "max"), ("latency_ms", 2.0, "min")]
+        [(measured)] = [node for node in nodes.values() if node.get("outcome") is not None]
+        assert _readings(measured) == [("fitness", 0.7, "max"), ("latency_ms", 1.5, "min")]
+        assert measured["metrics"][1]["label"] == "latency_ms（由 latency_us 换算）"
+
+    def test_progress_is_counted_in_the_methods_own_units(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "gh"))
+        h = _Harness(tmp_path, raw_inputs={"max_total_tasks": 3, "max_concurrent_tasks": 1})
+        h.send(Started())
+        items = _greedy_items(h)
+        progress = items["candidate_progress"]
+        assert (progress["progress"], progress["value"], progress["total"], progress["unit"]) == (True, 0, 3, "个候选")
+        assert "任务" not in json.dumps(items, ensure_ascii=False)
+        # The best is declared the best; in the light mode it is the first valid score's
+        assert items["best_score"]["best"] is True and items["best_score"]["value"] == "—"
+        assert items["best_score"]["compare"] == "等待首个有效评分 · 方向 max"
+        _through(h, {"fitness": 0.5})
+        items = _greedy_items(h)
+        assert (items["best_score"]["value"], items["best_score"]["compare"]) == (0.5, "根 c0001 · 方向 max")
+        assert (items["candidate_progress"]["value"], items["candidate_progress"]["total"]) == (1, 3)
+        # Under the research contract the baseline holds the best until a candidate passes it
+        research = _Harness(
+            tmp_path / "r",
+            raw_inputs={"evaluator": ["python3", "evaluator.py", "{output_dir}"], "max_concurrent_tasks": 1},
+        )
+        [(prep, _)] = research.send(Started())
+        research.finish_done(prep, output_json=PREPARED)
+        items = _greedy_items(research)
+        assert items["best_score"]["value"] == "—" and items["best_score"]["compare"] == "尚无候选超过基线"
+        assert (items["candidate_progress"]["value"], items["candidate_progress"]["total"]) == (0, 4)
+        _through(research, {"metrics": {"primary": {"fitness": 0.55}}})
+        items = _greedy_items(research)
+        assert items["best_score"]["value"] == "—" and items["best_score"]["compare"] == "尚无候选超过基线"
+        _through(research, {"metrics": {"primary": {"fitness": 0.7}}})
+        items = _greedy_items(research)
+        assert (items["best_score"]["value"], items["best_score"]["compare"]) == (0.7, "根 c0002 · 方向 max")
 
 # ---------------------------------------------------------------------------
 # 9. Cross-Host Installation (install_host)

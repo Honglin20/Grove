@@ -1,6 +1,6 @@
 /* Grove dashboard: the process tab of a run.
    The canvas the method pushes (a flow of steps, or a tree of candidates) as it is now: at the size it was
-   drawn at unless the person asks otherwise, the node of the address marked, and what the pointer lights up. */
+   drawn at unless the person asks otherwise, and what the pointer lights up. A node is pressed to open its page. */
 (function (G) {
   "use strict";
   const { esc, route, store, icon, STATUS_LABEL, TEXT_SCALE } = G;
@@ -20,18 +20,7 @@
     return { z: 1, mode: "auto" };
   }
 
-  // The node the address names is marked as selected in the drawing, where its id is escaped as in any attribute
-  function markSelected(svg, node) {
-    if (!node || !svg) return svg;
-    const id = esc(node);
-    // The replacement is a function, so an id that holds ``$`` goes in as it is
-    const mark = (text, kind, attr) => {
-      const before = `class="${kind}" ${attr}="${id}"`;
-      return text.replace(before, () => before.replace(`"${kind}"`, `"${kind} is-selected"`));
-    };
-    return mark(mark(svg, "lineage-node", "data-node-id"), "step-node", "data-step-id");
-  }
-
+  // The zoom the drawing is shown at, as a control of the canvas's header
   function zoomControls(z, mode) {
     const pct = `${Math.round(z * 100)}%`;
     return `<div class="zoom-ctl" role="group" aria-label="画布缩放">
@@ -48,9 +37,8 @@
     const w = size[0] * TEXT_SCALE;
     const h = size[1] * TEXT_SCALE;
     const { z, mode } = zoomOf(cv);
-    const svg = markSelected(cv.svg_html || "", route.current.get("node"));
     const canvas = cv.svg_html
-      ? `<div class="cv-zoom" style="width:${(w * z).toFixed(0)}px;height:${(h * z).toFixed(0)}px"><div class="cv-scale" style="width:${w.toFixed(0)}px;transform:scale(${z.toFixed(4)})">${svg}</div></div>`
+      ? `<div class="cv-zoom" style="width:${(w * z).toFixed(0)}px;height:${(h * z).toFixed(0)}px"><div class="cv-scale" style="width:${w.toFixed(0)}px;transform:scale(${z.toFixed(4)})">${cv.svg_html}</div></div>`
       : `<div class="state state-in-card">${icon("branch", 32)}<h2>还没有可画的流程</h2><p>方法开始推送步骤或候选之后，这里会出现画布；在此之前，任务按分组显示。</p></div>`;
     return `<div class="container wide" data-key="tab:process">
       <section class="card canvas-card">

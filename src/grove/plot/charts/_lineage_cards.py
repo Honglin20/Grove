@@ -190,6 +190,8 @@ _RING_BY_STATE: dict[str, tuple[str, float]] = {
     "failed": ("bad", 1.5),
     "running": ("running", 1.6),
     "pending": ("faint", 1.3),
+    # Left running where the run is over: neither at work nor done
+    "unfinished": ("dim", 1.3),
 }
 
 
@@ -350,6 +352,8 @@ def _cards_legend(
         items.append(("dot", "primary", "当前最优 ★", None))
     if shows("state", "running"):
         items.append(("ring", "running", "进行中", None))
+    if shows("state", "unfinished"):
+        items.append(("ring", "dim", "未完成", None))
     if shows("outcome", "accepted"):
         items.append(("dot", "good", "被采纳", None))
     if shows("outcome", "rejected"):

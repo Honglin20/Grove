@@ -94,9 +94,38 @@ describe("the address", () => {
     for (const address of ["#/run/r-1", "#/run/r-1/no-such-tab"]) {
       assert.equal(G.route.parse(address).tab, "overview");
     }
+    // The page of a node, of a task (with the node it was opened from and a view over it), and of the goal
+    const node = G.route.parse("#/run/r-1/node/a%202?project=p-1");
+    assert.deepEqual([node.view, node.runId, node.project, node.nodeId], ["node", "r-1", "p-1", "a 2"]);
+    const task = G.route.parse("#/run/r-1/task/t%201?project=p-1&node=a2&view=log&line=3");
+    assert.deepEqual([task.view, task.runId, task.taskId, task.get("node"), task.get("view"), task.get("line")], ["task", "r-1", "t 1", "a2", "log", "3"]);
+    assert.deepEqual([G.route.parse("#/run/r-1/goal?project=p-1&doc=research").view, G.route.parse("#/run/r-1/goal").get("doc")], ["goal", null]);
+    // A node or a task address without its id is the run's overview
+    assert.equal(G.route.parse("#/run/r-1/node/?project=p-1").tab, "overview");
+    assert.equal(G.route.parse("#/run/r-1/task/?project=p-1").tab, "overview");
     assert.equal(G.route.parse("").view, "home");
     assert.equal(G.route.parse("#/compare?runs=a%40p,b").view, "compare");
     assert.deepEqual([...G.route.parse("#/compare").parts], ["compare"]);
+  });
+
+  test("an address from before node and task pages had their own means the page of what it named", () => {
+    const legacy = loadPage({ hash: "" }).G.route.legacy;
+    // A tab's address that opens nothing is in the form of now
+    assert.equal(legacy("#/run/r-1/tables?project=p-1"), "");
+    assert.equal(legacy("#/run/r-1/process?project=p-1&zoom=fit"), "");
+    // A task opens the page of that task; what the address carried for what was open goes along, the tab's own
+    // parameters do not
+    assert.equal(legacy("#/run/r-1/tables?project=p-1&task=t-0007"), "#/run/r-1/task/t-0007?project=p-1");
+    assert.equal(
+      legacy("#/run/r-1/records?project=p-1&task=t-0007&node=c0002&view=diff&diff=a.py&file=1&q=img&sort=x"),
+      "#/run/r-1/task/t-0007?project=p-1&node=c0002&view=diff&diff=a.py&file=1",
+    );
+    // A node alone opens the page of that node, which has no reading view
+    assert.equal(legacy("#/run/r-1/process?project=p-1&node=c0002&view=log&dispatch=1"), "#/run/r-1/node/c0002?project=p-1");
+    // Without the run in the address there is nothing to build, unless the page carries the run itself
+    assert.equal(legacy("#/tables?task=t-1"), "");
+    const offline = loadPage({ hash: "", archive: { run: { run_id: "r-a" } } }).G.route.legacy;
+    assert.equal(offline("#/tables?task=t-1&view=log"), "#/run/r-a/task/t-1?view=log");
   });
 
   test("a tab on its own means that tab of the run shown, or of the first run; with none, the list", () => {
@@ -115,19 +144,31 @@ describe("the address", () => {
   });
 
   test("an address is built from what should stay, and an id with a space or a sign survives the trip", () => {
-    const { G } = loadPage({ hash: "#/run/r 1/tables?project=p&task=t&sort=x" });
+    const { G } = loadPage({ hash: "#/run/r 1/task/t 1?project=p&node=a%202&sort=x" });
     G.route.current = G.route.parse();
-    assert.equal(G.route.with({ page: 3, sort: null }), "#/run/r%201/tables?project=p&task=t&page=3");
+    assert.equal(G.route.with({ page: 3, sort: null }), "#/run/r%201/task/t%201?project=p&node=a+2&page=3");
     assert.equal(G.route.build({ view: "home" }, { params: { q: "a b", page: null, filter: "", ok: 0 } }), "#/home?q=a+b&ok=0");
     const odd = "r&1?#/x";
     assert.equal(G.route.parse(G.route.build({ runId: odd, tab: "tables" }, { params: {} })).runId, odd);
+    // The pages opened from another one: a node, a task (with the node it was opened from), the goal, a tab
+    const opened = G.route.parse(G.route.build({ view: "node", runId: odd, nodeId: "a b" }, { params: { project: "p" } }));
+    assert.deepEqual([opened.view, opened.runId, opened.nodeId, opened.project], ["node", odd, "a b", "p"]);
+    const task = G.route.parse(G.route.build({ view: "task", runId: odd, taskId: "t&1" }, { params: { project: "p", node: null } }));
+    assert.deepEqual([task.view, task.taskId, task.get("node")], ["task", "t&1", null]);
+    assert.deepEqual(
+      [G.detail.nodeHref("c1"), G.detail.taskHref("t-0001", "c1"), G.detail.taskHref("t-0001"), G.route.build({ view: "goal", runId: "r-1" }, { params: { project: "p-1" } })],
+      ["#/run/r%201/node/c1?project=p", "#/run/r%201/task/t-0001?project=p&node=c1", "#/run/r%201/task/t-0001?project=p", "#/run/r-1/goal?project=p-1"],
+    );
   });
 
-  test("the offline page has one run, and its address is only the tab", () => {
+  test("the offline page has one run, and its address is only the page", () => {
     const { G } = loadPage({ hash: "#/charts", archive: { run: { run_id: "r-a" } } });
     const route = G.route.parse("#/no-such-tab");
     assert.deepEqual([route.view, route.runId, route.tab], ["run", "r-a", "overview"]);
     assert.equal(G.route.parse("#/run/r-a/records").tab, "records");
+    assert.deepEqual([G.route.parse("#/node/n-1").view, G.route.parse("#/node/n-1").nodeId], ["node", "n-1"]);
+    assert.deepEqual([G.route.parse("#/task/t-1?view=log").view, G.route.parse("#/task/t-1?view=log").taskId], ["task", "t-1"]);
+    assert.equal(G.route.parse("#/goal?doc=research").view, "goal");
   });
 });
 
@@ -255,12 +296,18 @@ describe("the page and its data", () => {
     };
     loaded.G.poll.enabled = false;
     const queue = [...payloads];
-    loaded.page.fetch = () =>
-      new Promise((resolve) =>
+    const asked = [];
+    loaded.page.fetch = (url) => {
+      asked.push(String(url));
+      return new Promise((resolve) =>
         resolve({ ok: true, status: 200, headers: { get: () => "" }, json: async () => queue.shift() }),
       );
-    return { ...loaded, drawings };
+    };
+    return { ...loaded, drawings, asked };
   }
+
+  // What the page asked for after it was drawn has come by then
+  const later = () => new Promise((resolve) => setTimeout(resolve, 20));
 
   // Two runs of one project: the sidebar lists them under the project, the table gives each a row
   const LIST = {
@@ -360,6 +407,304 @@ describe("the page and its data", () => {
     assert.ok(ticked() && picked(), page.location.hash);
     assert.equal(await press(box), true);
     assert.ok(!ticked() && !picked(), page.location.hash);
+  });
+
+  test("a run on the home table: how far it is in its method's own units and under that what it used of its limits, its trend, and the best the method says it is", async () => {
+    const list = {
+      projects: LIST.projects,
+      runs: [
+        {
+          run_id: "r-1",
+          project_id: "p-1",
+          project_name: "one",
+          project_dir: "/tmp/one",
+          method_name: "nas_agent",
+          status: "running",
+          goal: "目标：把时延减半，准确率不降。",
+          goal_short: "目标：把时延减半，准确率不降。",
+          updated_at: 5,
+          progress: { done: 3, total: 16, unit: "个方案", text: "3 / 16 个方案" },
+          progress_text: "3 / 16 个方案",
+          budget: { items: [], text: "总时长 12m34s / 2h00m · 任务数 6 / 50" },
+          spark: { points: [[0, 0.97], [1, 0.98], [2, 0.99]], label: "accuracy" },
+          best: { value: 0.9925, metric: "accuracy", number: "0.9925", text: "accuracy 0.9925 · 比基线高 0.0011" },
+          best_text: "0.9925",
+        },
+        {
+          run_id: "r-2",
+          project_id: "p-1",
+          project_name: "one",
+          project_dir: "/tmp/one",
+          method_name: "evoresearch",
+          status: "finished",
+          goal: "research=research.md",
+          goal_short: "",
+          updated_at: 1,
+          progress: null,
+          progress_text: "尚无进展",
+          best: null,
+          best_text: "",
+          budget: null,
+          spark: {},
+        },
+      ],
+    };
+    const { page, drawings } = drawnPage([list]);
+    page.location.hash = "#/home";
+    await page.Grove.renderRoute();
+    const html = drawings.at(-1);
+    const row = (id) => html.match(new RegExp(`<tr class="clickable"[^>]*data-goto-run="${id}"[^>]*>([\\s\\S]*?)</tr>`))[1];
+    const cells = (id) => [...row(id).matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((found) => found[1]);
+    const head = [...html.matchAll(/<th[^>]*>(?:<button[^>]*>)?([^<]*)/g)].map((found) => found[1]).filter(Boolean);
+    // From left to right: the project, the method with the goal's sentence, the state, how far, the trend, the best, when
+    assert.deepEqual(head, ["项目", "方法与目标", "状态", "进展", "趋势", "当前最佳", "更新时间"]);
+    const first = cells("r-1");
+    assert.equal(first.length, 7, first.join(" | "));
+    assert.ok(first[1].includes('<div class="goal">目标：把时延减半，准确率不降。</div>'), first[1]);
+    assert.equal(
+      first[3],
+      '<div class="prog"><span>3 / 16 个方案</span><span class="budget">总时长 12m34s / 2h00m · 任务数 6 / 50</span></div>',
+    );
+    assert.ok(first[4].startsWith('<svg class="spark"'), first[4]);
+    assert.equal(first[5], "accuracy 0.9925 · 比基线高 0.0011");
+    // A run whose method says neither how far it is nor which number is best says so in words, never in task counts
+    const second = cells("r-2");
+    assert.equal(second[3], '<div class="prog"><span>尚无进展</span></div>');
+    assert.equal(second[4], '<span class="none">—</span>');
+    assert.doesNotMatch(row("r-2"), /任务/);
+  });
+
+  test("the overview shows the run's trend under its numbers and before the two task cards; its scatter stays on the charts tab", async () => {
+    // A run whose charts, in order, are of the types given
+    const runOf = (types) => ({
+      run_id: "r-1",
+      project_id: "p-1",
+      status: "finished",
+      task_counts: {},
+      metrics: {},
+      chart_meta: types.map((type, i) => ({ id: `p-${i}`, type, span: 2 })),
+      chart_panels: types.map((type) => `<article data-chart="${type}"></article>`),
+      active_tasks: [],
+      recent_done_tasks: [],
+      process_strip: [],
+      overview_markdown: ["<section data-prose></section>"],
+    });
+    const pageOf = async (types, tab) => {
+      const { page, drawings } = drawnPage([LIST, runOf(types)]);
+      page.location.hash = `#/run/r-1/${tab}?project=p-1`;
+      await page.Grove.renderRoute();
+      return drawings.at(-1);
+    };
+    const at = (html, marker) => html.indexOf(marker);
+    const overview = await pageOf(["progress", "scatter"], "overview");
+    assert.ok(at(overview, "base-kpis") < at(overview, 'data-chart="progress"'), "the trend comes after the numbers");
+    assert.ok(at(overview, 'data-chart="progress"') < at(overview, "ov-two-col"), "and before the two task cards");
+    // The trade-off would push the overview past two screens: it is on the charts tab, after the trend
+    assert.ok(!overview.includes('data-chart="scatter"'));
+    const charts = await pageOf(["progress", "scatter"], "charts");
+    assert.ok(at(charts, 'data-chart="progress"') < at(charts, 'data-chart="scatter"'));
+  });
+
+  // A run with two nodes — one that has a result, one at work — and the tasks of both
+  const NODES = {
+    run_id: "r-1",
+    project_id: "p-1",
+    status: "running",
+    created_at: 1000,
+    task_counts: {},
+    metrics: { wall_seconds: 30 },
+    chart_meta: [],
+    chart_panels: [],
+    process_strip: [],
+    nodes: [
+      {
+        id: "c1",
+        title: "把通道数减半，并保持精度",
+        label: "c1",
+        state: "done",
+        stage: null,
+        metrics: [{ id: "accuracy", label: "accuracy", value: 98.99, unit: "pct", baseline: 99.14, verdict: "未达标", direction: "max" }],
+        summary: "accuracy 98.99%（基线 99.14%）未达标",
+        task_ids: ["t-0001", "t-0002"],
+        evaluated_at: 1500,
+      },
+      {
+        id: "c2",
+        title: "加深第一层",
+        label: "c2",
+        state: "running",
+        stage: { label: "训练" },
+        metrics: [],
+        summary: "",
+        activity: "训练方案 · epoch 1/2 · loss=0.31",
+        progress: { done: 1, total: 2, percent: 50, label: "epoch 1/2" },
+        task_ids: ["t-0003"],
+        evaluated_at: null,
+      },
+    ],
+    active_tasks: [{ task_id: "t-0003", name: "train", kind: "script", status: "running", started_at: 2000, summary: "S".repeat(400) }],
+    recent_done_tasks: [
+      { task_id: "t-0002", name: "evaluate", display_title: "评估方案 c1", kind: "script", status: "done", duration: 12, summary: "Y".repeat(400), result: [{ label: "accuracy", value: 0.9899 }] },
+    ],
+    all_tasks: [
+      { task_id: "t-0001", name: "coder", role: "coder", kind: "agent", display_title: "把通道数减半", status: "done", created_at: 1100, started_at: 1200, finished_at: 1400, duration: 200, has_artifact: true },
+      { task_id: "t-0002", name: "evaluate", kind: "script", display_title: "评估方案 c1", status: "done", created_at: 1400, started_at: 1450, finished_at: 1500, duration: 50, result: [{ label: "accuracy", value: 0.9899 }] },
+      { task_id: "t-0003", name: "train", kind: "script", display_title: "训练方案 c2", status: "running", created_at: 1900, started_at: Date.now() / 1000 - 65 },
+    ],
+  };
+
+  test("the overview's two cards list the nodes that have a result and the nodes at work, by what they are called", async () => {
+    const { page, drawings } = drawnPage([LIST, NODES]);
+    page.location.hash = "#/run/r-1/overview?project=p-1";
+    await page.Grove.renderRoute();
+    const html = drawings.at(-1);
+    const card = (key) => html.match(new RegExp(`<section class="card ov-card" data-key="${key}">([\\s\\S]*?)</section>`))[1];
+    assert.match(
+      card("ov-results"),
+      /<a class="ov-row" href="#\/run\/r-1\/node\/c1\?project=p-1" data-open-node="c1"><span class="ov-row-t">把通道数减半，并保持精度<\/span><span class="ov-row-s">accuracy 98\.99%（基线 99\.14%）未达标<\/span><\/a>/,
+    );
+    assert.match(
+      card("ov-active"),
+      /<a class="ov-row" href="#\/run\/r-1\/node\/c2\?project=p-1" data-open-node="c2"><span class="ov-row-t">加深第一层<\/span><span class="ov-row-s">训练 · 已用 <span data-elapsed="[\d.]+">[^<]*<\/span><\/span><\/a>/,
+    );
+    // What a task wrote of itself is not what the overview says
+    assert.ok(!html.includes("Y".repeat(400)) && !html.includes("S".repeat(400)));
+    // The run's time counts from its start while it runs
+    assert.match(html, /<div class="kpi"><div class="kpi-k">用时<\/div><div class="kpi-v" data-elapsed="1000">/);
+    // The top bar says what the run is for in one sentence, and has the way into the goal view
+    const long = { ...NODES, goal: "第一句话只是说项目。目标：把时延减半，准确率不降。", goal_short: "目标：把时延减半，准确率不降。", docs: [{ id: "goal", label: "目标", name: "inputs.goal" }] };
+    const other = drawnPage([LIST, long]);
+    other.page.location.hash = "#/run/r-1/overview?project=p-1";
+    await other.G.renderRoute();
+    const top = other.drawings.at(-1).match(/<header class="top"[\s\S]*?<\/header>/)[0];
+    assert.match(top, /<span class="goal-text" title="第一句话只是说项目。目标：把时延减半，准确率不降。">目标：把时延减半，准确率不降。<\/span>/);
+    assert.match(top, /<a class="btn-ctl" href="#\/run\/r-1\/goal\?project=p-1" data-open-goal[^>]*>[^<]*<svg[^>]*>.*?<\/svg>目标与输入<\/a>/);
+  });
+
+  test("a node that has a result shows it against the baseline and the target, then what it delivered and its steps", async () => {
+    const { page, drawings } = drawnPage([LIST, NODES, {}]);
+    page.location.hash = "#/run/r-1/node/c1?project=p-1";
+    await page.Grove.renderRoute();
+    const done = drawings.at(-1);
+    assert.match(done, /<button type="button" class="btn-back" data-back title="返回（Esc）" aria-label="返回">/);
+    assert.match(done, /<h1 class="page-title" title="把通道数减半，并保持精度">把通道数减半，并保持精度<\/h1><span class="page-sub mono">c1<\/span>/);
+    assert.match(done, /<div class="pagebar-side"><span class="chip" data-tone="good"><i class="dot"><\/i>完成<\/span><\/div>/);
+    assert.ok(!done.includes('class="tabs"'), "a node's page has no tabs: it is left by 返回");
+    assert.match(
+      done,
+      /<th>指标<\/th><th class="r">本方案<\/th><th class="r">基线<\/th><th class="r">目标<\/th><th>判定<\/th>/,
+    );
+    assert.match(
+      done,
+      /<td>accuracy<span class="cell-sub">越大越好<\/span><\/td><td class="r nowrap mono">98\.99%<\/td><td class="r nowrap mono">99\.14%<\/td><td class="r nowrap mono">—<\/td><td><span class="verdict" data-tone="bad">未达标<\/span><\/td>/,
+    );
+    assert.match(
+      done,
+      /<tr class="clickable" data-key="artifact:t-0001" data-open-task="t-0001" tabindex="0"><td>把通道数减半<\/td><td class="nowrap"><span class="chip" data-tone="good"><i class="dot"><\/i>完成<\/span><\/td><\/tr>/,
+    );
+    assert.equal((done.match(/data-key="step:t-000\d"/g) || []).length, 2);
+    // The page is on screen before the curves of its evaluation are asked for (they are asked for after
+    // the drawing): a placeholder stands where they will be
+    assert.match(done, /<h2 class="sec-title">指标曲线<\/h2><div class="ggrid"><div data-key="charts-waiting"/);
+    await later();
+    // Its evaluation printed no curve: there is no section of curves once its detail has come
+    assert.ok(!drawings.at(-1).includes("指标曲线"));
+  });
+
+  test("a node at work shows what it is doing, how far along it is and for how long; its evaluation's curves are asked for apart", async () => {
+    const { page, drawings } = drawnPage([LIST, NODES]);
+    page.location.hash = "#/run/r-1/node/c2?project=p-1";
+    await page.Grove.renderRoute();
+    const running = drawings.at(-1);
+    assert.match(
+      running,
+      /<h2 class="card-title">当前活动<\/h2><\/div>\s*<div class="activity"><div class="activity-text">训练方案 · epoch 1\/2 · loss=0\.31<\/div><div class="pgbar"><span class="pgbar-track"><i style="width:50%"><\/i><\/span><span class="pgbar-label">epoch 1\/2<\/span><\/div><dl class="kv-grid kv-elapsed"><dt>已用时间<\/dt><dd><span data-elapsed="[\d.]+">[^<]*<\/span><\/dd><\/dl><\/div>/,
+    );
+    // The page was drawn before anything but the run was read: no task's detail was asked for
+    assert.equal(drawings.length, 2, "the placeholder, the page");
+    const withCurve = drawnPage([LIST, NODES, { task_id: "t-0002", metrics_charts: [{ title: "loss", svg_html: "<svg data-loss></svg>", legend_html: "<div class='glegend'></div>" }] }]);
+    withCurve.page.location.hash = "#/run/r-1/node/c1?project=p-1";
+    await withCurve.G.renderRoute();
+    // The node's page was drawn without asking the server for it, and the run itself was not asked for again
+    assert.equal(withCurve.asked.filter((url) => url.startsWith("/api/run?")).length, 1);
+    const asked = withCurve.drawings.at(-1);
+    assert.match(asked, /<h2 class="sec-title">指标曲线<\/h2><div class="ggrid"><div data-key="charts-waiting" data-sig="[^"]*">/, "a placeholder while it is read");
+    await later();
+    const drawn = withCurve.drawings.at(-1);
+    assert.match(drawn, /<section class="gcard" data-panel-id="metric-0" data-panel-type="progress" style="--span:2"><header class="gh"><div class="ght"><h3>loss<\/h3><\/div><\/header><div class="gplot"><svg data-loss><\/svg><\/div><div class='glegend'><\/div><\/section>/);
+    // The curve is asked for at the width of the page, where it is the one card of a row: no wider than a
+    // full-width card of the run's tabs
+    const taskRead = withCurve.asked.find((url) => url.startsWith("/api/task?"));
+    assert.match(taskRead, /[?&]task_id=t-0002[&?]/);
+    const runRead = withCurve.asked.find((url) => url.startsWith("/api/run?"));
+    const widthOf = (url, name) => Number(new URLSearchParams(url.split("?")[1]).get(name));
+    assert.ok(widthOf(taskRead, "w") >= 480);
+    assert.ok(widthOf(taskRead, "w") <= widthOf(runRead, "w"));
+  });
+
+  test("a task's page is the node's page with one step: what came of it, its curves, how it ran, and what there is to read", async () => {
+    const detail = {
+      task_id: "t-0002",
+      name: "evaluate",
+      display_title: "评估方案 c1",
+      kind: "script",
+      status: "done",
+      started_at: 1450,
+      finished_at: 1500,
+      duration: 50,
+      summary: "accuracy 0.9899",
+      result: [{ label: "accuracy", value: 0.9899 }],
+      dispatch_count: 1,
+      deliverables: [{ path: "eval.json", exists: true, size_bytes: 120 }],
+      changed_files: [],
+      parsed_diff: [],
+      log_tail: "[eval] step=01",
+      log_total_lines: 3,
+      metrics_charts: [{ title: "loss", unit: "", series: ["loss"], svg_html: "<svg data-loss></svg>", legend_html: "", size: [10, 10] }],
+    };
+    const { page, drawings } = drawnPage([LIST, NODES, detail]);
+    page.location.hash = "#/run/r-1/task/t-0002?project=p-1&node=c1";
+    await page.Grove.renderRoute();
+    const task = drawings.at(-1);
+    assert.match(
+      task,
+      /<h1 class="page-title" title="评估方案 c1">评估方案 c1<\/h1><span class="page-sub mono">t-0002<\/span><\/div>\s*<div class="pagebar-side"><span class="chip" data-tone="good"><i class="dot"><\/i>完成<\/span><a class="page-link" href="#\/run\/r-1\/node\/c1\?project=p-1" data-open-node="c1" title="这个节点的主页">/,
+    );
+    assert.match(task, /<h2 class="card-title">结果<\/h2><\/div>\s*<div class="activity"><div class="activity-text">accuracy 0\.9899<\/div>/);
+    assert.match(task, /<svg data-loss><\/svg>/);
+    assert.match(
+      task,
+      /<dt>角色<\/dt><dd>脚本<\/dd>\s*<dt>执行<\/dt><dd>第 1 次<\/dd>\s*<dt>开始<\/dt><dd class="mono">[^<]*<\/dd>\s*<dt>结束<\/dt><dd class="mono">[^<]*<\/dd>\s*<dt>用时<\/dt><dd>50 秒<\/dd>/,
+    );
+    assert.match(
+      task,
+      /<div class="page-sec-t">可以读的|<h2 class="card-title">可以读的<\/h2>/,
+    );
+    assert.match(task, /<button type="button" class="doc-entry" data-read-open="log" data-read-dispatch="" title="在阅读视图里打开">\s*<div class="de-t">日志<\/div>\s*<div class="de-s">3 行<\/div>/);
+    assert.match(task, /<button type="button" class="file-row" data-open-file="eval\.json" title="eval\.json">/);
+    assert.match(task, /<pre class="code-box">\[eval\] step=01<\/pre>/);
+    // A task that failed says why, and the line the run stopped on
+    const failed = drawnPage([LIST, NODES, { ...detail, status: "failed", error_text: "脚本以退出码 1 结束", matched_line: "assert acc > 0.99", metrics_charts: [] }]);
+    failed.page.location.hash = "#/run/r-1/task/t-0002?project=p-1";
+    await failed.G.renderRoute();
+    assert.match(
+      failed.drawings.at(-1),
+      /<h2 class="card-title">失败原因<\/h2><\/div>\s*<div class="activity"><div class="activity-text neg">脚本以退出码 1 结束<\/div><pre class="code-box">assert acc &gt; 0\.99<\/pre>/,
+    );
+  });
+
+  test("an address of the old form is changed where it stands, and the page is drawn for the new one", async () => {
+    const { page, drawings } = drawnPage([LIST, NODES, {}]);
+    page.location.hash = "#/run/r-1/tables?project=p-1&task=t-0002&node=c1&view=log&sort=x&q=y";
+    await page.Grove.renderRoute();
+    assert.equal(page.location.hash, "#/run/r-1/task/t-0002?project=p-1&node=c1&view=log");
+    assert.match(drawings.at(-1), /data-key="page:task"/);
+    // Opened by its address, 「← 返回」 first gives the reading view way to the task's page under it, then goes
+    // to the process tab, taking the entry's place
+    page.Grove.detail.back();
+    assert.equal(page.location.hash, "#/run/r-1/task/t-0002?project=p-1&node=c1");
+    page.Grove.detail.back();
+    assert.equal(page.location.hash, "#/run/r-1/process?project=p-1");
   });
 });
 

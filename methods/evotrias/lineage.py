@@ -419,7 +419,8 @@ def summary(s: dict[str, Any]) -> str:
     repaired = sum(1 for c in cands if isinstance(c, Mapping) and c.get("outcome") == "repaired")
     failed = sum(1 for c in cands if isinstance(c, Mapping) and c.get("outcome") == "all_failed")
     best_id = lin.get("best_id") if isinstance(lin, Mapping) else None
-    best_fit = s.get("best_fitness")
+    # The score the evaluation reported: the method keeps a ``min`` run's best sign-turned
+    best_fit = s.get("best_raw_score") if s.get("best_raw_score") is not None else s.get("best_fitness")
     best_tid = best_task_id(s)
     tid_suffix = f", task={best_tid}" if best_tid else ""
     best_str = f"{float(best_fit):.6g} ({best_id}{tid_suffix})" if isinstance(best_fit, (int, float)) else "无有效候选"

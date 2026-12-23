@@ -32,7 +32,7 @@ from typing import Any
 import pytest
 
 from grove import cli
-from grove.host.transcripts import find_transcript
+from grove.host.transcripts import find_transcript, forget_transcripts
 from grove.plot.charts import render_panel_svg
 from grove.runtime.run import ActiveRunExistsError, RuntimeEngine
 from grove.spec import MCP_TOOL_NAMES
@@ -727,7 +727,9 @@ def test_archive_bundles_deliverables_and_apply_command_and_transcript_excludes_
     )
     assert miss is None
 
-    # Once dispatch 2's own transcript arrives, unbound lookup finds unboundB (and Cross-Project fallback works!)
+    # Once dispatch 2's own transcript arrives, unbound lookup finds unboundB (and Cross-Project fallback works!).
+    # A miss is remembered for ten seconds while the task is going (WP7): this looks again from the start
+    forget_transcripts()
     time.sleep(0.02)
     (subagents_dir / "agent-unboundB.jsonl").write_text(
         json.dumps({"type": "user", "message": {"role": "user", "content": f"grove-work-order: {order_d1}"}}) + "\n",

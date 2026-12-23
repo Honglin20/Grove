@@ -64,6 +64,7 @@ Static AST scanning enforces strict first-principles separation across **all** `
 3. **Zero ML / Optimization / Hardware Domain Vocabulary**:
    - Forbidden across **all** `src/grove/` (`runtime`, `host`, `plot`, `web`, and top-level `cli.py`, `api.py`, `spec.py`, `mcp.py`, `doctor.py`, `__init__.py`, `__main__.py`): `fitness`, `epoch`, `epochs`, `train_loss`, `val_loss`, `val_acc`, `learning_rate`, `zero_cost`, `makespan`, `pytorch`, `torchrun`, `cuda`, `nccl`, `nvidia`, `population`, `crossover`, `mutation`, `backprop`, `backpropagation`, `ucb1`, `uct`, `hill_climb`, `resnet`, `cifar`, `imagenet`.
    - Additionally forbidden in `src/grove/{runtime,host}` **and** top-level `src/grove/{mcp,doctor}.py` (where even generic chart types like `lineage` or hardware pool names like `gpu` do not belong): `gpu`, `gpus`, `tpu`, `npu`, `lineage`, `pareto`, `hyperparameter`, `neural`, `chromosome`, `elite`, `offspring`.
+   - One named exception (2026-12-24, awaiting the owner's confirmation): `src/grove/runtime/progress.py` may contain `epoch` and `epochs`. The base's progress parser reads the ``Epoch 2/5`` line that training scripts print on their own and labels what it read ``epoch 2/5``; it knows no method. The guard keeps this as `ALLOWED_TERMS_IN_FILE` — that one file, those two words — and proves by a self-test that the same words are flagged under any other path. Method names stay forbidden everywhere.
 
 ---
 
@@ -266,7 +267,7 @@ Capture and inspect full-page + viewport screenshots across **all combinations**
   4. Run Page **Charts** (`#/charts`) — covering `stats`, `progress` (including broken-axis `tail` + `tail_ticks`, `bands`, `refs`, `marks`, failed `null` `×` markers), `scatter` Pareto frontier, `bars`, `stems`, and non-fatal dropped-panel warning banner;
   5. Run Page **Tables** (`#/tables`) — public task table with status filters + method `table` panels with top-2 badges & right-aligned tabular numerals;
   6. Run Page **Records** (`#/records`) — filterable event stream, summary, collapsible config snapshot;
-  7. **Interactive States**: Slide-out right **Task Inspector** (opened by clicking a `steps`/`lineage` node via `ref` or table row) and full-center **Code Diff** viewer (both Unified and Side-by-Side modes).
+  7. **Interactive States**: full-center **Node Page** (opened by clicking a `steps`/`lineage` node via `ref`; its title, the result against the baseline and the target or what it is doing now, the status, and a "← 返回" button at the top-left), **Task Page** (from a step, a table row or the task band), the **Goal & Inputs** view, and the full-center **Code Diff** viewer (both Unified and Side-by-Side modes). Since 2026-12-23 there is no slide-out right inspector.
 
 ### 6.2 Deterministic DOM Bounding-Box Gate (`check_v4.py` Playwright Engine)
 Port and run the 3-class DOM geometry verifier (`docs/web/examples/chartkit/check_v4.py`) inside Playwright Chrome waiting for `document.readyState === 'complete' && document.fonts.status === 'loaded'`:
@@ -279,12 +280,12 @@ Port and run the 3-class DOM geometry verifier (`docs/web/examples/chartkit/chec
 ### 6.3 8-Point Visual & Typographic Aesthetic Rubric
 `ui-critic` inspects every rendered screenshot against `docs/web/{pages.md,chart-style.md}`:
 1. **Information Hierarchy & Five Researcher Questions**: First screen immediately answers *what is running, current best, what changed this round, what is next, any errors*; zero event-stream clutter on Overview; zero decorative landing-page gimmicks; zero replay scrubbers/sliders.
-2. **Two-Layer Separation**: Public base chrome (status, budget, 4D timings, task table, inspector, event log) never mixes domain guesses; method metrics appear via `pin: true` and dedicated panels.
+2. **Two-Layer Separation**: Public base chrome (status, budget, 4D timings, task table, node page, task page, event log) never mixes domain guesses; method metrics appear via `pin: true` and dedicated panels.
 3. **Typography & SIL OFL Embedded Fonts**: `Inter` (body), `Space Grotesk` (headings & hero stat counters), `JetBrains Mono` (`tabular-nums` ticks, diffs, numeric table cells); 5-tier type scale (`11, 12, 13, 14, 22 px`), `4px` spacing grid.
 4. **Numeric Formatting Discipline**: True minus sign `U+2212` (`−`), unified per-axis decimal places (`span < 0.1 -> 3dp`, `span < 2 -> 2dp`, else `0dp`), right-aligned numeric columns & headers.
 5. **Semantic Color Roles Only**: `accent`/`primary` reserved for focal series/best node; `good`/`bad` reserved strictly for evaluative conclusions; `s1..s5` comparison palette; unknown roles degrade gracefully to neutral grey (`--dim-2`), never invisible.
 6. **Chart Anatomy**: Borderless plot frames (horizontal gridlines + baseline only), `3px` primary curve with dark-mode `--glow` and terminal callout dot, broken-axis double-slash (`//`) separator with named compressed ticks, best node largest radius in `lineage` (never inverted!).
-7. **Inspector & Diff Ergonomics**: Clean readable `order.md`, deliverables list, last-40-line log tail, and crisp syntax-aligned Unified / Side-by-Side `patch.diff` view from `refs/grove/<run_id>/<task_id>`.
+7. **Node Page, Task Page & Diff Ergonomics**: On the node page the title, the result (or what it is doing now), the status and the back button are in the first screen; on the task page a clean readable `order.md`, deliverables list, the job log as a reading view, and a crisp syntax-aligned Unified / Side-by-Side `patch.diff` view from `refs/grove/<run_id>/<task_id>`.
 8. **Ground-Truth Numerical Recomputation**: Recompute displayed stats/table/chart values directly from `.grove/runs/<run_id>/grove.db` and `views.json` to verify 0 discrepancy.
 
 **Sign-off bar**: `0` DOM flags, `0` High issues, `0` Medium issues, and at most `3` minor Low notes that do not affect any of the 5 researcher questions.

@@ -172,6 +172,7 @@ def _resolve_effective_watch(job: JobRow, watch: WatchSpec | None) -> WatchSpec:
         output_regex=merged_output,
         idle_timeout_seconds=merged_idle,
         timeout_seconds=merged_timeout,
+        metrics_regex=watch.metrics_regex or job_spec.metrics_regex,
     )
 
 

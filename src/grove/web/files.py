@@ -7,13 +7,18 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Final
 
 from grove.runtime import replace_file
+
+# What a terminal is told with escape sequences (colours, cursor moves, a window title) is not text: a log
+# that carries such codes, because a tool wrote them for a terminal, is read without them
+TERMINAL_CODES_RE: Final[re.Pattern[str]] = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)")
 
 
 def open_db_readonly(db_path: Path) -> sqlite3.Connection:
@@ -109,6 +114,7 @@ def atomic_write_text(target: Path, content: str) -> None:
 
 
 __all__ = [
+    "TERMINAL_CODES_RE",
     "atomic_write_text",
     "clip",
     "file_stamp",

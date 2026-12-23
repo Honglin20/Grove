@@ -25,7 +25,7 @@ from grove._api_checks import (
     validate_workdir_mapping,
     validated_argv,
 )
-from grove._api_metrics import ResolvedMetric, resolve_metric
+from grove._api_metrics import ResolvedMetric, metric_entry, node_metrics, prepare_baseline, resolve_metric
 from grove.spec import (
     EventKind,
     FailReason,
@@ -894,6 +894,9 @@ __all__ = [
     "TaskQueryProtocol",
     "TaskView",
     "collect_records",
+    "metric_entry",
+    "node_metrics",
+    "prepare_baseline",
     "resolve_metric",
     "set_baseline",
     "validate_artifact_subpath",
