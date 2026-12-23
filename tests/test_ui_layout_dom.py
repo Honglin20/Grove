@@ -3214,3 +3214,88 @@ def test_ground_truth_numerical_recomputation_and_style_tokens(
         assert "drop-shadow" in style_facts["glowFilter"]
     finally:
         page.close()
+
+
+# The home table with what makes it wide: a long project name and path, a long goal line and a sentence where the
+# best would be. Returns how many rows there are and, of the first, the path and the tooltip its name carries
+_HOME_LONG_CONTENT = """(sentence) => {
+  const rows = [...document.querySelectorAll('table.home-table tbody tr')];
+  const first = rows[0];
+  const before = first
+    ? {nameTitle: first.querySelector('.pname').title, pathText: (first.querySelector('.ppath')?.textContent || '')}
+    : {nameTitle: '', pathText: ''};
+  rows.forEach((tr, i) => {
+    const name = tr.querySelector('.pname');
+    name.textContent = 'aite_link_adaptation_m' + (i + 3);
+    const path = tr.querySelector('.ppath');
+    if (path) path.textContent = 'D:\\\\Projects\\\\dog\\\\aite_link_adaptation_m' + (i + 3);
+    const goal = tr.querySelector('.goal');
+    if (goal) goal.textContent = 'research=research.md · spec=research_spec.json · baseline_dir=baseline';
+    const best = tr.querySelector('td.best');
+    if (!best) return;
+    best.textContent = '';
+    best.removeAttribute('title');
+    const span = document.createElement('span');
+    span.className = 'best-text';
+    span.title = sentence;
+    span.textContent = sentence;
+    best.appendChild(span);
+  });
+  return {count: rows.length, ...before};
+}"""
+
+_HOME_TABLE_FACTS = """() => {
+  const table = document.querySelector('table.home-table');
+  const wrap = table.closest('.tbl-scroll') || table.parentElement;
+  const heads = [...table.querySelectorAll('thead th')];
+  const path = table.querySelector('.ppath');
+  const text = table.querySelector('td.best .best-text');
+  const px = (length) => Math.round(length);
+  const style = getComputedStyle(text);
+  return {
+    columns: heads.length,
+    overflow: wrap.scrollWidth - wrap.clientWidth,
+    lastRight: px(heads[heads.length - 1].getBoundingClientRect().right),
+    wrapRight: px(wrap.getBoundingClientRect().right),
+    pathShown: path ? getComputedStyle(path).display !== 'none' : null,
+    minWidth: getComputedStyle(table.querySelector('.wrap-cell')).minWidth,
+    textDisplay: style.display,
+    textMaxWidth: style.maxWidth,
+    textClipped: text.scrollWidth > text.clientWidth,
+    textTitle: text.title,
+  };
+}"""
+
+
+def test_the_home_table_keeps_its_seven_columns_in_a_narrow_window(
+    playwright_browser: Browser, audit_env: AuditEnvironment
+) -> None:
+    """A16.1, A16.2 (WP16). In a window about 1400 px wide or less the home table's seven columns still fit: the
+    project's path gives way (the name carries it as its tooltip), a sentence in the best column is one line with
+    the whole of it as the cell's tooltip, and the wrapping columns may be narrower; in a wide window none of
+    that applies."""
+    sentence = "等待首个完成评估的可行架构，以及方法在同一句里接着说的话，很长的一句话"
+    facts = {}
+    for width, height in ((1100, 800), (1280, 800), (1400, 900), (1600, 1000)):
+        page = playwright_browser.new_page(viewport={"width": width, "height": height})
+        try:
+            _open_ready(page, f"{audit_env.base_url}/#/home", "light")
+            content = page.evaluate(_HOME_LONG_CONTENT, sentence)
+            assert content["count"] >= 1, (width, content)
+            # The tooltip of a project's name is its path, so the path is still to be read when its line is not shown
+            assert content["nameTitle"] == content["pathText"], content
+            facts[width] = page.evaluate(_HOME_TABLE_FACTS)
+        finally:
+            page.close()
+    for width in (1100, 1280, 1400):
+        narrow = facts[width]
+        assert narrow["columns"] == 7, (width, narrow)
+        assert narrow["overflow"] <= 0 and narrow["lastRight"] <= narrow["wrapRight"] + 1, (width, narrow)
+        assert narrow["pathShown"] is False, (width, narrow)
+        assert narrow["minWidth"] == "140px", (width, narrow)
+        assert narrow["textDisplay"] == "inline-block" and narrow["textClipped"], (width, narrow)
+        # What is cut off is to be read in the tooltip of the text itself, not only of the cell around it
+        assert narrow["textTitle"] == sentence, (width, narrow)
+    wide = facts[1600]
+    assert wide["pathShown"] is True and wide["minWidth"] == "160px", wide
+    assert wide["textDisplay"] == "inline" and wide["textMaxWidth"] == "none" and not wide["textClipped"], wide

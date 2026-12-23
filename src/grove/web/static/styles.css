@@ -304,6 +304,14 @@ dl.kv-grid{display:grid;grid-template-columns:80px minmax(0,1fr);gap:8px 12px;ma
   .ov-two-col{grid-template-columns:1fr}
   .base-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
+/* A main area up to 1200 px wide (a window of about 1400 px or less): the seven columns of the home table still
+   fit — the project's path gives way (the name carries it as its tooltip), a sentence in the best column is one
+   line, and the three wrapping columns may be narrower */
+@container main (max-width:1200px){
+  .home-table .ppath{display:none}
+  .home-table .wrap-cell{min-width:140px}
+  .home-table td.best .best-text{display:inline-block;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+}
 .kpi-v .unit{margin-left:4px;font:600 14px var(--font-sans);color:var(--dim)}
 
 /* ---------- the process canvas ---------- */

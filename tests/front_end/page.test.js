@@ -466,7 +466,11 @@ describe("the page and its data", () => {
       '<div class="prog"><span>3 / 16 个方案</span><span class="budget">总时长 12m34s / 2h00m · 任务数 6 / 50</span></div>',
     );
     assert.ok(first[4].startsWith('<svg class="spark"'), first[4]);
-    assert.equal(first[5], "accuracy 0.9925 · 比基线高 0.0011");
+    // The text sits in a span of its own: a narrow window keeps a sentence to one line (styles.css)
+    assert.equal(
+      first[5],
+      '<span class="best-text" title="accuracy 0.9925 · 比基线高 0.0011">accuracy 0.9925 · 比基线高 0.0011</span>'
+    );
     // A run whose method says neither how far it is nor which number is best says so in words, never in task counts
     const second = cells("r-2");
     assert.equal(second[3], '<div class="prog"><span>尚无进展</span></div>');

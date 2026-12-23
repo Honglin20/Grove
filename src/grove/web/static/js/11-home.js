@@ -122,12 +122,17 @@
   }
 
   // The best a run reached as a sentence: the metric, its reading and how far it is from the baseline; what the
-  // method says when nobody holds it yet; nothing when the method does not say which number is the best
+  // method says when nobody holds it yet; nothing when the method does not say which number is the best. The
+  // text sits in a span of its own: in a narrow window a sentence is kept to one line (styles.css) and the
+  // span's tooltip says all of it
   function bestCell(x) {
     const best = x.best;
     if (!best) return `<td class="nowrap best none">—</td>`;
-    if (typeof best.value !== "number") return `<td class="nowrap best none">${esc(best.text || "—")}</td>`;
-    return `<td class="nowrap num best"${best.metric ? ` title="${esc(best.metric)}"` : ""}>${esc(best.text || best.number)}</td>`;
+    const measured = typeof best.value === "number";
+    const said = best.text || (measured ? best.number : "—");
+    const metric = measured && best.metric ? ` title="${esc(best.metric)}"` : "";
+    const cls = measured ? "nowrap num best" : "nowrap best none";
+    return `<td class="${cls}"${metric}><span class="best-text" title="${esc(said)}">${esc(said)}</span></td>`;
   }
 
   function homeRow(x, picked) {
@@ -138,7 +143,7 @@
     return `<tr class="clickable" data-key="row:run:${esc(key)}" data-goto-run="${esc(x.run_id)}" data-goto-proj="${esc(x.project_id || "")}" tabindex="0" aria-label="${esc(said)}">
           <td class="wrap-cell">
             <label class="row-check${checked || picked.size ? " is-shown" : ""}" data-compare-pick="${esc(key)}"><input type="checkbox" aria-label="选择这次运行用于对比"${checked ? " checked" : ""}></label>
-            <span class="pname">${esc(x.project_name)}</span>
+            <span class="pname" title="${esc(x.project_dir)}">${esc(x.project_name)}</span>
             <span class="ppath" title="${esc(x.project_dir)}">${esc(x.project_dir)}</span>
           </td>
           <td class="wrap-cell"><span class="method-badge">${esc(x.method_name || "")}</span><div class="goal"${goal !== x.goal ? ` title="${esc(x.goal || "")}"` : ""}>${esc(goal || "—")}</div></td>
