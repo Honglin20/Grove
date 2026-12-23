@@ -116,7 +116,7 @@ def _bind_subagent(
         "cwd": str(proj),
     }
     if transcript_path is not None:
-        payload["transcript_path"] = transcript_path
+        payload["agent_transcript_path"] = transcript_path
     return execute_hook_event(
         project_dir=proj,
         host="claude",
@@ -370,3 +370,175 @@ def test_sqlite_store_migrates_legacy_dispatches_table(tmp_path: Path) -> None:
         assert "last_activity_at" in cols
         assert "transcript_path" in cols
         assert RunStatus.RUNNING.value == "running"
+
+
+def test_stale_reclaim_ignores_shared_main_session_transcript_path(tmp_path: Path) -> None:
+    """In Claude Code, PreToolUse inside a subagent carries the MAIN session's transcript_path.
+
+    Updating the main transcript (e.g. foreground grove_wait turns) MUST NOT prevent stale reclaim.
+    """
+    proj = _write_two_stage_project(tmp_path / "proj", max_parallel=1, agent_idle_timeout=5)
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    disp = engine.next_step(run_id)["dispatch"][0]
+    task_id = disp["task_id"]
+
+    main_tx = tmp_path / "main-session.jsonl"
+    main_tx.write_text("{}\n", encoding="utf-8")
+    payload = {
+        "agent_id": "sub-shared-tx",
+        "session_id": "main-session",
+        "transcript_path": str(main_tx),
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(proj / disp["order_path"])},
+        "cwd": str(proj),
+    }
+    assert execute_hook_event(project_dir=proj, host="claude", event="PreToolUse", stdin_text=json.dumps(payload)) == (
+        0,
+        "",
+        "",
+    )
+
+    db_file = proj / ".grove" / "runs" / run_id / "grove.db"
+    old_ts = time.time() - 600.0
+    with SQLiteStore(db_file) as store:
+        drow = store.get_dispatch(run_id, task_id, 1)
+        assert drow is not None and drow.transcript_path is None
+        store.conn.execute(
+            "UPDATE dispatches SET started_at = ?, last_activity_at = ? WHERE run_id = ? AND task_id = ?",
+            (old_ts, old_ts, run_id, task_id),
+        )
+    os.utime(main_tx, None)
+    engine.advance(run_id)
+    with SQLiteStore(db_file) as store:
+        trow = store.get_task(run_id, task_id)
+        drow = store.get_dispatch(run_id, task_id, 1)
+        assert trow is not None and trow.status is TaskStatus.READY
+        assert drow is not None and drow.status is DispatchStatus.ABORTED
+
+
+def test_main_session_reading_order_md_never_binds_or_aborts_live_subagent(tmp_path: Path) -> None:
+    proj = _write_two_stage_project(tmp_path / "proj", max_parallel=1)
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    disp = engine.next_step(run_id)["dispatch"][0]
+    task_id = disp["task_id"]
+    main_tx = str(tmp_path / "main-session.jsonl")
+    order_abs = str(proj / disp["order_path"])
+
+    # Real subagent binds under its agent_id.
+    assert _bind_subagent(proj, disp, agent_id="sub-real") == (0, "", "")
+
+    # Main session (no agent_id) reads the same order.md -> must NOT bind.
+    main_read = json.dumps(
+        {
+            "session_id": "main-session",
+            "transcript_path": main_tx,
+            "tool_name": "Read",
+            "tool_input": {"file_path": order_abs},
+            "cwd": str(proj),
+        }
+    )
+    assert execute_hook_event(project_dir=proj, host="claude", event="PreToolUse", stdin_text=main_read) == (0, "", "")
+    assert load_hook_binding(proj, main_tx) is None
+    assert load_hook_binding(proj, "main-session") is None
+
+    # Main session Stop must behave as main-session no-idle (grove_wait), never SubagentStop (grove_done).
+    stop_payload = json.dumps(
+        {
+            "session_id": "main-session",
+            "transcript_path": main_tx,
+            "cwd": str(proj),
+            "stop_hook_active": True,
+        }
+    )
+    rc, out, _ = execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=stop_payload)
+    assert rc == 0
+    verdict = json.loads(out)
+    assert verdict["decision"] == "block"
+    assert "grove_wait" in verdict["reason"]
+    assert "grove_done" not in verdict["reason"]
+
+    # Live subagent dispatch must remain RUNNING.
+    db_file = proj / ".grove" / "runs" / run_id / "grove.db"
+    with SQLiteStore(db_file) as store:
+        d1 = store.get_dispatch(run_id, task_id, 1)
+        assert d1 is not None and d1.status is DispatchStatus.RUNNING
+
+
+def test_reclaimed_subagent_dispatch_is_fenced_from_mutating_worktree(tmp_path: Path) -> None:
+    proj = _write_two_stage_project(tmp_path / "proj", max_parallel=1, agent_idle_timeout=5)
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    disp = engine.next_step(run_id)["dispatch"][0]
+    task_id = disp["task_id"]
+    assert _bind_subagent(proj, disp, agent_id="sub-zombie") == (0, "", "")
+
+    # Force stale reclaim of dispatch 1.
+    db_file = proj / ".grove" / "runs" / run_id / "grove.db"
+    old_ts = time.time() - 600.0
+    with SQLiteStore(db_file) as store:
+        store.conn.execute(
+            "UPDATE dispatches SET started_at = ?, last_activity_at = ? WHERE run_id = ? AND task_id = ?",
+            (old_ts, old_ts, run_id, task_id),
+        )
+    engine.advance(run_id)
+
+    # Zombie subagent wakes up and tries to write into the task directory -> MUST be fenced (exit 2).
+    write_payload = json.dumps(
+        {
+            "agent_id": "sub-zombie",
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(proj / ".grove" / "runs" / run_id / "tasks" / task_id / "out.txt")},
+            "cwd": str(proj),
+        }
+    )
+    rc, out, _err = execute_hook_event(project_dir=proj, host="claude", event="PreToolUse", stdin_text=write_payload)
+    assert rc == 2
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "reclaimed" in json.loads(out)["reason"]
+
+
+def test_stop_hook_scopes_to_driver_session_and_honours_explicit_yield(tmp_path: Path) -> None:
+    proj = _write_two_stage_project(tmp_path / "proj", max_parallel=1)
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    engine.next_step(run_id)
+
+    # Driver session registers itself via PreToolUse on mcp__grove__grove_wait.
+    driver_pre = json.dumps(
+        {
+            "session_id": "driver-A",
+            "tool_name": "mcp__grove__grove_wait",
+            "tool_input": {"run_id": run_id},
+            "cwd": str(proj),
+        }
+    )
+    assert execute_hook_event(project_dir=proj, host="claude", event="PreToolUse", stdin_text=driver_pre) == (0, "", "")
+
+    # An unrelated Claude session in the same project MUST be allowed to stop.
+    other_stop = json.dumps({"session_id": "other-B", "cwd": str(proj)})
+    assert execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=other_stop) == (0, "", "")
+
+    # The driver session itself IS blocked from going idle.
+    driver_stop = json.dumps({"session_id": "driver-A", "cwd": str(proj)})
+    rc, out, _ = execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=driver_stop)
+    assert rc == 0 and json.loads(out)["decision"] == "block"
+
+    # Driver explicitly yields (e.g. SKILL.md Section 4 agent checkpoint) -> Stop hook releases this turn!
+    yield_res = engine.control_run(run_id, action="yield")
+    assert yield_res["yielded"] is True
+    assert yield_res["status"] == str(RunStatus.RUNNING)
+    assert execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=driver_stop) == (0, "", "")
+
+    # Next driving call (e.g. after user says "继续") re-arms the Stop hook automatically.
+    engine.next_step(run_id)
+    rc2, out2, _ = execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=driver_stop)
+    assert rc2 == 0 and json.loads(out2)["decision"] == "block"
+
+    # Progress-seq breaker resets whenever a driving call reaches the engine.
+    for _ in range(MAX_RAPID_STOP_BLOCKS):
+        engine.wait_for_change(run_id, seconds=0.05)
+        rc_w, out_w, _ = execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=driver_stop)
+        assert rc_w == 0 and json.loads(out_w)["decision"] == "block"
+

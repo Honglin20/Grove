@@ -257,7 +257,7 @@ def cfg_status(p: argparse.ArgumentParser) -> None:
 def cfg_control(p: argparse.ArgumentParser) -> None:
     add_common_project_args(p)
     p.add_argument("--run-id", required=True, help="Target run identifier")
-    p.add_argument("--action", choices=["stop"], default="stop", help="Control action")
+    p.add_argument("--action", choices=["stop", "yield"], default="stop", help="Control action")
     p.add_argument(
         "--jobs",
         choices=["wait", "kill"],

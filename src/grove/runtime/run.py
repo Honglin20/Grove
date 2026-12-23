@@ -315,9 +315,12 @@ class RuntimeEngine:
                 marker.unlink()
 
     def _release_guard_sentinel(self) -> None:
+        from grove.runtime.driver import clear_driver_state
+
         marker = self.project_dir / ".grove" / GUARD_SENTINEL_NAME
         if marker.is_file() and not self._list_resumable_runs():
             self._set_guard_sentinel(False)
+            clear_driver_state(self.project_dir)
 
     def _list_resumable_runs(self) -> list[RunRow]:
         return list_resumable_runs(self.runs_root)
@@ -375,11 +378,19 @@ class RuntimeEngine:
         return prepare_method(self, method)
 
     def start_or_resume(self, run_id: str | None = None) -> dict[str, Any]:
+        from grove.runtime.driver import bump_driver_progress, clear_driver_state
+
         if run_id is not None and run_id.strip():
             target = run_id.strip()
             with run_lock(self.run_dir(target)):
-                return self._resume_existing_run(target)
-        return self._start_new_run()
+                res = self._resume_existing_run(target)
+            bump_driver_progress(self.project_dir, str(res.get("run_id") or target))
+            return res
+        clear_driver_state(self.project_dir)
+        res = self._start_new_run()
+        if res.get("run_id"):
+            bump_driver_progress(self.project_dir, str(res["run_id"]))
+        return res
 
     def _start_new_run(self) -> dict[str, Any]:
         proj_cfg: ProjectConfig = load_project_config(self.project_dir)
@@ -504,8 +515,8 @@ class RuntimeEngine:
         return get_status_locked(self, target_id)
 
     def control_run(self, run_id: str, *, action: str = "stop", jobs: str = "kill") -> dict[str, Any]:
-        if action != "stop":
-            raise ValueError(f"Unsupported control action {action!r}; supported: 'stop'")
+        if action not in ("stop", "yield"):
+            raise ValueError(f"Unsupported control action {action!r}; supported: 'stop', 'yield'")
         if jobs not in ("wait", "kill"):
             raise ValueError(f"jobs policy must be 'wait' or 'kill', got {jobs!r}")
         rdir = self.run_dir(run_id)
@@ -516,8 +527,7 @@ class RuntimeEngine:
                 self._wake(rdir)
 
     def _control_run_locked(self, run_id: str, *, action: str, jobs: str) -> dict[str, Any]:
-        del action
-        return control_run_locked(self, run_id, jobs=jobs)
+        return control_run_locked(self, run_id, action=action, jobs=jobs)
 
     def apply_task_snapshot(
         self,

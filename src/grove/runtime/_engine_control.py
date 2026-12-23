@@ -37,8 +37,10 @@ from grove.runtime.schedule import (
     reclaim_exited_agents,
     validate_and_record_done,
 )
+from grove.runtime.driver import bump_driver_progress, mark_driver_yielded
 from grove.runtime.store import SQLiteStore, write_json_atomic
 from grove.spec import (
+    DEFAULT_WAIT_SECONDS,
     TERMINAL_RUN_STATUSES,
     DispatchStatus,
     FailReason,
@@ -68,13 +70,13 @@ def _build_next_step_instruction(
     if dispatches:
         return (
             f"Launch all {len(dispatches)} dispatched task(s) in parallel in the background, then DO NOT end "
-            f"your response or go idle — immediately call grove_wait(run_id={run_id!r}, seconds=180) and "
+            f"your response or go idle — immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}) and "
             f"re-call grove_next(run_id={run_id!r}) once terminal == true."
         )
     if wait_needed:
         return (
             f"Run {run_id!r} is still active ({status}) with in-flight work. DO NOT end your response or go idle "
-            f"— immediately call grove_wait(run_id={run_id!r}, seconds=180), keep calling grove_wait while "
+            f"— immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}), keep calling grove_wait while "
             f"terminal == false, and call grove_next(run_id={run_id!r}) once terminal == true."
         )
     return f"Call grove_next(run_id={run_id!r}) again to check for newly ready work or terminal status."
@@ -82,6 +84,7 @@ def _build_next_step_instruction(
 
 def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ()) -> dict[str, Any]:
     """``grove_next`` body; callers hold the run lock."""
+    bump_driver_progress(engine.project_dir, target_id)
     rdir = engine.run_dir(target_id)
     if exited:
         with engine._open_store(target_id) as store:
@@ -388,7 +391,7 @@ def _run_stop_on_finish(
         return None, []
 
 
-def control_run_locked(engine: Any, run_id: str, *, jobs: str) -> dict[str, Any]:
+def control_run_locked(engine: Any, run_id: str, *, action: str = "stop", jobs: str) -> dict[str, Any]:
     """``grove_control`` body; callers hold the run lock."""
     rdir = engine.run_dir(run_id)
     now = time.time()
@@ -400,6 +403,15 @@ def control_run_locked(engine: Any, run_id: str, *, jobs: str) -> dict[str, Any]
         run = store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run {run_id!r} not found")
+        if action == "yield":
+            mark_driver_yielded(engine.project_dir, run_id)
+            return {
+                "run_id": run_id,
+                "status": str(run.status),
+                "action": "yield",
+                "yielded": True,
+                "jobs_policy": jobs,
+            }
         cfg = json.loads(run.config_json or "{}")
         res_pool = engine._make_resource_pool(store, ((cfg.get("run") or {}).get("resources")) or {})
 

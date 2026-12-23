@@ -156,7 +156,7 @@ def test_cli_install_defaults_to_user_scope_and_names_no_project(
     assert settings["permissions"]["allow"] == ["mcp__grove__*", "Skill(grove)", "Agent(grove-*)"]
     assert list(settings["hooks"]) == ["PreToolUse", "Stop", "SubagentStop"]
     entry = settings["hooks"]["PreToolUse"][0]
-    assert entry["matcher"] == "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
+    assert entry["matcher"] == ""
     command = entry["hooks"][0]["command"]
     assert command == ClaudeHostAdapter().hook_command()
     assert command.startswith('[ -e "${CLAUDE_PROJECT_DIR}/.grove/guard.on" ] || exit 0; ')

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from grove.host.files import read_json_object
+from grove.runtime.driver import read_driver_progress, read_driver_session
 from grove.spec import (
     DEFAULT_WAIT_SECONDS,
     GUARD_SENTINEL_NAME,
@@ -21,9 +22,11 @@ from grove.spec import (
 )
 
 STOP_HOOK_STATE_FILE: Final[str] = ".grove/stop_hook_state.json"
-RAPID_STOP_WINDOW_SECONDS: Final[float] = 5.0
-MAX_RAPID_STOP_BLOCKS: Final[int] = 5
+MAX_NO_PROGRESS_STOP_BLOCKS: Final[int] = 3
+# Backwards-compatible alias kept for callers/tests referencing the previous name.
+MAX_RAPID_STOP_BLOCKS: Final[int] = MAX_NO_PROGRESS_STOP_BLOCKS
 ACTIVE_NO_IDLE_STATUSES: Final[frozenset[RunStatus]] = frozenset({RunStatus.RUNNING, RunStatus.STALLED})
+_SUBAGENT_ID_KEYS: Final[tuple[str, ...]] = ("agent_id", "subagent_id", "agent_session_id")
 
 
 def _block_response(reason: str) -> tuple[int, str, str]:
@@ -32,9 +35,26 @@ def _block_response(reason: str) -> tuple[int, str, str]:
     return (0, body + "\n", "")
 
 
-def _clear_stop_state(project_dir: Path) -> None:
+def _clear_stop_state(project_dir: Path, session_id: str | None = None) -> None:
+    """Clear stop-hook circuit-breaker state for ``session_id`` (or the whole file when omitted)."""
+    from grove.runtime.store import write_json_atomic
+
+    state_path = Path(project_dir) / STOP_HOOK_STATE_FILE
+    if not session_id:
+        with contextlib.suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        return
+    prev = read_json_object(state_path)
+    sessions = prev.get("sessions")
+    if not isinstance(sessions, dict) or session_id not in sessions:
+        return
+    updated = {k: v for k, v in sessions.items() if k != session_id}
+    if not updated:
+        with contextlib.suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        return
     with contextlib.suppress(OSError):
-        (Path(project_dir) / STOP_HOOK_STATE_FILE).unlink(missing_ok=True)
+        write_json_atomic(state_path, {"sessions": updated})
 
 
 def _open_active_no_idle_run(project_dir: Path) -> tuple[Any, Path] | None:
@@ -58,8 +78,12 @@ def _open_active_no_idle_run(project_dir: Path) -> tuple[Any, Path] | None:
             try:
                 with SQLiteStore(hinted_db) as store:
                     row = store.get_run(hinted_id)
-                if row is not None and row.status in ACTIVE_NO_IDLE_STATUSES:
-                    return (row, hinted_db)
+                if row is not None:
+                    if row.status in ACTIVE_NO_IDLE_STATUSES:
+                        return (row, hinted_db)
+                    if row.status is RunStatus.ATTENTION:
+                        # A project holds at most one unfinished run; ATTENTION intentionally pauses for the user.
+                        return None
             except sqlite3.Error:
                 pass
 
@@ -82,34 +106,51 @@ def _open_active_no_idle_run(project_dir: Path) -> tuple[Any, Path] | None:
     return (best_row, best_db)
 
 
-def _record_stop_block_or_trip_breaker(project_dir: Path, run_id: str, cursor: int) -> bool:
-    """Track rapid consecutive blocks without progress; return ``True`` if allowed to block, ``False`` to trip."""
+def _record_stop_block_or_trip_breaker(
+    project_dir: Path,
+    *,
+    session_id: str,
+    run_id: str,
+    progress_seq: int,
+    cursor: int,
+) -> bool:
+    """Track consecutive Stop blocks without any engine progress; return ``False`` when breaker trips.
+
+    Unlike a wall-clock window, this keys on ``(run_id, progress_seq, cursor)``: any genuine driving tool
+    call (``grove_start`` / ``grove_next`` / ``grove_wait``) bumps ``progress_seq`` and resets the counter,
+    whereas repeated Stops with zero engine calls (e.g. dead MCP server or confused model, even if each
+    turn takes >5s) trip the breaker after ``MAX_NO_PROGRESS_STOP_BLOCKS`` blocks.
+    """
     from grove.runtime.store import write_json_atomic
 
     now = time.time()
+    sid_key = session_id or "_default"
     state_path = Path(project_dir) / STOP_HOOK_STATE_FILE
-    prev = read_json_object(state_path)
-    prev_run = str(prev.get("run_id") or "")
-    prev_cursor = int(prev.get("last_cursor", -1)) if isinstance(prev.get("last_cursor"), int) else -1
-    prev_at = float(prev.get("last_block_at", 0.0)) if isinstance(prev.get("last_block_at"), (int, float)) else 0.0
-    prev_rapid = int(prev.get("rapid_blocks", 0)) if isinstance(prev.get("rapid_blocks"), int) else 0
+    raw = read_json_object(state_path)
+    sessions = raw.get("sessions") if isinstance(raw.get("sessions"), dict) else {}
+    prev = sessions.get(sid_key) if isinstance(sessions.get(sid_key), dict) else {}
 
-    same_stall = prev_run == run_id and prev_cursor == cursor and (now - prev_at) < RAPID_STOP_WINDOW_SECONDS
-    rapid_blocks = (prev_rapid + 1) if same_stall else 1
-    if rapid_blocks > MAX_RAPID_STOP_BLOCKS:
-        _clear_stop_state(project_dir)
+    prev_run = str(prev.get("run_id") or "")
+    prev_seq = int(prev.get("progress_seq", -1)) if isinstance(prev.get("progress_seq"), int) else -1
+    prev_cursor = int(prev.get("last_cursor", -1)) if isinstance(prev.get("last_cursor"), int) else -1
+    prev_blocks = int(prev.get("no_progress_blocks", 0)) if isinstance(prev.get("no_progress_blocks"), int) else 0
+
+    same_stall = prev_run == run_id and prev_seq == progress_seq and prev_cursor == cursor
+    blocks = (prev_blocks + 1) if same_stall else 1
+    if blocks > MAX_NO_PROGRESS_STOP_BLOCKS:
+        _clear_stop_state(project_dir, sid_key)
         return False
 
+    updated_sessions = dict(sessions)
+    updated_sessions[sid_key] = {
+        "run_id": run_id,
+        "progress_seq": progress_seq,
+        "last_cursor": cursor,
+        "last_block_at": now,
+        "no_progress_blocks": blocks,
+    }
     with contextlib.suppress(OSError):
-        write_json_atomic(
-            state_path,
-            {
-                "run_id": run_id,
-                "last_cursor": cursor,
-                "last_block_at": now,
-                "rapid_blocks": rapid_blocks,
-            },
-        )
+        write_json_atomic(state_path, {"sessions": updated_sessions})
     return True
 
 
@@ -135,16 +176,12 @@ def _find_subagent_binding(
     payload: Mapping[str, Any],
     load_binding_fn: Callable[[Path, str], dict[str, Any] | None],
 ) -> dict[str, Any] | None:
-    """Match a ``SubagentStop`` payload to a saved hook binding across common host session-id fields."""
+    """Match a subagent hook payload to a saved binding strictly via subagent-only id fields.
+
+    Never inspect ``session_id`` or ``transcript_path`` here: those belong to the main session.
+    """
     seen: set[str] = set()
-    for key in (
-        "agent_id",
-        "subagent_id",
-        "agent_session_id",
-        "agent_transcript_path",
-        "transcript_path",
-        "session_id",
-    ):
+    for key in _SUBAGENT_ID_KEYS:
         raw = payload.get(key)
         if not isinstance(raw, str):
             continue
@@ -235,8 +272,8 @@ def handle_stop_event(
     load_binding_fn: Callable[[Path, str], dict[str, Any] | None],
     clear_bindings_fn: Callable[..., int],
 ) -> tuple[int, str, str]:
-    """Prevent the main session from going idle while a Grove run is ``running`` or ``stalled``."""
-    # Defensive: if a host fires ``Stop`` on a bound subagent, apply subagent rules instead.
+    """Prevent the driving session from going idle while a Grove run is ``running`` or ``stalled``."""
+    # Defensive: if a host fires ``Stop`` on a bound subagent (identified strictly by agent_id), apply subagent rules.
     if _find_subagent_binding(project_dir, payload, load_binding_fn):
         return handle_subagent_stop_event(
             project_dir=project_dir,
@@ -245,13 +282,36 @@ def handle_stop_event(
             clear_bindings_fn=clear_bindings_fn,
         )
 
+    session_id = str(payload.get("session_id") or "").strip()
     found = _open_active_no_idle_run(project_dir)
     if found is None:
-        _clear_stop_state(project_dir)
+        _clear_stop_state(project_dir, session_id or None)
         return (0, "", "")
 
     run_row, db_file = found
-    if not _record_stop_block_or_trip_breaker(project_dir, run_row.run_id, run_row.event_cursor):
+
+    # Only keep the driving session alive; unrelated sessions in the same project must be free to stop.
+    driver = read_driver_session(project_dir)
+    driver_sid = str(driver.get("session_id") or "").strip()
+    driver_rid = str(driver.get("run_id") or "").strip()
+    if driver_sid and (not driver_rid or driver_rid == run_row.run_id) and session_id and session_id != driver_sid:
+        return (0, "", "")
+
+    # Honour explicit yield (e.g. SKILL.md Section 4 agent checkpoint waiting for user to send "继续").
+    progress = read_driver_progress(project_dir)
+    progress_for_run = progress.get("run_id") == run_row.run_id
+    if progress_for_run and progress.get("yielded") is True:
+        _clear_stop_state(project_dir, session_id or None)
+        return (0, "", "")
+
+    progress_seq = int(progress.get("seq", 0)) if progress_for_run and isinstance(progress.get("seq"), int) else 0
+    if not _record_stop_block_or_trip_breaker(
+        project_dir,
+        session_id=session_id,
+        run_id=run_row.run_id,
+        progress_seq=progress_seq,
+        cursor=run_row.event_cursor,
+    ):
         return (0, "", "")
 
     from grove.runtime.store import SQLiteStore
@@ -290,8 +350,8 @@ def handle_stop_event(
 
 __all__ = [
     "ACTIVE_NO_IDLE_STATUSES",
+    "MAX_NO_PROGRESS_STOP_BLOCKS",
     "MAX_RAPID_STOP_BLOCKS",
-    "RAPID_STOP_WINDOW_SECONDS",
     "STOP_HOOK_STATE_FILE",
     "handle_stop_event",
     "handle_subagent_stop_event",

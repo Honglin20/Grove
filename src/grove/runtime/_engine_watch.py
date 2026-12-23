@@ -130,8 +130,11 @@ def wait_for_change(
     seconds: int | float = DEFAULT_WAIT_SECONDS,
 ) -> dict[str, Any]:
     """``grove_wait``: zero-token blocking monitor for script/agent progress or stall backoff wakeup."""
+    from grove.runtime.driver import bump_driver_progress
+
     clamped = min(max(0.05, float(seconds)), float(MAX_WAIT_SECONDS))
     rdir = engine.run_dir(run_id)
+    bump_driver_progress(engine.project_dir, run_id)
 
     with run_lock(rdir), engine._open_store(run_id) as store:
         initial_run = store.get_run(run_id)

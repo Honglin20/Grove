@@ -39,13 +39,15 @@ _REQUIRED_PERMISSIONS: tuple[str, ...] = (
     "Agent(grove-*)",
 )
 
-# Anchored on purpose: a matcher with other characters than letters, digits and "|, " is a regular
-# expression that is tested unanchored, so a bare "Read|Edit" would also match NotebookEdit.
-_PRETOOLUSE_MATCHER = "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
+# Match all tools while a run is active (.grove/guard.on fast-paths before Python starts when idle):
+# - Subagents refresh their liveness heartbeat on any tool (Read/Bash/WebFetch/MCP/etc.) and get fenced
+#   if their dispatch was reclaimed.
+# - Main sessions record their session_id as the run driver on grove_start/grove_next/grove_wait.
+_PRETOOLUSE_MATCHER = ""
 
 # Active Grove hooks installed into Claude Code / CAC settings.json:
-# - PreToolUse: subagent order.md binding, activity heartbeat, and Layer-1 workspace guard
-# - Stop: prevents the main session from going idle while a run is running/stalled
+# - PreToolUse: driver registration, subagent order.md binding, heartbeat, fencing, and Layer-1 guard
+# - Stop: prevents the driving session from going idle while a run is running/stalled
 # - SubagentStop: enforces grove_done and reclaims abnormally exiting subagents in 0s
 _INSTALLED_HOOK_SPECS: tuple[tuple[str, str], ...] = (
     ("PreToolUse", _PRETOOLUSE_MATCHER),
