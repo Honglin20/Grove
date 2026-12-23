@@ -316,7 +316,7 @@
       : { title: "", controls: "", pane: readPad(detail.skeleton(6)) };
     return `${shell}
       <div class="ov-top">
-        <div class="ov-crumb"><b class="mono">${esc(taskId)}</b><span class="ov-name">${d ? esc(d.name) : ""}</span><span class="ov-sep" aria-hidden="true">›</span><h2 class="ov-title" title="${esc(title)}">${esc(title)}</h2></div>
+        <div class="ov-crumb"><b class="mono">${esc(taskId)}</b><span class="ov-name">${d ? esc(views.taskLabel(d)) : ""}</span><span class="ov-sep" aria-hidden="true">›</span><h2 class="ov-title" title="${esc(title)}">${esc(title)}</h2></div>
         <div class="ov-ctl">${controls}<button type="button" class="btn-ctl" data-close-read title="回到页面（Esc）">${icon("collapse", 14)}收起</button></div>
       </div>
       <div class="ov-body">

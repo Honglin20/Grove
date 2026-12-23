@@ -35,7 +35,7 @@ COMMAND_MODULES: frozenset[str] = frozenset(
 )
 ROOT_MODULES: frozenset[str] = frozenset({"grove", "grove.spec", "grove.api"})
 # a private module of the root that is a part of a root module: judged as the module it belongs to
-PARTS_OF: dict[str, str] = {"grove._api_checks": "grove.api"}
+PARTS_OF: dict[str, str] = {"grove._api_checks": "grove.api", "grove._api_metrics": "grove.api"}
 # what every package may import on top of itself
 FOUNDATIONS: frozenset[str] = frozenset({"grove.spec", "grove.api"})
 # a package -> the packages it may import beyond the foundations and itself

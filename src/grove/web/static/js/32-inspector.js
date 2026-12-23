@@ -38,7 +38,7 @@
   function placeholderBody(taskId) {
     const row = ((store.run && store.run.all_tasks) || []).find((t) => t.task_id === taskId);
     const title = row
-      ? `<span class="insp-name">${esc(row.name)}</span><span class="insp-id mono">${esc(row.task_id)}</span>`
+      ? `<span class="insp-name">${esc(views.taskLabel(row))}</span><span class="insp-id mono">${esc(row.task_id)}</span>`
       : `<span class="insp-id mono">${esc(taskId)}</span>`;
     return `${inspectorHead(title, row ? row.status : "")}<div class="insp-body">${detail.skeleton(4, [40, 30])}</div>`;
   }
@@ -67,7 +67,7 @@
     return `<section class="insp-sec"><div class="insp-sec-t">这个节点的任务<span class="sec-n">${tasks.length} 个，按时间排</span></div><div class="chip-list">${tasks
       .map(
         (t) =>
-          `<button type="button" class="task-chip${t.task_id === currentId ? " on" : ""}" data-open-task="${esc(t.task_id)}" title="${esc(t.task_id)}"><i class="dot" data-tone="${TONE[t.status] || "neutral"}"></i>${esc(t.name || t.task_id)}</button>`,
+          `<button type="button" class="task-chip${t.task_id === currentId ? " on" : ""}" data-open-task="${esc(t.task_id)}" title="${esc(t.task_id)}"><i class="dot" data-tone="${TONE[t.status] || "neutral"}"></i>${esc(t.display_title || t.task_id)}</button>`,
       )
       .join("")}</div></section>`;
   }
@@ -208,7 +208,7 @@
     const orderText = (activeDispatch && activeDispatch.order_md) || d.order_md || "";
     const deliverables = d.deliverables || [];
     const changed = d.changed_files || [];
-    return `${inspectorHead(`<span class="insp-name">${esc(d.name)}</span><span class="insp-id mono">${esc(d.task_id)}</span>`, d.status)}
+    return `${inspectorHead(`<span class="insp-name">${esc(views.taskLabel(d))}</span><span class="insp-id mono">${esc(d.task_id)}</span>`, d.status)}
       <div class="insp-body">
         ${nodeCard(node)}
         ${tasksStripSection(list, d.task_id)}

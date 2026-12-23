@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from grove.plot.validator import PanelValidator
+from grove.runtime.plan import read_task_plan
 from grove.spec import PanelType, parse_duration_seconds
 from grove.web.files import mapping
 from grove.web.status import short_duration
@@ -153,40 +154,6 @@ def pinned_cards(pinned: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         }
         for item in pinned
     ]
-
-
-_PLAN_MARKUP_RE: re.Pattern[str] = re.compile(r"[`*_]{1,3}")
-
-
-def _clip_plan(text: str, limit: int) -> str:
-    return text if len(text) <= limit else f"{text[: limit - 1]}…"
-
-
-def read_task_plan(run_dir: Path, task_id: str, *, limit: int = 80) -> str:
-    """The sentence an agent wrote to ``tasks/<task_id>/plan.md`` before starting, or ``""``.
-
-    Agents write Markdown: a heading such as ``## 目的`` on the first line and the sentence under it. The first
-    line that is not a heading is the plan; a file of headings only gives its first heading.
-    """
-    path = run_dir / "tasks" / task_id / "plan.md"
-    try:
-        if not path.is_file():
-            return ""
-        headings: list[str] = []
-        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = raw_line.strip()
-            text = _PLAN_MARKUP_RE.sub("", stripped.lstrip("#>*+- ").strip())
-            text = " ".join(text.split())
-            if not text:
-                continue
-            if stripped.startswith("#"):
-                headings.append(text)
-                continue
-            return _clip_plan(text, limit)
-        return _clip_plan(headings[0], limit) if headings else ""
-    except OSError:
-        return ""
-    return ""
 
 
 def name_nodes_after_their_plans(

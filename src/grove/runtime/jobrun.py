@@ -33,6 +33,7 @@ from grove.runtime._jobrun_stream import (
     stream_posix_pipe,
     stream_windows_pipe,
     write_heartbeat_ctx,
+    write_heartbeat_safely,
 )
 from grove.runtime._proc import interpreter_for
 from grove.spec import FailReason
@@ -69,6 +70,7 @@ class JobRunConfig:
                 output_regex=watch_obj.output_regex,
                 idle_timeout_seconds=watch_obj.idle_timeout_seconds,
                 timeout_seconds=float(timeout_override),
+                metrics_regex=watch_obj.metrics_regex,
             )
         return cls(
             job_id=str(payload["job_id"]),
@@ -265,7 +267,8 @@ def execute_jobrun(config: JobRunConfig) -> JobExitReceipt:
         pgid=pgid,
         create_time=create_time,
     )
-    write_heartbeat_ctx(base_hb)
+    # The first heartbeat is not fatal either: a wrapper that cannot write it yet is waited for while alive
+    write_heartbeat_safely(base_hb)
 
     stop_signal_received = False
 

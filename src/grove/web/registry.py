@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from grove.runtime.baseline import BASELINE_FILE
 from grove.spec import resolve_grove_home
 from grove.web.files import file_stamp
 from grove.web.payload import build_run_summary
@@ -95,11 +96,13 @@ class ProjectRegistryReader:
 
     def run_stamp(self, run_dir: Path) -> tuple[Any, ...]:
         """What a run's payload is read from, as file stamps: the database and its write-ahead log, the panels,
-        and the ``plan.md`` files that name tree nodes. When none changed, the payload is the one sent before."""
+        the baseline, and the ``plan.md`` files that name tree nodes. When none changed, the payload is the
+        one sent before."""
         base = (
             file_stamp(run_dir / "grove.db"),
             file_stamp(run_dir / "grove.db-wal"),
             file_stamp(run_dir / "views.json"),
+            file_stamp(run_dir / BASELINE_FILE),
         )
         key = str(run_dir)
         plans = self._plan_stamps.get(key)

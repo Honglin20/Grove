@@ -30,6 +30,7 @@ from grove.runtime._engine_context import (
 from grove.runtime._engine_launch import prune_worktrees_safely
 from grove.runtime.loader import parse_method_manifest, resolve_method_dir
 from grove.runtime.notes import enqueue_user_note
+from grove.runtime.plan import task_display_title
 from grove.runtime.schedule import (
     acquire_waiter_lease_if_needed,
     claim_agent_dispatches,
@@ -213,6 +214,7 @@ def _resolve_notes_policy(project_dir: Path, run: RunRow) -> str:
 
 def get_status_locked(engine: Any, target_id: str) -> dict[str, Any]:
     """``grove_status`` body; callers hold the run lock."""
+    rdir = engine.run_dir(target_id)
     with engine._open_store(target_id) as store:
         pre = store.get_run(target_id)
         if pre is None:
@@ -244,6 +246,9 @@ def get_status_locked(engine: Any, target_id: str) -> dict[str, Any]:
                     {
                         "task_id": t.task_id,
                         "name": t.name,
+                        "title": t.title,
+                        # What the agent narrating the run should call it (``runtime/plan.py``)
+                        "display_title": task_display_title(rdir, t.task_id, t.name, t.title),
                         "kind": str(t.kind),
                         "status": str(t.status),
                         "role": t.role,

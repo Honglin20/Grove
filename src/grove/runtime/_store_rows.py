@@ -107,6 +107,7 @@ def _row_to_task(row: sqlite3.Row) -> TaskRow:
         created_at=float(row["created_at"]),
         started_at=float(row["started_at"]) if row["started_at"] is not None else None,
         finished_at=float(row["finished_at"]) if row["finished_at"] is not None else None,
+        title=row["title"],
     )
 
 

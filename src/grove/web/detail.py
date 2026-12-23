@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from grove.host.transcripts import TranscriptLocation, find_transcript, read_transcript
+from grove.runtime.plan import display_title, read_task_plan
 from grove.web.diffs import parse_unified_diff, read_raw_diff_for_task
 from grove.web.files import line_count, open_db_readonly, read_first, safe_json_loads, seconds_between
 from grove.web.status import friendly_task_error
@@ -333,9 +334,13 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
     )
     log_tail, log_total = _tail_of_log(log_file)
     started_at, finished_at = td.get("started_at"), td.get("finished_at")
+    plan = read_task_plan(run_dir, task_id)
     return {
         "task_id": td["task_id"],
         "name": td["name"],
+        "title": td.get("title"),
+        "plan": plan,
+        "display_title": display_title(str(td["name"]), td.get("title"), plan),
         "kind": td["kind"],
         "role": td.get("role"),
         "status": td["status"],

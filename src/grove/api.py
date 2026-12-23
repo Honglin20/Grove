@@ -25,6 +25,7 @@ from grove._api_checks import (
     validate_workdir_mapping,
     validated_argv,
 )
+from grove._api_metrics import ResolvedMetric, resolve_metric
 from grove.spec import (
     EventKind,
     FailReason,
@@ -72,6 +73,7 @@ class Task:
     kind: TaskKind
     name: str
     role: str | None = None
+    title: str | None = None
     brief: str = ""
     deliverables: Sequence[str] = ()
     argv: Sequence[str] | None = None
@@ -94,6 +96,12 @@ class Task:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Task.name must be a non-empty string")
         object.__setattr__(self, "name", self.name.strip())
+
+        # What this task is for, in a sentence; shown in place of the role wherever tasks are named
+        if self.title is not None:
+            if not isinstance(self.title, str) or not self.title.strip():
+                raise ValueError("Task.title must be a non-empty string when provided")
+            object.__setattr__(self, "title", self.title.strip())
 
         if self.tag is not None:
             if not isinstance(self.tag, str) or not self.tag.strip():
@@ -189,6 +197,7 @@ class Task:
             "kind": str(self.kind),
             "name": self.name,
             "role": self.role,
+            "title": self.title,
             "brief": self.brief,
             "deliverables": list(self.deliverables),
             "argv": list(self.argv) if self.argv is not None else None,
@@ -319,6 +328,7 @@ class TaskView:
     status: TaskStatus
     dir: Path
     role: str | None = None
+    title: str | None = None
     tag: str | None = None
     meta: Mapping[str, Any] = field(default_factory=dict)
     dispatch: int = 0
@@ -365,6 +375,7 @@ class TaskView:
             "status": str(self.status),
             "dir": str(self.dir),
             "role": self.role,
+            "title": self.title,
             "tag": self.tag,
             "meta": thaw_json_value(self.meta),
             "dispatch": self.dispatch,
@@ -792,6 +803,31 @@ class DatasetContextProtocol(ContextProtocol, Protocol):
         ...
 
 
+# What a method measures its baseline in: each metric a number, or ``{"value": number, "unit": "ms" | None}``
+BaselineMetrics: TypeAlias = Mapping[str, float | int | Mapping[str, Any]]
+
+
+@runtime_checkable
+class BaselineContextProtocol(ContextProtocol, Protocol):
+    """Extended execution context that records the run's baseline through ``ctx.set_baseline(...)``."""
+
+    def set_baseline(self, label: str | None, metrics: BaselineMetrics, task_id: str | None = None) -> None:
+        """Record what the code the run started from measures. It becomes the baseline of the run: the base
+        layer draws it on every chart whose axes name one of its metrics. Written once the event has
+        committed; the last call of a run wins."""
+        ...
+
+
+def set_baseline(ctx: ContextProtocol, label: str | None, metrics: BaselineMetrics, task_id: str | None = None) -> bool:
+    """Record the baseline through ``ctx`` when it can record one; on a context that cannot, nothing is
+    recorded. Whether it was."""
+    recorder = getattr(ctx, "set_baseline", None)
+    if not callable(recorder):
+        return False
+    recorder(label, metrics, task_id)
+    return True
+
+
 def collect_records(
     ctx: ContextProtocol,
     records: CollectRecord | Mapping[str, Any] | Sequence[CollectRecord | Mapping[str, Any]],
@@ -836,6 +872,7 @@ __all__ = [
     "Action",
     "ArtifactSource",
     "Attention",
+    "BaselineContextProtocol",
     "CollectRecord",
     "CollectionIssue",
     "CommitInfo",
@@ -846,6 +883,7 @@ __all__ = [
     "Finish",
     "Method",
     "Note",
+    "ResolvedMetric",
     "Resumed",
     "RunPaths",
     "Started",
@@ -856,5 +894,7 @@ __all__ = [
     "TaskQueryProtocol",
     "TaskView",
     "collect_records",
+    "resolve_metric",
+    "set_baseline",
     "validate_artifact_subpath",
 ]

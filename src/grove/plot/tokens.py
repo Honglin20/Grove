@@ -1,7 +1,7 @@
 """Design tokens, typography declarations, and semantic role color mapping for ``grove.plot``.
 
 Implements the Light (default) and Dark (``[data-theme="dark"]``) CSS custom property
-palette and closed 16-role semantic mapping specified in ``docs/web/chart-style.md``.
+palette and closed 17-role semantic mapping specified in ``docs/web/chart-style.md``.
 
 Every colour that can carry text meets WCAG AA (4.5:1) on the surface, the second surface and the track of
 its theme, so a label is never too faint to read in either theme (发起人 2026-12-19: no small print).
@@ -23,7 +23,7 @@ FONT_SPECS: Final[tuple[tuple[str, str, str], ...]] = (
     ("Space Grotesk", "SpaceGrotesk.woff2", "300 700"),
 )
 
-# Closed 16-role mapping from grove.spec.COLOR_ROLES -> CSS custom property name
+# Closed 17-role mapping from grove.spec.COLOR_ROLES -> CSS custom property name
 ROLE_TO_CSS_VAR: Final[dict[str, str]] = {
     "primary": "accent",
     "neutral": "s1",
@@ -41,6 +41,8 @@ ROLE_TO_CSS_VAR: Final[dict[str, str]] = {
     "ink": "ink",
     "ink2": "ink-2",
     "ink3": "ink-3",
+    # The baseline of a run: the base layer alone names it, for the reference mark it draws on every chart
+    "baseline": "baseline",
 }
 
 _INTERNAL_RAW_VARS: Final[frozenset[str]] = frozenset(
@@ -69,7 +71,7 @@ _INTERNAL_RAW_VARS: Final[frozenset[str]] = frozenset(
 
 
 def role_color(role: str | None) -> str:
-    """Resolve one of the 16 closed ``COLOR_ROLES`` to its CSS variable.
+    """Resolve one of the 17 closed ``COLOR_ROLES`` to its CSS variable.
 
     Unknown, empty, or raw color strings gracefully fall back to neutral grey
     (``var(--dim-2)``) so unmapped series are never invisible and raw colors
@@ -105,6 +107,7 @@ TOKENS_CSS: Final[str] = """
   --running:#0b62c4;--running-16:rgba(11,98,196,.10);--on-running:#ffffff;
   --attention:#8a5a00;--attention-16:rgba(138,90,0,.10);
   --first-fg:#0b5c46;--first-bg:#d9efe4;
+  --baseline:#15191b;
   --teal:#0d755f;--good:#176f30;--amber:#8a5a00;--coral:#a8431f;--bad:#c2202c;--indigo:#434bd0;--violet:#6549bd;
     --lilac:#6f4bc9;
   --s1:#57697a;--s2:#6549bd;--s3:#1a68ad;--s4:#8a5a00;--s5:#a8431f;
@@ -132,6 +135,7 @@ TOKENS_CSS: Final[str] = """
   --running:#74afff;--running-16:rgba(116,175,255,.16);--on-running:#04121f;
   --attention:#f0b354;--attention-16:rgba(240,179,84,.16);
   --first-fg:#a9efcf;--first-bg:#123b2b;
+  --baseline:#eceff0;
   --teal:#5fd7b5;--good:#4ade80;--amber:#f0b354;--coral:#ff9c73;--bad:#ff7b85;--indigo:#9aa8ff;--violet:#b3a3ee;
     --lilac:#c0a8ff;
   --s1:#93a5b1;--s2:#b3a3ee;--s3:#79b8ff;--s4:#f0b354;--s5:#ff9c73;

@@ -72,6 +72,9 @@ class SQLiteStore(_StoreJobsLeasesMixin):
         cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
         if "finish_task_id" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN finish_task_id TEXT")
+        task_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "title" not in task_cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN title TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -335,7 +338,7 @@ class SQLiteStore(_StoreJobsLeasesMixin):
                     base_commit, head_commit, diff_stat, patch_path,
                     summary, output_json, error_reason, error_message,
                     matched_line, exit_code, log_path, created_event_seq,
-                    created_at, started_at, finished_at
+                    created_at, started_at, finished_at, title
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
@@ -345,7 +348,7 @@ class SQLiteStore(_StoreJobsLeasesMixin):
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?
+                    ?, ?, ?, ?
                 )
                 """,
                 (
@@ -386,6 +389,7 @@ class SQLiteStore(_StoreJobsLeasesMixin):
                     task.created_at,
                     task.started_at,
                     task.finished_at,
+                    task.title,
                 ),
             )
 

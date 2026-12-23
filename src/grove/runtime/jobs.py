@@ -30,6 +30,9 @@ from grove.spec import ACTIVE_JOB_STATUSES, DEFAULT_WATCH_TIMEOUT_SECONDS, FailR
 
 _DEFAULT_STARTUP_GRACE_SECONDS: float = 60.0
 _DEFAULT_INITIAL_HEARTBEAT_WAIT_SECONDS: float = 0.5
+# How long a wrapper must go on not being seen, with no exit receipt turning up, before its job is lost
+_DEFAULT_LOST_CONFIRM_SECONDS: float = 10.0
+_ORPHAN_GRACE_SECONDS: float = 3.0
 
 
 def _is_alive_cross_platform(pid: int, expected_create_time: float | None = None) -> bool:
@@ -113,6 +116,34 @@ def _mark_job_lost(updated: JobRow, now: float) -> JobRow:
     return updated
 
 
+def _terminate_orphaned_child(hb_raw: Mapping[str, Any] | None) -> None:
+    """End the child a lost wrapper left behind.
+
+    A wrapper's death does not reach its child. The child's identity is the one in the last heartbeat, so a
+    process that has since taken the same pid is left alone.
+    """
+    if not isinstance(hb_raw, Mapping):
+        return
+    try:
+        child_pid = int(hb_raw["child_pid"])
+        child_ctime = float(hb_raw["child_create_time"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if os.name == "nt":
+        jobs_windows.terminate_process_tree(
+            child_pid, expected_create_time=child_ctime, grace_seconds=_ORPHAN_GRACE_SECONDS
+        )
+        return
+    child_pgid = int(hb_raw.get("child_pgid") or 0)
+    jobs_posix.terminate_process_group(
+        child_pgid if child_pgid > 1 else child_pid,
+        root_pid=child_pid,
+        expected_create_time=child_ctime,
+        extra_pgids=[],
+        grace_seconds=_ORPHAN_GRACE_SECONDS,
+    )
+
+
 class ProcessSupervisor:
     """Detached background job launcher, liveness reconciler, and streaming watcher."""
 
@@ -121,9 +152,14 @@ class ProcessSupervisor:
         *,
         startup_grace_seconds: float = _DEFAULT_STARTUP_GRACE_SECONDS,
         initial_heartbeat_wait_seconds: float = _DEFAULT_INITIAL_HEARTBEAT_WAIT_SECONDS,
+        lost_confirm_seconds: float = _DEFAULT_LOST_CONFIRM_SECONDS,
     ) -> None:
         self._startup_grace_seconds = max(1.0, float(startup_grace_seconds))
         self._initial_hb_wait_seconds = max(0.0, float(initial_heartbeat_wait_seconds))
+        # A job is lost only after its wrapper has not been seen for this long on end
+        self.lost_confirm_seconds = max(0.0, float(lost_confirm_seconds))
+        # job id -> when its wrapper was first not seen; cleared as soon as it is seen or ends
+        self._unseen_since: dict[str, float] = {}
 
     def spawn_job(
         self,
@@ -229,8 +265,52 @@ class ProcessSupervisor:
         updated.finished_at = receipt.finished_at
         return updated
 
-    def _inspect_starting_job(self, updated: JobRow, now: float) -> JobRow:
-        """Reconcile a job that has neither `.hb` nor `.exit.json` yet (`STARTING` phase)."""
+    def _take_heartbeat(self, hb_raw: Mapping[str, Any] | None, updated: JobRow) -> JobHeartbeat | None:
+        """The process identity the heartbeat file names, taken into ``updated`` when the file reads."""
+        if hb_raw is None:
+            return None
+        try:
+            hb = JobHeartbeat.from_dict(hb_raw)
+        except (KeyError, ValueError, TypeError):
+            return None
+        updated.pid = hb.pid
+        updated.pgid = hb.pgid
+        updated.proc_create_time = hb.create_time
+        updated.heartbeat_at = hb.updated_at
+        return hb
+
+    def _seen_alive(self, updated: JobRow) -> JobRow:
+        self._unseen_since.pop(updated.job_id, None)
+        updated.status = JobStatus.RUNNING
+        return updated
+
+    def _confirm_gone(self, updated: JobRow, now: float, hb_raw: Mapping[str, Any] | None) -> JobRow:
+        """The wrapper was not seen this time. It is lost only after it has not been seen for a while.
+
+        Until then the job stays as it is, so a process that was merely not reachable for a moment is not
+        given up on; an exit receipt that turns up meanwhile is applied by the next inspection.
+        """
+        first = self._unseen_since.setdefault(updated.job_id, now)
+        if now - first < self.lost_confirm_seconds:
+            updated.status = JobStatus.RUNNING
+            return updated
+        self._unseen_since.pop(updated.job_id, None)
+        _terminate_orphaned_child(hb_raw)
+        return _mark_job_lost(updated, now)
+
+    def _inspect_without_heartbeat(self, updated: JobRow, now: float) -> JobRow:
+        """A job whose heartbeat file cannot be read right now.
+
+        One that has beaten before keeps the identity on record: its process seen alive means running, and
+        its process not seen goes through the same confirmation as a heartbeat naming a dead process. One
+        that never beat is starting: without a process to wait for it is lost once the startup grace is over;
+        a process that is there is waited for, however long its first heartbeat takes.
+        """
+        if updated.heartbeat_at is not None:
+            if updated.pid is not None and _is_alive_cross_platform(updated.pid, updated.proc_create_time):
+                return self._seen_alive(updated)
+            return self._confirm_gone(updated, now, None)
+
         within_grace = updated.started_at <= 0 or (now - updated.started_at) <= self._startup_grace_seconds
         if updated.pid is None:
             if within_grace:
@@ -239,47 +319,35 @@ class ProcessSupervisor:
             return _mark_job_lost(updated, now)
 
         if _is_alive_cross_platform(updated.pid, updated.proc_create_time):
-            if not within_grace:
-                return _mark_job_lost(updated, now)
             updated.status = JobStatus.STARTING
             return updated
 
-        # Re-check `.hb` and `.exit.json` after observing wrapper PID exit
+        # The wrapper is gone before its first heartbeat: re-check what it may have left behind
         receipt_race = _read_exit_receipt(updated.exit_path)
         if receipt_race is not None:
             return self._apply_exit_receipt(updated, receipt_race)
-        hb_race_raw = _read_heartbeat_raw(updated.hb_path)
-        if hb_race_raw is not None:
-            with contextlib.suppress(KeyError, ValueError, TypeError):
-                hb_race = JobHeartbeat.from_dict(hb_race_raw)
-                if _is_alive_cross_platform(hb_race.pid, hb_race.create_time):
-                    updated.pid = hb_race.pid
-                    updated.pgid = hb_race.pgid
-                    updated.proc_create_time = hb_race.create_time
-                    updated.heartbeat_at = hb_race.updated_at
-                    updated.status = JobStatus.RUNNING
-                    return updated
+        hb_race = self._take_heartbeat(_read_heartbeat_raw(updated.hb_path), updated)
+        if hb_race is not None and _is_alive_cross_platform(hb_race.pid, hb_race.create_time):
+            updated.status = JobStatus.RUNNING
+            return updated
         return _mark_job_lost(updated, now)
 
     def inspect_job(self, job: JobRow) -> JobRow:
-        """Reconcile `JobRow` against `.exit.json`, `.hb` OS identity liveness, and 60s startup grace."""
-        updated = dataclasses.replace(job)
+        """Reconcile `job` against `.exit.json`, its heartbeat, and whether the OS still has the process.
 
+        The receipt always wins. Otherwise the process named by the heartbeat (or, when the heartbeat cannot
+        be read, the one on record) decides: seen alive is running; not seen is lost only after
+        ``lost_confirm_seconds`` without being seen (2026-12-23: a healthy job was declared lost while one
+        read of its heartbeat failed under load, and finished a minute and a half later).
+        """
+        updated = dataclasses.replace(job)
         hb_raw = _read_heartbeat_raw(updated.hb_path)
-        hb: JobHeartbeat | None = None
-        if hb_raw is not None:
-            try:
-                hb = JobHeartbeat.from_dict(hb_raw)
-                updated.pid = hb.pid
-                updated.pgid = hb.pgid
-                updated.proc_create_time = hb.create_time
-                updated.heartbeat_at = hb.updated_at
-            except (KeyError, ValueError, TypeError):
-                hb = None
+        hb = self._take_heartbeat(hb_raw, updated)
 
         # 1. Authoritative `.exit.json` receipt always wins
         receipt = _read_exit_receipt(updated.exit_path)
         if receipt is not None:
+            self._unseen_since.pop(updated.job_id, None)
             return self._apply_exit_receipt(updated, receipt)
 
         if updated.status not in ACTIVE_JOB_STATUSES:
@@ -287,18 +355,11 @@ class ProcessSupervisor:
 
         now = time.time()
         if hb is None:
-            return self._inspect_starting_job(updated, now)
-
-        # 2. Heartbeat exists: verify `(pid, create_time)` is still alive in the OS
+            return self._inspect_without_heartbeat(updated, now)
+        # 2. Heartbeat read: verify `(pid, create_time)` is still alive in the OS
         if _is_alive_cross_platform(hb.pid, hb.create_time):
-            updated.status = JobStatus.RUNNING
-            return updated
-
-        # Double-check `.exit.json` to close the microsecond race between process exit and check
-        receipt_after = _read_exit_receipt(updated.exit_path)
-        if receipt_after is not None:
-            return self._apply_exit_receipt(updated, receipt_after)
-        return _mark_job_lost(updated, now)
+            return self._seen_alive(updated)
+        return self._confirm_gone(updated, now, hb_raw)
 
     def terminate_job(self, job: JobRow, *, grace_seconds: float = 3.0) -> None:
         """Terminate `job` and its entire descendant process tree cleanly."""

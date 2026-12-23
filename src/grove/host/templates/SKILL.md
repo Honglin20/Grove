@@ -60,7 +60,7 @@ On startup and after every background wakeup, execute exactly one step:
 2. **If `headline` is returned**: print that single line verbatim. Otherwise print **nothing** (keep main-session context lean).
 3. **If `finished` is returned**: print a short completion summary referencing `finished.summary_md`, `finished.archive_html`, and—when `finished.apply_command` (or `finished.task_id`) is present—show the exact `grove apply` command so the user can inspect or apply the result into their working tree, then stop.
 4. **If `attention` is returned**: report the `attention` message to the user and pause until the user instructs you to resume via `grove_start(run_id)`.
-5. **If `dispatch` is non-empty**: launch every item in parallel using the host subagent tool with `{{BG_PARAM}}: true`, `description="<task_id>"`, agent `grove-<method>-<role>`, and the exact two-line prompt:
+5. **If `dispatch` is non-empty**: launch every item in parallel using the host subagent tool with `{{BG_PARAM}}: true`, `description="<display_title> (<task_id>)"`, agent `grove-<method>-<role>`, and the exact two-line prompt:
    ```text
    grove-work-order: <order_path>
    Read the work order file above first, execute it, and call grove_done before ending your response.

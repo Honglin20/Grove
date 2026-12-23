@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from grove.plot.charts import extract_pinned_stats, render_stats
+from grove.runtime.plan import display_title, read_task_plan
 from grove.spec import PanelType
+from grove.web.baseline import enrich_panels_with_baseline, read_baseline
 from grove.web.canvas import (
     CANVAS_MIN_UNITS,
     CANVAS_SIDE_UNITS,
@@ -194,16 +196,25 @@ def build_run_summary(
     }
 
 
-def _task_record(task: Mapping[str, Any]) -> dict[str, Any]:
-    """One task as the pages print it: its status in this version's words, and a failure a person can read."""
+def _task_record(task: Mapping[str, Any], run_dir: Path | None = None) -> dict[str, Any]:
+    """One task as the pages print it: its status in this version's words, and a failure a person can read.
+
+    With ``run_dir`` it is also named by what it is for (``runtime/plan.py``): its agent's own purpose, else
+    the method's title, else its role.
+    """
     started_at, finished_at = task.get("started_at"), task.get("finished_at")
     delivs = safe_json_loads(task.get("deliverables_json"), [])
     has_artifact = bool(task.get("head_commit")) or any(
         isinstance(x, str) and not x.lower().endswith(".json") for x in (delivs if isinstance(delivs, list) else ())
     )
+    title = task.get("title")
+    plan = read_task_plan(run_dir, str(task["task_id"])) if run_dir is not None else ""
     return {
         "task_id": task["task_id"],
         "name": task["name"],
+        "title": title,
+        "plan": plan,
+        "display_title": display_title(str(task["name"]), title if isinstance(title, str) else None, plan),
         "kind": task["kind"],
         "role": task.get("role"),
         "status": task_status(task),
@@ -317,7 +328,7 @@ def build_run_payload(
     config = mapping(safe_json_loads(run.get("config_json"), {}))
     status = str(run.get("status") or "running")
     proj_dir = _project_dir_of(run, run_dir)
-    all_tasks = [_task_record(t) for t in task_rows]
+    all_tasks = [_task_record(t, run_dir) for t in task_rows]
     counts = count_tasks(task_status(t) for t in task_rows)
     status_sentence = _status_sentence_of(run, counts)
     metrics = {
@@ -328,8 +339,11 @@ def build_run_payload(
     }
     budget_items = budget_bars(config, metrics, counts["total"])
 
-    # Panels validation & 2-layer destination routing (`docs/web/pages.md` §3)
+    # Panels validation & 2-layer destination routing (`docs/web/pages.md` §3); the run's baseline is added
+    # to every chart that names one of its metrics
     panels, dropped_issues = load_views_and_validate(run_dir)
+    baseline = read_baseline(run_dir)
+    panels = enrich_panels_with_baseline(panels, baseline)
     pinned = extract_pinned_stats(panels)
     full_units = int(chart_width) if chart_width else DEFAULT_CHART_UNITS
     half_units = int(chart_half_width) if chart_half_width else half_chart_width(full_units)
@@ -358,6 +372,7 @@ def build_run_payload(
         "status_sentence": status_sentence,
         "headline": run.get("headline") or "",
         "goal": _goal_of(config),
+        "baseline": baseline,
         "created_at": run.get("created_at"),
         "updated_at": run.get("updated_at"),
         "finished_at": run.get("finished_at"),

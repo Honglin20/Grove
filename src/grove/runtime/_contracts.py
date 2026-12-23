@@ -184,6 +184,7 @@ class TaskRow:
     kind: TaskKind
     status: TaskStatus
     role: str | None = None
+    title: str | None = None
     tag: str | None = None
     brief: str = ""
     deliverables_json: str = "[]"
@@ -334,11 +335,15 @@ class WatchSpec:
     output_regex: tuple[str, ...] = ()
     idle_timeout_seconds: float | None = None
     timeout_seconds: float | None = None
+    # What the job prints as a metric over time (``(?P<value>…)`` and, as it likes, ``step``, ``name``, ``split``,
+    # ``unit``, ``done``, ``total``): read by the dashboard, never acted on
+    metrics_regex: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "abort_regex", tuple(self.abort_regex))
         object.__setattr__(self, "until_regex", tuple(self.until_regex))
         object.__setattr__(self, "output_regex", tuple(self.output_regex))
+        object.__setattr__(self, "metrics_regex", tuple(self.metrics_regex))
 
         for pat in (*self.abort_regex, *self.until_regex):
             if not isinstance(pat, str) or not pat:
@@ -359,6 +364,16 @@ class WatchSpec:
                 raise ValueError(
                     f"WatchSpec output_regex {pat!r} must define at least one named capture group (?P<name>...)"
                 )
+
+        for pat in self.metrics_regex:
+            if not isinstance(pat, str) or not pat:
+                raise ValueError("WatchSpec metrics_regex entries must be non-empty strings")
+            try:
+                compiled = re.compile(pat)
+            except re.error as exc:
+                raise ValueError(f"Invalid WatchSpec metrics_regex {pat!r}: {exc}") from exc
+            if "value" not in compiled.groupindex:
+                raise ValueError(f"WatchSpec metrics_regex {pat!r} must define a named capture group (?P<value>...)")
 
         if self.idle_timeout_seconds is not None:
             object.__setattr__(
@@ -387,12 +402,16 @@ class WatchSpec:
         if timeout_raw is None:
             timeout_raw = mapping.get("timeout_seconds")
 
+        raw_metrics = mapping.get("metrics_regex") or ()
+        metrics_tuple = (raw_metrics,) if isinstance(raw_metrics, str) else tuple(raw_metrics)
+
         return cls(
             abort_regex=abort_tuple,
             until_regex=until_tuple,
             output_regex=out_tuple,
             idle_timeout_seconds=parse_duration_seconds(idle_raw) if idle_raw is not None else None,
             timeout_seconds=parse_duration_seconds(timeout_raw) if timeout_raw is not None else None,
+            metrics_regex=metrics_tuple,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -402,6 +421,7 @@ class WatchSpec:
             "output_regex": list(self.output_regex),
             "idle_timeout_seconds": self.idle_timeout_seconds,
             "timeout_seconds": self.timeout_seconds,
+            "metrics_regex": list(self.metrics_regex),
         }
 
 

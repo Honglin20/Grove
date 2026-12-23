@@ -200,7 +200,8 @@ def _check_scatter(data: Mapping[str, Any]) -> tuple[str, str] | None:
 
 
 def _check_bars(data: Mapping[str, Any]) -> tuple[str, str] | None:
-    """A bars panel: a direction (its own, or an axis's), and rows of a string label and a finite value."""
+    """A bars panel: a direction (its own, or an axis's), rows of a string label and a finite value, and a finite
+    baseline when one is given."""
     direction = data.get("direction")
     if direction is None and isinstance(data.get("x"), Mapping):
         direction = data["x"].get("direction")
@@ -217,11 +218,14 @@ def _check_bars(data: Mapping[str, Any]) -> tuple[str, str] | None:
             return (f"data.rows[{idx}]", "Each bars row must be a mapping")
         if not isinstance(row.get("label"), str) or not _is_finite_number(row.get("value")):
             return (f"data.rows[{idx}]", "Each bars row requires string 'label' and finite numeric 'value'")
+    if data.get("baseline") is not None and not _is_finite_number(data.get("baseline")):
+        return ("data.baseline", "bars baseline must be a finite number")
     return None
 
 
 def _check_stats(data: Mapping[str, Any]) -> tuple[str, str] | None:
-    """A stats panel: items with fresh non-empty ids, a string or finite number value, and a boolean pin."""
+    """A stats panel: items with fresh non-empty ids, a string or finite number value, a boolean pin, and the
+    name of the metric an item is a reading of when it says so."""
     items = data.get("items")
     if not _is_seq(items) or len(items) == 0:
         return ("data.items", "stats requires a non-empty 'items' array")
@@ -240,6 +244,9 @@ def _check_stats(data: Mapping[str, Any]) -> tuple[str, str] | None:
             return (f"data.items[{idx}].value", "stats item 'value' must be a string or finite number")
         if "pin" in item and item["pin"] is not None and not isinstance(item["pin"], bool):
             return (f"data.items[{idx}].pin", "stats item 'pin' must be a boolean")
+        metric = item.get("metric")
+        if metric is not None and (not isinstance(metric, str) or not metric.strip()):
+            return (f"data.items[{idx}].metric", "stats item 'metric' must be the name of a metric")
     return None
 
 
