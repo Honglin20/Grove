@@ -16,14 +16,17 @@ from grove.runtime._engine_context import (
     read_stall_state,
     write_stall_state,
 )
+from grove.runtime.schedule import reclaim_stale_agents
 from grove.runtime.store import SQLiteStore
 from grove.spec import (
     ACTIVE_JOB_STATUSES,
+    DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
     EventKind,
     FailReason,
     JobStatus,
     RunStatus,
     TaskStatus,
+    parse_duration_seconds,
 )
 
 
@@ -87,13 +90,31 @@ def _enqueue_reconciled_job_event(store: SQLiteStore, run_id: str, inspected: Jo
     )
 
 
+def _resolve_agent_idle_timeout(run: RunRow | None) -> float | None:
+    if run is None:
+        return DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS
+    try:
+        cfg = json.loads(run.config_json or "{}")
+    except json.JSONDecodeError:
+        return DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS
+    raw = (cfg.get("run") or {}).get("agent_idle_timeout") if isinstance(cfg, dict) else None
+    if raw is None:
+        return DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) == 0.0:
+        return None
+    try:
+        return parse_duration_seconds(raw)
+    except ValueError:
+        return DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS
+
+
 def phase1_reconcile(
     supervisor: ProcessSupervisorProtocol,
     store: SQLiteStore,
     resource_pool: ResourcePoolProtocol,
     run_id: str,
 ) -> None:
-    """Phase 1 (Reconcile): inspect active script jobs, release finished leases, enqueue idempotent events."""
+    """Phase 1 (Reconcile): inspect active script jobs, release finished leases, and reclaim stale agents."""
     active_jobs = store.list_jobs(run_id, origin="script", active_only=True)
     now = time.time()
     for job in active_jobs:
@@ -106,6 +127,17 @@ def phase1_reconcile(
         resource_pool.release_for_holder(run_id=run_id, holder_id=inspected.job_id)
         store.release_leases_for_holder(run_id, inspected.job_id, released_at=inspected.finished_at or now)
         _enqueue_reconciled_job_event(store, run_id, inspected, now)
+
+    idle_timeout = _resolve_agent_idle_timeout(store.get_run(run_id))
+    if idle_timeout is not None:
+        reclaim_stale_agents(
+            store=store,
+            supervisor=supervisor,
+            resource_pool=resource_pool,
+            run_id=run_id,
+            idle_timeout_seconds=idle_timeout,
+            now=now,
+        )
 
 
 def wakeup_stalled_run_if_due(store: SQLiteStore, run_id: str, rdir, now: float) -> None:

@@ -28,7 +28,6 @@ from grove.runtime._schedule_done import (
 from grove.runtime.orders import build_dispatch_prompt, write_work_order
 from grove.runtime.store import SQLiteStore
 from grove.spec import (
-    MAX_WAIT_SECONDS,
     DispatchStatus,
     EventKind,
     FailReason,
@@ -40,6 +39,8 @@ from grove.spec import (
 
 MAX_ABNORMAL_EXIT_RETRIES: Final[int] = 2
 WAITER_LEASE_MARGIN_SECONDS: Final[float] = 60.0
+WAITER_SPAWN_RESERVATION_SECONDS: Final[float] = 60.0
+WAITER_HEARTBEAT_TTL_SECONDS: Final[float] = 45.0
 
 
 def resolve_git_ref_sha(project_dir: Path, ref_expr: str) -> str | None:
@@ -81,6 +82,82 @@ def resolve_task_base_commit(
     if resolved:
         return resolved
     return run.root_commit or "HEAD"
+
+
+def _reclaim_running_agent_task(
+    *,
+    store: SQLiteStore,
+    supervisor: ProcessSupervisorProtocol,
+    resource_pool: ResourcePoolProtocol | None,
+    run_id: str,
+    task: Any,
+    ts: float,
+    abort_message: str,
+    exhausted_message: str,
+) -> None:
+    """Abort running dispatches of ``task`` and either re-queue it ``READY`` or enqueue ``TASK_FAILED``."""
+    tid = task.task_id
+    with store.transaction():
+        for disp in store.list_dispatches(run_id, task_id=tid):
+            if disp.status is DispatchStatus.RUNNING:
+                dur = max(0.0, ts - disp.started_at)
+                store.update_dispatch(
+                    replace(
+                        disp,
+                        status=DispatchStatus.ABORTED,
+                        error_reason=FailReason.AGENT_ABORTED,
+                        error_message=abort_message,
+                        finished_at=ts,
+                        duration_seconds=dur,
+                    )
+                )
+
+        if task.retry_count < MAX_ABNORMAL_EXIT_RETRIES:
+            store.update_task(
+                replace(
+                    task,
+                    status=TaskStatus.READY,
+                    retry_count=task.retry_count + 1,
+                )
+            )
+            return
+
+        active_watches = reconcile_task_watch_jobs(
+            store=store,
+            supervisor=supervisor,
+            resource_pool=resource_pool,
+            run_id=run_id,
+            task_id=tid,
+            now=ts,
+        )
+        for wjob in active_watches:
+            supervisor.terminate_job(wjob)
+            store.update_job(
+                replace(
+                    wjob,
+                    status=JobStatus.KILLED,
+                    term_reason=FailReason.KILLED,
+                    finished_at=ts,
+                )
+            )
+            if resource_pool is not None:
+                resource_pool.release_for_holder(run_id=run_id, holder_id=wjob.job_id)
+            store.release_leases_for_holder(run_id, wjob.job_id, released_at=ts)
+
+        total_dur = max(0.0, ts - (task.started_at or task.created_at))
+        store.enqueue_event(
+            run_id,
+            EventKind.TASK_FAILED,
+            task_id=tid,
+            created_at=ts,
+            idempotency_key=f"task_term:{tid}",
+            payload={
+                "reason": str(FailReason.AGENT_ABORTED),
+                "message": exhausted_message,
+                "duration": total_dur,
+                "finished_at": ts,
+            },
+        )
 
 
 def reclaim_exited_agents(
@@ -126,71 +203,98 @@ def reclaim_exited_agents(
             continue
 
         reclaimed.append(tid)
-        with store.transaction():
-            for disp in store.list_dispatches(run_id, task_id=tid):
-                if disp.status is DispatchStatus.RUNNING:
-                    dur = max(0.0, ts - disp.started_at)
-                    store.update_dispatch(
-                        replace(
-                            disp,
-                            status=DispatchStatus.ABORTED,
-                            error_reason=FailReason.AGENT_ABORTED,
-                            error_message="Subagent exited without calling grove_done",
-                            finished_at=ts,
-                            duration_seconds=dur,
-                        )
-                    )
+        _reclaim_running_agent_task(
+            store=store,
+            supervisor=supervisor,
+            resource_pool=resource_pool,
+            run_id=run_id,
+            task=task,
+            ts=ts,
+            abort_message="Subagent exited without calling grove_done",
+            exhausted_message=(
+                f"Subagent exited abnormally without calling grove_done "
+                f"after {task.dispatch_count} dispatches "
+                f"(retry limit {MAX_ABNORMAL_EXIT_RETRIES} exhausted)"
+            ),
+        )
 
-            if task.retry_count < MAX_ABNORMAL_EXIT_RETRIES:
-                store.update_task(
-                    replace(
-                        task,
-                        status=TaskStatus.READY,
-                        retry_count=task.retry_count + 1,
-                    )
-                )
-            else:
-                active_watches = reconcile_task_watch_jobs(
-                    store=store,
-                    supervisor=supervisor,
-                    resource_pool=resource_pool,
-                    run_id=run_id,
-                    task_id=tid,
-                    now=ts,
-                )
-                for wjob in active_watches:
-                    supervisor.terminate_job(wjob)
-                    store.update_job(
-                        replace(
-                            wjob,
-                            status=JobStatus.KILLED,
-                            term_reason=FailReason.KILLED,
-                            finished_at=ts,
-                        )
-                    )
-                    if resource_pool is not None:
-                        resource_pool.release_for_holder(run_id=run_id, holder_id=wjob.job_id)
-                    store.release_leases_for_holder(run_id, wjob.job_id, released_at=ts)
+    return reclaimed
 
-                total_dur = max(0.0, ts - (task.started_at or task.created_at))
-                store.enqueue_event(
-                    run_id,
-                    EventKind.TASK_FAILED,
-                    task_id=tid,
-                    created_at=ts,
-                    idempotency_key=f"task_term:{tid}",
-                    payload={
-                        "reason": str(FailReason.AGENT_ABORTED),
-                        "message": (
-                            f"Subagent exited abnormally without calling grove_done "
-                            f"after {task.dispatch_count} dispatches "
-                            f"(retry limit {MAX_ABNORMAL_EXIT_RETRIES} exhausted)"
-                        ),
-                        "duration": total_dur,
-                        "finished_at": ts,
-                    },
-                )
 
+def _dispatch_effective_activity(disp: DispatchRow) -> float:
+    """Most recent observed activity timestamp for a running dispatch (hook heartbeat or transcript mtime)."""
+    activity = max(float(disp.started_at or 0.0), float(disp.last_activity_at or 0.0))
+    if disp.transcript_path:
+        try:
+            st = Path(disp.transcript_path).stat()
+            activity = max(activity, float(st.st_mtime))
+        except OSError:
+            pass
+    return activity
+
+
+def reclaim_stale_agents(
+    *,
+    store: SQLiteStore,
+    supervisor: ProcessSupervisorProtocol,
+    resource_pool: ResourcePoolProtocol | None,
+    run_id: str,
+    idle_timeout_seconds: float,
+    now: float | None = None,
+) -> list[str]:
+    """Reclaim orphaned ``RUNNING`` agent tasks that exceeded ``idle_timeout_seconds`` without activity."""
+    if idle_timeout_seconds <= 0.0:
+        return []
+    ts = time.time() if now is None else float(now)
+    running_agents = store.list_tasks(run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,))
+    if not running_agents:
+        return []
+
+    undelivered_task_ids = {
+        ev.task_id
+        for ev in store.list_undelivered_events(run_id)
+        if ev.task_id is not None and ev.kind in (EventKind.TASK_DONE, EventKind.TASK_FAILED)
+    }
+    reclaimed: list[str] = []
+    for task in running_agents:
+        if task.task_id in undelivered_task_ids:
+            continue
+        active_watches = reconcile_task_watch_jobs(
+            store=store,
+            supervisor=supervisor,
+            resource_pool=resource_pool,
+            run_id=run_id,
+            task_id=task.task_id,
+            now=ts,
+        )
+        if active_watches:
+            continue
+        running_disps = [
+            d for d in store.list_dispatches(run_id, task_id=task.task_id) if d.status is DispatchStatus.RUNNING
+        ]
+        if not running_disps:
+            last_act = float(task.started_at or task.created_at)
+        else:
+            last_act = max(_dispatch_effective_activity(d) for d in running_disps)
+        if (ts - last_act) < idle_timeout_seconds:
+            continue
+
+        reclaimed.append(task.task_id)
+        idle_s = int(ts - last_act)
+        _reclaim_running_agent_task(
+            store=store,
+            supervisor=supervisor,
+            resource_pool=resource_pool,
+            run_id=run_id,
+            task=task,
+            ts=ts,
+            abort_message=f"Subagent exceeded idle timeout ({idle_s}s >= {int(idle_timeout_seconds)}s)",
+            exhausted_message=(
+                f"Subagent exceeded idle timeout ({idle_s}s without activity) "
+                f"after {task.dispatch_count} dispatches "
+                f"(retry limit {MAX_ABNORMAL_EXIT_RETRIES} exhausted)"
+            ),
+        )
     return reclaimed
 
 
@@ -243,6 +347,7 @@ def claim_agent_dispatches(
                 status=DispatchStatus.RUNNING,
                 order_path="",
                 started_at=ts,
+                last_activity_at=ts,
             )
             store.update_task(updated_task)
             store.insert_dispatch(disp_row)
@@ -376,7 +481,7 @@ def acquire_waiter_lease_if_needed(
         if run.waiter_lease_until is not None and run.waiter_lease_until > ts:
             return False
 
-        run.waiter_lease_until = ts + float(MAX_WAIT_SECONDS) + WAITER_LEASE_MARGIN_SECONDS
+        run.waiter_lease_until = ts + WAITER_SPAWN_RESERVATION_SECONDS
         run.updated_at = ts
         store.update_run(run)
         return True
@@ -385,11 +490,14 @@ def acquire_waiter_lease_if_needed(
 __all__ = [
     "MAX_ABNORMAL_EXIT_RETRIES",
     "SUBAGENT_WATCH_ORIGIN",
+    "WAITER_HEARTBEAT_TTL_SECONDS",
     "WAITER_LEASE_MARGIN_SECONDS",
+    "WAITER_SPAWN_RESERVATION_SECONDS",
     "GroveDoneValidationError",
     "acquire_waiter_lease_if_needed",
     "claim_agent_dispatches",
     "reclaim_exited_agents",
+    "reclaim_stale_agents",
     "reconcile_task_watch_jobs",
     "resolve_git_ref_sha",
     "resolve_task_base_commit",

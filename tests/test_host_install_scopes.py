@@ -154,7 +154,7 @@ def test_cli_install_defaults_to_user_scope_and_names_no_project(
     settings = _user_settings()
     assert settings["theme"] == "solarized"
     assert settings["permissions"]["allow"] == ["mcp__grove__*", "Skill(grove)", "Agent(grove-*)"]
-    assert list(settings["hooks"]) == ["PreToolUse"]
+    assert list(settings["hooks"]) == ["PreToolUse", "Stop", "SubagentStop"]
     entry = settings["hooks"]["PreToolUse"][0]
     assert entry["matcher"] == "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
     command = entry["hooks"][0]["command"]
@@ -162,6 +162,13 @@ def test_cli_install_defaults_to_user_scope_and_names_no_project(
     assert command.startswith('[ -e "${CLAUDE_PROJECT_DIR}/.grove/guard.on" ] || exit 0; ')
     assert command.endswith(" -m grove hook claude PreToolUse")
     assert str(proj) not in command  # one entry serves every project
+    for ev_name in ("Stop", "SubagentStop"):
+        ev_entry = settings["hooks"][ev_name][0]
+        assert ev_entry["matcher"] == ""
+        ev_cmd = ev_entry["hooks"][0]["command"]
+        assert ev_cmd == ClaudeHostAdapter().hook_command(ev_name)
+        assert ev_cmd.startswith('[ -e "${CLAUDE_PROJECT_DIR}/.grove/guard.on" ] || exit 0; ')
+        assert ev_cmd.endswith(f" -m grove hook claude {ev_name}")
 
     server = json.loads((home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]["grove"]
     assert server["args"] == ["-m", "grove", "mcp"]
@@ -185,6 +192,8 @@ def test_user_scope_install_is_idempotent_and_keeps_the_first_backup(
     assert settings["theme"] == "dark" and settings["permissions"]["deny"] == []
     assert settings["permissions"]["allow"].count("mcp__grove__*") == 1
     assert len(settings["hooks"]["PreToolUse"]) == 1
+    assert len(settings["hooks"]["Stop"]) == 1
+    assert len(settings["hooks"]["SubagentStop"]) == 1
     # Each backup still shows the state before Grove first touched the file, not a later one.
     assert json.loads((home / ".claude" / "settings.json.bak").read_text(encoding="utf-8")) == {"theme": "solarized"}
     assert json.loads((home / ".claude.json.bak").read_text(encoding="utf-8")) == {"numStartups": 7}

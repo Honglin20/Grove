@@ -48,6 +48,37 @@ from grove.spec import (
 )
 
 
+def _build_next_step_instruction(
+    run_id: str,
+    status: RunStatus,
+    dispatches: Sequence[Mapping[str, Any]],
+    *,
+    wait_needed: bool,
+    has_attention: bool,
+) -> str:
+    """In-band continuation directive placed at the end of ``grove_next`` responses."""
+    if status in TERMINAL_RUN_STATUSES:
+        return (
+            "Run reached a terminal state. Print the short completion summary "
+            "(including apply_command if present) and stop."
+        )
+    if status is RunStatus.ATTENTION or has_attention:
+        return f"Run {run_id!r} needs user attention. Report the attention message to the user and pause."
+    if dispatches:
+        return (
+            f"Launch all {len(dispatches)} dispatched task(s) in parallel in the background, then DO NOT end "
+            f"your response or go idle — immediately call grove_wait(run_id={run_id!r}, seconds=180) and "
+            f"re-call grove_next(run_id={run_id!r}) once terminal == true."
+        )
+    if wait_needed:
+        return (
+            f"Run {run_id!r} is still active ({status}) with in-flight work. DO NOT end your response or go idle "
+            f"— immediately call grove_wait(run_id={run_id!r}, seconds=180), keep calling grove_wait while "
+            f"terminal == false, and call grove_next(run_id={run_id!r}) once terminal == true."
+        )
+    return f"Call grove_next(run_id={run_id!r}) again to check for newly ready work or terminal status."
+
+
 def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ()) -> dict[str, Any]:
     """``grove_next`` body; callers hold the run lock."""
     rdir = engine.run_dir(target_id)
@@ -97,11 +128,21 @@ def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ())
             latest_run.pending_headline = None
             store.update_run(latest_run)
 
+        active_tasks = store.list_tasks(target_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING))
+        active_jobs = store.list_jobs(target_id, origin="script", active_only=True)
+        wait_needed = latest_run.status in (RunStatus.RUNNING, RunStatus.STALLED) and (
+            bool(dispatches)
+            or bool(active_tasks)
+            or bool(active_jobs)
+            or latest_run.status is RunStatus.STALLED
+        )
+
         result: dict[str, Any] = {
             "run_id": target_id,
             "status": str(latest_run.status),
             "dispatch": dispatches,
             "spawn_waiter": spawn_waiter,
+            "wait_needed": wait_needed,
         }
         if emitted_headline:
             result["headline"] = emitted_headline
@@ -119,6 +160,13 @@ def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ())
                 fin_payload["task_id"] = latest_run.finish_task_id
                 fin_payload["apply_command"] = _format_apply_command(target_id, latest_run.finish_task_id)
             result["finished"] = fin_payload
+        result["instruction"] = _build_next_step_instruction(
+            target_id,
+            latest_run.status,
+            dispatches,
+            wait_needed=wait_needed,
+            has_attention=bool(latest_run.attention_message),
+        )
         return result
 
 

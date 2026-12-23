@@ -168,15 +168,23 @@ def _parse_receipt_host(receipt: Mapping[str, Any]) -> HostName | None:
         return None
 
 
-def _has_grove_pretooluse_hook(settings_file: Path, host: HostName) -> bool:
+_REQUIRED_CLAUDE_HOOKS: Final[tuple[str, ...]] = ("PreToolUse", "Stop", "SubagentStop")
+
+
+def _missing_grove_hooks(settings_file: Path, host: HostName) -> list[str]:
     hooks = _read_json_dict(settings_file).get("hooks") or {}
-    marker = f"grove hook {host} PreToolUse"
-    for entry in hooks.get("PreToolUse") or []:
-        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list) and any(
-            isinstance(item, dict) and marker in str(item.get("command", "")) for item in entry["hooks"]
-        ):
-            return True
-    return False
+    missing: list[str] = []
+    for ev_name in _REQUIRED_CLAUDE_HOOKS:
+        marker = f"grove hook {host} {ev_name}"
+        found = any(
+            isinstance(entry, dict)
+            and isinstance(entry.get("hooks"), list)
+            and any(isinstance(item, dict) and marker in str(item.get("command", "")) for item in entry["hooks"])
+            for entry in (hooks.get(ev_name) or [])
+        )
+        if not found:
+            missing.append(ev_name)
+    return missing
 
 
 def _check_user_install() -> tuple[dict[str, Any] | None, HostName | None, Path | None]:
@@ -199,12 +207,13 @@ def _check_user_install() -> tuple[dict[str, Any] | None, HostName | None, Path 
         )
     if host_enum in (HostName.CLAUDE, HostName.CAC):
         settings_file = root / (".claude" if host_enum is HostName.CLAUDE else ".cac") / "settings.json"
-        if not _has_grove_pretooluse_hook(settings_file, host_enum):
+        missing_hooks = _missing_grove_hooks(settings_file, host_enum)
+        if missing_hooks:
             return (
                 _result(
                     "host",
                     "error",
-                    f"{settings_file} has no Grove PreToolUse hook; run 'grove install' again "
+                    f"{settings_file} is missing Grove hook(s) {missing_hooks}; run 'grove install' again "
                     "(an open Claude Code session may have rewritten the file)",
                 ),
                 host_enum,
@@ -249,16 +258,17 @@ def _check_project_host(
         cfg_dir = ".claude" if host_enum is HostName.CLAUDE else ".cac"
         settings_file = project_dir / cfg_dir / "settings.json"
         covered_by_user_hook = user_host is not None and user_host == host_enum
-        if (
-            settings_file.is_file()
-            and not covered_by_user_hook
-            and not _has_grove_pretooluse_hook(settings_file, host_enum)
-        ):
+        missing_hooks = (
+            _missing_grove_hooks(settings_file, host_enum)
+            if settings_file.is_file() and not covered_by_user_hook
+            else []
+        )
+        if missing_hooks:
             return (
                 _result(
                     "host",
                     "error",
-                    f"{cfg_dir}/settings.json is missing the required 'PreToolUse' hook entry",
+                    f"{cfg_dir}/settings.json is missing required Grove hook(s): {missing_hooks}",
                 ),
                 host_enum,
             )

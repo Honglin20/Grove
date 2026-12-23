@@ -72,6 +72,11 @@ class SQLiteStore(_StoreJobsLeasesMixin):
         cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
         if "finish_task_id" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN finish_task_id TEXT")
+        disp_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+        if "last_activity_at" not in disp_cols:
+            self._conn.execute("ALTER TABLE dispatches ADD COLUMN last_activity_at REAL")
+        if "transcript_path" not in disp_cols:
+            self._conn.execute("ALTER TABLE dispatches ADD COLUMN transcript_path TEXT")
 
     def close(self) -> None:
         self._conn.close()

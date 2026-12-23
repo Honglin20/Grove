@@ -103,9 +103,23 @@ class _BoundTask:
     task_row: TaskRow
     run_id: str
     task_id: str
+    dispatch: int = 0
 
 
-def _bound_running_task(project_dir: Path, bound: object) -> _BoundTask | None:
+def _extract_transcript_path(payload: Mapping[str, Any]) -> str | None:
+    for key in ("agent_transcript_path", "transcript_path"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _bound_running_task(
+    project_dir: Path,
+    bound: object,
+    *,
+    transcript_path: str | None = None,
+) -> _BoundTask | None:
     """The task an agent is bound to, when that task is running; ``None`` otherwise.
 
     The main session is never bound; importing the store only here keeps its cost off its tool calls.
@@ -116,18 +130,48 @@ def _bound_running_task(project_dir: Path, bound: object) -> _BoundTask | None:
 
     run_id = str(bound.get("run_id") or "")
     task_id = str(bound.get("task_id") or "")
+    dispatch_num = int(bound.get("dispatch") or 0)
     db_file = project_dir / ".grove" / "runs" / run_id / "grove.db"
     if not (run_id and task_id and db_file.is_file()):
         return None
     with SQLiteStore(db_file) as store:
         run_row = store.get_run(run_id)
         task_row = store.get_task(run_id, task_id)
-    if run_row is None or task_row is None or task_row.status is not TaskStatus.RUNNING:
-        return None
-    return _BoundTask(run_row=run_row, task_row=task_row, run_id=run_id, task_id=task_id)
+        if run_row is None or task_row is None or task_row.status is not TaskStatus.RUNNING:
+            return None
+        if dispatch_num > 0:
+            disp_row = store.get_dispatch(run_id, task_id, dispatch_num)
+            now = time.time()
+            needs_touch = disp_row is not None and (
+                disp_row.last_activity_at is None
+                or (now - disp_row.last_activity_at) >= 10.0
+                or (transcript_path and disp_row.transcript_path != transcript_path)
+            )
+            if needs_touch:
+                store.touch_dispatch_activity(
+                    run_id,
+                    task_id,
+                    dispatch_num,
+                    now=now,
+                    transcript_path=transcript_path,
+                )
+    return _BoundTask(
+        run_row=run_row,
+        task_row=task_row,
+        run_id=run_id,
+        task_id=task_id,
+        dispatch=dispatch_num,
+    )
 
 
-def _bind_to_order_task(project_dir: Path, host: HostName | str, tool_input: Mapping[str, Any], agent_key: str) -> bool:
+def _bind_to_order_task(
+    project_dir: Path,
+    host: HostName | str,
+    tool_input: Mapping[str, Any],
+    agent_key: str,
+    *,
+    transcript_path: str | None = None,
+) -> bool:
     """Bind an agent that reads a work order to the task the order is for, when that task is running.
 
     The order must be the one in the run's own directory: a copy of it elsewhere binds nothing. The dispatch
@@ -177,6 +221,7 @@ def _bind_to_order_task(project_dir: Path, host: HostName | str, tool_input: Map
         )
         if not running:
             return False
+        now = time.time()
         save_hook_binding(
             project_dir,
             agent_key,
@@ -186,11 +231,17 @@ def _bind_to_order_task(project_dir: Path, host: HostName | str, tool_input: Map
                 "task_id": task_id,
                 "dispatch": dispatch,
                 "host": str(host),
-                "bound_at": time.time(),
+                "transcript_path": transcript_path,
+                "bound_at": now,
             },
         )
-        if dispatch_row.agent_session_id != agent_key:
-            store.update_dispatch(replace(dispatch_row, agent_session_id=agent_key))
+        updated_disp = replace(
+            dispatch_row,
+            agent_session_id=agent_key,
+            last_activity_at=max(float(dispatch_row.last_activity_at or 0.0), now),
+            transcript_path=transcript_path or dispatch_row.transcript_path,
+        )
+        store.update_dispatch(updated_disp)
     return True
 
 
@@ -203,6 +254,8 @@ def _guard_verdict(
 ) -> tuple[int, str, str]:
     """What the guard decides about the call of an agent bound to a task: nothing to say when it is allowed,
     the block a host reads out when it is not."""
+    from grove.host._stop_hooks import STOP_HOOK_STATE_FILE
+
     run_row, task_row, run_id, task_id = bound.run_row, bound.task_row, bound.run_id, bound.task_id
     run_dir = project_dir / ".grove" / "runs" / run_id
     cfg = json.loads(run_row.config_json or "{}")
@@ -218,6 +271,7 @@ def _guard_verdict(
         f".grove/runs/{run_id}/views.json",
         HOOK_BINDINGS_DIR,
         LEGACY_HOOK_BINDINGS_FILE,
+        STOP_HOOK_STATE_FILE,
         f".grove/{GUARD_SENTINEL_NAME}",
     )
     allowed_write_dirs: list[Path] = [
@@ -264,18 +318,39 @@ def execute_hook_event(
 ) -> tuple[int, str, str]:
     """Process ``grove hook <host> <event>`` payload and return ``(exit_code, stdout_str, stderr_str)``.
 
-    Only ``PreToolUse`` does any work; the ``SessionStart`` and ``Stop`` entries that earlier installs
-    wrote are accepted and ignored. Without an unfinished run in the project (no ``.grove/guard.on``)
-    every call is allowed, which keeps the cost of a direct invocation at the import of this module.
+    Handles ``PreToolUse`` (subagent binding, activity heartbeat, and Layer-1 workspace guard),
+    ``Stop`` (prevents the main session from going idle while a run is ``running``/``stalled``), and
+    ``SubagentStop`` (enforces ``grove_done`` and reclaims abnormally exiting subagents in 0s).
+    Without an unfinished run in the project (no ``.grove/guard.on``), every call exits immediately.
     """
-    if str(event).strip() != "PreToolUse":
-        return (0, "", "")
-
-    resolved_proj = resolve_hook_project_dir(project_dir, parse_hook_stdin(stdin_text))
-    if not guard_is_on(resolved_proj):
+    event_name = str(event).strip()
+    if event_name not in ("PreToolUse", "Stop", "SubagentStop"):
         return (0, "", "")
 
     payload = parse_hook_stdin(stdin_text)
+    resolved_proj = resolve_hook_project_dir(project_dir, payload)
+    if not guard_is_on(resolved_proj):
+        return (0, "", "")
+
+    if event_name == "Stop":
+        from grove.host._stop_hooks import handle_stop_event
+
+        return handle_stop_event(
+            project_dir=resolved_proj,
+            payload=payload,
+            load_binding_fn=load_hook_binding,
+            clear_bindings_fn=clear_hook_bindings,
+        )
+
+    if event_name == "SubagentStop":
+        from grove.host._stop_hooks import handle_subagent_stop_event
+
+        return handle_subagent_stop_event(
+            project_dir=resolved_proj,
+            payload=payload,
+            load_binding_fn=load_hook_binding,
+            clear_bindings_fn=clear_hook_bindings,
+        )
 
     tool_name = str(payload.get("tool_name") or payload.get("tool") or "").strip()
     tool_input = payload.get("tool_input")
@@ -286,12 +361,19 @@ def execute_hook_event(
 
     norm_tool = tool_name.strip().lower().rsplit("__", 1)[-1]
     agent_key = derive_agent_session_key(payload)
+    tx_path = _extract_transcript_path(payload)
     bound = load_hook_binding(resolved_proj, agent_key)
-    task = _bound_running_task(resolved_proj, bound)
+    task = _bound_running_task(resolved_proj, bound, transcript_path=tx_path)
 
     # 1. An agent is bound to the task whose work order it reads, unless it is bound to a running task already
     unbound_read = task is None and norm_tool in HOOK_READ_TOOLS
-    if unbound_read and _bind_to_order_task(resolved_proj, host, tool_input, agent_key):
+    if unbound_read and _bind_to_order_task(
+        resolved_proj,
+        host,
+        tool_input,
+        agent_key,
+        transcript_path=tx_path,
+    ):
         return (0, "", "")
 
     # 2. Enforce Layer-1 GuardProtocol.check_tool_access for bound subagents

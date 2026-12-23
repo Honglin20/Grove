@@ -43,9 +43,18 @@ _REQUIRED_PERMISSIONS: tuple[str, ...] = (
 # expression that is tested unanchored, so a bare "Read|Edit" would also match NotebookEdit.
 _PRETOOLUSE_MATCHER = "^(Read|Glob|Grep|Write|Edit|MultiEdit|NotebookEdit|Bash)$"
 
-# Installed by earlier versions. Grove never did any work on either event, and Stop does not fire
-# for subagents at all, so every main-agent turn end paid for one Python start.
-_RETIRED_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "Stop")
+# Active Grove hooks installed into Claude Code / CAC settings.json:
+# - PreToolUse: subagent order.md binding, activity heartbeat, and Layer-1 workspace guard
+# - Stop: prevents the main session from going idle while a run is running/stalled
+# - SubagentStop: enforces grove_done and reclaims abnormally exiting subagents in 0s
+_INSTALLED_HOOK_SPECS: tuple[tuple[str, str], ...] = (
+    ("PreToolUse", _PRETOOLUSE_MATCHER),
+    ("Stop", ""),
+    ("SubagentStop", ""),
+)
+
+# Installed by earlier versions and no longer used.
+_RETIRED_HOOK_EVENTS: tuple[str, ...] = ("SessionStart",)
 
 
 def _format_frontmatter_and_body(frontmatter: Mapping[str, Any], verbatim_body: str) -> str:
@@ -150,11 +159,11 @@ class ClaudeHostAdapter(HostAdapter):
     supports_user_scope: bool = True
     shared_config_files: tuple[str, ...] = (".claude/settings.json", ".mcp.json")
 
-    def hook_command(self) -> str:
-        """PreToolUse hook as Claude Code / CAC runs it (``sh -c``, Git Bash on Windows).
+    def hook_command(self, event: str = "PreToolUse") -> str:
+        """Hook command as Claude Code / CAC runs it (``sh -c``, Git Bash on Windows).
 
         The first test exits before Python starts whenever the project has no unfinished run, which is
-        the common case for every tool call of every session on the machine.
+        the common case for every tool call and turn end of every session on the machine.
         """
         src_root_path = Path(__file__).resolve().parents[2]
         py_export = (
@@ -165,7 +174,7 @@ class ClaudeHostAdapter(HostAdapter):
         return (
             f'[ -e "${{CLAUDE_PROJECT_DIR}}/.grove/{GUARD_SENTINEL_NAME}" ] || exit 0; '
             f"{py_export}"
-            f"exec {shlex.quote(sys.executable)} -m grove hook {self.host_name} PreToolUse"
+            f"exec {shlex.quote(sys.executable)} -m grove hook {self.host_name} {event}"
         )
 
     def mcp_server_entry(self, *, project_dir: Path | None) -> dict[str, Any]:
@@ -229,36 +238,37 @@ class ClaudeHostAdapter(HostAdapter):
         if not isinstance(hooks_root, dict):
             hooks_root = {}
             existing["hooks"] = hooks_root
-        self._set_pretooluse_hook(hooks_root)
+        for ev_name, matcher in _INSTALLED_HOOK_SPECS:
+            self._set_hook_event(hooks_root, ev_name, matcher)
         _retire_hook_events(hooks_root, str(self.host_name))
 
         write_json_object(settings_path, existing)
         record_written(settings_path, root, written)
 
-    def _set_pretooluse_hook(self, hooks_root: dict[str, Any]) -> None:
-        """One PreToolUse entry, replaced in place when an earlier install wrote it."""
-        marker = f"grove hook {self.host_name} PreToolUse"
-        command = self.hook_command()
-        entries = hooks_root.get("PreToolUse")
+    def _set_hook_event(self, hooks_root: dict[str, Any], event_name: str, matcher: str) -> None:
+        """Install one Grove hook entry for ``event_name``, replacing an earlier Grove entry in place."""
+        marker = f"grove hook {self.host_name} {event_name}"
+        command = self.hook_command(event_name)
+        entries = hooks_root.get(event_name)
         if not isinstance(entries, list):
             entries = []
-            hooks_root["PreToolUse"] = entries
+            hooks_root[event_name] = entries
         in_place = False
         for entry in entries:
             if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
                 for hook_item in entry["hooks"]:
                     if _is_grove_hook(hook_item, marker):
                         hook_item["command"] = command
-                        entry["matcher"] = _PRETOOLUSE_MATCHER
+                        entry["matcher"] = matcher
                         in_place = True
         if not in_place:
-            entries.append({"matcher": _PRETOOLUSE_MATCHER, "hooks": [{"type": "command", "command": command}]})
+            entries.append({"matcher": matcher, "hooks": [{"type": "command", "command": command}]})
 
     def retire_project_hooks(self, project_dir: Path, backups: list[str]) -> bool:
         """Remove every Grove hook from ``<project>/.claude/settings.json``; return True when the file changed.
 
-        Called by the user-scope installation for the project it is run from: the user-level hook
-        covers that project too, so its project-level twins would only run a second time.
+        Called by the user-scope installation for the project it is run from: the user-level hooks
+        cover that project too, so project-level twins would only run a second time.
         """
         from grove.host.project import ensure_project_git_excludes
 
@@ -270,7 +280,8 @@ class ClaudeHostAdapter(HostAdapter):
 
         host_val = str(self.host_name)
         changed = False
-        for ev_name in (*_RETIRED_HOOK_EVENTS, "PreToolUse"):
+        all_events = (*_RETIRED_HOOK_EVENTS, *(ev for ev, _ in _INSTALLED_HOOK_SPECS))
+        for ev_name in all_events:
             kept_entries, retired = _without_grove_hooks(hooks_root.get(ev_name), f"grove hook {host_val} {ev_name}")
             if not retired:
                 continue

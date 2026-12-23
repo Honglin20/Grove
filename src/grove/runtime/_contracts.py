@@ -247,6 +247,8 @@ class DispatchRow:
     started_at: float = 0.0
     finished_at: float | None = None
     duration_seconds: float | None = None
+    last_activity_at: float | None = None
+    transcript_path: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.dispatch, bool) or not isinstance(self.dispatch, int) or self.dispatch < 1:
@@ -478,8 +480,8 @@ class WaitOutcome:
             if not self.instruction:
                 default_instruction = (
                     "RUN STILL ACTIVE (wait window expired without a state change). "
-                    "Do NOT end your response. Immediately call grove_wait(run_id=...) "
-                    "again to continue monitoring."
+                    "Do NOT end your response or go idle. Immediately call grove_wait(run_id=..., seconds=180) "
+                    "again to continue monitoring until terminal == true."
                 )
                 object.__setattr__(self, "instruction", default_instruction)
         else:

@@ -52,11 +52,11 @@ Print **one concise startup banner** showing `run_id`, `method`, `status`, and `
 If roles were refreshed by this call or a checkpoint is still pending, run Section 4 with the affected agent
 before the first `grove_next`. Otherwise enter Section 2.
 
-## 2. Stateless Event-Driven Loop (`grove_next`)
+## 2. Continuous No-Idle Event Loop (`grove_next` + `grove_wait`)
 
-On startup and after every background wakeup, execute exactly one step:
+While a run is `running` or `stalled`, the foreground session **MUST NOT go idle or end its turn** (enforced by Grove's `Stop` hook). Drive the run continuously with this loop:
 
-1. Call `grove_next(run_id="<run_id>", exited=[...])` (passing any business `task_id`s or `"grove-waiter"` from `<task-notification>` messages that just completed).
+1. Call `grove_next(run_id="<run_id>", exited=[...])` (passing any business `task_id`s from `<task-notification>` messages that just completed, if any).
 2. **If `headline` is returned**: print that single line verbatim. Otherwise print **nothing** (keep main-session context lean).
 3. **If `finished` is returned**: print a short completion summary referencing `finished.summary_md`, `finished.archive_html`, and—when `finished.apply_command` (or `finished.task_id`) is present—show the exact `grove apply` command so the user can inspect or apply the result into their working tree, then stop.
 4. **If `attention` is returned**: report the `attention` message to the user and pause until the user instructs you to resume via `grove_start(run_id)`.
@@ -66,15 +66,13 @@ On startup and after every background wakeup, execute exactly one step:
    Read the work order file above first, execute it, and call grove_done before ending your response.
    ```
    If the host rejects an item because the agent type is unknown, follow Section 4 instead of retrying blindly. Never launch the same item twice.
-6. **If `spawn_waiter == true`**: launch `grove-waiter` in the background (`{{BG_PARAM}}: true`, `description="grove-waiter"`) with prompt:
-   ```text
-   Monitor run_id=<run_id> using grove_wait until terminal == true.
-   ```
-7. **End your response immediately** so background subagents run asynchronously while the foreground session stays idle and ready for wakeups or user notes.
+6. **If `wait_needed == true` (or `status` is `running` or `stalled`)**: **DO NOT end your response or go idle!** Immediately call `grove_wait(run_id="<run_id>", seconds=180)` directly in this main session (zero-token server-side blocking for both background scripts and running subagents):
+   - **While `grove_wait` returns `terminal == false` (`must_continue == true`)**: DO NOT end your response! Immediately call `grove_wait(run_id="<run_id>", seconds=180)` again.
+   - **Once `grove_wait` returns `terminal == true`**: immediately return to Step 1 (`grove_next`).
 
-## 3. Seamless User Interjection (Zero Esc Needed)
+## 3. User Interjection
 
-Only during an active run. Handle pending configuration replies and checkpoint retries in Sections 1 and 4 first.
+During an active run (when the user sends a message between steps or interrupts a wait): handle pending configuration replies and checkpoint retries in Sections 1 and 4 first.
 For ordinary user notes:
 1. If `grove_status` reports `notes_policy == "reject"`, tell the user concisely that this method does not accept mid-run note insertions instead of calling `grove_note`.
 2. Otherwise call `grove_note(run_id="<run_id>", text="<user message>")`, immediately call `grove_next(run_id="<run_id>")`, and follow Section 2.

@@ -310,7 +310,7 @@ def cfg_hook(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "event",
-        help="Hook lifecycle event name (PreToolUse; SessionStart and Stop are accepted and ignored)",
+        help="Hook lifecycle event name (PreToolUse, Stop, SubagentStop; SessionStart is accepted and ignored)",
     )
 
 
