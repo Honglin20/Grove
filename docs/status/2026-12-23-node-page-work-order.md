@@ -114,12 +114,12 @@
 
 ### 4.7 进度与指标（第一期）
 
-- 解析器 `grove/runtime/progress.py`：`parse_progress(text, metrics_regex=())` 回 `{"progress": {...} 或 None, "series": {名字: {"unit", "points", "x", "count"}}}`。`points` 是 `[[x, y], …]`：`x` 优先用声明里的 `step`（`x` 就是 `"step"`），没有就是该指标第几次出现（`x` 是 `"index"`）；`count` 是这段输出里该指标出现了几次，点只留最后 2000 个。
-- 日志怎么读（`grove/web/joblog.py`）：运行页只读尾部 64 KB；任务页要整份的曲线，第一次读末尾最多 4 MB（约 2 秒的解析，只在第一次打开时），之后只解析新写出的部分，日志被截短或换掉就从头读（截短后又写得比原来长的，靠读取位置前面记下的 64 个字节认出来：那段不在了就是被写过）。末尾写到一半的行（后面还没有换行）这一次不读，留到写完；任务结束后再读才算，所以不数两次也不丢。解析结果按（路径、大小、修改时间）缓存。
-- 内置的进度模式：tqdm 的 `37%|███▏| 1850/5000 [00:12<00:20, 150it/s]`、`Epoch 2/5`、`epoch 1/2`、`step 450/1000`、单独一行的 `42%`。回车符也当行尾，所以同一行里反复刷新的进度条只留最后一个。
-- 内置的指标名（不分大小写，前面可带 `train`、`val`、`test`、`eval`、`dev` 等前缀）：`loss`、`acc`、`accuracy`、`top1`、`top5`、`precision`、`recall`、`f1`、`miou`、`iou`、`dice`、`psnr`、`ssim`、`mae`、`mse`、`rmse`、`bleu`、`rouge`、`wer`、`cer`、`reward`、`lr`、`grad_norm`、`perplexity`、`auc`、`latency`、`throughput`、`fps`。写法是 `名字=数值` 或 `名字: 数值`，数值后可跟 `%`、`ms`、`us`、`s`。带千位分隔逗号的数不算（`params=541,610` 这类计数不是曲线）。
-- 声明的模式排在内置模式之前；同一个指标名声明了就以声明为准。
-- 曲线用基座现成的 `progress` 图型画（Python 出 SVG），一个单位一张图，最多三张；有基线的指标自动带基线参考线（名字去掉 `train`、`val`、`test` 等前缀后和基线的指标同名才算，`acc` 和 `accuracy` 互认；单位不同就换算）。一张图的点数加起来不超过图宽。
+- 解析器 `grove/runtime/progress.py`：`parse_progress(text, patterns=None)` 回 `{"progress": {...} 或 None, "series": {名字: {"unit", "points", "x", "count"}}}`（声明的条目写了 `metric` 时曲线多带一个 `metric`）。`patterns` 是这次运行声明的模板编译成的对象（`grove/runtime/patterns.py` 的 `OutputPatterns`），或者是任务自己的 `watch.metrics_regex`。`points` 是 `[[x, y], …]`：`x` 优先用声明里的 `{step}`（`x` 就是 `"step"`），没有就是该指标第几次出现（`x` 是 `"index"`）；`count` 是这段输出里该指标出现了几次，点只留最后 2000 个。
+- 日志怎么读（`grove/web/joblog.py`）：运行页只读尾部 64 KB；任务页要整份的曲线，第一次读末尾最多 4 MB（约 2 秒的解析，只在第一次打开时），之后只解析新写出的部分，日志被截短或换掉就从头读（截短后又写得比原来长的，靠读取位置前面记下的 64 个字节认出来：那段不在了就是被写过）。末尾写到一半的行（后面还没有换行）这一次不读，留到写完；任务结束后再读才算，所以不数两次也不丢。解析结果按（路径、大小、修改时间、声明）缓存。回车符也当行尾，所以同一行里反复刷新的进度条只留最后一个。
+- 不声明就认的只有纯语法（2026-12-24 发起人定，WP15）：`名字=数值` 或 `名字: 数值` 的读数——名字不限，一两个词，可以带单位后缀（`latency_us` 是指标 `latency`、单位 `us`），数值后可跟 `%` 或单位；读数后面只能是行尾、分隔符号或另一个读数（`INFO: 7 files` 不是读数；带千位分隔逗号的数不算，`params=541,610` 这类计数不是曲线）。进度只有两种：单独一行的 `42%`、单独一行的 `450/1000`。基座里没有任何领域的词和方法名（`tests/test_architecture_boundaries.py`，没有豁免）。
+- 声明用模板写（写给人看的说明在 `docs/web/panel-contract.md` 第九节）：占位符 `{done}`、`{total}`、`{percent}`、`{value}`、`{step}`、`{name}`、`{unit}`、`{label}`、`{*}`，另有 `{done-1}`（打印的数是正在跑的那一个，完成的要减一；内置方法的 `Epoch {done-1}/{total}`）。模板里的文字按原样匹配、自动转义、不分大小写、空白宽松，在一行里找，不要求整行一致；模板开头的词要是个整词（`substep 3/9` 不匹配 `step {done}/{total}`）。复杂的写法可以直接写正则（声明项写成 `{regex: …}`），命名组同原来的 `metrics_regex`，它照旧可用。条目还可以带 `name`、`label`、`unit`、`metric`。带 `{done}`、`{total}`、`{percent}` 或 `{label}` 的是进度条要的，带 `{value}` 的是曲线要的，一条模板可以两者都读。一行里被声明读过的那一段，纯语法不再读；进度取最后一句，同一行里先声明的优先。进度条上的话：条目写了 `label` 就用它（占位符换成读到的原文）；没写就是模板开头的词、`{label}` 读到的话、和打印出来的数（`epoch 2/5`、`step 450/1000`、`1850/5000`）。几条限制（2026-12-24 实现时补，为了读一行的时间只和这一行的长度相当）：占位符在一个模板里各写一次（`{*}` 不限），重复了在读声明的地方报错；模板开头的 `{*}` 等于没写；通配符旁边的空白不算；声明只在每一行的前 2,048 个字符里找（`DECLARED_LINE_CHARS`），更靠后的 `名字=数值` 仍由纯语法读；一行里没有模板自己写的词时不拿这个模板去搜。
+- 三层声明，高的盖低的，`progress`、`metrics` 两个列表各自整个替换：方法自带的默认值（`methods/<方法>/method.yml` 的 `output:`）< 项目的 `grove.yml` 的 `output:`（运行开始时记进这个运行的 `config.json`；旧运行没有记的，读项目现在的 `grove.yml`）< prepare 阶段输出里的 `output` 一节（`research_spec.json` 可以带一个 `output`，基座的 prepare 把它带出来；事件提交之后记进运行目录的 `patterns.json`，做法同 `baseline.json`）。任务自己的 `watch.metrics_regex` 排在最后。六个内置方法在 `method.yml` 里带了默认声明：`Epoch {done-1}/{total}`、`step {done}/{total}`、tqdm 进度条、`450/1000 [====` 这样开头的一行，所以它们照常能用。
+- 曲线用基座现成的 `progress` 图型画（Python 出 SVG），一个单位一张图，最多三张；有基线的指标自动带基线参考线：曲线的名字就是基线里的指标名才算（按单位后缀的规则，`latency_us` 对 `latency_ms`），或者声明里用 `metric` 指明了它是基线的哪个指标；别的写法（`acc` 对 `accuracy`、`val_acc` 对 `accuracy`）不算，也不警告。单位不同就换算。一张图的点数加起来不超过图宽。
 
 ### 4.8 `nas_agent` 的输入（新增）
 
@@ -584,7 +584,7 @@
 
 | 编号 | 条目 | 怎么查 | 通过线 |
 |---|---|---|---|
-| A15.1 | 基座里没有领域的词和写法 | 跑 `tests/test_architecture_boundaries.py`；在 `src/grove` 里搜 `epoch`、`tqdm`、`BUILTIN_METRICS`、`SPLITS`、`val_acc`、`"loss"` | 这一份检查过，里面没有豁免表；搜不到 |
+| A15.1 | 基座里没有领域的词和写法 | 跑 `tests/test_architecture_boundaries.py`；在 `src/grove` 的代码文件（`.py`、`.js`）里搜 `epoch`、`tqdm`、`BUILTIN_METRICS`、`SPLITS`、`val_acc`、`"loss"` | 这一份检查过，里面没有豁免表；搜不到（`host/templates/PREPARE_SKILL.md` 是写给准备项目的代理的指南，讲的就是项目的训练脚本，里面的 `epoch` 是在说项目的事，不算基座的词——2026-12-24 实现时补的说明） |
 | A15.2 | 不声明也认的只有纯语法 | `parse_progress` 的单测：`power=3.2`、`val_acc: 0.93`、`latency_us=675`、单独一行 `42%`、单独一行 `450/1000`；再给 `Epoch 2/5`、`step 450/1000`、tqdm 进度条 | 前五种读得出；后三种不声明时读不出进度，也读不出曲线 |
 | A15.3 | 模板声明 | 单测：上面四个例子模板，各配几行真实写法的输出（大小写不同、空白不同、一行里还有别的内容）；再用 `r-20261223-022420` 的作业日志副本 | 进度的已完成数、总数、进度条上的话，曲线的名字、点、横轴都对；一行被声明读过的不再被纯语法读一遍 |
 | A15.4 | 正则声明照旧可用 | 现有的 `metrics_regex` 测试照旧跑；再加一条 `{regex: "…"}` 形式的 | 都过 |

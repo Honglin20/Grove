@@ -8,6 +8,7 @@ a sentence and, while it has no result, what it is doing now. The pages read the
 from __future__ import annotations
 
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -305,6 +306,10 @@ def test_the_job_log_is_read_once_per_state_of_the_file(tmp_path: Path) -> None:
     )
     assert read_job_output(log, DECLARED) is first
     log.write_bytes(b"epoch 3/4 loss=0.3\n")
+    # A reading is kept by the file's size and time: two writes within one tick of this machine's clock get the
+    # same time, so a same-size rewrite made that fast looks unwritten. The time is moved on by hand
+    later = log.stat().st_mtime + 2
+    os.utime(log, (later, later))
     second = read_job_output(log, DECLARED)
     assert second is not first and second.progress is not None and second.progress["done"] == 2
     assert read_job_output(tmp_path / "nope.log").tail == ""

@@ -80,6 +80,13 @@ _PIECE: Final[dict[str, str]] = {
 
 _LEAD_WORDS_RE: Final[re.Pattern[str]] = re.compile(r"[^\W\d_]+")
 
+# What a template's words are matched with, at the start and at the end of a piece of its regex
+_SPACE_AT_START_RE: Final[re.Pattern[str]] = re.compile(r"^(?:\\s\*|\\s\+)")
+_SPACE_AT_END_RE: Final[re.Pattern[str]] = re.compile(r"(?:\\s\*|\\s\+)$")
+
+# The placeholders that stand for whatever is there: they match whitespace as any other character
+_WILDCARDS: Final[frozenset[str]] = frozenset({"*", "label"})
+
 # An item written as the string of a mapping in flow style, which starts with one of its two main keys
 _FLOW_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"\{\s*(?:regex|template)\s*:")
 
@@ -91,9 +98,10 @@ class Pattern:
     ``source`` is it as it was written. ``offset`` is what is added to a ``done`` it reads (``{done-1}``: the
     number counts what is running). ``lead`` is the words a template starts with: what the progress it reads is
     called when the item says no ``label``. ``reads`` is its placeholders, and the groups a regular expression
-    names. ``percent`` says a value is followed by a literal ``%``. ``name``, ``label``, ``unit`` and ``metric``
-    are what the item fixes: the curve's name, the progress bar's words, the curve's unit, and the metric of the
-    run's baseline the curve is a reading of.
+    names. ``percent`` says a value is followed by a literal ``%``. ``must`` is the words of a template as it
+    was written: a line that lacks one of them cannot be one it reads. ``name``, ``label``, ``unit`` and
+    ``metric`` are what the item fixes: the curve's name, the progress bar's words, the curve's unit, and the
+    metric of the run's baseline the curve is a reading of.
     """
 
     source: str
@@ -102,6 +110,7 @@ class Pattern:
     lead: str = ""
     reads: frozenset[str] = frozenset()
     percent: bool = False
+    must: tuple[str, ...] = ()
     name: str | None = None
     label: str | None = None
     unit: str | None = None
@@ -157,31 +166,64 @@ def _literal(text: str, *, first: bool) -> str:
 
 
 def _template(template: str, where: str) -> tuple[re.Pattern[str], int, frozenset[str], str, bool]:
-    """``(regex, offset of done, what it reads, its lead words, whether a value is followed by a literal %)``."""
+    """``(regex, offset of done, what it reads, its lead words, whether a value is followed by a literal %, the
+    words of the template as it was written)``.
+
+    Reading a line costs no more than the line: the whitespace beside a wildcard is left to the wildcard (two
+    quantifiers over the same characters make a line that does not match cost the square of its length), and a
+    template that starts with ``{*}`` is compiled without it, since a match is the leftmost there is either way.
+    """
     found = list(_PLACEHOLDER_RE.finditer(template))
     if not found:
         raise ValueError(f"{where}: {template!r} has no placeholder; it reads one of {sorted(PLACEHOLDERS)}")
+    kinds = [match.group(1).removesuffix("-1") for match in found]
+    # ``{*}`` may be written as often as a template likes; a placeholder that is read names a group of the regex
+    written_twice = sorted({kind for kind in kinds if kind != "*" and kinds.count(kind) > 1})
+    if written_twice:
+        said = ", ".join(f"{{{kind}}}" for kind in written_twice)
+        raise ValueError(
+            f"{where}: {template!r} writes {said} more than once; a template is read wherever it fits in a line, "
+            "so each placeholder is written once"
+        )
     parts: list[str] = []
+    loose: list[bool] = []
+    words: list[str] = []
+    at_start = True
     offset, percent = 0, False
     position = 0
-    for match in found:
-        parts.append(_literal(template[position : match.start()], first=position == 0))
+    for number, match in enumerate(found):
+        between = template[position : match.start()]
+        parts.append(_literal(between, first=at_start))
+        words.extend(between.lower().split())
+        loose.append(False)
         kind = match.group(1)
         if kind == "done-1":
             kind, offset = "done", -1
-        parts.append(_PIECE[kind])
+        again = kind == "*" and len(parts) > 1 and parts[-2] == _PIECE["*"]
+        if (number or kind != "*") and not again:
+            parts.append(_PIECE[kind])
+            loose.append(kind in _WILDCARDS)
+            at_start = False
         if kind == "value" and template[match.end() :].startswith("%"):
             percent = True
         position = match.end()
-    parts.append(_literal(template[position:], first=position == 0))
+    rest = template[position:]
+    parts.append(_literal(rest, first=at_start))
+    words.extend(rest.lower().split())
+    loose.append(False)
+    for index, is_loose in enumerate(loose):
+        if is_loose:
+            if index:
+                parts[index - 1] = _SPACE_AT_END_RE.sub("", parts[index - 1])
+            if index + 1 < len(parts):
+                parts[index + 1] = _SPACE_AT_START_RE.sub("", parts[index + 1])
     lead = " ".join(word.lower() for word in _LEAD_WORDS_RE.findall(template[: found[0].start()]))
-    return (
-        re.compile("".join(parts), re.IGNORECASE),
-        offset,
-        frozenset(match.group(1).removesuffix("-1") for match in found),
-        lead,
-        percent,
-    )
+    # What is left of whitespace that stood between two wildcards is nothing
+    try:
+        compiled = re.compile("".join(part for part in parts if part), re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"{where}: {template!r} cannot be read: {exc}") from exc
+    return compiled, offset, frozenset(kinds), lead, percent, tuple(words)
 
 
 def fill_placeholders(text: str, groups: Mapping[str, Any]) -> str:
@@ -234,13 +276,13 @@ def compile_item(item: Any, *, kind: str, where: str) -> Pattern:
         raise ValueError(f"{place}: {'a template' if regex is None else 'regex'} must be a non-empty string")
 
     if regex is None:
-        compiled, offset, reads, lead, percent = _template(source.strip(), place)
+        compiled, offset, reads, lead, percent, must = _template(source.strip(), place)
     else:
         try:
             compiled = re.compile(source)
         except re.error as exc:
             raise ValueError(f"{place}: bad regular expression {source!r}: {exc}") from exc
-        offset, lead, percent = 0, "", False
+        offset, lead, percent, must = 0, "", False, ()
         reads = frozenset(name for name in PLACEHOLDERS if name in compiled.groupindex)
     if not reads.intersection(_READS[kind]):
         raise ValueError(f"{place}: {source!r} reads none of {list(_READS[kind])}, so it is no {kind} item")
@@ -251,6 +293,7 @@ def compile_item(item: Any, *, kind: str, where: str) -> Pattern:
         lead=lead,
         reads=reads,
         percent=percent,
+        must=must,
         **extra,
     )
 
@@ -264,6 +307,7 @@ def _item_key(item: Pattern) -> tuple[Any, ...]:
         item.lead,
         tuple(sorted(item.reads)),
         item.percent,
+        item.must,
         item.name,
         item.label,
         item.unit,

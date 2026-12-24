@@ -9,7 +9,7 @@ import pytest
 from grove.api import Task
 from grove.runtime._contracts import WatchSpec
 from grove.runtime.patterns import compile_output
-from grove.runtime.progress import SERIES_POINT_CAP, parse_progress
+from grove.runtime.progress import DECLARED_LINE_CHARS, SERIES_POINT_CAP, parse_progress
 
 # What the built-in methods declare (``methods/*/method.yml``): the line that counts the stage that is running, a
 # step line, a bar that redraws its line, and a line a progress bar starts
@@ -250,6 +250,17 @@ def test_output_that_states_nothing_is_not_an_error() -> None:
     assert parse_progress("Starting...\nLoaded data\n") == {"progress": None, "series": {}}
     assert parse_progress("") == {"progress": None, "series": {}}
     assert parse_progress("Epoch 2/5\n", None)["progress"] is None
+
+
+def test_a_declaration_reads_the_first_part_of_a_long_line() -> None:
+    """A progress statement or a reading is short, so a declaration looks for it in the first
+    ``DECLARED_LINE_CHARS`` of a line; the plain syntax reads the whole line."""
+    section = {"metrics": [{"template": "{name}={value}", "name": "read"}]}
+    assert DECLARED_LINE_CHARS == 2048
+    near, far = "7 " * 750 + "loss=0.3\n", "7 " * 1500 + "loss=0.4\n"
+    assert _curves(_read(near, section)) == {"read": {"unit": None, "points": [[1.0, 0.3]]}}
+    assert _curves(_read(far, section)) == {"loss": {"unit": None, "points": [[1.0, 0.4]]}}
+    assert _curves(_read(far)) == {"loss": {"unit": None, "points": [[1.0, 0.4]]}}
 
 
 def test_a_watch_declares_the_patterns_of_its_metrics_and_each_names_its_value() -> None:

@@ -22,6 +22,11 @@ from grove.spec import METRIC_UNITS, convert_metric_value, split_metric_key
 # How many points of one curve are kept: the latest ones (a panel takes 2000 points at the most)
 SERIES_POINT_CAP: Final[int] = 2000
 
+# How much of a line a declaration is read in. A progress statement or a reading is short; a line that is neither
+# (a table row, a JSON document on one line) is walked by each of its wildcards, at a cost that grows with the
+# square of the line's length. The plain syntax is read in the whole line
+DECLARED_LINE_CHARS: Final[int] = 2048
+
 LINE_END_RE: Final[re.Pattern[str]] = re.compile(r"\r\n|\r|\n")
 
 # Lines that say only how far along things are
@@ -177,8 +182,13 @@ def _declared(
     # progress items that read values too
     numbers = {id(item): number for number, item in enumerate((*patterns.metrics, *patterns.progress), 1)}
     for line_no, line in enumerate(lines):
+        head = line[:DECLARED_LINE_CHARS]
+        lowered = head.lower()
         for item in (*patterns.progress, *patterns.metrics):
-            for match in item.regex.finditer(line):
+            # A template's own words are in every line it reads: a line that lacks one is not searched
+            if any(word not in lowered for word in item.must):
+                continue
+            for match in item.regex.finditer(head):
                 groups = match.groupdict()
                 value = _number(groups.get("value"))
                 if value is not None:
@@ -254,4 +264,10 @@ def parse_progress(text: str, patterns: OutputPatterns | Sequence[str] | None = 
     return {"progress": progress if progress is not None else _plain_progress(lines, stated), "series": series}
 
 
-__all__ = ["LINE_END_RE", "SERIES_POINT_CAP", "output_lines", "parse_progress"]
+__all__ = [
+    "DECLARED_LINE_CHARS",
+    "LINE_END_RE",
+    "SERIES_POINT_CAP",
+    "output_lines",
+    "parse_progress",
+]

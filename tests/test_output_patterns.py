@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -193,12 +194,52 @@ def test_a_regular_expression_is_a_declaration_too() -> None:
         ({"metrics": [{"regex": "(?P<value>["}]}, "bad regular expression"),
         ({"metrics": ["{regex: 'x'}"]}, "reads none of ['value']"),
         ({"metrics": ["{regex: 'x'"]}, "is neither a template nor an item"),
+        ({"metrics": ["{name}={value}, {name}={value}"]}, "writes {name}, {value} more than once"),
     ],
 )
 def test_what_is_refused_and_where_it_says_so(section: Any, where: str) -> None:
     with pytest.raises(ValueError, match=re.escape(where)):
         normalise_output(section)
     assert normalise_output(None) == {"progress": [], "metrics": []}
+
+
+# A line that keeps looking like the start of a progress bar and never is one
+_MANY_A_BAR_STARTS = "x" * 40 + " a " + "y" * 40 + " b; loss=0.5; 37%| " + "z" * 40
+
+
+def test_a_template_costs_no_more_than_its_line() -> None:
+    """What a declaration makes the base do is bounded by the line it reads. No two quantifiers in a row match
+    the same characters (the whitespace beside a wildcard is the wildcard's), a template that starts with
+    ``{*}`` is compiled without it (a match is the leftmost there is either way), two ``{*}`` in a row are one,
+    and however long a line is, a declaration reads its first ``DECLARED_LINE_CHARS`` only. Before this the line
+    below took seconds, the square of its length and more."""
+    bars = compile_output({"progress": ["{percent}|{*}| {done}/{total} [{*}"]})
+    wildcard, space = r"(?:\.\*\?|\[\^\\r\\n\]\*\?)", r"(?:\\s\*|\\s\+)"
+    assert not re.search(f"{space}{wildcard}|{wildcard}{space}", bars.progress[0].regex.pattern)
+    assert parse_progress(" 37%|### | 1850/5000 [00:12<00:20, 150it/s]", bars)["progress"]["done"] == 1850
+    led = compile_output({"metrics": ["{*}loss={value}"]})
+    plain = compile_output({"metrics": ["loss={value}"]})
+    assert led.metrics[0].regex.pattern == plain.metrics[0].regex.pattern
+    assert parse_progress("val_loss=0.3\n", led) == parse_progress("val_loss=0.3\n", plain)
+    (twice,) = compile_output({"progress": ["{*} {*}{done}/{total}"]}).progress
+    assert twice.regex.pattern.count(".*?") == 1 and twice.lead == ""
+    started = time.perf_counter()
+    out = parse_progress(_MANY_A_BAR_STARTS * 2048, compile_output({"progress": BUILT_IN_PROGRESS}))
+    assert time.perf_counter() - started < 1.0
+    assert out["progress"] is None and out["series"]["loss"]["count"] == 2048
+
+
+def test_a_line_without_a_template_s_own_words_is_not_searched() -> None:
+    """A template's words as it was written are in every line it reads, whichever case either is in: a line that
+    lacks one is not searched for it. A regular expression has no words of its own and is always searched for."""
+    (stage,) = compile_output({"progress": ["Epoch {done-1}/{total}"]}).progress
+    assert stage.must == ("epoch", "/")
+    tuning = compile_output({"metrics": ["Fine tune {value}"]})
+    assert tuning.metrics[0].must == ("fine", "tune")
+    assert parse_progress("FINE\tTUNE 0.3\n", tuning)["series"]["指标 1"]["points"] == [[1.0, 0.3]]
+    assert parse_progress("retune 0.3\n", tuning)["series"] == {}
+    (regex,) = compile_output({"metrics": [{"regex": "x (?P<value>\\d)"}]}).metrics
+    assert regex.must == ()
 
 
 def test_one_item_written_alone_stands_for_a_list_of_one() -> None:
