@@ -27,6 +27,9 @@ SERIES_POINT_CAP: Final[int] = 2000
 # square of the line's length. The plain syntax is read in the whole line
 DECLARED_LINE_CHARS: Final[int] = 2048
 
+# What an item reads that says how far along a job is
+_STATED: Final[frozenset[str]] = frozenset({"done", "total", "percent", "label"})
+
 LINE_END_RE: Final[re.Pattern[str]] = re.compile(r"\r\n|\r|\n")
 
 # Lines that say only how far along things are
@@ -139,6 +142,17 @@ def _said(item: Pattern, groups: Mapping[str, Any]) -> str:
     return " ".join(word for word in words if word)
 
 
+def _states(groups: Mapping[str, Any]) -> bool:
+    """Whether a match says anything of how far along a job is: what ``_stated`` returns ``None`` without."""
+    done, total, percent = groups.get("done"), groups.get("total"), groups.get("percent")
+    return (
+        (done is not None and _count(done) is not None)
+        or (total is not None and _count(total) is not None)
+        or (percent is not None and _number(percent) is not None)
+        or bool(str(groups.get("label") or "").strip())
+    )
+
+
 def _stated(item: Pattern, groups: Mapping[str, Any]) -> dict[str, Any] | None:
     """What one declared item read of how far along a job is in the line it matched; ``None`` where it read none."""
     done, total = _count(groups.get("done")), _count(groups.get("total"))
@@ -174,6 +188,7 @@ def _declared(
     the order declared. What an item read is ``(start, end)`` in its line, so the plain syntax leaves it alone.
     The progress is the last one stated, and in one line the first item's."""
     progress: dict[str, Any] | None = None
+    last: tuple[Pattern, Mapping[str, Any]] | None = None
     progress_line = -1
     found: dict[str, dict[str, Any]] = {}
     taken: dict[int, list[tuple[int, int]]] = {}
@@ -181,39 +196,49 @@ def _declared(
     # A curve no name was given is called by its item's number: the metric items count from one, then the
     # progress items that read values too
     numbers = {id(item): number for number, item in enumerate((*patterns.metrics, *patterns.progress), 1)}
+    items = (*patterns.progress, *patterns.metrics)
     for line_no, line in enumerate(lines):
         head = line[:DECLARED_LINE_CHARS]
         lowered = head.lower()
-        for item in (*patterns.progress, *patterns.metrics):
+        for item in items:
             # A template's own words are in every line it reads: a line that lacks one is not searched
-            if any(word not in lowered for word in item.must):
-                continue
-            for match in item.regex.finditer(head):
-                groups = match.groupdict()
-                value = _number(groups.get("value"))
-                if value is not None:
-                    by_step = "step" in groups
-                    entry = found.setdefault(
-                        _series_name(item, groups, numbers[id(item)]),
-                        {"unit": None, "points": [], "x": "step" if by_step else "index", "count": 0},
-                    )
-                    entry["count"] += 1
-                    # The step a pattern names, else the number of the time this metric was printed
-                    step = _number(groups.get("step")) if by_step else None
-                    x = step if step is not None else float(entry["count"])
-                    unit = item.unit or _unit(groups.get("unit")) or ("pct" if item.percent else None)
-                    _add_point(entry, x, value, unit)
-                    if item.metric:
-                        entry["metric"] = item.metric
-                    taken.setdefault(line_no, []).append((match.start(), match.end()))
-                read = _stated(item, groups)
-                if read is not None:
-                    taken.setdefault(line_no, []).append((match.start(), match.end()))
-                    stated.add(line_no)
-                    if line_no > progress_line:
-                        progress, progress_line = read, line_no
+            for word in item.must:
+                if word not in lowered:
+                    break
+            else:
+                for match in item.regex.finditer(head):
+                    groups = match.groupdict()
+                    spans = None
+                    raw = groups.get("value")
+                    value = _number(raw) if raw is not None else None
+                    if value is not None:
+                        by_step = "step" in groups
+                        name = _series_name(item, groups, numbers[id(item)])
+                        entry = found.get(name)
+                        if entry is None:
+                            entry = {"unit": None, "points": [], "x": "step" if by_step else "index", "count": 0}
+                            found[name] = entry
+                        entry["count"] += 1
+                        # The step a pattern names, else the number of the time this metric was printed
+                        step = _number(groups.get("step")) if by_step else None
+                        x = step if step is not None else float(entry["count"])
+                        unit = item.unit or _unit(groups.get("unit")) or ("pct" if item.percent else None)
+                        _add_point(entry, x, value, unit)
+                        if item.metric:
+                            entry["metric"] = item.metric
+                        spans = taken.setdefault(line_no, [])
+                        spans.append((match.start(), match.end()))
+                    if not item.reads.isdisjoint(_STATED) and _states(groups):
+                        if spans is None:
+                            spans = taken.setdefault(line_no, [])
+                        spans.append((match.start(), match.end()))
+                        stated.add(line_no)
+                        if line_no > progress_line:
+                            last, progress_line = (item, groups), line_no
     for entry in found.values():
         entry["points"] = entry["points"][-SERIES_POINT_CAP:]
+    # The progress is the last one stated, so it is said once, after the last line
+    progress = _stated(*last) if last is not None else None
     return progress, found, taken, stated
 
 
