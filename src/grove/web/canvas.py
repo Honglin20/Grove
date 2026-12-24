@@ -5,9 +5,12 @@ and the widths drawings are laid out for."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, NamedTuple, TypeVar, cast
 
 from grove.plot.charts import render_panel, render_panel_svg, render_task_strip
 from grove.spec import PanelType
@@ -28,6 +31,47 @@ CANVAS_MIN_UNITS: int = 560
 CANVAS_SIDE_UNITS: int = 70
 
 _VIEWBOX_RE: re.Pattern[str] = re.compile(r'viewBox="0 0 ([0-9]+) ([0-9]+)"')
+
+# Drawings by what they were drawn from. A run's database changes many times a minute while its panels do
+# not change at all, and one reading of a run places its panels twice (again after the base's own charts are
+# put first): a chart made from the same content at the same width is not made again
+# (``docs/status/2026-12-23-node-page-work-order.md``, WP7)
+_DRAWINGS: OrderedDict[tuple[str, str, int], Any] = OrderedDict()
+_DRAWINGS_KEPT: int = 128
+
+
+def _of_what(panel: Mapping[str, Any]) -> str:
+    """What a drawing is drawn from, as one short name: the panel's whole content."""
+    content = json.dumps(panel, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha1(content.encode("utf-8")).hexdigest()
+
+
+_T = TypeVar("_T")
+
+
+def drawn_before(kind: str, panel: Mapping[str, Any], width: int, draw: Callable[[int], _T]) -> _T:
+    """The drawing of ``panel`` laid out for ``width``: one made before from the same content, else ``draw(width)``
+    (and kept for the next reading)."""
+    key = (kind, _of_what(panel), width)
+    found = _DRAWINGS.get(key)
+    if found is not None:
+        _DRAWINGS.move_to_end(key)
+        return cast(_T, found)
+    found = draw(width)
+    _DRAWINGS[key] = found
+    while len(_DRAWINGS) > _DRAWINGS_KEPT:
+        _DRAWINGS.popitem(last=False)
+    return cast(_T, found)
+
+
+def chart_card(panel: Mapping[str, Any], width: int) -> str:
+    """A chart panel as the page shows it, drawn once for its content and width."""
+    return drawn_before("card", panel, width, lambda w: str(render_panel(panel, width=w)))
+
+
+def process_drawing(panel: Mapping[str, Any], width: int) -> tuple[str, str]:
+    """The drawing and the legend of the panel the canvas shows, drawn once for its content and width."""
+    return drawn_before("canvas", panel, width, lambda w: render_panel_svg(panel, width=w))
 
 
 def _canvas(
@@ -113,7 +157,7 @@ def _steps_canvas(
             status=status,
             otherwise=status_sentence,
         ),
-        render_panel_svg(panel, width=width),
+        process_drawing(panel, width),
         [_step_node(s) for s in steps],
     )
     strip = [
@@ -137,11 +181,15 @@ def _svg_units(svg_html: str) -> list[int]:
 
 
 def _lineage_now_label(candidates: Sequence[Mapping[str, Any]], best: Any, nodes: Sequence[Mapping[str, Any]]) -> str:
-    """``已完成 N 个节点 · M 个进行中 · 当前最优 <name>``: the best candidate by its name, where it has one."""
+    """``已完成 N 个节点 · M 个进行中 · K 个未完成 · 当前最优 <name>``: the best candidate by its name, where it
+    has one. What is unfinished is counted only where the run is over and a node was left running."""
     parts = [f"已完成 {sum(1 for n in candidates if n.get('state') == 'done')} 个节点"]
     running = sum(1 for n in candidates if n.get("state") == "running")
     if running > 0:
         parts.append(f"{running} 个进行中")
+    unfinished = sum(1 for n in candidates if n.get("state") == "unfinished")
+    if unfinished > 0:
+        parts.append(f"{unfinished} 个未完成")
     if best:
         named = next((n for n in nodes if str(n.get("id")) == str(best)), None)
         parts.append(f"当前最优 {clip(one_line(named.get('name')) if named else '', _BEST_NAME_CHARS) or best}")
@@ -159,7 +207,7 @@ def _lineage_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any
         "lineage",
         str(panel.get("title") or "候选树"),
         _lineage_now_label(candidates, best, nodes),
-        render_panel_svg(panel, width=width),
+        process_drawing(panel, width),
         [_canvas_node(n) for n in nodes],
         best=best,
     )
@@ -253,7 +301,7 @@ def place_panels(panels: Sequence[Mapping[str, Any]], full_units: int, half_unit
                 placed = placed._replace(process=panel)
         else:
             span = int(panel.get("span") or 1)
-            placed.charts.append(render_panel(panel, width=full_units if span >= 2 else half_units))
+            placed.charts.append(chart_card(panel, full_units if span >= 2 else half_units))
             placed.chart_meta.append({"id": str(panel.get("id") or ""), "type": str(kind), "span": span})
     return placed
 
@@ -294,7 +342,10 @@ __all__ = [
     "CANVAS_SIDE_UNITS",
     "DEFAULT_CHART_UNITS",
     "canvas_of_run",
+    "chart_card",
     "chart_widths",
+    "drawn_before",
     "half_chart_width",
     "place_panels",
+    "process_drawing",
 ]

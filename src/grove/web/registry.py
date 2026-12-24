@@ -6,17 +6,45 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from grove.runtime.baseline import BASELINE_FILE
+from grove.runtime.engine_mark import ENGINE_FILE, engine_of
+from grove.runtime.patterns import PATTERNS_FILE
 from grove.spec import resolve_grove_home
 from grove.web.files import file_stamp
 from grove.web.payload import build_run_summary
 from grove.web.status import ACTIVE_STATUS_ORDER, TERMINAL_RUN_STATUSES
+
+_SEP = os.sep
+
+
+def _plans_stamp(tasks_dir: Path) -> tuple[int, int, int]:
+    """``(count, newest mtime, total size)`` of the ``plan.md`` files in a run's task directories.
+
+    Each is asked for by its path, after one listing of the task directories. A walk that opens every task
+    directory to look for the file costs ten times as much on Windows, and this is read with every answer
+    about a run that is still going (``docs/status/2026-12-23-node-page-work-order.md``, WP7).
+    """
+    count, newest, total = 0, 0, 0
+    try:
+        with os.scandir(tasks_dir) as entries:
+            for entry in entries:
+                try:
+                    stat = os.stat(entry.path + _SEP + "plan.md")
+                except OSError:
+                    continue  # there is none (an empty one has a time)
+                count += 1
+                newest = max(newest, stat.st_mtime_ns)
+                total += stat.st_size
+    except OSError:
+        pass
+    return count, newest, total
 
 
 class ProjectRegistryReader:
@@ -28,6 +56,8 @@ class ProjectRegistryReader:
         self._lock = threading.Lock()
         # Per run dir: ``(count, newest mtime, total size)`` of its tasks' ``plan.md`` files
         self._plan_stamps: dict[str, tuple[int, int, int]] = {}
+        # Per run dir: the logs of its running jobs, which change while nothing else does
+        self._job_logs: dict[str, tuple[str, ...]] = {}
         # Run dirs that ended: nothing under them changes any more, so their stamps are not looked up again
         self._settled: set[str] = set()
 
@@ -94,32 +124,47 @@ class ProjectRegistryReader:
             with self._lock:
                 self._settled.add(str(run_dir))
 
-    def run_stamp(self, run_dir: Path) -> tuple[Any, ...]:
+    def note_job_logs(self, run_dir: Path, logs: Sequence[str]) -> None:
+        """Remember the logs of the jobs a run's payload says how far along: their stamps join the run's."""
+        with self._lock:
+            self._job_logs[str(run_dir)] = tuple(sorted(set(logs)))
+
+    def run_stamp(
+        self, run_dir: Path, *, with_jobs: bool = True, plans: tuple[int, int, int] | None = None
+    ) -> tuple[Any, ...]:
         """What a run's payload is read from, as file stamps: the database and its write-ahead log, the panels,
-        the baseline, and the ``plan.md`` files that name tree nodes. When none changed, the payload is the
-        one sent before."""
+        the baseline, the ``plan.md`` files that name tree nodes, and (``with_jobs``) the logs of the running
+        jobs, which say how far along they are. When none changed, the payload is the one sent before.
+
+        ``plans`` is that stamp of the ``plan.md`` files as read a moment ago in the same answer: the task
+        directories are then not walked a second time.
+        """
         base = (
             file_stamp(run_dir / "grove.db"),
             file_stamp(run_dir / "grove.db-wal"),
             file_stamp(run_dir / "views.json"),
             file_stamp(run_dir / BASELINE_FILE),
+            file_stamp(run_dir / PATTERNS_FILE),
         )
         key = str(run_dir)
-        plans = self._plan_stamps.get(key)
-        if plans is None or key not in self._settled:
-            count, newest, total = 0, 0, 0
-            try:
-                for path in (run_dir / "tasks").glob("*/plan.md"):
-                    mtime, size = file_stamp(path)
-                    count += 1
-                    newest = max(newest, mtime)
-                    total += size
-            except OSError:
-                pass
-            plans = (count, newest, total)
+        remembered = self._plan_stamps.get(key)
+        if plans is not None:
+            found = plans
+        elif remembered is None or key not in self._settled:
+            found = _plans_stamp(run_dir / "tasks")
+        else:
+            found = remembered
+        if found is not remembered:
             with self._lock:
-                self._plan_stamps[key] = plans
-        return base, plans
+                self._plan_stamps[key] = found
+        logs = self._job_logs.get(key, ()) if with_jobs and key not in self._settled else ()
+        # Whether the process that advances the run is still there (``runtime/engine_mark``): its going is
+        # written in no file of the run, so the page is told of it by the stamp changing. A run that is over
+        # does not depend on it.
+        engine = None
+        if key not in self._settled:
+            engine = (file_stamp(run_dir / ENGINE_FILE), engine_of(run_dir)["alive"])
+        return base, found, tuple(file_stamp(Path(named)) for named in logs), engine
 
     def task_stamp(self, run_dir: Path, task_id: str) -> tuple[Any, ...]:
         """What one task's detail and log are read from, as file stamps."""
@@ -134,7 +179,7 @@ class ProjectRegistryReader:
         if reg_dir.is_dir():
             out.extend(("registry", jf.name, file_stamp(jf)) for jf in sorted(reg_dir.glob("*.json")))
         for proj, rdir in self._run_dirs(project_filter):
-            out.append((proj["project_id"], rdir.name, self.run_stamp(rdir)))
+            out.append((proj["project_id"], rdir.name, self.run_stamp(rdir, with_jobs=False)))
         return out
 
     def list_runs(self, *, project_filter: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

@@ -1,8 +1,9 @@
 """Recursive decomposition within one Grove run. Only measured whole models advance the version."""
 
 import json
+import math
 
-from grove.api import Attention, Finish, Method, Note, Resumed, Started, Task, TaskFailed, thaw_json_value
+from grove.api import Attention, Finish, Method, Note, Resumed, Started, Task, TaskFailed, set_baseline, thaw_json_value
 
 from . import orders, research
 from .contracts import (
@@ -21,6 +22,8 @@ from .contracts import (
 from .panels import publish
 
 _PREPARE_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner", "prepare")
+# What the unchanged model measured is called on every chart of the run
+_BASELINE_LABEL = "基线：未改动的代码"
 
 
 def _make_prepare_task(ctx):
@@ -114,7 +117,13 @@ def _outcome(ctx, node, status, reason):
     return [orders.agent(ctx, root, "plan")]
 
 
-def _measure(ctx, n, stage, out):
+def _measured(n):
+    """The finite numbers the model of ``n`` measured: its training measurement over its probe's."""
+    merged = {**n.get("probe", {}), **n.get("train", {})}
+    return {k: v for k, v in merged.items() if type(v) in (float, int) and math.isfinite(v)}
+
+
+def _measure(ctx, n, stage, out, task_id):
     cfg = effective_cfg(ctx)
     s = ctx.state
     if n["round"] == 0 and stage == "probe":
@@ -125,6 +134,10 @@ def _measure(ctx, n, stage, out):
     metrics = out["metrics"]
     require(isinstance(metrics, dict), "Expected measurement object")
     n[stage] = metrics
+    if n["round"] == 0:
+        # What the unchanged model measures is the baseline of the run: once its probe is in, and again once
+        # its full training measurement is
+        set_baseline(ctx, _BASELINE_LABEL, _measured(n), task_id=task_id)
     # The control needs a full score even when below the candidate shortlisting threshold.
     screen = n["round"] != 0 or cfg.get("mode") != "research"
     if stage == "probe":
@@ -271,7 +284,7 @@ def _task(ctx, n, event):
         if n["role"] == "executor":
             return _settle(ctx, n, True, n["report"])
         return [orders.agent(ctx, n, "review")]
-    return _measure(ctx, n, n["stage"], out)
+    return _measure(ctx, n, n["stage"], out, event.task.id)
 
 
 def _on_prepare(ctx, event):

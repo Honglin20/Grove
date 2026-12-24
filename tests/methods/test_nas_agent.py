@@ -45,6 +45,7 @@ import pytest
 
 from grove.api import (
     Action,
+    Attention,
     CommitInfo,
     CommitQueryProtocol,
     ContextProtocol,
@@ -67,6 +68,7 @@ from grove.plot.validator import PanelValidator
 from grove.runtime.loader import load_method, parse_method_manifest
 from grove.runtime.run import RuntimeEngine
 from grove.spec import FailReason, HostName, NotesPolicy, RunStatus, TaskKind, TaskStatus
+from grove.web.nodes import node_facts
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -174,6 +176,8 @@ class _HarnessDriver:
             "goal": "Optimize TinyNet 2D Pareto front (accuracy up, params down)",
             "probe_cmd": ["python3", "scripts/probe.py", "--out", "$OUTPUT_JSON"],
             "train_cmd": ["python3", "scripts/train.py", "--out", "$OUTPUT_JSON"],
+            # The pipeline tests start at the first proposal; the baseline is the subject of TestBaselineAndTargets
+            "calibrate_baseline": False,
             **(dict(overrides or {})),
         }
         self.inputs = self.loaded.validate_inputs(raw_inputs)
@@ -192,6 +196,8 @@ class _HarnessDriver:
         self.latest_panels: list[dict[str, Any]] = []
         self.headlines: list[tuple[str, bool]] = []
         self.logs: list[str] = []
+        # What the method asked the runtime to record as the run's baseline: (label, metrics, task_id)
+        self.baselines: list[tuple[str | None, dict[str, Any], str | None]] = []
         self._seed = seed
         self._seq = 0
         self._task_seq = 0
@@ -242,6 +248,10 @@ class _HarnessDriver:
 
             def log(self, text: str) -> None:
                 driver.logs.append(text)
+
+            def set_baseline(self, label: Any, metrics: Any, task_id: Any = None) -> None:
+                # The runtime records it in baseline.json; here it is only remembered
+                driver.baselines.append((label, json.loads(json.dumps(dict(metrics))), task_id))
 
         ctx = _Ctx()
         actions = self.method.on_event(ctx, event)
@@ -379,7 +389,12 @@ class TestManifestPurityAndHostInstall:
             "primary_direction",
             "secondary_metric",
             "secondary_direction",
+            "calibrate_baseline",
+            "primary_must_hold",
+            "secondary_target_ratio",
             "train_output_regex",
+            "probe_metrics_regex",
+            "train_metrics_regex",
         }
         assert set(manifest["inputs_schema"].keys()) == expected_inputs
 
@@ -411,6 +426,12 @@ class TestManifestPurityAndHostInstall:
         assert defaults["secondary_metric"] == "params"
         assert defaults["secondary_direction"] == "min"
         assert defaults["train_output_regex"] == ""
+        # A run measures its baseline first and asks the primary metric to hold, unless told otherwise
+        assert defaults["calibrate_baseline"] is True
+        assert defaults["primary_must_hold"] is True
+        assert defaults["secondary_target_ratio"] == 1.0
+        assert defaults["probe_metrics_regex"] == []
+        assert defaults["train_metrics_regex"] == []
 
         with pytest.raises(ValueError, match="primary_direction"):
             loaded.validate_inputs(
@@ -1098,6 +1119,319 @@ class TestNasWebPanelsAndSvgRendering:
 
 
 # ---------------------------------------------------------------------------
+# 5b. The baseline, the targets, what a node carries and what a task is called
+#     (docs/status/2026-12-23-node-page-work-order.md, WP9)
+# ---------------------------------------------------------------------------
+
+CALIBRATED: dict[str, Any] = {
+    "calibrate_baseline": True,
+    "max_architectures": 1,
+    "max_concurrent": 1,
+}
+
+
+def _panel(drv: _HarnessDriver, panel_id: str) -> dict[str, Any]:
+    return next(p for p in drv.latest_panels if p["id"] == panel_id)
+
+
+def _lineage_node(drv: _HarnessDriver, node_id: str) -> dict[str, Any]:
+    return next(n for n in _panel(drv, "nas-lineage")["data"]["nodes"] if n["id"] == node_id)
+
+
+def _stat(drv: _HarnessDriver, item_id: str) -> dict[str, Any]:
+    return next(item for item in _panel(drv, "nas-stats")["data"]["items"] if item["id"] == item_id)
+
+
+def _to_probe(drv: _HarnessDriver, baseline_output: Mapping[str, Any]) -> str:
+    """Start a calibrated run with one candidate at a time, measure its baseline and take its first proposal to
+    its evaluation; the evaluation task's id."""
+    [(baseline_tid, _)] = drv.step(Started())
+    [(architect_tid, _)] = drv.complete_script(baseline_tid, output_json=dict(baseline_output))
+    [(coder_tid, _)] = drv.complete_agent(
+        architect_tid,
+        deliverables={"proposal.json": {"arch_name": "NarrowVGG_ChannelHalving", "hypothesis": "Fewer channels"}},
+    )
+    [(probe_tid, _)] = drv.complete_agent(coder_tid, deliverables={"impl.json": {}})
+    return probe_tid
+
+
+class TestBaselineAndTargets:
+    def test_the_baseline_is_measured_before_any_proposal(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(
+            tmp_path,
+            overrides={
+                "calibrate_baseline": True,
+                "secondary_metric": "latency_ms",
+                "secondary_direction": "min",
+            },
+        )
+        [(baseline_tid, task)] = drv.step(Started())
+        assert task.kind == TaskKind.SCRIPT and task.name == "baseline"
+        assert task.title == "基线评测：未改动的代码"
+        assert list(task.argv) == list(drv.inputs["probe_cmd"]) and dict(task.workdir or {})["from"] == "HEAD"
+        assert task.timeout == "10m" and task.watch is not None and task.watch["idle_timeout"] == "20m"
+        # Nothing is proposed while the baseline is being measured, whatever else happens
+        assert drv.step(Note("Try squeeze-and-excitation")) == []
+        assert drv.step(Resumed(after=30.0)) == []
+        assert [view.name for view in drv.tasks.list(status="running")] == ["baseline"]
+        assert drv.baselines == []
+
+        started = drv.complete_script(
+            baseline_tid, output_json={"accuracy": 0.9914, "latency_us": 1351, "params": 541610, "proxy_score": 0.9}
+        )
+        # Only now are proposals asked for
+        assert [action.name for _, action in started] == ["architect", "architect"]
+        assert drv.baselines == [("基线：未改动的代码", {"accuracy": 0.9914, "latency_ms": 1.351}, baseline_tid)]
+        assert drv.state["calibrating"] is False and drv.state["baseline"]["task_id"] == baseline_tid
+
+    def test_a_failed_baseline_stops_and_asks_instead_of_proposing(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(tmp_path, overrides={"calibrate_baseline": True})
+        [(baseline_tid, _)] = drv.step(Started())
+        asked = drv.fail_task(baseline_tid, reason=FailReason.EXIT, message="can't open file 'scripts/probe.py'")
+        assert len(asked) == 1 and isinstance(asked[0][1], Attention)
+        assert "scripts/probe.py" in asked[0][1].message
+        assert drv.tasks.list(name="architect") == [] and drv.baselines == []
+        # The run waits for the person: a note changes nothing, and the run is not over
+        assert drv.step(Note("go on")) == []
+        # The person who was asked says to go on: the baseline is measured again, not skipped
+        [(again, task)] = drv.step(Resumed(after=60.0))
+        assert task.name == "baseline" and task.title == "基线评测：未改动的代码"
+        # An output that says nothing the run measures is no measurement either
+        asked = drv.complete_script(again, output_json={"valid": True})
+        assert len(asked) == 1 and isinstance(asked[0][1], Attention)
+        assert "accuracy" in asked[0][1].message and "params" in asked[0][1].message
+        assert drv.baselines == []
+        [(third, _)] = drv.step(Resumed(after=120.0))
+        started = drv.complete_script(third, output_json={"accuracy": 0.9, "proxy_score": 0.9})
+        assert [action.name for _, action in started] == ["architect", "architect"] and len(drv.baselines) == 1
+
+    def test_without_calibration_the_search_starts_at_once(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(
+            tmp_path,
+            overrides={
+                "calibrate_baseline": False,
+                "max_architectures": 1,
+                "max_concurrent": 1,
+                "train_cmd": [],
+            },
+        )
+        [(architect_tid, task)] = drv.step(Started())
+        assert task.role == "architect" and task.title == "提出方案 1"
+        [(coder_tid, _)] = drv.complete_agent(architect_tid, deliverables={"proposal.json": {"arch_name": "Wide"}})
+        [(probe_tid, _)] = drv.complete_agent(coder_tid, deliverables={"impl.json": {}})
+        [(reflector_tid, _)] = drv.complete_script(
+            probe_tid, output_json={"accuracy": 0.8, "params": 900, "proxy_score": 0.8}
+        )
+        final = drv.complete_agent(reflector_tid, deliverables={"reflection.json": {}})
+        assert isinstance(final[0][1], Finish) and drv.baselines == [] and drv.state["baseline"] is None
+
+    def test_metrics_are_read_in_the_configured_unit_from_whatever_unit_the_output_used(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(
+            tmp_path,
+            overrides={
+                **CALIBRATED,
+                "train_cmd": [],
+                "secondary_metric": "latency_ms",
+                "secondary_direction": "min",
+            },
+        )
+        probe_tid = _to_probe(drv, {"accuracy": 0.9914, "latency_us": 1351})
+        assert drv.baselines[0][1] == {"accuracy": 0.9914, "latency_ms": 1.351}
+        [(_, action)] = drv.complete_script(
+            probe_tid, output_json={"accuracy": 0.992, "latency_us": 675.2, "proxy_score": 0.9}
+        )
+        assert action.role == "reflector"
+        assert drv.state["architectures"][0]["secondary_val"] == pytest.approx(0.6752)
+        latency = next(item for item in _lineage_node(drv, "a0001")["metrics"] if item["id"] == "latency_ms")
+        assert latency["value"] == pytest.approx(0.6752)
+        assert latency["label"] == "latency_ms（由 latency_us 换算）"
+        # Whatever unit an output writes, the run reads the one it is configured for; a number that names no unit
+        # is taken as it is and is not said to be converted
+        metrics = _load_nas_submodule("metrics")
+        for output, expected, read_as in (
+            ({"latency_us": 1351}, 1.351, "latency_us"),
+            ({"latency_ns": 675200}, 0.6752, "latency_ns"),
+            ({"latency_usec": 700}, 0.7, "latency_usec"),
+            ({"latency_ms": 0.7}, 0.7, None),
+            ({"latency": 675.2}, 675.2, None),
+        ):
+            arch: dict[str, Any] = {}
+            read = metrics.read_metrics(arch, output, "accuracy", "latency_ms")
+            assert read["secondary"] == pytest.approx(expected), output
+            assert arch["converted_from"].get("secondary") == read_as, output
+
+    def test_a_candidate_is_judged_against_the_baseline_and_the_target(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(
+            tmp_path,
+            overrides={
+                **CALIBRATED,
+                "train_cmd": [],
+                "secondary_metric": "latency_ms",
+                "secondary_direction": "min",
+                "secondary_target_ratio": 0.5,
+            },
+        )
+        probe_tid = _to_probe(drv, {"accuracy": 0.9914, "latency_ms": 1.351})
+        [(_, action)] = drv.complete_script(
+            probe_tid, output_json={"accuracy": 0.9899, "latency_ms": 1.354, "proxy_score": 0.8}
+        )
+        assert action.role == "reflector"
+        arch = drv.state["architectures"][0]
+        assert arch["feasible"] is False and arch["terminal_outcome"] == "constraint_rejected"
+        assert arch["rejection_reasons"] == [
+            "accuracy 0.9899 低于基线 0.9914",
+            "latency_ms 1.354 高于目标 0.6755（基线 1.351 × 0.5）",
+        ]
+        assert all(panel["id"] != "nas-pareto" for panel in drv.latest_panels)
+        node = _lineage_node(drv, "a0001")
+        by_id = {item["id"]: item for item in node["metrics"]}
+        assert by_id["accuracy"]["target"] == 0.9914
+        assert by_id["latency_ms"]["target"] == pytest.approx(0.6755)
+        assert node["outcome"] == "rejected"
+        # What the base layer says of it: both metrics missed, each read against the baseline and the target
+        assert node_facts(node, [], None)["summary"] == (
+            "accuracy 0.9899（基线 0.9914，目标 0.9914）未达标 · "
+            "latency_ms 1.354 ms（基线 1.351 ms，目标 0.6755 ms）未达标"
+        )
+
+
+class TestLineageFactsAndTitles:
+    def test_every_task_says_what_it_is_for(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(tmp_path, overrides={**CALIBRATED, "max_coder_retries": 2})
+        [(baseline_tid, task)] = drv.step(Started())
+        assert task.title == "基线评测：未改动的代码"
+        [(architect_tid, task)] = drv.complete_script(baseline_tid, output_json={"accuracy": 0.99, "proxy_score": 0.9})
+        assert task.title == "提出方案 1"
+        [(coder_tid, task)] = drv.complete_agent(
+            architect_tid, deliverables={"proposal.json": {"arch_name": "NarrowVGG_ChannelHalving"}}
+        )
+        assert task.title == "实现方案 1（NarrowVGG_ChannelHalving）"
+        [(probe_tid, task)] = drv.complete_agent(coder_tid, deliverables={"impl.json": {}})
+        assert task.title == "评估方案 1（第 1 次）"
+        # The evaluation could not read the implementation: it is repaired, then evaluated a second time
+        [(repair_tid, task)] = drv.fail_task(probe_tid, reason=FailReason.EXIT, message="shape mismatch")
+        assert task.title == "修复方案 1 的实现（第 1 次）"
+        [(second_probe_tid, task)] = drv.complete_agent(repair_tid, deliverables={"impl.json": {}})
+        assert task.title == "评估方案 1（第 2 次）"
+        started = drv.complete_script(
+            second_probe_tid, output_json={"params": 900, "latency_ms": 1.2, "proxy_score": 0.95}
+        )
+        [(_, train_task)] = started
+        assert train_task.name == "train" and train_task.title == "训练方案 1（NarrowVGG_ChannelHalving）"
+        [(_, task)] = drv.complete_script(started[0][0], output_json={"accuracy": 0.95})
+        assert task.title == "复盘方案 1"
+        # A proposal that fails is asked for again, by name
+        other = _HarnessDriver(tmp_path / "again", overrides={**CALIBRATED})
+        [(base_tid, _)] = other.step(Started())
+        [(architect_tid, _)] = other.complete_script(base_tid, output_json={"accuracy": 0.99, "proxy_score": 0.9})
+        [(_, task)] = other.fail_task(architect_tid, reason=FailReason.AGENT_FAILED, message="bad tool call")
+        assert task.title == "重新提出方案 1（第 2 次）"
+        # The research contract's archive step
+        archive = _load_nas_submodule("decisions").make_nas_archive_task("a0001", "report", "completed", order=1)
+        assert archive.title == "归档方案 1"
+
+    def test_lineage_nodes_carry_their_result_their_stage_and_hang_off_the_baseline(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(
+            tmp_path,
+            overrides={
+                **CALIBRATED,
+                "secondary_metric": "latency_ms",
+                "secondary_direction": "min",
+                "secondary_target_ratio": 0.5,
+            },
+        )
+        [(baseline_tid, _)] = drv.step(Started())
+        [(architect_tid, _)] = drv.complete_script(baseline_tid, output_json={"accuracy": 0.9914, "latency_ms": 1.351})
+        # A candidate whose proposal is not in yet has no name at all: nothing stands in for one
+        proposed = _lineage_node(drv, "a0001")
+        assert "name" not in proposed and proposed["stage"] == {"label": "提案", "index": 1, "total": 5}
+        assert "pending_" not in json.dumps(_panel(drv, "nas-lineage"), ensure_ascii=False)
+        root = _lineage_node(drv, "baseline")
+        assert root["name"] == "基线：未改动的代码" and root["state"] == "done" and root["parent"] is None
+        assert [item["id"] for item in root["metrics"]] == ["accuracy", "latency_ms"]
+        assert root["metrics"][0]["value"] == 0.9914 and root["metrics"][1]["value"] == pytest.approx(1.351)
+        assert proposed["parent"] == "baseline"
+
+        [(coder_tid, _)] = drv.complete_agent(
+            architect_tid, deliverables={"proposal.json": {"arch_name": "NarrowVGG_ChannelHalving"}}
+        )
+        assert _lineage_node(drv, "a0001")["stage"] == {"label": "实现", "index": 2, "total": 5}
+        [(probe_tid, _)] = drv.complete_agent(coder_tid, deliverables={"impl.json": {}})
+        assert _lineage_node(drv, "a0001")["stage"] == {"label": "评估", "index": 3, "total": 5}
+        # The evaluation passed and says nothing yet: the candidate is training, and its node says what it is doing
+        [(train_tid, _)] = drv.complete_script(
+            probe_tid, output_json={"accuracy": 0.9925, "latency_us": 600.0, "proxy_score": 0.95}
+        )
+        training = _lineage_node(drv, "a0001")
+        assert training["stage"] == {"label": "训练", "index": 4, "total": 5} and "metrics" not in training
+        [(reflector_tid, _)] = drv.complete_script(train_tid, output_json={"accuracy": 0.992, "latency_us": 601.0})
+        node = _lineage_node(drv, "a0001")
+        assert node["stage"] == {"label": "复盘", "index": 5, "total": 5}
+        assert node["metrics"] == [
+            {
+                "id": "accuracy",
+                "label": "accuracy",
+                "value": 0.992,
+                "direction": "max",
+                "baseline": 0.9914,
+                "target": 0.9914,
+            },
+            {
+                "id": "latency_ms",
+                "label": "latency_ms（由 latency_us 换算）",
+                "value": pytest.approx(0.601),
+                "direction": "min",
+                "baseline": 1.351,
+                "target": pytest.approx(0.6755),
+            },
+        ]
+        assert "summary" not in node and "outcome" not in node
+        drv.complete_agent(reflector_tid, deliverables={"reflection.json": {}})
+        assert _lineage_node(drv, "a0001")["outcome"] == "accepted"
+        assert _panel(drv, "nas-lineage")["data"]["lanes"][0] == {"id": "baseline", "label": "基线"}
+
+
+class TestPinnedNumbers:
+    def test_nothing_is_the_best_until_a_candidate_beats_the_baseline(self, tmp_path: Path) -> None:
+        def search(sub_dir: Path, candidate: dict[str, Any]) -> _HarnessDriver:
+            drv = _HarnessDriver(
+                sub_dir,
+                overrides={**CALIBRATED, "train_cmd": [], "primary_must_hold": False},
+            )
+            probe_tid = _to_probe(drv, {"accuracy": 0.9914, "params": 541610})
+            [(reflector_tid, _)] = drv.complete_script(probe_tid, output_json={"proxy_score": 0.9, **candidate})
+            drv.complete_agent(reflector_tid, deliverables={"reflection.json": {}})
+            return drv
+
+        below = search(tmp_path / "below", {"accuracy": 0.9899, "params": 900})
+        assert _panel(below, "nas-lineage")["data"]["best"] is None
+        best = _stat(below, "best_primary")
+        assert best["value"] == "—" and best["compare"] == "尚无方案超过基线"
+        assert best["best"] is True and best["caption"] == "最优 accuracy"
+        # The candidate is feasible (nothing was asked of the primary) and sits on the front; it is still not the best
+        assert {point["id"] for point in _panel(below, "nas-pareto")["data"]["points"]} == {"a0001"}
+
+        above = search(tmp_path / "above", {"accuracy": 0.9925, "params": 900})
+        assert _panel(above, "nas-lineage")["data"]["best"] == "a0001"
+        best = _stat(above, "best_primary")
+        assert best["value"] == "0.9925" and best["compare"] == "a0001（NarrowVGG_ChannelHalving）· 比基线高 0.0011"
+
+    def test_the_pinned_numbers_are_in_the_methods_own_units(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(tmp_path, overrides={"calibrate_baseline": True, "max_concurrent": 1, "train_cmd": []})
+        probe_tid = _to_probe(drv, {"accuracy": 0.99, "params": 541610})
+        [(reflector_tid, _)] = drv.complete_script(
+            probe_tid, output_json={"accuracy": 0.995, "params": 900, "proxy_score": 0.95}
+        )
+        assert reflector_tid is not None  # one candidate is evaluated and being reflected on
+        progress = _stat(drv, "arch_progress")
+        assert progress["progress"] is True and progress["value"] == 1 and progress["total"] == 16
+        assert progress["compare"] == "已完成 1 / 16 · 已开始 1 · 进行中 1"
+        assert _stat(drv, "probe_pass_rate")["caption"] == "评估通过率"
+        assert _stat(drv, "probe_pass_rate")["compare"] == "1 / 1 次评估通过"
+        assert _stat(drv, "active_trains")["caption"] == "训练中"
+
+
+# ---------------------------------------------------------------------------
 # 6. Real `RuntimeEngine` + Real Git Worktree + GPU Token Queuing E2E Run
 # ---------------------------------------------------------------------------
 
@@ -1399,6 +1733,15 @@ def build_model(in_dim: int = 8, num_classes: int = 4) -> TinyNet:
         }
         assert (rdir / "run-page.html").is_file()
         assert (rdir / "summary.json").is_file()
+
+        # The run measured its baseline before it proposed anything, and the runtime recorded it (A9.1, A9.10)
+        recorded = json.loads((rdir / "baseline.json").read_text(encoding="utf-8"))
+        assert recorded["label"] == "基线：未改动的代码" and recorded["task_id"]
+        stats = next(p for p in views["panels"] if p["id"] == "nas-stats")
+        rate = next(item for item in stats["data"]["items"] if item["id"] == "probe_pass_rate")
+        # Both evaluations came back before the run ended: none is left out as still running
+        passed, total = (int(part) for part in rate["compare"].split(" 次评估通过")[0].split(" / "))
+        assert total == 2 and rate["value"] == f"{round(100.0 * passed / total):.0f}%"
 
     def test_real_runtime_probe_nan_abort_triggers_coder_debug_repair(self, tmp_path: Path) -> None:
         """Real `jobrun.py` streaming `watch.abort_regex` catches `loss = NaN` from `probe.py`

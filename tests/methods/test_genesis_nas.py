@@ -450,3 +450,84 @@ def test_three_branches_wait_for_last_short_and_restart_on_promoted_base(tmp_pat
         assert sim.done(t, {"action": "reject", "reason": "no change"}) == []
     (finish,) = sim.done(tasks[2], {"action": "reject", "reason": "no change"})
     assert finish.task_id == sim.state["history"][1]["task"]
+
+
+# ---------- WP10: the start point as the baseline, what each node measured, progress ----------
+
+
+def _recording(sim):
+    """Let the simulation record the baseline the method reports, as the engine's context does."""
+    sim.baselines = []
+    sim.set_baseline = lambda label, metrics, task_id=None: sim.baselines.append((label, metrics, task_id))
+    return sim
+
+
+def _cards(sim):
+    return {node["id"]: node for node in sim.panels["tree"]["nodes"]}
+
+
+def _readings(node):
+    return [(metric["id"], metric["value"], metric["direction"]) for metric in node.get("metrics", [])]
+
+
+def test_the_start_point_is_reported_as_the_baseline(tmp_path):
+    sim = _recording(Simulation(tmp_path))
+    (baseline,) = sim.send(Started())
+    assert baseline.name == "probe" and sim.baselines == []
+    (train,) = sim.done(baseline, probe(accuracy=0.9))
+    # What the unchanged model measured is the baseline as soon as its probe is in ...
+    assert sim.baselines == [("基线：未改动的代码", {"params": 3, "proxy_score": 0.7, "accuracy": 0.9}, f"t-{sim.i}")]
+    sim.done(train, {"commit": BASE, "metrics": {"accuracy": 0.92}})
+    # ... and its full training measurement takes the baseline's place
+    assert len(sim.baselines) == 2
+    assert sim.baselines[-1][1] == {"params": 3, "proxy_score": 0.7, "accuracy": 0.92}
+    assert sim.baselines[-1][2] == f"t-{sim.i}"
+
+
+def test_nodes_carry_what_they_measured(tmp_path):
+    sim = Simulation(tmp_path)
+    review = _review(sim)
+    (candidate,) = sim.done(review, {"action": "accept", "reason": "ready"}, CommitInfo("c" * 40, "d" * 40))
+    cards = _cards(sim)
+    # Measured: the baseline, with what it is ranked by first; what it did not report is not listed
+    [start] = [node for node in cards.values() if not node["parent"]]
+    assert _readings(start) == [("accuracy", 0.5, "max"), ("params", 3, "min")]
+    assert start["metrics"][0]["label"] == "accuracy" and "baseline" not in start["metrics"][0]
+    # Not yet measured: the candidate on its way to the probe says nothing
+    assert "metrics" not in cards[candidate.meta["node"]]
+    probed = {**probe("d" * 40, params=4), "metrics": {"params": 4, "proxy_score": 0.8, "latency_us": 2500}}
+    (train,) = sim.done(candidate, probed)
+    sim.done(train, {"commit": "d" * 40, "metrics": {"accuracy": 0.6}})
+    (measured,) = [node for node in _cards(sim).values() if node["id"] == candidate.meta["node"]]
+    # The candidate's result: its training accuracy, its size, and a latency converted from what it printed
+    assert _readings(measured) == [("accuracy", 0.6, "max"), ("params", 4, "min"), ("latency_ms", 2.5, "min")]
+    assert measured["metrics"][2]["label"] == "latency_ms（由 latency_us 换算）"
+
+
+def test_progress_is_counted_in_the_methods_own_units(tmp_path):
+    sim = Simulation(tmp_path, max_rounds=2, max_nodes=6)
+    plan = sim.start()
+    items = {item["id"]: item for item in sim.panels["status"]["items"]}
+    assert items["round"] == {
+        "id": "round",
+        "caption": "轮次进度",
+        "value": 1,
+        "total": 2,
+        "unit": "轮",
+        "progress": True,
+        "compare": "第 1 轮，共 2 轮",
+        "pin": True,
+    }
+    assert (items["nodes"]["progress"], items["nodes"]["value"], items["nodes"]["total"], items["nodes"]["unit"]) == (
+        True,
+        1,
+        6,
+        "个节点",
+    )
+    # The best is declared the best, and is nobody's until a model passes the baseline
+    assert items["best"]["best"] is True and items["best"]["value"] == "—"
+    assert items["best"]["compare"] == "尚无模型超过基线"
+    assert "任务" not in json.dumps(items, ensure_ascii=False)
+    sim.done(plan, delegate("model/a", "model/b"))
+    after = {item["id"]: item for item in sim.panels["status"]["items"]}
+    assert after["nodes"]["value"] == 3 and after["nodes"]["compare"] == "本轮已分配 3 个，共 6 个"

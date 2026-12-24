@@ -1,10 +1,23 @@
 """One event stream, one Researcher and independent asynchronous Worker loops."""
 
-from grove.api import Attention, Finish, Method, Note, Resumed, Started, TaskFailed
+from grove.api import (
+    Attention,
+    Finish,
+    Method,
+    Note,
+    Resumed,
+    Started,
+    TaskFailed,
+    prepare_baseline,
+    set_baseline,
+)
 
 from . import prompts, worker
 from .measurements import check_spec, require
 from .panels import publish
+
+# The name of what was measured of the starting code before the run, on every chart of the run
+_BASELINE_LABEL = "基线：起始代码"
 
 
 def _plain(value):
@@ -147,6 +160,8 @@ def _on_task(ctx, event):
         data = _plain(event.output_json)
         check_spec(data["spec"])
         s.update(data, archive=str(event.task.dir), wake=True)
+        # What was measured of the starting code before the run is what every proposal is read against
+        set_baseline(ctx, _BASELINE_LABEL, prepare_baseline(data), task_id=event.task.id)
         return []
     if name == "investigate":
         _notify_explorer(ctx, event)

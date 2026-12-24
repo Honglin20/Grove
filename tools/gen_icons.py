@@ -39,7 +39,6 @@ NAMES: dict[str, str] = {
     "moon": "moon",
     "refresh": "refresh-cw",
     "sidebar": "panel-left",
-    "collapse": "panel-right-close",
     "expand": "panel-right-open",
     "check": "check",
     "alert": "triangle-alert",

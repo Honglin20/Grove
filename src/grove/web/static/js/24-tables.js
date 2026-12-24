@@ -19,6 +19,8 @@
         ));
   }
 
+  // A task as the table shows it: what it is for (its role and number are the small label under that), its
+  // status, how many times it ran, how long, and what came of it
   function taskColumns() {
     const outcome = (t) =>
       esc(t.status === "failed" ? t.error_text || t.error_message || t.summary || "失败" : t.summary || "—");
@@ -29,13 +31,6 @@
         first: "asc",
         sort: (t) => String(t.display_title || t.task_id || "").toLowerCase(),
         render: views.taskName,
-      },
-      {
-        k: "role",
-        label: "角色",
-        first: "asc",
-        sort: (t) => String(t.role || t.kind || "").toLowerCase(),
-        render: (t) => `<span class="nowrap">${esc(t.role || t.kind || "—")}</span>`,
       },
       {
         k: "status",
@@ -77,6 +72,7 @@
     const table = views.dataTable({
       id: "tasks",
       cols: views.withCsv("tasks", taskColumns()),
+      extraCsv: views.extraCsv.tasks,
       rows: tasks.filter(taskMatches(status, q)),
       key: (t) => `t:${t.task_id}`,
       rowAttrs: (t) => `data-open-task="${esc(t.task_id)}" tabindex="0"`,
@@ -113,16 +109,18 @@
   // The tab of the run's column this part draws (``20-run.js`` looks the tab up by name)
   views.runTab.tables = tablesTab;
 
-  // What the task table's columns write to a file
+  // What the task table's columns write to a file, one value for each column in its order; then what the table
+  // keeps in small print under the task's name, each a column of its own in the file
   views.csv.tasks = (t) => [
-    t.task_id,
     t.display_title || t.task_id,
-    t.name,
-    t.role || t.kind,
     STATUS_LABEL[t.status] || t.status,
     t.dispatch_count,
     t.duration,
     t.status === "failed" ? t.error_text || t.error_message : t.summary,
+  ];
+  (views.extraCsv = views.extraCsv || {}).tasks = [
+    { label: "编号", value: (t) => t.task_id },
+    { label: "角色", value: (t) => t.role || t.kind },
   ];
 
   // A filter of the tasks starts its table again from the first page, unsorted

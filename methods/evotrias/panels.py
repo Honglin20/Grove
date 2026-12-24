@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
+from grove.api import metric_entry, node_metrics
+
 MAX_PLOT_ITEMS = 1800
 
 
@@ -91,6 +93,9 @@ class _Run(NamedTuple):
     history: list[dict[str, Any]]
     best_id: Any
     best_fit: float | None
+    # What the evaluation reported for the best candidate: the method keeps ``best_fit`` with its sign turned
+    # for a ``min`` run, so that bigger is always better in its state
+    best_raw: float | None
     completed: int
     minted: int
     budget: int
@@ -99,6 +104,23 @@ class _Run(NamedTuple):
     succeeded: int
     repaired: int
     failed: int
+    # The metric the candidates are ranked by, which way is better for it, and what the starting code measured
+    score_key: str
+    direction: str
+    baseline: float | None
+
+
+def _measured(run: _Run, numbers: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What one evaluation measured, the way the base layer reads it: the score first, then every other
+    metric a direction was given to."""
+    out = [metric_entry(run.score_key, numbers[run.score_key], run.direction)]
+    ways = {k: str(d) for k, d in (run.s.get("secondary_directions") or {}).items() if k != run.score_key}
+    return [*out, *node_metrics(numbers, list(ways.items()))]
+
+
+def _reported(run: _Run, value: float) -> float:
+    """A score the way the evaluation reported it: the method keeps a ``min`` run's scores sign-turned."""
+    return -value if run.direction == "min" else value
 
 
 def _read_run(s: dict[str, Any]) -> _Run:
@@ -110,6 +132,8 @@ def _read_run(s: dict[str, Any]) -> _Run:
     best_id = lin.get("best_id") if isinstance(lin, Mapping) else None
     raw_best = s.get("best_fitness") if s.get("best_fitness") is not None else lin.get("best_fitness")
     best_fit = float(raw_best) if _is_number(raw_best) else None
+    raw_best = s.get("best_raw_score")
+    best_raw = float(raw_best) if _is_number(raw_best) else best_fit
 
     completed = int(s.get("completed", 0))
     minted = int(s.get("minted", 0))
@@ -131,6 +155,12 @@ def _read_run(s: dict[str, Any]) -> _Run:
     failed = sum(1 for c in ordered if c.get("outcome") == "all_failed")
     history: list[dict[str, Any]] = list(lin.get("history", [])) if isinstance(lin, Mapping) else []
 
+    score_key = str(s.get("effective_score_key") or "fitness")
+    direction = str(s.get("effective_direction") or "max")
+    measured = s.get("baseline") if isinstance(s.get("baseline"), Mapping) else {}
+    raw_base = measured.get(score_key)
+    baseline = float(raw_base) if _is_number(raw_base) else None
+
     return _Run(
         s,
         lin,
@@ -139,6 +169,7 @@ def _read_run(s: dict[str, Any]) -> _Run:
         history,
         best_id,
         best_fit,
+        best_raw,
         completed,
         minted,
         budget,
@@ -147,6 +178,9 @@ def _read_run(s: dict[str, Any]) -> _Run:
         succeeded,
         repaired,
         failed,
+        score_key,
+        direction,
+        baseline,
     )
 
 
@@ -155,9 +189,29 @@ def _stat_item(item_id: str, value: Any, caption: str, compare: str, *, pin: boo
 
 
 def _stats_panel(run: _Run) -> dict[str, Any]:
-    best_val = round(run.best_fit, 6) if run.best_fit is not None else "—"
-    prog_val = f"{run.completed}/{run.budget}" if run.budget > 0 else str(run.completed)
-    best_cmp = f"最优候选 {run.best_id}" if run.best_id else "等待首个有效评分"
+    # Under the research contract the best is the baseline's until a candidate passes it. The method's
+    # best is signed (bigger is better), so the baseline is read with the same sign
+    base = run.baseline
+    signed_base = -base if base is not None and run.direction == "min" else base
+    passed = run.best_fit is not None and (signed_base is None or run.best_fit > signed_base)
+    best_val = round(run.best_raw, 6) if passed and run.best_raw is not None else "—"
+    if passed:
+        best_cmp = f"最优候选 {run.best_id}"
+    elif run.baseline is not None:
+        best_cmp = "尚无候选超过基线"
+    else:
+        best_cmp = "等待首个有效评分"
+    progress = {
+        "id": "candidate_progress",
+        "value": run.completed,
+        "unit": "个候选",
+        "progress": True,
+        "caption": "候选进度",
+        "compare": f"已铸造 {run.minted} 个候选",
+        "pin": True,
+    }
+    if run.budget > 0:
+        progress["total"] = run.budget
     fly_cmp = "根屏障同步等待中" if run.barrier else "异步滚动补位中"
     return {
         "id": "evo-stats",
@@ -167,8 +221,16 @@ def _stats_panel(run: _Run) -> dict[str, Any]:
         "span": 2,
         "data": {
             "items": [
-                _stat_item("best_fitness", best_val, "当前最优", best_cmp, pin=True),
-                _stat_item("candidate_progress", prog_val, "候选进度", f"已铸造 {run.minted} 个候选", pin=True),
+                {
+                    "id": "best_fitness",
+                    "value": best_val,
+                    "caption": f"当前最优 ({run.score_key})",
+                    "compare": best_cmp,
+                    "metric": run.score_key,
+                    "best": True,
+                    "pin": True,
+                },
+                progress,
                 _stat_item("in_flight", run.inflight, "在飞候选", fly_cmp),
                 _stat_item("succeeded", run.succeeded, "成功候选", f"含调试修复 {run.repaired} 个"),
                 _stat_item("all_failed", run.failed, "全败候选", f"累计评测 {len(run.history)} 次"),
@@ -177,11 +239,11 @@ def _stats_panel(run: _Run) -> dict[str, Any]:
     }
 
 
-def _best_points(history: list[dict[str, Any]]) -> list[list[float | int]]:
+def _best_points(run: _Run) -> list[list[float | int]]:
     best_pts: list[list[float | int]] = []
     running_best: float | None = None
     last_valid_idx: int | None = None
-    for h in history:
+    for h in run.history:
         h_idx = int(h["idx"])
         h_fit = h.get("fitness")
         if _is_number(h_fit):
@@ -189,17 +251,19 @@ def _best_points(history: list[dict[str, Any]]) -> list[list[float | int]]:
             last_valid_idx = h_idx
             if running_best is None or fv > running_best:
                 running_best = fv
-                best_pts.append([h_idx, round(running_best, 6)])
+                best_pts.append([h_idx, round(_reported(run, running_best), 6)])
     if running_best is not None and last_valid_idx is not None and best_pts and best_pts[-1][0] < last_valid_idx:
-        best_pts.append([last_valid_idx, round(running_best, 6)])
+        best_pts.append([last_valid_idx, round(_reported(run, running_best), 6)])
     return best_pts
 
 
-def _attempt_points(history: list[dict[str, Any]]) -> list[list[float | int | None]]:
-    return [
-        [int(h["idx"]), round(float(h["fitness"]), 6) if _is_number(h.get("fitness")) else None]
-        for h in history
-    ]
+def _attempt_points(run: _Run) -> list[list[float | int | None]]:
+    points: list[list[float | int | None]] = []
+    for h in run.history:
+        h_fit = h.get("fitness")
+        read = round(_reported(run, float(h_fit)), 6) if _is_number(h_fit) else None
+        points.append([int(h["idx"]), read])
+    return points
 
 
 def _root_band(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -209,37 +273,36 @@ def _root_band(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"from": 0.5, "to": float(max(root_eval_xs)) + 0.5, "label": "根阶段", "role": "lilac"}]
 
 
-def _guidance_marks(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _guidance_marks(run: _Run) -> list[dict[str, Any]]:
     marks: list[dict[str, Any]] = []
-    for h in history:
+    for h in run.history:
         h_fit = h.get("fitness")
         if not _is_number(h_fit):
             continue
+        y = round(_reported(run, float(h_fit)), 6)
         if h.get("tag") == "user":
-            marks.append({"x": int(h["idx"]), "y": round(float(h_fit), 6), "label": "人工", "role": "amber"})
+            marks.append({"x": int(h["idx"]), "y": y, "label": "人工", "role": "amber"})
         elif h.get("guidance_id"):
-            marks.append(
-                {"x": int(h["idx"]), "y": round(float(h_fit), 6), "label": str(h["guidance_id"]), "role": "good"}
-            )
+            marks.append({"x": int(h["idx"]), "y": y, "label": str(h["guidance_id"]), "role": "good"})
     return marks[-24:] if len(marks) > 24 else marks
 
 
 def _progress_panel(run: _Run) -> dict[str, Any]:
-    sampled_best, best_cut = _stride_sample(_best_points(run.history), 800)
-    sampled_att, attempts_cut = _stride_sample(_attempt_points(run.history), 1000)
+    sampled_best, best_cut = _stride_sample(_best_points(run), 800)
+    sampled_att, attempts_cut = _stride_sample(_attempt_points(run), 1000)
     prog_caption = "空心圆为每次有效评分，底部 × 为失败尝试，主阶梯线为迄今历史最优。"
     if best_cut or attempts_cut:
         prog_caption += "（已抽样）"
 
     bands = _root_band(run.history)
-    marks = _guidance_marks(run.history)
+    marks = _guidance_marks(run)
     x_axis_cfg: dict[str, Any] = {"label": "评测次数", "kind": "index"}
     if not sampled_best and not any(a[1] is not None for a in sampled_att):
         x_axis_cfg["range"] = [0, 1]
 
     progress_data: dict[str, Any] = {
         "x": x_axis_cfg,
-        "y": {"label": "fitness", "direction": "max"},
+        "y": {"label": run.score_key, "direction": run.direction},
         "series": [{"id": "best", "name": "历史最优", "role": "primary", "draw": "step", "points": sampled_best}],
         "attempts": sampled_att,
     }
@@ -266,7 +329,7 @@ class _Span(NamedTuple):
     max: float
 
 
-def _node_badges(candidate: Mapping[str, Any], outcome: Any) -> list[str]:
+def _node_badges(candidate: Mapping[str, Any], run: _Run, outcome: Any) -> list[str]:
     badges: list[str] = []
     if candidate.get("tag") == "user":
         badges.append("user")
@@ -274,7 +337,7 @@ def _node_badges(candidate: Mapping[str, Any], outcome: Any) -> list[str]:
         badges.append("修复")
     raw_fit = candidate.get("fitness")
     if _is_number(raw_fit):
-        badges.append(f"{float(raw_fit):.6g}")
+        badges.append(f"{_reported(run, float(raw_fit)):.6g}")
     g_info = candidate.get("guidance")
     if isinstance(g_info, Mapping) and g_info.get("id"):
         badges.append(str(g_info["id"]))
@@ -323,10 +386,15 @@ def _tree_node(candidate: Mapping[str, Any], run: _Run, kept_ids: set[str], span
         "quality": quality,
         "state": n_state,
         "outcome": _candidate_outcome(candidate, n_state),
-        "badges": _node_badges(candidate, outcome),
+        "badges": _node_badges(candidate, run, outcome),
         "insp": insp,
         "ref": {"meta": {"cand": cid}},
     }
+    if _is_number(raw_cf):
+        # What the evaluation reported, not the signed number the method keeps
+        reported = candidate.get("raw_score", raw_cf)
+        read = float(reported) if _is_number(reported) else float(raw_cf)
+        node["metrics"] = _measured(run, {**(candidate.get("metrics") or {}), run.score_key: read})
     return node, bool(insp)
 
 
@@ -389,8 +457,8 @@ def _guidance_panel(run: _Run) -> dict[str, Any]:
                 str(it.get("title") or ""),
                 str(it.get("strategy_type") or ""),
                 f"{int(it.get('used', 0))}/{int(it.get('max_uses', 1))}",
-                round(float(af), 6) if _is_number(af) else None,
-                round(float(bcf), 6) if _is_number(bcf) else None,
+                round(_reported(run, float(af)), 6) if _is_number(af) else None,
+                round(_reported(run, float(bcf)), 6) if _is_number(bcf) else None,
                 str(it.get("outcome") or "pending"),
             ]
         )
@@ -447,8 +515,8 @@ def _attempts_panel(run: _Run) -> dict[str, Any]:
     for c in ranked_cands:
         cf = c.get("fitness")
         pf = c.get("parent_fitness")
-        cf_num = round(float(cf), 6) if _is_number(cf) else None
-        delta_str = f"{(float(cf) - float(pf)):+.4f}" if (cf_num is not None and _is_number(pf)) else None
+        cf_num = round(_reported(run, float(cf)), 6) if _is_number(cf) else None
+        delta_str = f"{(cf_num - _reported(run, float(pf))):+.4f}" if (cf_num is not None and _is_number(pf)) else None
         status_label = str(c.get("outcome") or c.get("stage") or "running")
         if c.get("tag") == "user":
             status_label = f"{status_label} (user)"
@@ -481,7 +549,7 @@ def _attempts_panel(run: _Run) -> dict[str, Any]:
             "highlight": 5,
             "delta": 6,
             "direction_col": 5,
-            "direction": "max",
+            "direction": run.direction,
         },
     }
 

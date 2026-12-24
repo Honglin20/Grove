@@ -128,8 +128,18 @@ function loadPage({ hash = "", archive = null } = {}) {
     sessionStorage: storage(),
     matchMedia: () => ({ matches: false }),
     addEventListener() {},
-    setTimeout: () => 0,
+    setTimeout(fn, ms) {
+      // A timer asked for at once runs a tick later, as what a part asks for after the page is drawn does;
+      // one asked for later never runs: nothing in these tests waits for it
+      if (!ms) setTimeout(fn, 0);
+      return 0;
+    },
     clearTimeout() {},
+    // A frame comes at once here: the page is on screen as soon as it is drawn
+    requestAnimationFrame(fn) {
+      fn();
+      return 0;
+    },
     setInterval: () => 0,
     clearInterval() {},
     // What only a browser has; the parts check for them before they use them

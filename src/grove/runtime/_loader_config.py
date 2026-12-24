@@ -16,7 +16,7 @@ import yaml
 from grove.spec import parse_duration_seconds
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
-_ALLOWED_GROVE_TOP_KEYS: frozenset[str] = frozenset({"method", "run", "inputs"})
+_ALLOWED_GROVE_TOP_KEYS: frozenset[str] = frozenset({"method", "run", "inputs", "output"})
 _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
     {"max_parallel", "seed", "resources", "workspace", "budget", "dataset", "agent_idle_timeout"}
 )
@@ -91,6 +91,8 @@ class ProjectConfig:
     dataset: Mapping[str, Any] = field(default_factory=dict)
     agent_idle_timeout: str | float | None = None
     raw_inputs: Mapping[str, Any] = field(default_factory=dict)
+    # What the project's jobs print as progress and as readings (``grove.yml`` ``output:``), as declared
+    output: Mapping[str, Any] = field(default_factory=dict)
     # False when grove.yml does not set run.max_parallel and the default of 1 is in effect.
     max_parallel_explicit: bool = False
 
@@ -106,12 +108,15 @@ class ProjectConfig:
             run_section["dataset"] = copy.deepcopy(dict(self.dataset))
         if self.agent_idle_timeout is not None:
             run_section["agent_idle_timeout"] = self.agent_idle_timeout
-        return {
+        out: dict[str, Any] = {
             "project_dir": str(self.project_dir),
             "method": self.method_ref,
             "run": run_section,
             "inputs": copy.deepcopy(dict(self.raw_inputs)),
         }
+        if self.output:
+            out["output"] = copy.deepcopy(dict(self.output))
+        return out
 
 
 def _validate_single_resource_pool(pool_name: Any, pool_cfg: Any) -> tuple[str, dict[str, Any]]:
@@ -209,6 +214,16 @@ def _validate_budget_section(budget_raw: Any) -> dict[str, Any]:
     return cleaned_budget
 
 
+def _validate_output_section(raw_output: Any) -> dict[str, Any]:
+    """grove.yml ``output``: what the project's jobs print as progress and as readings, in templates the base
+    compiles (work order WP15). Nothing declared is an empty section."""
+    if raw_output is None:
+        return {}
+    from grove.runtime.patterns import normalise_output
+
+    return normalise_output(raw_output, where="grove.yml output")
+
+
 def load_project_config(project_dir: Path) -> ProjectConfig:
     """Read and validate ``<project_dir>/grove.yml`` (Spec v3.2 §3.5)."""
     resolved_proj = Path(project_dir).resolve()
@@ -266,6 +281,9 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
     if not isinstance(inputs_raw, Mapping):
         raise ValueError("grove.yml 'inputs' section must be a mapping")
 
+    # What the jobs print, declared (work order WP15); a template that cannot be read is refused here
+    cleaned_output = _validate_output_section(raw.get("output"))
+
     return ProjectConfig(
         project_dir=resolved_proj,
         method_ref=method_ref.strip(),
@@ -277,6 +295,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         dataset=MappingProxyType(cleaned_dataset),
         agent_idle_timeout=agent_idle_raw,
         raw_inputs=MappingProxyType(copy.deepcopy(dict(inputs_raw))),
+        output=MappingProxyType(cleaned_output),
         max_parallel_explicit="max_parallel" in run_raw,
     )
 

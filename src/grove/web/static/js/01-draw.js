@@ -85,6 +85,75 @@
     }
   });
 
+  // ---------- where the page was scrolled to, for when the person comes back ----------
+
+  // Each entry of the browser's history has a number (``02-route.js``). When the person leaves an entry, where
+  // its page was scrolled to is kept under that number; coming back to the entry (Back, Forward) brings the
+  // place back, while a page opened anew starts at its top.
+  const SCROLLERS = ["main.main", "[data-canvas]", "#read-pane", "[data-diff-pane]", "[data-log-scroll]"];
+  const places = new Map();
+  // The entry's place was put back on a page drawn before it was tall enough to scroll there: it is put back
+  // again at every redraw until it is reached, for a few seconds at most, or until the person scrolls
+  let placePending = false;
+  let placeUntil = 0;
+  const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+  ["wheel", "touchstart", "pointerdown"].forEach((type) =>
+    window.addEventListener(
+      type,
+      () => {
+        placePending = false;
+      },
+      { passive: true },
+    ),
+  );
+  window.addEventListener("keydown", (event) => {
+    if (SCROLL_KEYS.has(event.key)) placePending = false;
+  });
+
+  function entryShown() {
+    const state = history.state;
+    return state && typeof state === "object" && Number.isInteger(state.groveEntry) ? state.groveEntry : 0;
+  }
+
+  // The entry whose page is on screen. By the time the address has changed, the browser is on the new entry
+  // already while the page on screen is still the old one: the place of the page being left is kept under the
+  // entry that was drawn, not under the entry the browser is on
+  let drawnEntry = 0;
+
+  // Keeps where the page on screen is scrolled to, for the entry it belongs to
+  function rememberScroll() {
+    if (drawnEntry)
+      places.set(
+        drawnEntry,
+        SCROLLERS.map((selector) => scrolledOf(document.querySelector(selector))),
+      );
+  }
+
+  function scrolledOf(el) {
+    return el ? [el.scrollLeft || 0, el.scrollTop || 0] : null;
+  }
+
+  // Puts back where the entry's page was scrolled to. Whether the entry had a place kept for it, and the page
+  // is scrolled to every place kept for it.
+  function restoreScroll() {
+    const kept = places.get(entryShown());
+    if (!kept) return false;
+    let reached = true;
+    SCROLLERS.forEach((selector, i) => {
+      const el = document.querySelector(selector);
+      if (!el || !kept[i]) return;
+      [el.scrollLeft, el.scrollTop] = kept[i];
+      if (Math.abs(el.scrollTop - kept[i][1]) > 1) reached = false;
+    });
+    return reached;
+  }
+
+  // A redraw of the page a place is still being put back on
+  function placeAgain() {
+    if (!placePending || Date.now() > placeUntil) return false;
+    return restoreScroll();
+  }
+
   // ---------- the whole page is drawn from the address ----------
 
   // Set by the shell part: draws sidebar, top bar and body for the address
@@ -98,21 +167,31 @@
   // has already put out of the way whatever belonged to the address before. While the rest is on its way the
   // root carries ``data-loading``: the tests wait for it to go before they look at the page.
   async function renderRoute() {
+    // Where the page being left was scrolled to is kept for its entry, and an address of the old form is
+    // changed into the new one, so that no old form stays in the browser's history
+    rememberScroll();
+    const legacy = G.route.legacy(location.hash);
+    if (legacy) history.replaceState(history.state, "", legacy);
     G.route.current = G.route.parse();
+    G.route.entry();
     document.documentElement.setAttribute("data-loading", "");
     if (G.ARCHIVE) {
       // Everything is in the page already: there is nothing to put a placeholder in place of
       await loadRoute();
     } else {
-      document.title = G.route.current.view === "run" ? "Grove" : "Grove · 所有项目";
+      document.title = G.isRunPage(G.route.current) ? "Grove" : "Grove · 所有项目";
       const loading = loadRoute();
       redraw();
       await loading;
     }
     document.documentElement.removeAttribute("data-loading");
+    // The page was drawn at once and again with its data: the place comes back once it is all there
+    if (placePending) placePending = placeAgain();
   }
 
-  // Which page is under the address: the list with what it is filtered and sorted by, or a run's tab
+  // Which page is under the address: the list with what it is filtered and sorted by, a run's tab, or the page
+  // of one of its nodes, of one of its tasks, or of what it is for. A reading view over a task's page is the
+  // same page: it does not move the page under it.
   function pageKey() {
     const r = G.route.current;
     if (r.view === "home")
@@ -120,6 +199,9 @@
         "|",
       );
     if (r.view === "compare") return "compare";
+    if (r.view === "node") return `node|${r.runId}|${r.project || ""}|${r.nodeId}`;
+    if (r.view === "task") return `task|${r.runId}|${r.project || ""}|${r.taskId}`;
+    if (r.view === "goal") return `goal|${r.runId}|${r.project || ""}`;
     return `run|${r.runId}|${r.project || ""}|${r.tab}`;
   }
   let pageShown = null;
@@ -134,15 +216,20 @@
   function redraw() {
     const root = document.getElementById("app");
     if (root) morph(root, drawPage());
-    // Another page starts at its top; reading on through a refresh keeps the place, as does opening the inspector
+    // Another page starts at its top, unless the person is coming back to it; reading on through a refresh
+    // keeps the place, as does opening a reading view over a task's page
     const key = pageKey();
     if (key !== pageShown) {
       pageShown = key;
-      document.querySelectorAll("main.main").forEach((m) => {
-        if (m.scrollTop) m.scrollTop = 0;
-      });
-    }
+      placeUntil = Date.now() + 4000;
+      placePending = restoreScroll();
+      if (!placePending)
+        document.querySelectorAll("main.main").forEach((m) => {
+          if (m.scrollTop) m.scrollTop = 0;
+        });
+    } else placePending = placeAgain();
     for (const fn of afterDraws) fn();
+    drawnEntry = entryShown();
   }
 
   G.region = region;

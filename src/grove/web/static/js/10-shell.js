@@ -4,21 +4,7 @@
    address needs, then the quiet tick. */
 (function (G) {
   "use strict";
-  const {
-    esc,
-    route,
-    store,
-    net,
-    api,
-    icon,
-    fmtRel,
-    fmtDateTime,
-    fmtDuration,
-    STATUS_LABEL,
-    TONE,
-    TAB_LABEL,
-    ARCHIVE,
-  } = G;
+  const { esc, route, store, net, api, icon, fmtRel, fmtDateTime, fmtDuration, TONE, TAB_LABEL, ARCHIVE } = G;
 
   G.views = G.views || {};
   G.detail = G.detail || {};
@@ -41,10 +27,9 @@
   }
 
   const ui = {
-    // "open", "closed", or "pinned": open and stays so even where the inspector would otherwise fold it
+    // "open", "closed", or "pinned": open and stays so even where the width would otherwise fold it
     sidebar: saved("grove-side", "open"),
     navQuery: "",
-    inspWidth: Math.min(720, Math.max(320, Number(saved("grove-insp-width", "460")) || 460)),
     // Legend layers switched off, as "<run>|<panel>|<layer>": they last for the tab's session
     legendOff: new Set(),
     autoRefresh: true,
@@ -64,7 +49,7 @@
   const runKeyOf = (run) => `${run.run_id}@${run.project_id || ""}`;
   const currentRunKey = () => {
     const r = route.current;
-    return r.view === "run" ? `${r.runId}@${r.project || ""}` : "";
+    return G.isRunPage(r) ? `${r.runId}@${r.project || ""}` : "";
   };
 
   // The address of a tab of a run
@@ -93,18 +78,16 @@
 
   // ---------- sidebar ----------
 
-  // The sidebar leaves the page its room: while the inspector is open below 1440, and below 1100 always. The
-  // sidebar pinned open by hand stays open. (The same widths as the stylesheet's breakpoints.)
-  const FOLD_BESIDE_INSPECTOR = 1440;
+  // The sidebar leaves the page its room below 1100 px. The sidebar pinned open by hand stays open. (The same
+  // width as the stylesheet's breakpoint.)
   const FOLD_ALWAYS = 1100;
   function sidebarFolds() {
-    const inspOpen = G.detail.isOpen ? G.detail.isOpen() : false;
-    return window.innerWidth <= (inspOpen ? FOLD_BESIDE_INSPECTOR : FOLD_ALWAYS);
+    return window.innerWidth <= FOLD_ALWAYS;
   }
 
   function isCurrentRun(run) {
     const r = route.current;
-    return r.view === "run" && r.runId === run.run_id && (r.project || "") === (run.project_id || "");
+    return G.isRunPage(r) && r.runId === run.run_id && (r.project || "") === (run.project_id || "");
   }
 
   function runNavItem(run) {
@@ -219,46 +202,87 @@
       ${themeButton()}`;
   }
 
-  // Where the page is: the project (a link to its runs), then the run, with its number to copy
+  // Where the page is: the project (a link to its runs), then the run, with its number to copy, and the method
   function runCrumb(run, home) {
     return `<span class="crumb"><a class="crumb-link" href="${esc(home)}" title="${esc(run.project_dir || "")}">${esc(run.project_name)}</a><span class="sep" aria-hidden="true">›</span><b class="mono">${esc(run.run_id)}</b><button type="button" class="btn-ic btn-copy" data-copy="${esc(run.run_id)}" title="复制运行编号" aria-label="复制运行编号">${icon("copy", 14)}</button></span>
-        <span class="method-badge" title="方法">${esc(run.method_name || "")}</span>
-        ${run.goal ? `<span class="goal-text" title="${esc(run.goal)}">${esc(run.goal)}</span>` : ""}`;
+        <span class="method-badge" title="方法">${esc(run.method_name || "")}</span>`;
+  }
+
+  // What the run is for, in one sentence (the whole of it, and what the run was started from, in the goal view),
+  // with how long the run has taken and the controls: the top bar's second row, so that a long goal or a long
+  // status sentence makes its row two lines taller at the most
+  function runGoal(run) {
+    const goal = run.goal || "";
+    const toGoal = route.build({ view: "goal", runId: run.run_id }, { params: { project: run.project_id || null } });
+    const entry =
+      goal || (run.docs || []).length
+        ? `<a class="btn-ctl" href="${esc(toGoal)}" data-open-goal title="目标的全文，和这次运行据以开始的研究说明、规格、评测脚本、配置">${icon("file", 14)}目标与输入</a>`
+        : "";
+    return `<div class="top-row top-goal">
+        ${goal ? `<span class="goal-text" title="${esc(goal)}">${esc(run.goal_short || goal)}</span>` : ""}
+        ${entry}
+        ${runClock(run)}
+        ${controlsHTML(run)}
+      </div>`;
+  }
+
+  // Why a run is interrupted: the engine that advanced it is gone, and when the run last changed (said
+  // relative to now, the clock time where ``exact`` asks for it)
+  function engineGoneDetail(run, exact) {
+    const at = G.lastChange(run);
+    return `推进它的引擎进程已不在（最后活动 ${exact ? G.fmtDateTimeSeconds(at) : fmtRel(at)}）`;
   }
 
   // The run's status, and what the status sentence says about it
   function runStatusChip(run, label) {
-    const detail = sentenceDetail(run.status_sentence, `${label}：`) || run.headline || "";
-    return `<span class="chip top-status" data-tone="${TONE[run.status] || "neutral"}" title="${esc(run.status_sentence || label)}"><i class="dot"></i><span class="chip-txt">${esc(label)}</span>${detail ? `<span class="chip-detail">${esc(detail)}</span>` : ""}</span>`;
+    const gone = G.engineGone(run);
+    const detail = gone
+      ? engineGoneDetail(run, false)
+      : sentenceDetail(run.status_sentence, `${label}：`) || run.headline || "";
+    const said = gone ? `${label}：${engineGoneDetail(run, true)}` : run.status_sentence || label;
+    return `<span class="chip top-status" data-tone="${gone ? "bad" : TONE[run.status] || "neutral"}" title="${esc(said)}"><i class="dot"></i><span class="chip-txt">${esc(label)}</span>${detail ? `<span class="chip-detail">${esc(detail)}</span>` : ""}</span>`;
   }
 
-  // How long the run has taken (counting while it runs), and when it last changed
+  // How long the run has taken (counting while it runs), and when it last changed. A run whose engine is
+  // gone does not count: its time stands where it last changed
   function runClock(run) {
     const live = !G.TERMINAL_STATUSES.has(run.status);
-    const said = `${live ? "从开始到现在" : "从开始到结束"}：${esc(fmtDateTime(run.finished_at || run.created_at))}`;
-    const counting = live && run.created_at ? ` data-elapsed="${Number(run.created_at)}"` : "";
-    const took = fmtDuration((run.finished_at || Date.now() / 1000) - (run.created_at || 0));
+    const gone = G.engineGone(run);
+    const changedAt = G.lastChange(run);
+    const said = gone
+      ? `从开始到最后活动：${esc(G.fmtDateTimeSeconds(changedAt))}`
+      : `${live ? "从开始到现在" : "从开始到结束"}：${esc(fmtDateTime(run.finished_at || run.created_at))}`;
+    const counting = live && !gone && run.created_at ? ` data-elapsed="${Number(run.created_at)}"` : "";
+    const until = gone ? changedAt || Date.now() / 1000 : run.finished_at || Date.now() / 1000;
+    const took = fmtDuration(until - (run.created_at || 0));
     return `<span class="top-time" title="${said}">${icon("clock", 14)}<span${counting}>${esc(took)}</span></span>
-        <span class="top-time" title="最后一次变化：${esc(fmtDateTime(run.updated_at))}">更新于 ${relTime(run.updated_at)}</span>`;
+        <span class="top-time" title="最后一次变化：${esc(fmtDateTime(changedAt))}">更新于 ${relTime(changedAt)}</span>`;
+  }
+
+  // A run that is not over and whose engine is gone: said across the top of its pages, with how it goes on
+  function engineGoneBanner(run) {
+    return `<div class="banner banner-bad" data-key="engine-gone" role="alert">${icon("alert", 16)}<div class="banner-body"><b>运行已中断</b><span>${esc(engineGoneDetail(run, false))}。引擎回来之前这次运行不会往前走：回到推进它的会话，或在项目目录运行 <code>grove start ${esc(run.run_id)}</code> 接着推进。</span></div></div>`;
   }
 
   function topHTML(run) {
     const crumb = route.current.view === "compare" ? "运行对比" : "所有项目";
     if (!run) {
-      return `<header class="top" data-key="top"><div class="top-left"><span class="crumb"><b>${crumb}</b></span></div><div class="top-right">${controlsHTML(null)}</div></header>`;
+      return `<header class="top" data-key="top"><div class="top-row"><div class="top-left"><span class="crumb"><b>${crumb}</b></span></div><div class="top-right">${controlsHTML(null)}</div></div></header>`;
     }
     const r = route.current;
     const home = route.build({ view: "home" }, { params: { project: run.project_id || r.project || null } });
-    const label = STATUS_LABEL[run.status] || run.status;
+    const label = G.statusName(run);
     return `<header class="top" data-key="top">
-      <div class="top-left">
-        ${runCrumb(run, home)}
+      <div class="top-row">
+        <div class="top-left">
+          ${runCrumb(run, home)}
+        </div>
+        <div class="top-right">
+          ${runStatusChip(run, label)}
+        </div>
       </div>
-      <div class="top-right">
-        ${runStatusChip(run, label)}
-        ${runClock(run)}
-        ${controlsHTML(run)}
-      </div>
+      ${runGoal(run)}
+      ${G.engineGone(run) ? engineGoneBanner(run) : ""}
     </header>`;
   }
 
@@ -320,7 +344,8 @@
     else if (r.view === "home") document.title = "Grove · 所有项目";
     else {
       const run = store.run;
-      document.title = run ? `Grove · ${run.project_name} · ${run.run_id} · ${TAB_LABEL[r.tab] || ""}` : "Grove";
+      const page = { node: "节点", task: "任务", goal: "目标与输入" }[r.view] || TAB_LABEL[r.tab] || "";
+      document.title = run ? `Grove · ${run.project_name} · ${run.run_id} · ${page}` : "Grove";
     }
   }
 
@@ -339,7 +364,6 @@
     if (store.runKey === key) return;
     store.run = null;
     store.runKey = key;
-    store.taskList = [];
   }
 
   // The run the page is on, then whatever of it is open. A run id can exist in two projects: where the address
@@ -349,56 +373,72 @@
     G.measureLayout();
     if (!store.run) {
       const run = await api.run();
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq) return false;
       store.run = run;
       store.runKey = `${r.runId}@${r.project || ""}`;
       if (!ARCHIVE && !r.project && run.project_id) {
-        history.replaceState(null, "", route.build(r, { params: { ...G.currentParams(), project: run.project_id } }));
+        history.replaceState(
+          history.state,
+          "",
+          route.build(r, { params: { ...G.currentParams(), project: run.project_id } }),
+        );
         route.current = route.parse();
         store.runKey = `${r.runId}@${run.project_id}`;
       }
     }
-    await G.detail.load(seq);
+    // The page is drawn as soon as the run is at hand (a node's page needs nothing else for what it says);
+    // what the open page reads besides the run — a task's detail, a conversation, a log, a document — comes
+    // after. Whether any of that was read, to draw it when it has come
+    if (seq === loadSeq) G.redraw();
+    return seq === loadSeq ? G.detail.load(seq) : false;
   }
 
   // What the address needs, in the order it needs it. Nothing is waited for before what belonged to the address
-  // before is put out of the way: the page is drawn for this address in the meantime (``renderRoute``).
+  // before is put out of the way: the page is drawn for this address in the meantime (``renderRoute``), and
+  // again at the end only if something was read that the page on screen does not show yet.
   async function loadRoute() {
     const r = route.current;
     const seq = ++loadSeq;
     store.loadSeq = seq;
     store.error = null;
+    let more = false;
     if (r.view === "compare") store.compare = null;
-    else if (r.view === "run") forgetOtherRun(r);
+    else if (G.isRunPage(r)) forgetOtherRun(r);
     try {
       if (r.view === "compare") {
         const specs = String(r.get("runs") || "")
           .split(",")
           .filter(Boolean);
         store.compare = specs.length ? await api.compare(specs) : { runs: [] };
+        more = true;
       } else {
-        if (!store.loaded) applyList(await api.projects());
-        if (r.view === "run") await loadRun(r, seq);
+        if (!store.loaded) {
+          applyList(await api.projects());
+          // a run's page is drawn when its run has come (``loadRun``), the list with it
+          more = !G.isRunPage(r);
+        }
+        if (G.isRunPage(r)) more = (await loadRun(r, seq)) || more;
       }
     } catch (err) {
       if (seq !== loadSeq) return;
       store.error = err;
+      more = true;
     }
     if (seq !== loadSeq) return;
     G.measureLayout();
     setTitle();
-    G.redraw();
+    if (more) G.redraw();
   }
 
-  // What a tick does: read the list and, on a run's page, the run and whatever detail is open; draw only if something changed
-  // Returns whether anything on the page has to be drawn again
+  // What a tick does: read the list and, on a page of a run, the run and whatever detail is open; draw only if
+  // something changed. Returns whether anything on the page has to be drawn again
   async function pollTick() {
     const r = route.current;
     const list = await api.projects();
     const listChanged = list.runs !== store.runs || list.projects !== store.projects;
     applyList(list);
     let changed = listChanged;
-    if (r.view === "run") {
+    if (G.isRunPage(r)) {
       const run = await api.run();
       if (run !== store.run) {
         store.run = run;
@@ -500,7 +540,6 @@
   });
 
   window.addEventListener("hashchange", () => {
-    G.detail.forgetOnLeave();
     G.renderRoute();
   });
 
@@ -511,7 +550,7 @@
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if (route.current.view !== "run" || ARCHIVE || !store.run) {
+      if (!G.isRunPage(route.current) || ARCHIVE || !store.run) {
         G.redraw();
         return;
       }

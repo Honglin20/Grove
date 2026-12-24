@@ -1,6 +1,8 @@
 /* Grove dashboard: where the page is.
    The state the page holds (the runs, the run on show, what has been read) and the address that carries the
-   page's situation: how an address is read, built and changed, with Back undoing what was opened. */
+   page's situation: how an address is read, built and changed; the address of before node and task pages had
+   their own, changed into the new one; the number every entry of the browser's history carries; and Back
+   undoing what was opened. */
 (function (G) {
   "use strict";
 
@@ -9,14 +11,19 @@
     runs: [],
     run: null,
     runKey: "",
-    // What one task's inspector shows; the run's own numbers change under it while the task is under way
+    // What an open page reads besides the run (a task's detail, a conversation, a log, the run's documents).
+    // The run's own numbers change under it while a task is under way
     tasks: new Map(),
     transcripts: new Map(),
     logs: new Map(),
-    taskList: [],
+    docs: new Map(),
     error: null,
     loading: false,
   };
+
+  // The pages that are about one run: one of its tabs, a node of it, a task of it, or what it is for
+  const RUN_VIEWS = new Set(["run", "node", "task", "goal"]);
+  const isRunPage = (r) => Boolean(r) && RUN_VIEWS.has(r.view);
 
   const route = {
     current: null,
@@ -26,7 +33,8 @@
     // ``push`` adds an entry to history, so Back undoes it (closing what was opened); ``replace`` does not
     go(hash, { replace } = {}) {
       if (replace) {
-        history.replaceState(null, "", hash);
+        // The entry stays the one it is, and keeps its number (``entry``)
+        history.replaceState(history.state, "", hash);
         G.renderRoute();
         return;
       }
@@ -36,7 +44,7 @@
     // Some parameters replaced in the address, and the page drawn again for it, without asking for data again:
     // for a change the page settles on its own (a filter typed, a file chosen in a list, a line pointed at)
     patch(change) {
-      history.replaceState(null, "", withParams(change));
+      history.replaceState(history.state, "", withParams(change));
       route.current = parseRoute();
       G.redraw();
     },
@@ -54,9 +62,19 @@
   // The run a tab on its own in the address (``#/overview``) means: the one the page is on, or else the first
   function runShown() {
     const current = route.current;
-    if (current && current.view === "run") return { runId: current.runId, project: current.project };
+    if (current && isRunPage(current)) return { runId: current.runId, project: current.project };
     const first = store.runs[0];
     return first ? { runId: first.run_id, project: first.project_id || null } : null;
+  }
+
+  // ``run/<id>/<tab>``, ``run/<id>/node/<node>``, ``run/<id>/task/<task>`` or ``run/<id>/goal``
+  function runPage(at, get, page) {
+    const runId = at[1];
+    const project = get("project");
+    if (at[2] === "node" && at[3]) return page("node", { runId, project, nodeId: at[3] });
+    if (at[2] === "task" && at[3]) return page("task", { runId, project, taskId: at[3] });
+    if (at[2] === "goal") return page("goal", { runId, project });
+    return page("run", { runId, project, tab: tabOf(at[2]) });
   }
 
   function parseRoute(hash) {
@@ -68,21 +86,18 @@
       .map((p) => decodeURIComponent(p));
     const get = (k) => (params.has(k) ? params.get(k) : null);
     const page = (view, fields) => ({ view, parts, params, get, ...fields });
-    if (G.ARCHIVE) {
-      // The page's own tabs are written ``#/run/<id>/<tab>``; a bare ``#/<tab>`` is taken to mean the same
-      return page("run", { runId: G.ARCHIVE.run.run_id, project: null, tab: tabOf(parts[parts.length - 1]) });
-    }
-    if (parts[0] === "compare") return page("compare");
-    if (parts[0] === "run" && parts[1])
-      return page("run", { runId: parts[1], project: get("project"), tab: tabOf(parts[2]) });
-    if (G.TAB_KEYS.includes(parts[0])) {
+    // The offline page carries one run: ``#/charts`` and ``#/task/t-1`` are its own, as ``#/run/<id>/…`` says
+    const at = G.ARCHIVE && parts[0] !== "run" ? ["run", G.ARCHIVE.run.run_id, ...parts] : parts;
+    if (at[0] === "compare") return page("compare");
+    if (at[0] === "run" && at[1]) return runPage(at, get, page);
+    if (G.TAB_KEYS.includes(at[0])) {
       const shown = runShown();
-      if (shown) return page("run", { ...shown, tab: parts[0] });
+      if (shown) return page("run", { ...shown, tab: at[0] });
     }
     return page("home");
   }
 
-  // Build the address of a run tab from the parameters that should stay; empty ones are left out
+  // Build the address of a run's page from the parameters that should stay; empty ones are left out
   function buildHash(view, a) {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(a.params || {})) {
@@ -90,8 +105,17 @@
       p.set(k, String(v));
     }
     const q = p.toString();
-    const base = view.view === "home" ? "/home" : `/run/${encodeURIComponent(view.runId)}/${view.tab || "overview"}`;
+    const base = view.view === "home" ? "/home" : view.view === "compare" ? "/compare" : runBase(view);
     return `#${base}${q ? `?${q}` : ""}`;
+  }
+
+  // The part of the address after ``#/`` that says which page of the run it is
+  function runBase(v) {
+    const run = `/run/${encodeURIComponent(v.runId)}`;
+    if (v.view === "node") return `${run}/node/${encodeURIComponent(v.nodeId)}`;
+    if (v.view === "task") return `${run}/task/${encodeURIComponent(v.taskId)}`;
+    if (v.view === "goal") return `${run}/goal`;
+    return `${run}/${v.tab || "overview"}`;
   }
 
   // The parameters of the current address as a plain object, to change one of them
@@ -114,7 +138,79 @@
     return buildHash(r, { params });
   }
 
+  // ---------- the address of before node and task pages had their own ----------
+
+  // What a tab's address carries for the tab alone: it does not go along to a task's or a node's page
+  const TAB_PARAMS = ["zoom", "status", "q", "page", "sort", "dir", "events"];
+  // What a reading view carries: a node's page has none
+  const VIEW_PARAMS = ["view", "dispatch", "raw", "line", "logq", "diff", "mode", "full", "all", "file", "expand"];
+
+  // The address an old one means now, or ``""`` for one that is in the form of now. A tab's address that names
+  // a task (``…/tables?task=t-0001``, with or without a node and a view) is the page of that task; one that
+  // names a node alone is the page of that node. What the address carried for what was open goes along. (The
+  // page of a task names the node it was opened from too: only a tab's address can be of the old form.)
+  function legacyPage(hash) {
+    const [path, query] = splitHash(hash === undefined ? location.hash : hash);
+    const parts = path.split("/").filter(Boolean);
+    if (["node", "task", "goal"].includes(parts[2])) return "";
+    const params = new URLSearchParams(query);
+    const task = params.get("task");
+    const node = params.get("node");
+    if (!task && !node) return "";
+    const runAt = parts.indexOf("run");
+    // The run a tab on its own means: the one shown, or (offline) the one the page carries
+    const shown = runShown();
+    const own = G.ARCHIVE ? G.ARCHIVE.run.run_id : shown ? shown.runId : "";
+    const runId = runAt >= 0 ? parts[runAt + 1] : encodeURIComponent(own);
+    if (!runId) return "";
+    TAB_PARAMS.forEach((name) => params.delete(name));
+    params.delete("task");
+    let inner = `node/${encodeURIComponent(node)}`;
+    if (task) inner = `task/${encodeURIComponent(task)}`;
+    else {
+      // a node's page has no reading view, and names no node besides its own
+      VIEW_PARAMS.forEach((name) => params.delete(name));
+      params.delete("node");
+    }
+    const rest = params.toString();
+    return `#/run/${runId}/${inner}${rest ? `?${rest}` : ""}`;
+  }
+
+  // ---------- the entries of the browser's history ----------
+
+  // Each entry carries a number of its own, in the entry's state: ``01-draw.js`` remembers where the page was
+  // scrolled to under it, so that coming back to the entry (Back, Forward) brings the place back.
+  //
+  // The entries are also told apart by how the page arrived at them. An entry arrived at from another page of
+  // this app (a link, a button, Back or Forward) has a page of this app before it, and 「← 返回」 is the
+  // browser's Back. The entry the page is opened on by its address (typed, bookmarked, reloaded, a link from
+  // another page) has none: 返回 then goes to where the page is opened from.
+  let entrySeq = 0;
+  let movedInside = false;
+  const arrived = new Map();
+  window.addEventListener("hashchange", () => {
+    movedInside = true;
+  });
+
+  // The number of the entry the page is on; an entry that has none is given one
+  function entry() {
+    const state = history.state;
+    const kept = state && typeof state === "object" ? state : {};
+    if (Number.isInteger(kept.groveEntry)) return kept.groveEntry;
+    const given = ++entrySeq;
+    history.replaceState({ ...kept, groveEntry: given }, "");
+    arrived.set(given, movedInside);
+    return given;
+  }
+
+  // Whether the entry the page is on was arrived at from another page of this app
+  const cameFromApp = () => arrived.get(entry()) === true;
+
+  G.isRunPage = isRunPage;
   G.store = store;
   G.currentParams = currentParams;
   G.route = route;
+  route.legacy = legacyPage;
+  route.entry = entry;
+  route.cameFromApp = cameFromApp;
 })(window.Grove);

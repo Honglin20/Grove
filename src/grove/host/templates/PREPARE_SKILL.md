@@ -54,6 +54,7 @@ Once the user approves:
    - Emit `{output_dir}/metrics.json` conforming to `{"primary": {...}, "auxiliary": {...}}`.
 4. Write **`research_spec.json`**:
    - Closed JSON schemas (`"additionalProperties": false`) for `metrics_schema` (`primary` and `auxiliary`) and `result_schema` (`selected_runs`, `primary`, `auxiliary`), plus `"directions"` (`"min"` or `"max"` for every numeric metric).
+   - Add an `"output"` object when the scripts print progress or readings in any other form than `name=value`: what they print, as templates the base compiles. Read the training and evaluation scripts' `print`/logging lines first and copy their wording, e.g. `"progress": ["Epoch {done-1}/{total}", "step {done}/{total}", "{percent}|{*}| {done}/{total} [{*}"] and "metrics": ["] {name} {value}"]` (the second reads `[train] loss 0.5112` as the curve `loss`; a template is written with the signs its line carries, never so loose that it reads a progress line as a reading); an item may add `"metric"` to say which baseline metric a curve is a reading of (`val_acc` → `accuracy`). Placeholders are `{done}`, `{total}`, `{percent}`, `{value}`, `{step}`, `{name}`, `{unit}`, `{label}` and `{*}` (`{done-1}` for a line that counts the stage that is running). Write each of them once in a template (a template is read wherever it fits in a line, so one template serves every reading of its kind) and do not start one with `{*}`. The base knows no field's words: without a declaration it reads only `name=value` lines, a line that is only a percentage and a line that is only `done/total`, so a project whose scripts print nothing of the kind shows no progress bar. The same declarations may go in `grove.yml` under `output:` instead (`docs/web/panel-contract.md` §9).
 5. Write **`research.md`**:
    - YAML frontmatter containing **only** valid keys from the closed 7-key set: `title`, `base_branch`, `max_concurrent_workers`, `max_proposals`, `max_parallel_evaluations`, `max_walltime`, `evaluation_timeout_seconds`.
    - First-principles Markdown body documenting: optimization goal & target latency/quality constraints, exact profiling CLI command agents can run via `grove_watch` during implementation to diagnose bottlenecks and falsify bad hypotheses early, editable vs frozen files, and measured baseline metrics + seed noise floor $\sigma_0$. Do **not** prescribe hardcoded neural operator recipes.
@@ -82,5 +83,6 @@ Once the user approves:
 Report a concise readiness summary:
 - Preparation branch name & clean commit SHA;
 - Baseline metrics (`baseline/result.json`) and empirical noise floor $\sigma_0$;
+- What the scripts print as progress and readings, and the `output` declarations written for it (none when the scripts print `name=value` only);
 - Dataset pool path (`grove dataset stats`);
 - Tell the user they can now launch `/grove` (or switch `method:` between `evoresearch`, `nas_agent`, `mcts`, `evotrias`, and `greedy` at any time with zero re-adaptation).

@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -39,6 +41,32 @@ _MAX_MESSAGES: int = 4000
 
 _first_user_cache: dict[tuple[str, int, int], str] = {}
 _FIRST_USER_CACHE_SIZE: int = 4096
+
+# What was looked for before. Finding a transcript lists every host's directories and reads the head of
+# files: in a home that has accumulated thousands of transcripts that is most of what a task's page costs,
+# and it was paid again for every dispatch each time the page was read. So
+# (``docs/status/2026-12-23-node-page-work-order.md``, WP7) the listing is not made again within
+# ``_LISTING_SECONDS``; a transcript that was found is remembered for its dispatch as long as its file is
+# there; one that was not found is looked for again no sooner than ``_MISS_SECONDS`` later while the task is
+# still going, and once a minute at most once the task is over (``_FINAL_SECONDS``): a transcript can turn up
+# after its task ended, since what the host has of a conversation is written as it goes on.
+_LISTING_SECONDS: float = 5.0
+_MISS_SECONDS: float = 10.0
+_FINAL_SECONDS: float = 60.0
+_MEMO_ENTRIES: int = 4096
+
+_memo_lock = threading.Lock()
+_listings: dict[Any, tuple[float, tuple[list[Any], list[Any]]]] = {}
+_found: dict[tuple[Any, ...], TranscriptLocation] = {}
+_missed: dict[tuple[Any, ...], tuple[float, bool]] = {}  # when it was looked for, and whether that was final
+
+
+def forget_transcripts() -> None:
+    """Forget what was looked for: for a test that starts over, and for nothing else."""
+    with _memo_lock:
+        _listings.clear()
+        _found.clear()
+        _missed.clear()
 
 
 class TranscriptLocation(NamedTuple):
@@ -154,6 +182,22 @@ def _collect_host_listings(
     return (own_listings, other_listings)
 
 
+def _listed(
+    project_dir: Path | str, homes: Sequence[tuple[str, Path]] | None, scope: tuple[Any, ...], now: float
+) -> tuple[list[tuple[str, list[Path]]], ...]:
+    """The hosts' listings: those made for this ``scope`` within ``_LISTING_SECONDS``, else new ones."""
+    with _memo_lock:
+        kept = _listings.get(scope)
+    if kept is not None and now - kept[0] < _LISTING_SECONDS:
+        return kept[1]
+    tiers = _collect_host_listings(project_dir, homes)
+    with _memo_lock:
+        if len(_listings) >= _MEMO_ENTRIES:
+            _listings.clear()
+        _listings[scope] = (now, tiers)
+    return tiers
+
+
 def _find_by_bound_agent_id(
     listing_tiers: Sequence[Sequence[tuple[str, list[Path]]]],
     safe_agent: str,
@@ -192,12 +236,17 @@ def find_transcript(
     agent_id: str | None = None,
     exclude_agent_ids: Sequence[str] = (),
     homes: Sequence[tuple[str, Path]] | None = None,
+    running: bool = True,
 ) -> TranscriptLocation | None:
     """The transcript of the subagent that worked on ``task_id`` of ``run_id``, or ``None``.
 
     The agent id the hook bound to the dispatch is tried first; failing that, the transcripts of the
     project are searched, newest first, for one that was started with this task's work order (skipping
     transcripts already bound to sibling dispatches of the same task).
+
+    What was looked for is remembered (the module's note above). ``running`` says whether the task is still
+    going: a dispatch without a transcript is looked for again ten seconds later while it is, and at most
+    once a minute once it is over (a transcript can turn up after its task ended).
     """
     run_id = str(run_id or "").strip()
     task_id = str(task_id or "").strip()
@@ -212,12 +261,37 @@ def find_transcript(
         for aid in exclude_agent_ids
         if isinstance(aid, str) and aid.strip() and str(aid).strip() != safe_agent
     }
-    listing_tiers = _collect_host_listings(project_dir, homes)
+    scope = (tuple((host, str(root)) for host, root in config_dirs(homes)), project_key(project_dir))
+    key = (scope, run_id, task_id, safe_agent, tuple(sorted(excluded_names)))
+    now = time.monotonic()
+    with _memo_lock:
+        kept = _found.get(key)
+        missed = _missed.get(key)
+    if kept is not None:
+        if kept.path.is_file():
+            return kept
+        with _memo_lock:
+            _found.pop(key, None)  # the file is gone: it is looked for again
+    elif missed is not None:
+        looked, final = missed
+        if now - looked < (_FINAL_SECONDS if final else _MISS_SECONDS):
+            return None
+    listing_tiers = _listed(project_dir, homes, scope, now)
+    found = None
     if safe_agent:
-        bound = _find_by_bound_agent_id(listing_tiers, safe_agent, run_id, task_id)
-        if bound is not None:
-            return bound
-    return _find_by_order_prompt(listing_tiers, excluded_names, run_id, task_id)
+        found = _find_by_bound_agent_id(listing_tiers, safe_agent, run_id, task_id)
+    if found is None:
+        found = _find_by_order_prompt(listing_tiers, excluded_names, run_id, task_id)
+    with _memo_lock:
+        if len(_found) + len(_missed) >= _MEMO_ENTRIES:
+            _found.clear()
+            _missed.clear()
+        if found is not None:
+            _found[key] = found
+            _missed.pop(key, None)
+        else:
+            _missed[key] = (now, not running)
+    return found
 
 
 def _clamp(text: str, limit: int) -> str:
@@ -400,6 +474,7 @@ __all__ = [
     "config_dirs",
     "find_transcript",
     "flatten_content",
+    "forget_transcripts",
     "project_key",
     "read_transcript",
 ]

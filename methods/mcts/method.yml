@@ -108,3 +108,12 @@ inputs:
     type: string
     default: fitness
     description: 轻量模式下的主指标字段名（统一科研契约模式下自动绑定首个 primary 指标）
+# What the jobs of a run print as progress, so that the base reads it without the project saying so (the base
+# knows no field's words; it compiles these templates): the line that counts the stage that is running (one
+# less is done), a step line, and a bar that redraws its line
+output:
+  progress:
+    - "Epoch {done-1}/{total}"
+    - "step {done}/{total}"
+    - "{percent}|{*}| {done}/{total} [{*}"
+    - "{done}/{total} [{*}"

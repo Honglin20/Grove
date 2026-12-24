@@ -1,6 +1,69 @@
 """Publish ordinary Grove panels. Research topology contains only whole networks."""
 
-from .contracts import effective_cfg
+from grove.api import metric_entry, node_metrics
+
+from .contracts import effective_cfg, rank
+
+
+def _metrics(cfg, s, n):
+    """What the model of ``n`` measured, the way the base layer reads it: the two numbers it is ranked by
+    first (the primary metric, then the secondary), then the model limits when they are not among them."""
+    scores = n.get("scores")
+    if not scores:
+        return None
+    out = [
+        metric_entry(s.get("score_source", cfg["primary_metric"]), scores[0], cfg["primary_direction"]),
+        metric_entry(cfg["secondary_metric"], scores[1], cfg["secondary_direction"]),
+    ]
+    measured = {**n.get("probe", {}), **n.get("train", {})}
+    named = {entry["id"] for entry in out}
+    limits = node_metrics(measured, [("params", "min"), ("latency_ms", "min")])
+    out.extend(entry for entry in limits if entry["id"] not in named)
+    return out
+
+
+def _best(cfg, s):
+    """The item that says what the best measured model scores on the primary metric. Until a model passes the
+    baseline, the best there is is the baseline."""
+    source = s.get("score_source", cfg["primary_metric"])
+    item = {"id": "best", "caption": f"最优 {source}", "metric": source, "best": True, "pin": True}
+    top = max(s["front"], key=lambda p: rank(cfg, p["scores"])) if s["front"] else None
+    if top is None or top["id"] == s["baseline"]:
+        return {**item, "value": "—", "compare": "尚无模型超过基线"}
+    scores = s["nodes"][s["baseline"]].get("scores")
+    ahead = top["scores"][0] - scores[0] if scores else None
+    compare = top["id"]
+    if ahead is not None:
+        gain = f"高 {ahead:+.4g}" if cfg["primary_direction"] == "max" else f"低 {abs(ahead):.4g}"
+        compare = f"{top['id']} · 比基线{gain}"
+    return {**item, "value": top["scores"][0], "compare": compare}
+
+
+def _progress(cfg, s):
+    """How far the search is, in its own units: the round it is on out of those planned, and the models it may
+    still measure this round."""
+    return [
+        {
+            "id": "round",
+            "caption": "轮次进度",
+            "value": s["round"],
+            "total": cfg["max_rounds"],
+            "unit": "轮",
+            "progress": True,
+            "compare": f"第 {s['round']} 轮，共 {cfg['max_rounds']} 轮",
+            "pin": True,
+        },
+        {
+            "id": "nodes",
+            "caption": "本轮节点预算",
+            "value": s["allocated"],
+            "total": cfg["max_nodes"],
+            "unit": "个节点",
+            "progress": True,
+            "compare": f"本轮已分配 {s['allocated']} 个，共 {cfg['max_nodes']} 个",
+            "pin": True,
+        },
+    ]
 
 
 def _status(n):
@@ -48,7 +111,7 @@ def _comparison(s, n):
     return (score - base if base is not None else None, score - single if single is not None else None)
 
 
-def _research_node(s, n, gen, index, deltas):
+def _research_node(cfg, s, n, gen, index, deltas):
     key = n["id"]
     parent = n["ancestor"]
     state, outcome = _status(n)
@@ -66,7 +129,7 @@ def _research_node(s, n, gen, index, deltas):
             detail.append(f"比主干 {vs_base:+.4g}")
     if n.get("scores"):
         detail.append(f"长训 {n['scores'][0]:.5g}")
-    return {
+    node = {
         "id": key,
         "label": key,
         "gen": gen,
@@ -81,6 +144,10 @@ def _research_node(s, n, gen, index, deltas):
         "clickable": True,
         "ref": {"meta": ref},
     }
+    metrics = _metrics(cfg, s, n)
+    if metrics:
+        node["metrics"] = metrics
+    return node
 
 
 def _research_layout(s, nodes):
@@ -121,6 +188,7 @@ def _research_layout(s, nodes):
 
 def _research_panels(ctx):
     s = ctx.state
+    cfg = effective_cfg(ctx)
     nodes, rows, work = [], [], []
     columns = {}
     for n in s["nodes"].values():
@@ -140,7 +208,7 @@ def _research_panels(ctx):
             continue
         gen = columns.setdefault((n["round"], bool(n.get("sources"))), len(columns))
         deltas = _comparison(s, n)
-        nodes.append(_research_node(s, n, gen, len(nodes), deltas))
+        nodes.append(_research_node(cfg, s, n, gen, len(nodes), deltas))
         rows.append(
             [
                 n["round"],
@@ -164,8 +232,14 @@ def _research_panels(ctx):
             "title": "研究进展",
             "data": {
                 "items": [
-                    {"id": "round", "caption": "当前轮次", "value": s["round"], "pin": True},
-                    {"id": "main", "caption": "主干", "value": main or "—", "pin": True},
+                    _best(cfg, s),
+                    *_progress(cfg, s),
+                    {
+                        "id": "main",
+                        "caption": "主干",
+                        "value": main or "—",
+                        "pin": True,
+                    },
                     {
                         "id": "front",
                         "caption": "Pareto",
@@ -233,25 +307,27 @@ def publish(ctx):
         parent = n["parent"] or n["ancestor"]
         depths[n["id"]] = depths.get(parent, -1) + 1
         status, outcome = _status(n)
-        nodes.append(
-            {
-                "id": n["id"],
-                "label": n["id"],
-                "lane": "modules",
-                "gen": depths[n["id"]],
-                "order": index,
-                "name": n["scope"][:60],
-                "parent": parent,
-                "state": status,
-                "outcome": outcome if not n["parent"] else "",
-                "badges": [n["role"], stage],
-                "summary": str(n.get("outcome") or n.get("report") or n.get("error") or n["objective"])[:100],
-                "quality": 1 if n["id"] in front else None,
-                "insp": [],
-                "clickable": True,
-                "ref": {"meta": {"node": n["id"]}},
-            }
-        )
+        node = {
+            "id": n["id"],
+            "label": n["id"],
+            "lane": "modules",
+            "gen": depths[n["id"]],
+            "order": index,
+            "name": n["scope"][:60],
+            "parent": parent,
+            "state": status,
+            "outcome": outcome if not n["parent"] else "",
+            "badges": [n["role"], stage],
+            "summary": str(n.get("outcome") or n.get("report") or n.get("error") or n["objective"])[:100],
+            "quality": 1 if n["id"] in front else None,
+            "insp": [],
+            "clickable": True,
+            "ref": {"meta": {"node": n["id"]}},
+        }
+        metrics = _metrics(cfg, s, n)
+        if metrics:
+            node["metrics"] = metrics
+        nodes.append(node)
     rows = [
         [h["round"], h["id"], h["stage"], *(h.get("scores") or [None, None]), h["outcome"][:90]] for h in s["history"]
     ]
@@ -263,7 +339,8 @@ def publish(ctx):
                 "title": "架构搜索",
                 "data": {
                     "items": [
-                        {"id": "round", "caption": "当前轮次", "value": s["round"], "pin": True},
+                        _best(cfg, s),
+                        *_progress(cfg, s),
                         {"id": "frontier", "caption": "Pareto", "value": ", ".join(sorted(front)) or "—", "pin": True},
                     ]
                 },

@@ -23,6 +23,8 @@ from grove.api import (
     TaskDone,
     TaskFailed,
     collect_records,
+    prepare_baseline,
+    set_baseline,
     thaw_json_value,
 )
 
@@ -33,6 +35,8 @@ EVO_ATTEMPTS = 3
 BARE_EVAL_CIRCUIT_BREAKER = 5
 AUX = ((notes, "notes_writer"), (meta, "meta_writer"))
 _RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+# The name of what was measured of the starting code before the run, on every chart of the run
+_BASELINE_LABEL = "基线：起始代码"
 
 
 def is_research_contract(inputs: Mapping[str, Any]) -> bool:
@@ -163,9 +167,10 @@ class Evotrias(Method):
         s.update(
             research_mode=rmode,
             research_ctx=None,
-            effective_score_key=None,
-            effective_direction=None,
+            effective_score_key=effective_score_key(ctx),
+            effective_direction=effective_direction(ctx),
             secondary_directions={},
+            baseline=None,
             lineage=lineage.empty(),
             notes=notes.empty(),
             meta=meta.empty(),
@@ -204,6 +209,9 @@ class Evotrias(Method):
         s["effective_score_key"] = sk
         s["effective_direction"] = sdir
         s["secondary_directions"] = {k: str(d) for k, d in spec["directions"].items() if k != sk}
+        # What was measured of the starting code before the run is what every candidate is read against
+        s["baseline"] = prepare_baseline(data)
+        set_baseline(ctx, _BASELINE_LABEL, s["baseline"], task_id=event.task.id)
         s["aux"]["explore"] = True
         ctx.publish(lineage.panels(s))
         return [self._build_explore_task(ctx)]

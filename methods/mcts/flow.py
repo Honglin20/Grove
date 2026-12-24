@@ -23,6 +23,8 @@ from grove.api import (
     TaskDone,
     TaskFailed,
     collect_records,
+    prepare_baseline,
+    set_baseline,
     thaw_json_value,
 )
 
@@ -45,6 +47,8 @@ from .prompts import (
 )
 
 _RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+# The name of what was measured of the starting code before the run, on every chart of the run
+_BASELINE_LABEL = "基线：起始代码"
 
 
 def _flatten_metrics(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -152,6 +156,8 @@ class MCTS(Method):
             **_flatten_metrics(base_res["primary"]),
             **_flatten_metrics(base_res["auxiliary"]),
         }
+        # What was measured of the starting code before the run is what every node is read against
+        set_baseline(ctx, _BASELINE_LABEL, prepare_baseline(data), task_id=event.task.id)
         return self.refill(ctx)
 
     def _on_archive_task(

@@ -32,7 +32,9 @@ from grove.api import (
     TaskDone,
     TaskFailed,
     collect_records,
-     thaw_json_value,
+    prepare_baseline,
+    set_baseline,
+    thaw_json_value,
 )
 
 from .panels import _NODE_SAMPLE_CAP, _PANEL_SAMPLE_CAP, build_panels
@@ -67,6 +69,8 @@ from .state import (
 )
 
 _RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+# The name of what was measured of the starting code before the run, on every chart of the run
+_BASELINE_LABEL = "基线：起始代码"
 
 
 def _flatten_metrics(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -152,6 +156,8 @@ class Greedy(Method):
         base_val = float(base_res["primary"][sk])
         s["best_score"] = base_val
         s["first_score"] = base_val
+        # What was measured of the starting code before the run is what every candidate is read against
+        set_baseline(ctx, _BASELINE_LABEL, prepare_baseline(data), task_id=event.task.id)
         return self._refill(ctx)
 
     def _on_archive_event(

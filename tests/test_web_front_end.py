@@ -144,6 +144,20 @@ def test_the_offline_page_cannot_be_closed_by_what_it_carries() -> None:
     )
 
 
+def test_no_side_panel_is_left_in_the_page() -> None:
+    """WP6 A6.1 of the 2026-12-23 node-page work order: the right-hand panel is gone from the page's scripts,
+    its styles, its start page and the offline page's script list."""
+    sources = {
+        **_page_sources(),
+        "styles.css": (STATIC_DIR / "styles.css").read_text(encoding="utf-8"),
+        "index.html": (STATIC_DIR / "index.html").read_text(encoding="utf-8"),
+        "archive.py": Path(archive_html.__code__.co_filename).read_text(encoding="utf-8"),
+    }
+    for word in ("inspector", "insp-", "is-insp", "is-covered", "inspWidth"):
+        found = [name for name, text in sources.items() if word in text]
+        assert not found, (word, found)
+
+
 @pytest.mark.skipif(NODE is None, reason="needs Node.js")
 def test_every_script_parses() -> None:
     for path in [*sorted(VENDOR_DIR.glob("*.js")), *sorted(JS_DIR.glob("*.js"))]:

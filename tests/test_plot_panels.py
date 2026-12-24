@@ -12,6 +12,7 @@ from grove.plot.charts import (
     decimals,
     extract_pinned_stats,
     fmt_axis_number,
+    nice_ticks,
     render_panel,
     render_panel_svg,
 )
@@ -142,6 +143,36 @@ class TestPanelValidator:
         assert [p["id"] for p in valid] == ["ok-md"]
         assert len(issues) == 5
         assert all(isinstance(iss, PanelValidationIssue) for iss in issues)
+
+    def test_a_trees_later_nodes_are_checked_as_its_first_is(self) -> None:
+        """A tree's second node and onward are checked like its first: its state, its id, its quality, and what
+        it says about itself (``metrics``, ``stage``, ``activity``). The check used to stop after the first
+        node (2026-12-24)."""
+        validator = PanelValidator()
+        first = {"id": "c1", "label": "c1", "gen": 0, "lane": "l", "parent": None, "order": 1, "state": "done"}
+        second = {"id": "c2", "label": "c2", "gen": 0, "lane": "l", "parent": None, "order": 2, "state": "done"}
+        for broken in (
+            {**second, "state": "paused"},
+            {**second, "id": "c1"},
+            {**second, "quality": 1.5},
+            {**second, "metrics": {"accuracy": 0.9}},
+            {**second, "metrics": [{"id": "accuracy", "value": "0.9"}]},
+            {**second, "metrics": [{"id": "accuracy", "value": 0.9, "direction": "up"}]},
+            {**second, "stage": {"label": "训练", "index": 3, "total": 2}},
+            {**second, "activity": ["在做"]},
+        ):
+            tree = {"id": "tree", "type": "lineage", "data": {"nodes": [first, broken]}}
+            valid, issues = validator.validate_panels([tree])
+            assert valid == [] and len(issues) == 1, broken
+        whole = {
+            **second,
+            "metrics": [{"id": "accuracy", "value": 0.9, "direction": "max"}],
+            "stage": {"label": "训练", "index": 1, "total": 2},
+            "activity": "在训练",
+        }
+        tree = {"id": "tree", "type": "lineage", "data": {"nodes": [first, whole]}}
+        valid, issues = validator.validate_panels([tree])
+        assert issues == [] and [panel["id"] for panel in valid] == ["tree"]
 
     def test_per_type_minimal_shapes_and_partial_batch_survival(self) -> None:
         validator = PanelValidator()
@@ -381,6 +412,15 @@ class TestSvgAndPanelRenderers:
         formatted = fmt_axis_number(-12.34, 2)
         assert "\u2212" in formatted  # True minus U+2212
         assert "-" not in formatted
+
+    def test_no_two_ticks_on_one_axis_read_alike(self) -> None:
+        # A baseline beside its candidate narrows the range: 0.9899 against 0.9914 puts the ticks 0.0005 apart
+        ranges = [(0.9895, 0.992, 4), (10.0, 12.0, 1), (0.0, 0.05, 3), (0.0, 1.5, 2), (0.0, 10.0, 0)]
+        for low, high, places in ranges:
+            dec = decimals(low, high)
+            assert dec == places
+            labels = [fmt_axis_number(tick, dec) for tick in nice_ticks(low, high, 5)]
+            assert len(set(labels)) == len(labels), labels
 
     def test_progress_broken_axis_failed_attempts_marks_collision_and_no_replay(self) -> None:
         panel = {

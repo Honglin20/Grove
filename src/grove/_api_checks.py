@@ -17,7 +17,7 @@ from grove.spec import (
 WORKDIR_ALLOWED_KEYS: frozenset[str] = frozenset({"from", "parents"})
 
 
-WATCH_ALLOWED_KEYS: frozenset[str] = frozenset({"abort_regex", "idle_timeout", "output_regex"})
+WATCH_ALLOWED_KEYS: frozenset[str] = frozenset({"abort_regex", "idle_timeout", "metrics_regex", "output_regex"})
 
 
 def validate_deliverable_path(raw: str) -> str:
@@ -110,9 +110,7 @@ def compile_regex_list(raw: Any, *, field_name: str, require_named_group: bool =
         except re.error as exc:
             raise ValueError(f"Invalid regex in {field_name}: {pat!r}: {exc}") from exc
         if require_named_group and not compiled.groupindex:
-            raise ValueError(
-                f"{field_name} pattern {pat!r} must define at least one named capture group (?P<name>...)"
-            )
+            raise ValueError(f"{field_name} pattern {pat!r} must define at least one named capture group (?P<name>...)")
         compiled_patterns.append(pat)
     return tuple(compiled_patterns)
 
@@ -139,6 +137,17 @@ def validate_watch_mapping(watch: Mapping[str, Any]) -> Mapping[str, Any]:
         raw_out = watch["output_regex"]
         checked = compile_regex_list(raw_out, field_name="watch.output_regex", require_named_group=True)
         normalized["output_regex"] = checked[0] if isinstance(raw_out, str) else checked
+
+    # What the job prints as a metric over time: each pattern names the value it reads
+    if watch.get("metrics_regex") is not None:
+        raw_metrics = watch["metrics_regex"]
+        checked_metrics = compile_regex_list(raw_metrics, field_name="watch.metrics_regex", require_named_group=False)
+        for pat in checked_metrics:
+            if "value" not in re.compile(pat).groupindex:
+                raise ValueError(
+                    f"watch.metrics_regex pattern {pat!r} must define a named capture group (?P<value>...)"
+                )
+        normalized["metrics_regex"] = checked_metrics[0] if isinstance(raw_metrics, str) else checked_metrics
 
     return MappingProxyType(normalized)
 

@@ -5,16 +5,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from grove.plot.charts import extract_pinned_stats, render_stats
+from grove.plot.validator import PanelValidator
+from grove.runtime.engine_mark import engine_of
+from grove.runtime.patterns import OutputPatterns
 from grove.runtime.plan import display_title, read_task_plan
-from grove.spec import PanelType
+from grove.spec import MAX_PANEL_POINTS, PanelType
 from grove.web.baseline import enrich_panels_with_baseline, read_baseline
 from grove.web.canvas import (
     CANVAS_MIN_UNITS,
@@ -24,14 +28,31 @@ from grove.web.canvas import (
     half_chart_width,
     place_panels,
 )
+from grove.web.documents import goal_short, goal_text, run_documents
 from grove.web.files import is_number, mapping, open_db_readonly, safe_json_loads, seconds_between
-from grove.web.status import build_status_sentence, count_tasks, friendly_error, friendly_task_error, task_status
+from grove.web.joblog import JobOutput, log_path_of, patterns_of_run, task_output
+from grove.web.nodes import enrich_nodes, numeric_items
+from grove.web.status import (
+    TERMINAL_RUN_STATUSES,
+    build_status_sentence,
+    count_tasks,
+    friendly_error,
+    friendly_task_error,
+    interrupted_sentence,
+    task_status,
+)
+from grove.web.tradeoff import build_tradeoff, tradeoff_panel
+from grove.web.trend import build_trend, measured_of, readings_of, trend_panel
 from grove.web.views import (
+    NO_PROGRESS,
+    TaskLookup,
     budget_bars,
+    home_best,
+    home_budget,
+    home_progress,
     load_views_and_validate,
     name_nodes_after_their_plans,
     pinned_cards,
-    summarize_pinned_for_home,
 )
 
 # How many points a sparkline on the home table draws
@@ -73,11 +94,12 @@ def _thinned(points: list[list[float]], limit: int) -> list[list[float]]:
 
 
 def _spark_of(panels: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """The best-so-far curve of a run, for the sparkline column of the home table.
+    """The best-so-far curve of a run's first ``progress`` panel, for the sparkline column of the home table.
 
-    It is the primary series (else the first) of the first ``progress`` panel, turned into a running best along
-    the panel's own idea of better (``y.direction``), _thinned to ``_SPARK_POINTS`` points. A run that pushes no
-    progress panel has none: the base layer does not know what a score is.
+    It is the primary series (else the first) of the panel, turned into a running best along the panel's own
+    idea of better (``y.direction``), _thinned to ``_SPARK_POINTS`` points. This is for a run recorded before
+    its nodes carried ``metrics`` (``trend`` is what a sparkline is made of now): the base layer does not know
+    what a score is.
     """
     for panel in panels:
         if not isinstance(panel, Mapping) or panel.get("type") != PanelType.PROGRESS:
@@ -93,6 +115,58 @@ def _spark_of(panels: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {}
 
 
+def _trend_spark(trend: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The sparkline of a run's ``trend``: its best-so-far curve, thinned, named after its metric."""
+    if trend is None:
+        return {}
+    points = _thinned([[float(point[0]), float(point[1])] for point in trend["points"]], _SPARK_POINTS)
+    return {"points": points, "label": str(trend.get("label") or trend["metric"]), "last": points[-1][1]}
+
+
+def _nodes_of_panels(panels: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The nodes and steps the panels carry, as the base layer reads results off them without the tasks (a
+    home row is read without them), in their panels' order."""
+    out: list[dict[str, Any]] = []
+    for panel in panels:
+        if not isinstance(panel, Mapping) or panel.get("type") not in (PanelType.LINEAGE, PanelType.STEPS):
+            continue
+        data = mapping(panel.get("data"))
+        for key in ("nodes", "steps"):
+            out.extend(dict(node) for node in data.get(key) or () if isinstance(node, Mapping))
+    return out
+
+
+def base_chart_panels(
+    nodes: Sequence[Mapping[str, Any]],
+    *,
+    best_metric: str | None,
+    baseline: Mapping[str, Any] | None,
+    method_panels: Sequence[Mapping[str, Any]],
+    budget: int = MAX_PANEL_POINTS,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """What the base layer draws from what the nodes measured (``docs/status/2026-12-23-node-page-work-order.md``
+    §4.9): ``(trend, panels)``.
+
+    The trend of the best so far is drawn wherever a node reads something with a direction. A trade-off between
+    two metrics better in opposite directions is drawn wherever a method pushed no scatter of its own. The
+    panels come validated, so one that does not pass the contract is left out; ``budget`` is how many points
+    the trend chart may carry.
+    """
+    measured = measured_of(nodes)  # each node's metrics, read once for both drawings
+    trend = build_trend(nodes, best_metric=best_metric, baseline=baseline, measured=measured)
+    made: list[dict[str, Any]] = []
+    if trend is not None:
+        made.append(trend_panel(trend, readings=readings_of(nodes, trend, measured=measured), budget=budget))
+    if not any(isinstance(panel, Mapping) and panel.get("type") == PanelType.SCATTER for panel in method_panels):
+        tradeoff = build_tradeoff(
+            nodes, primary=trend["metric"] if trend is not None else None, baseline=baseline, measured=measured
+        )
+        if tradeoff is not None:
+            made.append(tradeoff_panel(tradeoff))
+    valid, _issues = PanelValidator().validate_panels(made)
+    return trend, valid
+
+
 def _read_run_row(conn: sqlite3.Connection, db_path: Path) -> dict[str, Any]:
     run_row = conn.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()
     if run_row is None:
@@ -103,6 +177,16 @@ def _read_run_row(conn: sqlite3.Connection, db_path: Path) -> dict[str, Any]:
 def _project_dir_of(run: Mapping[str, Any], run_dir: Path) -> Path:
     """The project a run belongs to: what its row says, else the directory three levels above the run's."""
     return Path(run.get("project_dir") or run_dir.parents[2])
+
+
+def run_config(run_dir: Path) -> Mapping[str, Any]:
+    """The configuration a run was started with, as its row keeps it; ``{}`` where it kept none."""
+    db_path = run_dir / "grove.db"
+    conn = open_db_readonly(db_path)
+    try:
+        return mapping(safe_json_loads(_read_run_row(conn, db_path).get("config_json"), {}))
+    finally:
+        conn.close()
 
 
 def _project_id_of(project_dir: Path) -> str:
@@ -131,9 +215,8 @@ def _fallback_goal_from_inputs(inputs: Mapping[str, Any], *, limit: int = 3) -> 
 
 def _goal_of(config: Mapping[str, Any]) -> str:
     """What the run is for: the goal the person wrote, else what the method's inputs say."""
-    inputs = mapping(config.get("inputs"))
-    goal = str(inputs.get("goal") or config.get("goal") or "")
-    return goal if goal.strip() else _fallback_goal_from_inputs(inputs)
+    goal = goal_text(config)
+    return goal if goal else _fallback_goal_from_inputs(mapping(config.get("inputs")))
 
 
 def _status_sentence_of(run: Mapping[str, Any], counts: Mapping[str, int]) -> str:
@@ -149,6 +232,34 @@ def _status_sentence_of(run: Mapping[str, Any], counts: Mapping[str, int]) -> st
     )
 
 
+def _last_activity(run: Mapping[str, Any], *times: float | None) -> float | None:
+    """When the run last changed: its row's time, and whatever else is named (the end of a task, the last line
+    a running job printed). A job that goes on printing changes the run while its row does not move."""
+    found = [float(run.get("updated_at") or 0.0), *(float(at) for at in times if at)]
+    return max(found) or None
+
+
+def _newest_output(logs: Sequence[Path]) -> float | None:
+    """When the last of these logs was written (a log that is not there yet says nothing)."""
+    written: list[float] = []
+    for log in logs:
+        with contextlib.suppress(OSError):
+            written.append(log.stat().st_mtime)
+    return max(written, default=None)
+
+
+def _engine_and_sentence(
+    run_dir: Path, status: str, sentence: str, last_activity: float | None
+) -> tuple[dict[str, Any], str]:
+    """The process that advances the run as far as the page can tell (``runtime/engine_mark.engine_of``), and
+    the status sentence: a run that is not over and whose engine is gone says so instead of 运行中
+    (``docs/status/2026-12-23-node-page-work-order.md``, WP8)."""
+    engine = engine_of(run_dir)
+    if engine["alive"] is False and status not in TERMINAL_RUN_STATUSES:
+        return engine, interrupted_sentence(last_activity)
+    return engine, sentence
+
+
 def build_run_summary(
     run_dir: Path,
     *,
@@ -157,22 +268,57 @@ def build_run_summary(
 ) -> dict[str, Any]:
     """One row of the home table: what the run is and how far it got, without drawings or task lists.
 
-    Takes progress and best from what the method pinned (``docs/web/pages.md`` §2.1), as ``build_run_payload`` does.
+    How far it is and what its best is come from what the method pinned, in the method's own units
+    (``home_progress``, ``home_best``: ``docs/status/2026-12-23-node-page-work-order.md`` §4.9), never from
+    task counts.
     """
     db_path = run_dir / "grove.db"
     conn = open_db_readonly(db_path)
     try:
         run = _read_run_row(conn, db_path)
-        rows = conn.execute("SELECT status FROM tasks WHERE run_id = ?", (str(run["run_id"]),))
+        run_id = str(run["run_id"])
+        rows = conn.execute("SELECT status FROM tasks WHERE run_id = ?", (run_id,))
         statuses = [str(r["status"] or "ready") for r in rows]
+        # When the run last changed beyond its row: read where the database has what says so (a run from
+        # before, or made by hand, may have a task table of fewer columns)
+        columns = set(_task_columns(conn))
+        ended = (
+            conn.execute("SELECT MAX(finished_at) FROM tasks WHERE run_id = ?", (run_id,)).fetchone()
+            if "finished_at" in columns
+            else None
+        )
+        printing = (
+            conn.execute(
+                "SELECT task_id, log_path FROM tasks WHERE run_id = ? AND kind = 'script' AND status = 'running'",
+                (run_id,),
+            ).fetchall()
+            if {"kind", "status", "log_path"} <= columns
+            else []
+        )
     finally:
         conn.close()
 
     proj_dir = _project_dir_of(run, run_dir)
     counts = count_tasks(statuses)
+    last_activity = _last_activity(
+        run,
+        ended[0] if ended else None,
+        _newest_output([log_path_of(dict(row), run_dir) for row in printing]),
+    )
+    engine, sentence = _engine_and_sentence(
+        run_dir, str(run.get("status") or "running"), _status_sentence_of(run, counts), last_activity
+    )
+    config = mapping(safe_json_loads(run.get("config_json"), {}))
+    goal = _goal_of(config)
     panels, _issues = load_views_and_validate(run_dir)
     pinned = extract_pinned_stats(panels)
-    prog_text, best_text = summarize_pinned_for_home(pinned, done_tasks=counts["done"], total_tasks=counts["total"])
+    baseline = read_baseline(run_dir)
+    progress = home_progress(pinned, nodes_with_result=_nodes_with_result(panels))
+    best = home_best(pinned, baseline)
+    # Read off the panels alone, in their order: a home row is read without the tasks
+    trend = build_trend(_nodes_of_panels(panels), best_metric=(best or {}).get("metric"), baseline=baseline)
+    used = {"wall_seconds": run.get("wall_seconds"), "active_seconds": run.get("active_seconds")}
+    budget = home_budget(config, used, counts["total"])
     return {
         "project_id": project_id or _project_id_of(proj_dir),
         "project_name": project_name or proj_dir.name,
@@ -180,20 +326,74 @@ def build_run_summary(
         "run_id": str(run["run_id"]),
         "method_name": run["method_name"],
         "status": str(run.get("status") or "running"),
-        "status_sentence": _status_sentence_of(run, counts),
+        "status_sentence": sentence,
+        "engine": engine,
+        "last_activity": last_activity,
         "headline": run.get("headline") or "",
-        "goal": _goal_of(mapping(safe_json_loads(run.get("config_json"), {}))),
+        "goal": goal,
+        "goal_short": goal_short(goal),
         "created_at": run.get("created_at"),
         "updated_at": run.get("updated_at"),
         "finished_at": run.get("finished_at"),
         "finish_reason": run.get("finish_reason"),
         "wall_seconds": float(run.get("wall_seconds") or 0.0),
         "task_counts": counts,
-        "progress_text": prog_text,
-        "best_text": best_text,
+        "progress": progress,
+        "progress_text": progress["text"] if progress else NO_PROGRESS,
+        "best": best,
+        "best_text": best["number"] if best and best["value"] is not None else "",
+        "budget": budget,
+        "trend": trend,
         "pinned": pinned_cards(pinned),
-        "spark": _spark_of(panels),
+        "spark": _trend_spark(trend) or _spark_of(panels),
     }
+
+
+def _nodes_with_result(panels: Sequence[Mapping[str, Any]]) -> int:
+    """How many nodes of the run's lineages (or steps of its step panels) carry a result: the base layer's own
+    count of how far a run is, for a method that pinned no progress."""
+    seen: set[str] = set()
+    for panel in panels:
+        if not isinstance(panel, Mapping) or panel.get("type") not in (PanelType.LINEAGE, PanelType.STEPS):
+            continue
+        data = mapping(panel.get("data"))
+        for key in ("nodes", "steps"):
+            for node in data.get(key) or ():
+                if isinstance(node, Mapping) and node.get("metrics"):
+                    seen.add(f"{panel.get('id')}:{node.get('id')}")
+    return len(seen)
+
+
+# The columns of a task's row that the run's page is read from: what ``_task_record`` prints and how far a
+# running script is. A big run has many tasks, and reading half of each row's columns is half the work.
+_TASK_COLUMNS: tuple[str, ...] = (
+    "task_id",
+    "name",
+    "title",
+    "kind",
+    "role",
+    "status",
+    "dispatch_count",
+    "summary",
+    "error_reason",
+    "error_message",
+    "matched_line",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "deliverables_json",
+    "head_commit",
+    "meta_json",
+    "output_json",
+    "log_path",
+    "watch_json",
+)
+
+
+def _task_columns(conn: sqlite3.Connection) -> tuple[str, ...]:
+    """``_TASK_COLUMNS`` as this database has them: a run from before a column was added is read without it."""
+    present = {str(row[1]) for row in conn.execute("PRAGMA table_info(tasks)")}
+    return tuple(name for name in _TASK_COLUMNS if name in present)
 
 
 def _task_record(task: Mapping[str, Any], run_dir: Path | None = None) -> dict[str, Any]:
@@ -209,7 +409,7 @@ def _task_record(task: Mapping[str, Any], run_dir: Path | None = None) -> dict[s
     )
     title = task.get("title")
     plan = read_task_plan(run_dir, str(task["task_id"])) if run_dir is not None else ""
-    return {
+    record = {
         "task_id": task["task_id"],
         "name": task["name"],
         "title": title,
@@ -231,6 +431,63 @@ def _task_record(task: Mapping[str, Any], run_dir: Path | None = None) -> dict[s
         "has_artifact": has_artifact,
         "meta": safe_json_loads(task.get("meta_json"), {}),
     }
+    if str(task.get("kind")) == "script":
+        # What an evaluation reported: the plain numbers of its output JSON. How far a running script is is
+        # read from its log by ``build_run_payload``.
+        output = safe_json_loads(task.get("output_json"), {})
+        record["result"] = numeric_items(output) if record["status"] == "done" else []
+        record["progress"] = None
+    return record
+
+
+# The records of a run's tasks by the row each was read from, for the last few runs read: a run's database
+# changes many times a minute while nearly every task's row does not change at all
+# (``docs/status/2026-12-23-node-page-work-order.md``, WP7)
+_REMEMBERED_RUNS: int = 8
+_task_records: dict[str, tuple[tuple[int, int, int], dict[tuple[Any, ...], dict[str, Any]]]] = {}
+
+
+def _own_copy(record: Mapping[str, Any]) -> dict[str, Any]:
+    """A record of the reading: what the reading sets on it (how far a running script is) is not kept. What
+    it holds in lists and dicts no reading changes (``tests/test_web_perf.py`` holds the readings to it)."""
+    return dict(record)
+
+
+def _records_of(
+    run_dir: Path, task_rows: Sequence[Mapping[str, Any]], plans_stamp: tuple[int, int, int] | None
+) -> list[dict[str, Any]]:
+    """``_task_record`` of every task, made again only where its row changed since it was made.
+
+    ``plans_stamp`` is what the run's ``plan.md`` files are (``registry.run_stamp``): what a task is called
+    comes from its plan, so a run whose plans changed has every record made again. Without a stamp nothing is
+    kept from the reading before.
+    """
+    at = str(run_dir)
+    kept = _task_records.get(at) if plans_stamp is not None else None
+    rows = [tuple(row.values()) for row in task_rows]  # a row's values, in its columns' order
+    if kept is None or kept[0] != plans_stamp:
+        made = [_task_record(row, run_dir) for row in task_rows]
+        if plans_stamp is None:
+            return made
+        _remember(at, plans_stamp, dict(zip(rows, made, strict=True)))
+        return [_own_copy(record) for record in made]  # what is kept is never the reading's own
+    known = kept[1]
+    fresh: dict[tuple[Any, ...], dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    for row, task in zip(rows, task_rows, strict=True):
+        record = known.get(row)
+        if record is None:
+            record = _task_record(task, run_dir)
+        fresh[row] = record
+        out.append(_own_copy(record))
+    _remember(at, plans_stamp, fresh)
+    return out
+
+
+def _remember(at: str, plans_stamp: tuple[int, int, int], records: dict[tuple[Any, ...], dict[str, Any]]) -> None:
+    if len(_task_records) >= _REMEMBERED_RUNS and at not in _task_records:
+        _task_records.pop(next(iter(_task_records)))
+    _task_records[at] = (plans_stamp, records)
 
 
 def _newest_first(tasks: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -299,6 +556,31 @@ def _latest_error(
     }
 
 
+def _running_progress(
+    all_tasks: list[dict[str, Any]], task_rows: list[dict[str, Any]], run_dir: Path, patterns: OutputPatterns
+) -> tuple[list[str], Callable[[Mapping[str, Any]], JobOutput]]:
+    """Say how far each running script is, from its log read with the run's ``patterns``; come back as ``(the logs
+    read, a reader of any task's log, when a running job last wrote)``. The logs are what the caller watches to
+    know when to read the run again; when a job last wrote is when the run last changed, while its row does not
+    move."""
+    rows_by_id = {str(t["task_id"]): t for t in task_rows}
+
+    def output_of(record: Mapping[str, Any]) -> JobOutput:
+        row = rows_by_id.get(str(record["task_id"]))
+        return task_output(row, run_dir, patterns) if row is not None else JobOutput("", None, {}, None)
+
+    watched: list[str] = []
+    printed: list[float] = []
+    for record in all_tasks:
+        if record["kind"] == "script" and record["status"] == "running":
+            output = output_of(record)
+            record["progress"] = output.progress
+            if output.at:
+                printed.append(output.at)
+            watched.append(str(log_path_of(rows_by_id[str(record["task_id"])], run_dir)))
+    return watched, output_of, max(printed, default=None)
+
+
 def build_run_payload(
     run_dir: Path,
     *,
@@ -306,19 +588,25 @@ def build_run_payload(
     project_id: str | None = None,
     chart_width: int | None = None,
     chart_half_width: int | None = None,
+    job_logs: list[str] | None = None,
+    plans_stamp: tuple[int, int, int] | None = None,
 ) -> dict[str, Any]:
-    """Read ``grove.db`` (`mode=ro`) and ``views.json`` into the complete 5-tab UI payload.
+    """Read ``grove.db` (`mode=ro`) and ``views.json`` into the complete 5-tab UI payload.
 
     ``chart_width`` and ``chart_half_width`` are the widths of the content column and of one half of it, inside a
     card, in layout units: a drawing is laid out for that width and shown unscaled, so its text keeps its size
-    whatever the window (the page sends the widths it has).
+    whatever the window (the page sends the widths it has). The logs of the running jobs are appended to
+    ``job_logs``: they change while nothing else does, and what they say is in the payload.
+    ``plans_stamp`` (what the run's ``plan.md`` files are, ``registry.run_stamp``) lets the record of a task
+    whose row did not change be the one made before (``_records_of``).
     """
     db_path = run_dir / "grove.db"
     conn = open_db_readonly(db_path)
     try:
         run = _read_run_row(conn, db_path)
         run_id = str(run["run_id"])
-        task_sql = "SELECT * FROM tasks WHERE run_id = ? ORDER BY created_at ASC, task_id ASC"
+        columns = _task_columns(conn)
+        task_sql = f"SELECT {', '.join(columns)} FROM tasks WHERE run_id = ? ORDER BY created_at ASC, task_id ASC"
         task_rows = [dict(r) for r in conn.execute(task_sql, (run_id,)).fetchall()]
         event_sql = "SELECT * FROM events WHERE run_id = ? ORDER BY seq DESC"
         event_rows = [dict(r) for r in conn.execute(event_sql, (run_id,)).fetchall()]
@@ -328,9 +616,13 @@ def build_run_payload(
     config = mapping(safe_json_loads(run.get("config_json"), {}))
     status = str(run.get("status") or "running")
     proj_dir = _project_dir_of(run, run_dir)
-    all_tasks = [_task_record(t, run_dir) for t in task_rows]
+    all_tasks = _records_of(run_dir, task_rows, plans_stamp)
+    # What the jobs of this run print as progress and as readings, as the run declared it (work order WP15)
+    patterns = patterns_of_run(run_dir, proj_dir, run=run, config=config)
+    watched_logs, output_of, newest_output = _running_progress(all_tasks, task_rows, run_dir, patterns)
     counts = count_tasks(task_status(t) for t in task_rows)
-    status_sentence = _status_sentence_of(run, counts)
+    last_activity = _last_activity(run, newest_output, *(t.get("finished_at") for t in all_tasks))
+    engine, status_sentence = _engine_and_sentence(run_dir, status, _status_sentence_of(run, counts), last_activity)
     metrics = {
         "wall_seconds": float(run.get("wall_seconds") or 0.0),
         "active_seconds": float(run.get("active_seconds") or 0.0),
@@ -348,8 +640,29 @@ def build_run_payload(
     full_units = int(chart_width) if chart_width else DEFAULT_CHART_UNITS
     half_units = int(chart_half_width) if chart_half_width else half_chart_width(full_units)
     placed = place_panels(panels, full_units, half_units)
+    nodes: list[dict[str, Any]] = []
+    # A run that is over has nothing at work: what the method last drew as running is shown as unfinished
+    run_is_over = status in TERMINAL_RUN_STATUSES
     if placed.process is not None:
-        name_nodes_after_their_plans(placed.process, run_dir, all_tasks)
+        # The run's tasks by what a node's ``ref`` names: each node's tasks are found without looking at
+        # every task of the run
+        lookup = TaskLookup(all_tasks)
+        name_nodes_after_their_plans(placed.process, run_dir, all_tasks, lookup=lookup)
+        # What each node did, is doing and measured, read from its tasks and what they printed
+        nodes = enrich_nodes(placed.process, all_tasks, baseline, tail_of=output_of, lookup=lookup, over=run_is_over)
+
+    # What the base layer draws from what the nodes measured comes before the method's own charts (§4.9)
+    best = home_best(pinned, baseline)
+    trend, drawn = base_chart_panels(
+        nodes,
+        best_metric=(best or {}).get("metric"),
+        baseline=baseline,
+        method_panels=panels,
+        budget=max(2, min(MAX_PANEL_POINTS, full_units)),
+    )
+    if drawn:
+        panels = [*enrich_panels_with_baseline(drawn, baseline), *panels]
+        placed = place_panels(panels, full_units, half_units)
     process_canvas, process_strip = canvas_of_run(
         placed,
         all_tasks,
@@ -360,8 +673,11 @@ def build_run_payload(
 
     done_tasks, active_tasks, failed_tasks = _tasks_by_outcome(all_tasks)
     events, unread_notes = _read_events(event_rows)
-    prog_text, best_text = summarize_pinned_for_home(pinned, done_tasks=counts["done"], total_tasks=counts["total"])
+    progress = home_progress(pinned, nodes_with_result=sum(1 for node in nodes if node.get("metrics")))
     newest_event = str(event_rows[0]["kind"]) if event_rows else ""
+    goal = _goal_of(config)
+    if job_logs is not None:
+        job_logs.extend(watched_logs)
     return {
         "project_id": project_id or _project_id_of(proj_dir),
         "project_name": project_name or proj_dir.name,
@@ -370,8 +686,13 @@ def build_run_payload(
         "method_name": run["method_name"],
         "status": status,
         "status_sentence": status_sentence,
+        "engine": engine,
+        "last_activity": last_activity,
         "headline": run.get("headline") or "",
-        "goal": _goal_of(config),
+        "goal": goal,
+        "goal_short": goal_short(goal),
+        "docs": run_documents(config, proj_dir),
+        "nodes": nodes,
         "baseline": baseline,
         "created_at": run.get("created_at"),
         "updated_at": run.get("updated_at"),
@@ -387,9 +708,12 @@ def build_run_payload(
         "metrics": metrics,
         "budget": {"unset": not budget_items, "items": budget_items},
         "task_counts": counts,
-        "progress_text": prog_text,
-        "best_text": best_text,
-        "spark": _spark_of(panels),
+        "progress": progress,
+        "progress_text": progress["text"] if progress else NO_PROGRESS,
+        "best": best,
+        "best_text": best["number"] if best and best["value"] is not None else "",
+        "trend": trend,
+        "spark": _trend_spark(trend) or _spark_of(panels),
         "pinned_stats": pinned,
         "pinned_stats_html": render_stats({"items": pinned}, span=2) if pinned else "",
         "overview_markdown": placed.prose,
@@ -412,4 +736,5 @@ def build_run_payload(
 __all__ = [
     "build_run_payload",
     "build_run_summary",
+    "run_config",
 ]

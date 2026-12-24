@@ -24,7 +24,7 @@ Give Grove a repository and an objective—such as cutting model latency by 50% 
 - 🛡️ **Isolated Git worktrees & anti-tampering** — Every candidate runs in its own Git sandbox without touching your branch, while evaluation scripts and private test sets stay write-protected and hidden.
 - 🎯 **Baseline calibration & fail-fast execution** — Probes baseline cost and noise before searching, schedules GPUs without deadlocks, and aborts diverging or OOM runs early.
 - 🗄️ **Unified research dataset pool** — Automatically records code diffs, latency/accuracy metrics, ONNX graphs, and training curves into a deduplicated SQLite + CAS store for training performance predictors or zero-cost proxies.
-- 📊 **Live Web dashboard** — Inspect lineage trees, 2D Pareto frontiers, and per-candidate diffs in real time, or export a single offline HTML report.
+- 📊 **Live Web dashboard** — Every project and run on one home page (progress in the method's own units, the best-so-far trend, the best against the baseline); click any candidate for its own page with metrics against the baseline and target, live job progress, logs, agent transcripts and diffs; or export a single offline HTML report.
 
 ## Quickstart
 

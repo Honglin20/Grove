@@ -3,7 +3,7 @@
    picked for a comparison, and saved as a file a spreadsheet opens. What is chosen lives in the address. */
 (function (G) {
   "use strict";
-  const { esc, route, store, icon, chip, fmtDateTime, fmtScore, STATUS_LABEL, LIVE_STATUSES } = G;
+  const { esc, route, store, icon, chip, fmtDateTime, fmtScore, LIVE_STATUSES } = G;
   const views = (G.views = G.views || {});
   const shell = G.shell;
   const kit = G.tableKit;
@@ -19,6 +19,7 @@
     "状态",
     "状态说明",
     "进展",
+    "预算",
     "当前最佳",
     "更新时间",
   ];
@@ -33,14 +34,23 @@
     ["done", "已结束"],
   ];
 
-  // The columns of the home table and how each sorts: the same keys the headers' buttons carry
+  // The columns of the home table and how each sorts: the same keys the headers' buttons carry. Progress is in
+  // the method's own units (how many of the planned are done), the best only where the method says which
+  // number it is; a run without either stands last. The trend does not sort.
   const STATUS_ORDER_FOR_SORT = { running: 0, attention: 1, stalled: 2, failed: 3, finished: 4, stopped: 5 };
+  const bestValue = (x) => (x.best && typeof x.best.value === "number" ? x.best.value : NaN);
+  const progressValue = (x) => {
+    if (!x.progress || typeof x.progress.done !== "number") return NaN;
+    return typeof x.progress.total === "number" && x.progress.total > 0 ? x.progress.done / x.progress.total : 0;
+  };
   const HOME_COLS = [
     { k: "project", label: "项目", first: "asc", sort: (x) => String(x.project_name || "").toLowerCase() },
     { k: "method", label: "方法与目标", first: "asc", sort: (x) => String(x.method_name || "").toLowerCase() },
     { k: "status", label: "状态", first: "asc", sort: (x) => STATUS_ORDER_FOR_SORT[x.status] ?? 9 },
-    { k: "best", label: "当前最佳", first: "desc", sort: (x) => Number.parseFloat(x.best_text) },
-    { k: "updated", label: "更新时间", align: "r", first: "desc", sort: (x) => Number(x.updated_at || 0) },
+    { k: "progress", label: "进展", first: "desc", sort: progressValue },
+    { k: "trend", label: "趋势" },
+    { k: "best", label: "当前最佳", first: "desc", sort: bestValue },
+    { k: "updated", label: "更新时间", align: "r", first: "desc", sort: (x) => Number(G.lastChange(x) || 0) },
   ];
 
   function homeRows() {
@@ -104,30 +114,50 @@
     return number === "—" ? esc(text || "") : number;
   }
 
+  // How far a run is, in its method's own units, with what it has used of its limits under it where it has any
+  function progressCell(x) {
+    const text = (x.progress && x.progress.text) || x.progress_text || "尚无进展";
+    const budget = x.budget && x.budget.text ? `<span class="budget">${esc(x.budget.text)}</span>` : "";
+    return `<td class="wrap-cell"><div class="prog"><span>${esc(text)}</span>${budget}</div></td>`;
+  }
+
+  // The best a run reached as a sentence: the metric, its reading and how far it is from the baseline; what the
+  // method says when nobody holds it yet; nothing when the method does not say which number is the best. The
+  // text sits in a span of its own: in a narrow window a sentence is kept to one line (styles.css) and the
+  // span's tooltip says all of it
+  function bestCell(x) {
+    const best = x.best;
+    if (!best) return `<td class="nowrap best none">—</td>`;
+    const measured = typeof best.value === "number";
+    const said = best.text || (measured ? best.number : "—");
+    const metric = measured && best.metric ? ` title="${esc(best.metric)}"` : "";
+    const cls = measured ? "nowrap num best" : "nowrap best none";
+    return `<td class="${cls}"${metric}><span class="best-text" title="${esc(said)}">${esc(said)}</span></td>`;
+  }
+
   function homeRow(x, picked) {
     const key = shell.runKeyOf(x);
     const checked = picked.has(key);
-    const said = `${x.project_name} · ${x.method_name || ""} · ${STATUS_LABEL[x.status] || x.status}`;
+    const said = `${x.project_name} · ${x.method_name || ""} · ${G.statusName(x)}`;
+    const goal = x.goal_short || x.goal || "";
     return `<tr class="clickable" data-key="row:run:${esc(key)}" data-goto-run="${esc(x.run_id)}" data-goto-proj="${esc(x.project_id || "")}" tabindex="0" aria-label="${esc(said)}">
           <td class="wrap-cell">
             <label class="row-check${checked || picked.size ? " is-shown" : ""}" data-compare-pick="${esc(key)}"><input type="checkbox" aria-label="选择这次运行用于对比"${checked ? " checked" : ""}></label>
-            <span class="pname">${esc(x.project_name)}</span>
+            <span class="pname" title="${esc(x.project_dir)}">${esc(x.project_name)}</span>
             <span class="ppath" title="${esc(x.project_dir)}">${esc(x.project_dir)}</span>
           </td>
-          <td class="wrap-cell"><span class="method-badge">${esc(x.method_name || "")}</span><div class="goal">${esc(x.goal || "—")}</div></td>
-          <td class="nowrap">${chip(x.status)}</td>
-          <td class="wrap-cell"><div class="prog"><span>${esc(x.progress_text || "—")}</span>${shell.sparkline(x.spark)}</div></td>
-          <td class="nowrap num best">${bestShown(x.best_text)}</td>
-          <td class="r nowrap time">${shell.relTime(x.updated_at)}</td>
+          <td class="wrap-cell"><span class="method-badge">${esc(x.method_name || "")}</span><div class="goal"${goal !== x.goal ? ` title="${esc(x.goal || "")}"` : ""}>${esc(goal || "—")}</div></td>
+          <td class="nowrap">${chip(x.status, G.engineGone(x) ? { label: "运行已中断", tone: "bad" } : undefined)}</td>
+          ${progressCell(x)}
+          <td class="nowrap trend">${shell.sparkline(x.spark) || `<span class="none">—</span>`}</td>
+          ${bestCell(x)}
+          <td class="r nowrap time">${shell.relTime(G.lastChange(x))}</td>
         </tr>`;
   }
 
   function homeTable(rows, picked) {
-    const head = `${HOME_COLS.slice(0, 3).map(kit.sortHead).join("")}<th>进展</th>${HOME_COLS.slice(3)
-      .map(kit.sortHead)
-      .join("")}`;
     return `<div class="tbl-scroll"><table class="bt home-table"><thead><tr>
-            ${head}
+            ${HOME_COLS.map(kit.sortHead).join("")}
           </tr></thead><tbody>${rows.map((x) => homeRow(x, picked)).join("")}</tbody></table></div>`;
   }
 
@@ -198,11 +228,12 @@
       x.run_id,
       x.method_name,
       x.goal,
-      STATUS_LABEL[x.status],
+      G.statusName(x),
       x.status_sentence,
       x.progress_text,
+      x.budget ? x.budget.text : "",
       x.best_text,
-      fmtDateTime(x.updated_at),
+      fmtDateTime(G.lastChange(x)),
     ]);
     shell.downloadCsv("grove-runs.csv", [HOME_CSV_HEAD, ...rows]);
   }

@@ -58,8 +58,8 @@
 
   function logPane(_r, d) {
     const log = detail.logOf(d.task_id);
-    if (log) return { title: `日志 · ${d.name}`, controls: "", pane: logView(log, d) };
-    return { title: `日志 · ${d.name} · 读取中`, controls: "", pane: detail.readPad(detail.skeleton(10, [70, 30])) };
+    if (log) return { title: "日志", controls: "", pane: logView(log, d) };
+    return { title: "日志 · 读取中", controls: "", pane: detail.readPad(detail.skeleton(10, [70, 30])) };
   }
   detail.readingPanes.log = logPane;
 

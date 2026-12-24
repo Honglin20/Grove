@@ -41,6 +41,28 @@ def _private_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(_GLOBAL_GITCONFIG) if _GLOBAL_GITCONFIG is not None else os.devnull)
 
 
+@pytest.fixture(autouse=True)
+def _transcripts_forgotten() -> Iterator[None]:
+    """What was looked for in one test's hosts is not remembered in the next: looking for a transcript
+    remembers a miss for ten seconds and a listing for five (``grove.host.transcripts``)."""
+    from grove.host.transcripts import forget_transcripts
+
+    forget_transcripts()
+    yield
+    forget_transcripts()
+
+
+@pytest.fixture(autouse=True)
+def _node_facts_forgotten() -> Iterator[None]:
+    """What was read of a node in one test is not used in the next: a node's facts are kept with what they
+    were read from (``grove.web.nodes``)."""
+    from grove.web.nodes import forget_node_facts
+
+    forget_node_facts()
+    yield
+    forget_node_facts()
+
+
 _NO_SYMLINK_PRIVILEGE_SKIP = (
     "no symlink privilege on this machine (Windows WinError 1314): creating symbolic links "
     "requires a privilege this session lacks, so the symlink-based scenarios cannot run"
@@ -64,6 +86,28 @@ def require_symlink_privilege(tmp_path: Path) -> None:
         winerror = getattr(exc, "winerror", None)
         if winerror == 1314 or (winerror is None and exc.errno in (errno.EPERM, errno.EACCES)):
             pytest.skip(_NO_SYMLINK_PRIVILEGE_SKIP)
+        raise
+
+
+_NO_LONG_PATH_SKIP = (
+    "no long-path support on this machine (Windows with LongPathsEnabled off): a path longer than "
+    "260 characters cannot be created, so the long-path scenarios cannot run"
+)
+
+
+@pytest.fixture()
+def require_long_paths(tmp_path: Path) -> None:
+    """Skip tests that write a path longer than 260 characters when the OS refuses it.
+
+    The probe lives in its own subdirectory of ``tmp_path``, as the symlink probe does.
+    """
+    probe = tmp_path / "_long_path_probe"
+    probe.mkdir(parents=True, exist_ok=True)
+    try:
+        (probe / ("d" * 150) / ("d" * 150)).mkdir(parents=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (3, 206):
+            pytest.skip(_NO_LONG_PATH_SKIP)
         raise
 
 

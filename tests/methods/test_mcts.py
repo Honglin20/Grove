@@ -166,8 +166,12 @@ class _HarnessContext:
         self.published_batches: list[list[dict[str, Any]]] = []
         self.headlines: list[tuple[str, bool]] = []
         self.logs: list[str] = []
+        self.baselines: list[tuple[str | None, dict[str, Any], str | None]] = []
         self._task_counter = 0
         self._validator = PanelValidator()
+
+    def set_baseline(self, label: str | None, metrics: Any, task_id: str | None = None) -> None:
+        self.baselines.append((label, dict(metrics), task_id))
 
     @property
     def latest_panels(self) -> list[dict[str, Any]]:
@@ -1356,3 +1360,143 @@ class TestMctsRuntimeEngineE2E:
         )
         assert max_depth >= 2
         assert final_state["best_score"] > 50.0
+
+
+# ---------------------------------------------------------------------------
+# 6. WP10: the start point as the baseline, what each node measured, progress in the search's own units
+# ---------------------------------------------------------------------------
+
+# What the prepare task brings under the research contract
+_MCTS_PREPARED: dict[str, Any] = {
+    "root": "a" * 40,
+    "limits": {"max_proposals": 4, "max_concurrent_workers": 1},
+    "spec": {
+        "directions": {"fitness": "max", "latency_ms": "min"},
+        "metrics_schema": {
+            "properties": {
+                "primary": {"properties": {"fitness": {"type": "number"}, "latency_ms": {"type": "number"}}},
+                "auxiliary": {"properties": {}},
+            }
+        },
+        "result_schema": {},
+    },
+    "baseline": {"selected_runs": [1], "primary": {"fitness": 0.6, "latency_ms": 2.0}, "auxiliary": {}},
+    "fixed": ["evaluator.py"],
+}
+
+
+def _mcts_data(ctx: _HarnessContext, panel_id: str) -> dict[str, Any]:
+    return {panel["id"]: panel["data"] for panel in ctx.latest_panels}[panel_id]
+
+
+def _mcts_items(ctx: _HarnessContext) -> dict[str, Any]:
+    return {item["id"]: item for item in _mcts_data(ctx, "mcts-stats")["items"]}
+
+
+def _mcts_nodes(ctx: _HarnessContext) -> dict[str, Any]:
+    return {node["id"]: node for node in _mcts_data(ctx, "mcts-lineage")["nodes"]}
+
+
+def _mcts_readings(node: Mapping[str, Any]) -> list[tuple[str, float, str]]:
+    return [(metric["id"], metric["value"], metric["direction"]) for metric in node.get("metrics", [])]
+
+
+def _mcts_implements(actions: list[Any]) -> list[Task]:
+    return [task for task in actions if isinstance(task, Task) and task.name == "implement"]
+
+
+def _mcts_evaluated(ctx: _HarnessContext, mcts: Any, implement: Task, output: Mapping[str, Any]) -> list[Any]:
+    """Take one node's implementation through its evaluation."""
+    [evaluate] = ctx.step(mcts, TaskDone(task=ctx.mint_view(implement), summary="changed"))
+    assert evaluate.name == "evaluate"
+    return ctx.step(mcts, TaskDone(task=ctx.mint_view(evaluate), output_json=dict(output)))
+
+
+def _mcts_under_contract(base: Path, mcts: Any) -> tuple[_HarnessContext, Task]:
+    """A search started under the research contract, its prepare task just answered: the context and the
+    one implementation it dispatched."""
+    ctx = _HarnessContext(
+        base,
+        _default_inputs(evaluator=["python", "evaluator.py", "{output_dir}"], max_concurrent_tasks=1),
+    )
+    [task] = ctx.step(mcts, Started())
+    assert task.name == "prepare"
+    actions = ctx.step(mcts, TaskDone(task=ctx.mint_view(task), output_json=_MCTS_PREPARED))
+    (implement,) = _mcts_implements(actions)
+    return ctx, implement
+
+
+class TestMctsStartPointFactsAndProgress:
+    def test_the_start_point_is_reported_as_the_baseline(self, tmp_path: Path) -> None:
+        mcts = load_method(REPO_ROOT, "mcts").instance
+        # Under the research contract the prepare task brings what was measured of the starting code
+        ctx = _HarnessContext(
+            tmp_path,
+            _default_inputs(evaluator=["python", "evaluator.py", "{output_dir}"], max_concurrent_tasks=1),
+        )
+        [task] = ctx.step(mcts, Started())
+        assert task.name == "prepare" and ctx.baselines == []
+        view = ctx.mint_view(task)
+        ctx.step(mcts, TaskDone(task=view, output_json=_MCTS_PREPARED))
+        assert ctx.baselines == [("基线：起始代码", {"fitness": 0.6, "latency_ms": 2.0}, view.id)]
+        # In the light mode there is no start point, so nothing is ever reported as one
+        light = _HarnessContext(tmp_path / "light", _default_inputs(max_total_tasks=4, max_concurrent_tasks=1))
+        (implement,) = light.step(mcts, Started())
+        _mcts_evaluated(light, mcts, implement, {"fitness": 0.5})
+        assert light.baselines == []
+
+    def test_nodes_carry_what_they_measured(self, tmp_path: Path) -> None:
+        mcts = load_method(REPO_ROOT, "mcts").instance
+        ctx = _HarnessContext(tmp_path, _default_inputs(max_total_tasks=4, max_concurrent_tasks=1))
+        (implement,) = ctx.step(mcts, Started())
+        # Before a score a node says nothing, and so does a start that was never measured
+        assert "metrics" not in _mcts_nodes(ctx)["n0001"] and "metrics" not in _mcts_nodes(ctx)["root"]
+        (following,) = _mcts_implements(_mcts_evaluated(ctx, mcts, implement, {"fitness": 0.5}))
+        nodes = _mcts_nodes(ctx)
+        # The light mode gives a direction to the score alone
+        assert _mcts_readings(nodes["n0001"]) == [("fitness", 0.5, "max")]
+        assert "metrics" not in nodes[following.meta["node"]] and "metrics" not in nodes["root"]
+        # Under the research contract every metric the spec gives a direction to is read, converted where due
+        research, implement = _mcts_under_contract(tmp_path / "r", mcts)
+        assert _mcts_readings(_mcts_nodes(research)["root"]) == [
+            ("fitness", 0.6, "max"),
+            ("latency_ms", 2.0, "min"),
+        ]
+        _mcts_evaluated(
+            research,
+            mcts,
+            implement,
+            {"metrics": {"primary": {"fitness": 0.7, "latency_us": 1500}, "auxiliary": {}}},
+        )
+        measured = _mcts_nodes(research)[implement.meta["node"]]
+        assert _mcts_readings(measured) == [("fitness", 0.7, "max"), ("latency_ms", 1.5, "min")]
+        assert measured["metrics"][1]["label"] == "latency_ms（由 latency_us 换算）"
+
+    def test_progress_is_counted_in_the_searches_own_units(self, tmp_path: Path) -> None:
+        mcts = load_method(REPO_ROOT, "mcts").instance
+        ctx = _HarnessContext(tmp_path, _default_inputs(max_total_tasks=4, max_concurrent_tasks=1))
+        (implement,) = ctx.step(mcts, Started())
+        items = _mcts_items(ctx)
+        progress = items["rollout_progress"]
+        assert (progress["progress"], progress["value"], progress["total"], progress["unit"]) == (True, 0, 4, "次模拟")
+        assert "任务" not in json.dumps(items, ensure_ascii=False)
+        # The best is declared the best; in the light mode it is the first score's
+        assert items["best_score"]["best"] is True and items["best_score"]["value"] == "—"
+        assert items["best_score"]["compare"] == "方向 max · 等待首个评分"
+        _mcts_evaluated(ctx, mcts, implement, {"fitness": 0.5})
+        items = _mcts_items(ctx)
+        assert (items["best_score"]["value"], items["best_score"]["compare"]) == (0.5, "节点 n0001 · 方向 max")
+        assert (items["rollout_progress"]["value"], items["rollout_progress"]["total"]) == (1, 4)
+        # Under the research contract the baseline holds the best until a node passes it
+        research, implement = _mcts_under_contract(tmp_path / "r", mcts)
+        items = _mcts_items(research)
+        assert items["best_score"]["value"] == "—" and items["best_score"]["compare"] == "尚无候选超过基线"
+        assert (items["rollout_progress"]["value"], items["rollout_progress"]["total"]) == (0, 4)
+        actions = _mcts_evaluated(research, mcts, implement, {"metrics": {"primary": {"fitness": 0.55}}})
+        (following,) = _mcts_implements(actions)
+        items = _mcts_items(research)
+        assert items["best_score"]["value"] == "—" and items["best_score"]["compare"] == "尚无候选超过基线"
+        _mcts_evaluated(research, mcts, following, {"metrics": {"primary": {"fitness": 0.7}}})
+        items = _mcts_items(research)
+        assert items["best_score"]["value"] == 0.7
+        assert items["best_score"]["compare"] == f"节点 {following.meta['node']} · 方向 max"

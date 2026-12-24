@@ -3,7 +3,7 @@
    notes the person left that the method has not been given, and the configuration the run started with. */
 (function (G) {
   "use strict";
-  const { esc, route, icon, chip, fmtDateTimeSeconds, fmtDuration, fmtScore, STATUS_LABEL } = G;
+  const { esc, route, icon, chip, fmtDateTimeSeconds, fmtDuration, fmtScore } = G;
   const views = G.views;
   const shell = G.shell;
   const kit = G.tableKit;
@@ -81,11 +81,11 @@
     const m = run.metrics || {};
     const tc = run.task_counts || {};
     const res = Object.entries(m.resource_seconds || {});
-    const verdict = shell.sentenceDetail(run.status_sentence, `${STATUS_LABEL[run.status]}：`);
+    const verdict = shell.sentenceDetail(run.status_sentence, `${G.statusName(run)}：`);
     return `<section class="card">
         <div class="card-h"><h2 class="card-title">运行摘要</h2></div>
         <dl class="kv-grid">
-          <dt>结论</dt><dd>${chip(run.status)}<span>${esc(verdict)}</span></dd>
+          <dt>结论</dt><dd>${chip(run.status, G.engineGone(run) ? { label: "运行已中断", tone: "bad" } : undefined)}<span>${esc(verdict)}</span></dd>
           <dt>开始</dt><dd class="mono">${esc(fmtDateTimeSeconds(run.created_at))}</dd>
           ${run.finished_at ? `<dt>结束</dt><dd class="mono">${esc(fmtDateTimeSeconds(run.finished_at))}</dd>` : ""}
           <dt>耗时</dt><dd><span class="kv-num">总时长 ${esc(fmtDuration(m.wall_seconds))}</span><span class="kv-num">活跃 ${esc(fmtDuration(m.active_seconds))}</span><span class="kv-num">子代理 ${esc(fmtDuration(m.agent_seconds))}</span>${res.map(([k, v]) => `<span class="kv-num">${esc(k)} ${esc(fmtDuration(v))}</span>`).join("")}</dd>

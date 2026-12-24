@@ -302,6 +302,11 @@ def test_one_line_method_switch_across_all_six_methods_populates_unified_dataset
     r_nas = eng.start_or_resume()["run_id"]
     nxt = _await_agent_or_terminal(eng, r_nas)
     assert nxt["dispatch"][0]["role"] == "architect"
+    # What the research note measured on the unmodified code is the run's baseline, as if it had been measured
+    # here (docs/status/2026-12-23-node-page-work-order.md, A9.9)
+    recorded = json.loads((proj / ".grove" / "runs" / r_nas / "baseline.json").read_text(encoding="utf-8"))
+    assert recorded["label"] == "基线：起始代码"
+    assert recorded["metrics"] == {"mse": {"value": 4.25, "unit": None}, "latency_us": {"value": 52.0, "unit": "us"}}
     a_tid = nxt["dispatch"][0]["task_id"]
     (proj / ".grove" / "runs" / r_nas / "tasks" / a_tid / "proposal.json").write_text(
         json.dumps(

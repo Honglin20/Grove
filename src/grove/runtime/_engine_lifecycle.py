@@ -332,6 +332,9 @@ def create_run_locked(
         "inputs": resolved_inputs,
         "env": resolved_base_env,
     }
+    if proj_cfg.output:
+        # What the project declared of its jobs' output (``grove.yml`` ``output:``) travels with the run
+        config_snapshot["output"] = proj_cfg.to_dict()["output"]
     write_json_atomic(rdir / "config.json", config_snapshot)
     write_json_atomic(rdir / "views.json", {"run_id": new_run_id, "updated_at": now, "panels": [], "issues": []})
 

@@ -1,10 +1,9 @@
-"""One task as the inspector and the reading views show it: its dispatches, deliverables and log tail, and
+"""One task as its page and the reading views show it: its dispatches, deliverables and log tail, and
 the conversation of each of its agent dispatches."""
 
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -12,10 +11,23 @@ from pathlib import Path
 from typing import Any
 
 from grove.host.transcripts import TranscriptLocation, find_transcript, read_transcript
+from grove.runtime.patterns import OutputPatterns
 from grove.runtime.plan import display_title, read_task_plan
+from grove.web.baseline import read_baseline
+from grove.web.canvas import DEFAULT_CHART_UNITS
 from grove.web.diffs import parse_unified_diff, read_raw_diff_for_task
-from grove.web.files import line_count, open_db_readonly, read_first, safe_json_loads, seconds_between
-from grove.web.status import friendly_task_error
+from grove.web.files import (
+    TERMINAL_CODES_RE,
+    line_count,
+    open_db_readonly,
+    read_first,
+    safe_json_loads,
+    seconds_between,
+)
+from grove.web.jobcharts import metrics_charts
+from grove.web.joblog import log_path_of, metrics_regex_of, patterns_of_run, read_job_output
+from grove.web.nodes import activity_sentence, numeric_items, read_against_baseline
+from grove.web.status import friendly_task_error, task_is_over, task_status
 
 
 def _resolve_task_log_path(
@@ -65,10 +77,6 @@ _LOG_MAX_LINES: int = 5000
 
 _LOG_MAX_BYTES: int = 2 * 1024 * 1024
 
-# What a terminal is told with escape sequences (colours, cursor moves, a window title) is not text: a log
-# that carries such codes, because a tool wrote them for a terminal, is shown without them
-_TERMINAL_CODES_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)")
-
 
 def read_full_task_log(run_dir: Path, task_id: str, *, job_id: str | None = None) -> dict[str, Any]:
     """The text of a task's log. ``start_line`` is the number of the first line in ``log`` in the file."""
@@ -84,7 +92,7 @@ def read_full_task_log(run_dir: Path, task_id: str, *, job_id: str | None = None
             raw = raw.split(b"\n", 1)[1] if b"\n" in raw else raw
         else:
             raw = handle.read()
-    lines = _TERMINAL_CODES_RE.sub("", raw.decode("utf-8", errors="replace")).splitlines()
+    lines = TERMINAL_CODES_RE.sub("", raw.decode("utf-8", errors="replace")).splitlines()
     start_line = 1
     if len(lines) > _LOG_MAX_LINES:
         start_line = len(lines) - _LOG_MAX_LINES + 1
@@ -106,14 +114,17 @@ def transcript_summary(
     *,
     agent_id: str | None = None,
     exclude_agent_ids: Sequence[str] = (),
+    running: bool = True,
 ) -> dict[str, Any]:
-    """Where the conversation of the subagent behind one dispatch is, without reading it."""
+    """Where the conversation of the subagent behind one dispatch is, without reading it. ``running`` says
+    whether the task is still going: one that is over is looked for again at most once a minute."""
     location = find_transcript(
         project_dir,
         run_id,
         task_id,
         agent_id=agent_id,
         exclude_agent_ids=exclude_agent_ids,
+        running=running,
     )
     if location is None:
         return {"found": False}
@@ -192,6 +203,9 @@ def locate_agent_transcript(
             "SELECT dispatch, agent_session_id FROM dispatches WHERE run_id = ? AND task_id = ?",
             (run_id, task_id),
         ).fetchall()
+        task_row = conn.execute(
+            "SELECT status FROM tasks WHERE run_id = ? AND task_id = ?", (run_id, task_id)
+        ).fetchone()
     finally:
         conn.close()
     target_row = next((dict(r) for r in rows if int(r["dispatch"]) == int(dispatch)), None)
@@ -208,6 +222,7 @@ def locate_agent_transcript(
         task_id,
         agent_id=target_row.get("agent_session_id"),
         exclude_agent_ids=sibling_agent_ids,
+        running=task_row is not None and not task_is_over(dict(task_row)),
     )
 
 
@@ -220,7 +235,7 @@ def read_agent_transcript(run_dir: Path, project_dir: Path, run_id: str, task_id
     return payload
 
 
-# The last lines of a task's log that the task inspector shows
+# The last lines of a task's log that the task's page shows
 _LOG_TAIL_LINES: int = 40
 
 
@@ -262,6 +277,7 @@ def _dispatch_history(
                 task_id,
                 agent_id=dd.get("agent_session_id"),
                 exclude_agent_ids=sib_ids,
+                running=not task_is_over(task),
             )
         out.append(info)
     return out
@@ -289,8 +305,56 @@ def _tail_of_log(log_file: Path | None) -> tuple[str, int]:
     return "\n".join(all_lines[-_LOG_TAIL_LINES:]), len(all_lines)
 
 
-def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: str) -> dict[str, Any]:
-    """Assemble full Task Inspector payload (`docs/web/pages.md` §4)."""
+_JOB_FACTS: dict[str, Any] = {
+    "result": [],
+    "progress": None,
+    "activity": None,
+    "metrics_charts": [],
+    "warnings": [],
+}
+
+
+def _job_facts(
+    td: Mapping[str, Any], run_dir: Path, title: str, *, width: int, patterns: OutputPatterns
+) -> dict[str, Any]:
+    """What a task's job said (``docs/status/2026-12-23-node-page-work-order.md`` §4.5): the numbers it reported
+    when it finished, how far along it is and what it printed last while it runs, and the curves of what it
+    printed, read with the run's ``patterns`` and against the run's baseline. ``warnings`` says where one of the
+    numbers it reported looks not to be in the unit of the run's baseline (§4.2 of the work order)."""
+    if str(td.get("kind")) != "script":
+        return dict(_JOB_FACTS)
+    running = task_status(td) == "running"
+    # A job that is over will print no more: its last line is read as it is, ended or not
+    declared = patterns.with_regexes(metrics_regex_of(td))
+    output = read_job_output(log_path_of(td, run_dir), declared, whole=True, final=not running)
+    baseline = read_baseline(run_dir)
+    charts = metrics_charts(output.series, baseline, width=width)
+    if not running:
+        done = str(td.get("status")) == "done"
+        result = numeric_items(safe_json_loads(td.get("output_json"), {})) if done else []
+        return {
+            "result": result,
+            "progress": None,
+            "activity": None,
+            "metrics_charts": charts,
+            "warnings": read_against_baseline(result, baseline)[1],
+        }
+    record = {"display_title": title, "task_id": td["task_id"], "status": "running"}
+    text, _ = activity_sentence([record], lambda _: output)
+    return {
+        "result": [],
+        "progress": output.progress,
+        "activity": {"text": text, "at": output.at},
+        "metrics_charts": charts,
+        "warnings": [],
+    }
+
+
+def build_task_detail(
+    run_dir: Path, project_dir: Path, run_id: str, task_id: str, *, chart_width: int = DEFAULT_CHART_UNITS
+) -> dict[str, Any]:
+    """Assemble what the page of one task shows (`docs/web/pages.md` §4). ``chart_width`` is how wide its job's
+    curves are laid out, in the layout units ``grove.web.canvas.chart_widths`` speaks of."""
     task_dir = run_dir / "tasks" / task_id
     conn = open_db_readonly(run_dir / "grove.db")
     try:
@@ -303,8 +367,12 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
             (run_id, task_id),
         ).fetchall()
         log_file = _resolve_task_log_path(conn, run_dir, td)
+        # What the run's jobs print as progress and as readings is the run's to declare (work order WP15)
+        run_row = conn.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()
     finally:
         conn.close()
+    run = dict(run_row) if run_row is not None else {}
+    patterns = patterns_of_run(run_dir, project_dir, run=run, config=safe_json_loads(run.get("config_json"), {}))
 
     latest_order_md = read_first(task_dir / "order.md")
     # The diff is already parsed for the file list: the view opens from here without a second request
@@ -335,12 +403,14 @@ def build_task_detail(run_dir: Path, project_dir: Path, run_id: str, task_id: st
     log_tail, log_total = _tail_of_log(log_file)
     started_at, finished_at = td.get("started_at"), td.get("finished_at")
     plan = read_task_plan(run_dir, task_id)
+    title = display_title(str(td["name"]), td.get("title"), plan)
     return {
         "task_id": td["task_id"],
         "name": td["name"],
         "title": td.get("title"),
         "plan": plan,
-        "display_title": display_title(str(td["name"]), td.get("title"), plan),
+        "display_title": title,
+        **_job_facts(td, run_dir, title, width=chart_width, patterns=patterns),
         "kind": td["kind"],
         "role": td.get("role"),
         "status": td["status"],

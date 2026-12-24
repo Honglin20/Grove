@@ -1604,3 +1604,87 @@ def test_a_baseline_set_during_an_event_that_fails_is_not_written(tmp_path: Path
     engine.next_step(run_id)
     assert not (rdir / BASELINE_FILE).exists()
     assert engine.get_status(run_id)["status"] == "attention"
+
+
+def test_what_a_finished_task_declared_of_the_jobs_output_lands_in_the_run_directory(tmp_path: Path) -> None:
+    """WP15 of ``docs/status/2026-12-23-node-page-work-order.md``: a task whose output has an ``output`` section
+    (the prepare stage of the built-in methods) declares what the run's jobs print as progress and as readings.
+    Written once the event has committed, as the baseline is; the run also keeps what the project declared."""
+    from grove.runtime.patterns import PATTERNS_FILE, read_patterns
+
+    declared = {"progress": ["Stage {done-1}/{total}"], "metrics": ["{name}: {value}"]}
+    proj = tmp_path / "project"
+    proj.mkdir()
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _write_test_method(
+        proj / "methods",
+        "declaring_flow",
+        flow_code=(
+            "from grove.api import Finish, Method, Started, Task, TaskDone\n"
+            "class SampleFlow(Method):\n"
+            "    def on_event(self, ctx, event):\n"
+            "        if isinstance(event, Started):\n"
+            "            return [Task(kind='script', name='prepare',\n"
+            "                         argv=['python', 'prepare.py', '--out', '$OUTPUT_JSON'])]\n"
+            "        if isinstance(event, TaskDone) and event.task.name == 'prepare':\n"
+            "            return [Finish('done', summary='prepared')]\n"
+            "        return []\n"
+        ),
+    )
+    # The project declares on top of what the method might; the run keeps what it was started with
+    (proj / "grove.yml").write_text(
+        'method: declaring_flow\noutput:\n  progress:\n    - "Round {done}/{total}"\n', encoding="utf-8"
+    )
+
+    engine, sup, _ws, _guard, _exp = _make_engine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    rdir = proj / ".grove" / "runs" / run_id
+    assert not (rdir / PATTERNS_FILE).exists()
+    config = json.loads((rdir / "config.json").read_text(encoding="utf-8"))
+    assert config["output"] == {"progress": ["Round {done}/{total}"], "metrics": []}
+
+    engine.next_step(run_id)
+    script_job_id = next(iter(sup.jobs.keys()))
+    sup.complete_script_job(script_job_id, exit_code=0, output={"root": "abc123", "output": declared})
+    assert engine.wait_for_change(run_id, seconds=5)["terminal"] is True
+
+    stored = read_patterns(rdir)
+    assert stored == declared
+    record = json.loads((rdir / PATTERNS_FILE).read_text(encoding="utf-8"))
+    assert record["progress"] == declared["progress"] and record["metrics"] == declared["metrics"]
+    assert isinstance(record["task_id"], str) and record["at"] > 0
+    assert engine.get_status(run_id)["status"] == "finished"
+
+
+def test_a_declaration_that_cannot_be_read_is_not_kept_and_the_event_goes_through(tmp_path: Path) -> None:
+    from grove.runtime.patterns import PATTERNS_FILE
+
+    proj = tmp_path / "project"
+    proj.mkdir()
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _write_test_method(
+        proj / "methods",
+        "bad_declaring_flow",
+        flow_code=(
+            "from grove.api import Finish, Method, Started, Task, TaskDone\n"
+            "class SampleFlow(Method):\n"
+            "    def on_event(self, ctx, event):\n"
+            "        if isinstance(event, Started):\n"
+            "            return [Task(kind='script', name='prepare',\n"
+            "                         argv=['python', 'prepare.py', '--out', '$OUTPUT_JSON'])]\n"
+            "        if isinstance(event, TaskDone) and event.task.name == 'prepare':\n"
+            "            return [Finish('done', summary='prepared')]\n"
+            "        return []\n"
+        ),
+    )
+    (proj / "grove.yml").write_text("method: bad_declaring_flow\n", encoding="utf-8")
+    engine, sup, _ws, _guard, _exp = _make_engine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    rdir = proj / ".grove" / "runs" / run_id
+    engine.next_step(run_id)
+    sup.complete_script_job(
+        next(iter(sup.jobs.keys())), exit_code=0, output={"output": {"progress": ["no placeholder"]}}
+    )
+    assert engine.wait_for_change(run_id, seconds=5)["terminal"] is True
+    assert not (rdir / PATTERNS_FILE).exists()
+    assert engine.get_status(run_id)["status"] == "finished"

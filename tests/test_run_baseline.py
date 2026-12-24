@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from grove._api_metrics import resolve_metric
+from grove._api_metrics import metric_entry, node_metrics, prepare_baseline, resolve_metric
 from grove.api import BaselineContextProtocol, ContextProtocol, set_baseline
 from grove.plot.charts import render_panel, render_panel_svg
 from grove.plot.tokens import TOKENS_CSS, role_color
@@ -124,6 +124,66 @@ def test_resolve_metric_says_nothing_rather_than_guess() -> None:
     for not_a_number in (float("nan"), float("inf"), True, "1.35", None):
         assert resolve_metric({"latency_ms": not_a_number}, "latency_ms") is None
     assert resolve_metric({"latency_ms": {"value": 1.35, "unit": 3}}, "latency_ms") is None
+
+
+# ---------- A10.5 the entries a node's metrics are made of ----------
+
+
+def test_node_metrics_take_from_an_output_what_was_asked_for_and_say_where_a_converted_value_came_from() -> None:
+    output = {"accuracy": 0.9899, "latency_us": 1354, "params": 541610, "loss": "n/a"}
+    entries = node_metrics(output, [("accuracy", "max"), ("latency_ms", "min"), ("f1", "max"), ("params", "min")])
+    assert [(entry["id"], entry["direction"], entry.get("unit")) for entry in entries] == [
+        ("accuracy", "max", None),
+        ("latency_ms", "min", "ms"),
+        ("params", "min", None),
+    ]
+    assert [entry["value"] for entry in entries] == pytest.approx([0.9899, 1.354, 541610])
+    # A value converted from what the output printed says so; one read as printed says nothing
+    assert entries[1]["label"] == "latency_ms（由 latency_us 换算）" and entries[0]["label"] == "accuracy"
+    assert all("baseline" not in entry and "target" not in entry for entry in entries)
+
+
+def test_node_metrics_say_each_metric_once_and_take_the_direction_as_written() -> None:
+    entries = node_metrics({"fitness": 0.5}, [("fitness", "MAX"), ("fitness", "min"), ("loss", "Min")])
+    assert [(entry["id"], entry["direction"]) for entry in entries] == [("fitness", "max")]
+
+
+def test_metric_entry_refuses_what_the_base_layer_could_not_read() -> None:
+    with pytest.raises(ValueError, match="direction"):
+        metric_entry("accuracy", 0.99, "up")
+    with pytest.raises(ValueError, match="finite"):
+        metric_entry("accuracy", float("nan"), "max")
+
+
+def test_metric_entry_keeps_what_it_is_given_and_nothing_more() -> None:
+    entry = metric_entry("accuracy", 0.99, "max")
+    assert entry == {"id": "accuracy", "label": "accuracy", "value": 0.99, "direction": "max"}
+    full = metric_entry("latency_ms", 1.354, "min", unit="ms", label="时延", baseline=1.351, target=0.6755, decimals=3)
+    assert full == {
+        "id": "latency_ms",
+        "label": "时延",
+        "value": 1.354,
+        "direction": "min",
+        "unit": "ms",
+        "baseline": 1.351,
+        "target": 0.6755,
+        "decimals": 3,
+    }
+
+
+def test_prepare_baseline_reads_the_means_a_prepare_task_reports_and_nothing_else() -> None:
+    reported = {
+        "root": "a" * 40,
+        "baseline": {
+            "selected_runs": [1, 2],
+            "primary": {"mse": 6.8, "accuracy": {"value": 0.99, "unit": None}},
+            "auxiliary": {"notes": ["run 1", "run 2"], "params": 541610, "broken": "n/a"},
+        },
+    }
+    assert prepare_baseline(reported) == {"mse": 6.8, "accuracy": 0.99, "params": 541610}
+    assert prepare_baseline({"baseline": {"primary": {}}}) == {}
+    assert prepare_baseline({}) == {}
+    assert prepare_baseline({"baseline": None}) == {}
 
 
 # ---------- A3.3 the method sets the baseline ----------

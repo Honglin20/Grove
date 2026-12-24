@@ -74,6 +74,7 @@ _DATA_ANSWERS = frozenset(
         "/api/job-log",
         "/api/file",
         "/api/compare",
+        "/api/run-doc",
     }
 )
 
@@ -102,10 +103,20 @@ class _Env:
     agent_task: str
     script_task: str
     first_file: str
+    # A real document the hostile one stands for
+    first_doc: str
 
     def run_url(self, tab: str, **params: Any) -> str:
         query = urllib.parse.urlencode({"project": self.project_id, **params})
         return f"{self.base_url}/#/run/{self.run_id}/{tab}?{query}"
+
+    def page_url(self, page: str, **params: Any) -> str:
+        """The address of one of a run's own pages (``node/<id>``, ``task/<id>``, ``goal``), its id written the
+        way the page writes one in an address."""
+        where, _, name = page.partition("/")
+        query = urllib.parse.urlencode({"project": self.project_id, **params})
+        tail = f"/{urllib.parse.quote(name, safe='')}" if name else ""
+        return f"{self.base_url}/#/run/{self.run_id}/{where}{tail}?{query}"
 
     def compare_url(self) -> str:
         runs = ",".join((f"{self.run_id}@{self.project_id}", "@".join(self.other_run)))
@@ -190,6 +201,7 @@ def hostile_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Env]:
                 return _get_json(f"{srv.url}/api/task?{query}")["parsed_diff"]
 
             agent_task, first_file, script_task = _tasks_to_open(run, parsed_diff)
+            docs = [str(doc["id"]) for doc in run.get("docs") or []]
             yield _Env(
                 base_url=srv.url,
                 run_id=run_id,
@@ -198,6 +210,7 @@ def hostile_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Env]:
                 agent_task=agent_task,
                 script_task=script_task,
                 first_file=first_file,
+                first_doc=docs[0] if docs else "",
             )
         finally:
             srv.shutdown()
@@ -227,6 +240,8 @@ class _Hostile:
             query[task_key] = self.env.script_task if parts.path == "/api/job-log" else self.env.agent_task
         if "path" in query and self.env.first_file:
             query["path"] = self.env.first_file
+        if "doc" in query and self.env.first_doc:
+            query["doc"] = self.env.first_doc
         url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
         try:
             payload = _get_json(url)
@@ -293,7 +308,8 @@ def _walk_the_list(page: Page, tour: _Tour, env: _Env) -> None:
 
 
 def _walk_the_run(page: Page, tour: _Tour, env: _Env) -> None:
-    """The five pages of a run, what the pointer says about the canvas, then what opens from a task."""
+    """The five pages of a run, what the pointer says about the canvas, a node's page, the pages of tasks with
+    the reading views over them, the goal view, and an address of the old form."""
     for tab in ("overview", "process", "charts", "tables", "records"):
         tour.open(f"run:{tab}", env.run_url(tab))
     tour.open("run:tables:failed", env.run_url("tables", status="failed", sort="duration", dir="desc", q="img"))
@@ -309,7 +325,12 @@ def _walk_the_run(page: Page, tour: _Tour, env: _Env) -> None:
             if _SHOWN not in tip.inner_text():
                 tour.problems.append("[run:process:tooltip] the tooltip does not show the node's text")
 
-    # The inspector of tasks of different kinds and states, one for each pair, six at the most
+    # A node's page: the node named by its id as the page has it
+    nodes = page.evaluate("() => Grove.store.run.nodes.map((n) => n.id)")
+    if nodes:
+        tour.open("node", env.page_url(f"node/{nodes[0]}"))
+
+    # The pages of tasks of different kinds and states, one for each pair, six at the most
     tasks = page.evaluate("() => Grove.store.run.all_tasks.map((t) => [t.task_id, t.status, t.kind])")
     assert tasks, "the run lists no tasks"
     seen: set[tuple[str, str]] = set()
@@ -319,17 +340,24 @@ def _walk_the_run(page: Page, tour: _Tour, env: _Env) -> None:
             seen.add((status, kind))
             chosen.append(task_id)
     for index, task_id in enumerate(chosen):
-        tour.open(f"inspector:{index}", env.run_url("tables", task=task_id))
+        tour.open(f"task:{index}", env.page_url(f"task/{task_id}"))
+    # An address of the old form: the page changes it where it stands and draws the task's page
+    tour.open("task:old-address", env.run_url("tables", task=chosen[0]))
 
-    # The reading views over the page, on the first of them
+    # The reading views over the first task's page
     first = chosen[0]
     for name, view, extra in _READING_VIEWS:
-        tour.open(f"read:{name}", env.run_url("records", task=first, view=view, **extra))
+        tour.open(f"read:{name}", env.page_url(f"task/{first}", view=view, **extra))
     # A file of the diff on its own, then the same file whole
     if env.first_file:
         path = str(_hostile(env.first_file))
-        tour.open("read:diff:file", env.run_url("records", task=first, view="diff", diff=path, file="1"))
-        tour.open("read:diff:full", env.run_url("records", task=first, view="diff", diff=path, full="1"))
+        tour.open("read:diff:file", env.page_url(f"task/{first}", view="diff", diff=path, file="1"))
+        tour.open("read:diff:full", env.page_url(f"task/{first}", view="diff", diff=path, full="1"))
+
+    # What the run was started from: the list of it, then one document named in the address
+    if env.first_doc:
+        tour.open("goal", env.page_url("goal"))
+        tour.open("goal:doc", env.page_url("goal", doc=str(_hostile(env.first_doc))))
 
 
 # (what the view is called in the report, the kind of view, what else the address says)
