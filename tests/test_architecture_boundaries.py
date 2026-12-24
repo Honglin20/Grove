@@ -98,13 +98,6 @@ FORBIDDEN_DOMAIN_TERMS_RUNTIME_HOST: frozenset[str] = frozenset(
     }
 )
 
-# The one named exception (docs/architecture/master-plan.md §2.4, 2026-12-24): the base's progress parser
-# reads the ``Epoch 2/5`` line that training scripts print on their own and labels what it read ``epoch 2/5``;
-# it knows no method. Those two words are allowed in that one file, and nowhere else.
-ALLOWED_TERMS_IN_FILE: dict[str, frozenset[str]] = {
-    "src/grove/runtime/progress.py": frozenset({"epoch", "epochs"}),
-}
-
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _WORD_SPLIT_RE = re.compile(r"[^A-Za-z0-9_]+")
 
@@ -182,7 +175,7 @@ def scan_source(source: str, *, filepath: str, layer: str) -> list[BoundaryViola
 
     def check_text(text: str, lineno: int, context: str) -> None:
         tokens = _extract_normalized_tokens(text)
-        hits = sorted(tokens & (forbidden_vocab - ALLOWED_TERMS_IN_FILE.get(filepath, frozenset())))
+        hits = sorted(tokens & forbidden_vocab)
         for hit in hits:
             kind = "forbidden_method_name" if hit in FORBIDDEN_METHOD_NAMES else "forbidden_domain_term"
             violations.append(
@@ -419,23 +412,26 @@ class TestArchitectureScannerSelfProof:
         )
         assert scan_source(clean_runtime, filepath="src/grove/runtime/clean.py", layer="runtime") == []
 
-    def test_the_epoch_words_pass_in_the_progress_parser_and_nowhere_else(self) -> None:
+    def test_a_fields_words_are_flagged_in_the_progress_parser_too(self) -> None:
+        # There is no exception for any file (owner's decision of 2026-12-24): what a job prints is declared by
+        # the method or the project, and the base only reads it
         reads_the_line = '_RE = re.compile(r"\\bepoch\\s+(\\d+)\\s*/\\s*(\\d+)")\nepoch = _RE.search(line)\n'
-        assert scan_source(reads_the_line, filepath="src/grove/runtime/progress.py", layer="runtime") == []
-        for elsewhere, layer in (
+        for place, layer in (
+            ("src/grove/runtime/progress.py", "runtime"),
+            ("src/grove/runtime/patterns.py", "runtime"),
             ("src/grove/runtime/jobs.py", "runtime"),
             ("src/grove/web/payload.py", "web"),
+            ("src/grove/web/jobcharts.py", "web"),
             ("src/grove/plot/charts/_progress.py", "plot"),
             ("src/grove/spec.py", "top_public"),
         ):
-            violations = scan_source(reads_the_line, filepath=elsewhere, layer=layer)
-            assert any("'epoch'" in v.detail for v in violations), elsewhere
-        # The exception is for those two words, not for the file: anything else is flagged there as anywhere
+            violations = scan_source(reads_the_line, filepath=place, layer=layer)
+            assert any("'epoch'" in v.detail for v in violations), place
         for word in ("cuda", "fitness", "val_acc", "gpu", "evotrias"):
             flagged = scan_source(f"VALUE = '{word}'\n", filepath="src/grove/runtime/progress.py", layer="runtime")
             assert any(word in v.detail for v in flagged), word
-        assert set(ALLOWED_TERMS_IN_FILE) == {"src/grove/runtime/progress.py"}
-        assert ALLOWED_TERMS_IN_FILE["src/grove/runtime/progress.py"] == {"epoch", "epochs"}
+        # The scanner has no table of allowed words left
+        assert not [name for name in globals() if name.startswith("ALLOWED")]
 
 
 # ---------------------------------------------------------------------------

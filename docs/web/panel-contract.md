@@ -233,3 +233,52 @@ prof_opt 推出来的样子（节选。提案节点自报失败，所以是 `fai
 | evotrias | `evo-attempts` | `table` | 尝试表 | 表格页 |
 
 所以第一批要实现的渲染器是六种：`steps`、`stats`、`progress`、`lineage`、`table`、`markdown`。其余七种形状已定，用到再实现。
+
+## 九、作业输出的解析声明（`output:`，2026-12-24）
+
+基座不知道任何领域的词。作业打出来的进度行、指标行长什么样，由方法或项目用模板声明，基座把模板编译成正则去读（`src/grove/runtime/patterns.py`、`progress.py`）；不声明就认的只有纯语法。本节里的例子都由 `tests/test_output_patterns.py` 读出来对过。
+
+**不声明也认的（纯语法）**：`名字=数值`、`名字: 数值` 的读数——名字一两个词、可以带单位后缀（`latency_us` 是指标 `latency`、单位 `us`），数值后面可以跟 `%` 或单位；读数后面只能是行尾、分隔符号或另一个读数（`INFO: 7 files` 不是读数；带千位分隔逗号的数不算）。进度只有两种：单独一行的百分数（`42%`）、单独一行的「已完成/总数」（`450/1000`）。
+
+**模板**。占位符固定这几个：
+
+| 占位符 | 读的是什么 |
+|---|---|
+| `{done}`、`{total}` | 整数：已完成多少、一共多少（可以带千位逗号） |
+| `{percent}` | 带 `%` 的数 |
+| `{value}` | 一个数：一次读数 |
+| `{step}` | 整数：这次读数在第几步，曲线的横轴 |
+| `{name}` | 名字，一两个词 |
+| `{unit}` | 数后面的单位（可以没有） |
+| `{label}` | 作业自己对所处阶段的叫法 |
+| `{*}` | 不关心的内容 |
+| `{done-1}` | 同 `{done}`，只是打印的数是正在跑的那一个（`Epoch 2/5` 时完成的是 1 个） |
+
+模板里的文字按原样匹配（自动转义），不分大小写，空白宽松，在一行里找，不要求整行一致；模板开头的词要是个整词（`substep 3/9` 不匹配 `step {done}/{total}`）。带 `{done}`、`{total}`、`{percent}`、`{label}` 的模板管进度条，带 `{value}` 的管曲线，一条模板可以两者都管。进度取最后一句，同一行里先声明的优先；一行里被声明读过的那一段，纯语法不再读。进度条上的话：条目写了 `label` 就用它（占位符换成读到的原文）；没写就是模板开头的词、`{label}` 读到的话和打印出来的数（`epoch 2/5`、`step 450/1000`、`1850/5000`）。
+
+**写在哪里**。三层，高的盖低的，`progress` 和 `metrics` 两个列表各自整个替换（上层只写了 `progress` 时，`metrics` 仍用下层的）：
+
+1. 方法自带的默认值：`methods/<方法>/method.yml` 的 `output:`。内置的六个方法都带了下面 `progress` 的四行，所以它们的任务照常有进度条。
+2. 项目的 `grove.yml` 的 `output:`（运行开始时记进这个运行的 `config.json`）。
+3. prepare 阶段的输出：`research_spec.json` 可以带一个 `output`，基座的 prepare 把它带出来，事件提交之后记进运行目录的 `patterns.json`（做法同 `baseline.json`）。
+
+任务自己的 `watch.metrics_regex`（正则）照旧可用，排在最后。
+
+```yaml
+output:
+  progress:
+    - 'Epoch {done-1}/{total}'
+    - 'step {done}/{total}'
+    - '{percent}|{*}| {done}/{total} [{*}'      # 一行里反复刷新的进度条
+    - '{done}/{total} [{*}'                      # 以「450/1000 [====」开头的一行
+  metrics:
+    - '] {name} {value}'                         # 「[train] loss 0.5112」：方括号后面的读数，曲线 loss
+    - '({name} {value}{unit})'                   # 「(acc 91.23%)」：括号里的读数和单位，曲线 acc（单位 %）
+    - {regex: '(?P<step>\d+) .* score (?P<value>[0-9.]+)', name: 'score', metric: 'score'}
+```
+
+`{*}` 写在模板开头时要当心：这样的模板（`{*}{name} {value}`）会匹配任何一行里的「一个词后面一个数」，进度行（`Epoch 2/5`）也会被读成一条曲线。模板写得具体些——带上那一行里固定的符号，像上面的 `] {name} {value}`。
+
+**条目还能写什么**：`name`（曲线的名字；没写就是 `{name}` 读到的，再没有就是「指标 N」）、`label`（进度条上的话）、`unit`（曲线的单位）、`metric`（这条曲线是运行基线里哪个指标的读数）。正则的命名组同占位符（`value`、`step`、`name`、`unit`、`done`、`total`，另有 `split` 和 `name` 一起写成「<split> <name>」）；一条正则必须有 `value` 组才算指标。
+
+**曲线和基线**。曲线的名字就是基线里的指标名时（单位后缀不算：`latency_us` 对 `latency_ms`）带基线参考线，单位不同由基座换算；名字不一样（`val_acc` 对 `accuracy`）时要在条目里写 `metric: accuracy`，不写就没有基线记号，也不警告。曲线按单位分组画图（一个单位一张，最多三张）；名字按原样，`train loss` 和 `train_loss` 是两条曲线，要并成一条就用同一个 `name` 声明。

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from grove.host.transcripts import TranscriptLocation, find_transcript, read_transcript
+from grove.runtime.patterns import OutputPatterns
 from grove.runtime.plan import display_title, read_task_plan
 from grove.web.baseline import read_baseline
 from grove.web.canvas import DEFAULT_CHART_UNITS
@@ -24,7 +25,7 @@ from grove.web.files import (
     seconds_between,
 )
 from grove.web.jobcharts import metrics_charts
-from grove.web.joblog import log_path_of, metrics_regex_of, read_job_output
+from grove.web.joblog import log_path_of, metrics_regex_of, patterns_of_run, read_job_output
 from grove.web.nodes import activity_sentence, numeric_items, read_against_baseline
 from grove.web.status import friendly_task_error, task_is_over, task_status
 
@@ -313,16 +314,19 @@ _JOB_FACTS: dict[str, Any] = {
 }
 
 
-def _job_facts(td: Mapping[str, Any], run_dir: Path, title: str, *, width: int) -> dict[str, Any]:
+def _job_facts(
+    td: Mapping[str, Any], run_dir: Path, title: str, *, width: int, patterns: OutputPatterns
+) -> dict[str, Any]:
     """What a task's job said (``docs/status/2026-12-23-node-page-work-order.md`` §4.5): the numbers it reported
     when it finished, how far along it is and what it printed last while it runs, and the curves of what it
-    printed, read against the run's baseline. ``warnings`` says where one of the numbers it reported looks
-    not to be in the unit of the run's baseline (§4.2 of the work order)."""
+    printed, read with the run's ``patterns`` and against the run's baseline. ``warnings`` says where one of the
+    numbers it reported looks not to be in the unit of the run's baseline (§4.2 of the work order)."""
     if str(td.get("kind")) != "script":
         return dict(_JOB_FACTS)
     running = task_status(td) == "running"
     # A job that is over will print no more: its last line is read as it is, ended or not
-    output = read_job_output(log_path_of(td, run_dir), metrics_regex_of(td), whole=True, final=not running)
+    declared = patterns.with_regexes(metrics_regex_of(td))
+    output = read_job_output(log_path_of(td, run_dir), declared, whole=True, final=not running)
     baseline = read_baseline(run_dir)
     charts = metrics_charts(output.series, baseline, width=width)
     if not running:
@@ -363,8 +367,12 @@ def build_task_detail(
             (run_id, task_id),
         ).fetchall()
         log_file = _resolve_task_log_path(conn, run_dir, td)
+        # What the run's jobs print as progress and as readings is the run's to declare (work order WP15)
+        run_row = conn.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()
     finally:
         conn.close()
+    run = dict(run_row) if run_row is not None else {}
+    patterns = patterns_of_run(run_dir, project_dir, run=run, config=safe_json_loads(run.get("config_json"), {}))
 
     latest_order_md = read_first(task_dir / "order.md")
     # The diff is already parsed for the file list: the view opens from here without a second request
@@ -402,7 +410,7 @@ def build_task_detail(
         "title": td.get("title"),
         "plan": plan,
         "display_title": title,
-        **_job_facts(td, run_dir, title, width=chart_width),
+        **_job_facts(td, run_dir, title, width=chart_width, patterns=patterns),
         "kind": td["kind"],
         "role": td.get("role"),
         "status": td["status"],

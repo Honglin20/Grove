@@ -29,6 +29,7 @@ _ALLOWED_METHOD_KEYS: frozenset[str] = frozenset(
         "when_to_use",
         "constraints",
         "recommended_max_parallel",
+        "output",
     }
 )
 _ALLOWED_INPUT_TYPES: frozenset[str] = frozenset(
@@ -145,6 +146,14 @@ def _parse_recommended_max_parallel(raw_rec_par: Any) -> str:
     raise ValueError("method.yml 'recommended_max_parallel' must be a string or positive integer")
 
 
+def _parse_output(raw_output: Any, yml_path: Path) -> dict[str, list[Any]]:
+    """The ``output`` section: what the method's jobs print as progress and as readings, declared in templates
+    (work order WP15). A template that cannot be read is refused here."""
+    from grove.runtime.patterns import normalise_output
+
+    return normalise_output(raw_output, where=f"{yml_path.name} output")
+
+
 def parse_method_manifest(method_dir: Path) -> dict[str, Any]:
     """Parse and validate ``<method_dir>/method.yml`` metadata without importing ``flow.py``."""
     resolved_dir = Path(method_dir).resolve()
@@ -209,6 +218,7 @@ def parse_method_manifest(method_dir: Path) -> dict[str, Any]:
         "when_to_use": _norm_string_tuple(raw, "when_to_use"),
         "constraints": _norm_string_tuple(raw, "constraints"),
         "recommended_max_parallel": _parse_recommended_max_parallel(raw.get("recommended_max_parallel", "")),
+        "output": _parse_output(raw.get("output"), yml_path),
     }
 
 

@@ -309,7 +309,17 @@ run:                                     # 基座运行配置段（全段可省�
 
 inputs:                                  # 方法专属输入段，按 methods/<name>/method.yml 严格校验
   goal: ...
+
+output:                                  # 可选：项目的作业打出来的进度行、指标行长什么样（基座不认任何领域的词，2026-12-24）
+  progress:                              # 三层声明，高的盖低的：method.yml 的 output < 这里的 output < prepare 输出的 output
+    - 'Epoch {done-1}/{total}'           # 打印的数是正在跑的那一个（完成的要减一）
+    - 'step {done}/{total}'
+    - '{percent}|{*}| {done}/{total} [{*}'
+  metrics:                               # 不写也认 `名字=数值` 的行；别的写法在这里声明，带上那一行里固定的符号
+    - '] {name} {value}'                 # 例如「[train] loss 0.5112」读成曲线 loss
 ```
+
+`output:` 的占位符、三层和例子见 [`docs/web/panel-contract.md` 第九节](../web/panel-contract.md)。
 
 ---
 

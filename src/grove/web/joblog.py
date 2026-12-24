@@ -4,17 +4,29 @@
 A page asks again every few seconds and a run page asks for every job at once, so a log is read and parsed only
 when its size or its modification time changed since the last time it was asked for. The curves of a whole log,
 which a task page shows, are read in steps: what the log printed since it was read last is all that is parsed.
+What is read is declared per run (``patterns_of_run``, work order WP15): the same declaration is compiled once,
+so a log is remembered by it.
 """
 
 from __future__ import annotations
 
 import os
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+import yaml
+
+from grove.runtime.loader import resolve_method_dir
+from grove.runtime.patterns import (
+    OutputPatterns,
+    compile_output,
+    merge_output,
+    normalise_output,
+    read_patterns,
+)
 from grove.runtime.progress import LINE_END_RE, parse_progress
 from grove.spec import convert_metric_value
 from grove.web.files import TERMINAL_CODES_RE, clip, mapping, safe_json_loads
@@ -73,11 +85,19 @@ def _nothing() -> JobOutput:
     return JobOutput("", None, {}, None)
 
 
+# Nothing declared: one object, so that what is read without a declaration is remembered like the rest
+_NOTHING: Final[OutputPatterns] = compile_output(None)
+
+
 # ``(path, size, mtime, whole, final, patterns)``: one entry per state of a log, the least recently asked first
-_read: OrderedDict[tuple[str, int, int, bool, bool, tuple[str, ...]], JobOutput] = OrderedDict()
+_read: OrderedDict[tuple[str, int, int, bool, bool, OutputPatterns], JobOutput] = OrderedDict()
 
 # ``(path, patterns)``: what was read of a log so far, for the readings in steps
-_curves: OrderedDict[tuple[str, tuple[str, ...]], _Curves] = OrderedDict()
+_curves: OrderedDict[tuple[str, OutputPatterns], _Curves] = OrderedDict()
+
+# How many declarations read from a file are kept, and the ones read so far: ``(path, stamp)``
+_DECLARED_CAP: Final[int] = 64
+_declared: OrderedDict[str, tuple[tuple[int, int], dict[str, list[Any]]]] = OrderedDict()
 
 
 def _text(raw: bytes) -> str:
@@ -164,7 +184,7 @@ def _anchor_is_there(path: Path, offset: int, anchor: bytes) -> bool:
         return False
 
 
-def _read_curves(path: Path, stat: os.stat_result, patterns: Sequence[str], *, final: bool) -> _Curves:
+def _read_curves(path: Path, stat: os.stat_result, patterns: OutputPatterns, *, final: bool) -> _Curves:
     """The curves of the whole log: read up to where they were read last, then what came after."""
     key = (str(path), patterns)
     held = _curves.get(key)
@@ -189,9 +209,9 @@ def _read_curves(path: Path, stat: os.stat_result, patterns: Sequence[str], *, f
 
 
 def read_job_output(
-    path: Path | str | None, metrics_regex: Sequence[str] = (), *, whole: bool = False, final: bool = False
+    path: Path | str | None, patterns: OutputPatterns | None = None, *, whole: bool = False, final: bool = False
 ) -> JobOutput:
-    """What the log at ``path`` says, with the declared ``metrics_regex`` read first.
+    """What the log at ``path`` says, read with what was declared (``OutputPatterns``; nothing without it).
 
     Without ``whole`` only the end of the log is read: enough for how far along the job is and what it printed
     last. With ``whole`` the curves are those of the whole log (its last ``WHOLE_BYTES`` at the most). The last
@@ -204,7 +224,7 @@ def read_job_output(
         found = Path(path).stat()
     except OSError:
         return _nothing()
-    patterns = tuple(str(pattern) for pattern in metrics_regex or ())
+    patterns = patterns if patterns is not None else _NOTHING
     key = (str(path), found.st_size, found.st_mtime_ns, whole, final, patterns)
     known = _read.get(key)
     if known is not None:
@@ -238,15 +258,80 @@ def metrics_regex_of(task_row: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(pattern) for pattern in (raw or ())) if isinstance(raw, Sequence) else ()
 
 
-def task_output(task_row: Mapping[str, Any], run_dir: Path) -> JobOutput:
-    """What the job of a task printed last, read with the patterns its watch declared."""
-    return read_job_output(log_path_of(task_row, run_dir), metrics_regex_of(task_row))
+def _method_output(path: Path) -> Any:
+    """What a method's ``method.yml`` declares under ``output`` (the manifest is read by its directory)."""
+    from grove.runtime.loader import parse_method_manifest
+
+    return parse_method_manifest(path.parent).get("output")
+
+
+def _project_output(path: Path) -> Any:
+    """What a project's ``grove.yml`` declares under ``output``, read as it is (the loader's checks are for a start)."""
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return loaded.get("output") if isinstance(loaded, Mapping) else None
+
+
+def _declared_in(path: Path, read: Callable[[Path], Any]) -> dict[str, list[Any]]:
+    """What ``path`` declares under ``output``, or nothing: read again only when the file changed. A file that is
+    not there, or whose declaration cannot be read, declares nothing. What it returns is kept: not to be changed."""
+    try:
+        found = path.stat()
+        stamp = (found.st_mtime_ns, found.st_size)
+    except OSError:
+        return {}
+    known = _declared.get(str(path))
+    if known is not None and known[0] == stamp:
+        _declared.move_to_end(str(path))
+        return known[1]
+    try:
+        section = normalise_output(read(path), where=str(path.name))
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        section = {"progress": [], "metrics": []}
+    _keep(_declared, str(path), (stamp, section), _DECLARED_CAP)
+    return section
+
+
+def patterns_of_run(
+    run_dir: Path, project_dir: Path, *, run: Mapping[str, Any], config: Mapping[str, Any]
+) -> OutputPatterns:
+    """The declarations a run's job output is read with (work order WP15).
+
+    Three layers, each list the highest one's that has it: what the method's ``method.yml`` declares (the method
+    directory the run's row names, else the project's method of that name), what the project's ``grove.yml``
+    declares, and what the run's prepare stage declared (``patterns.json``). The project's declaration is the one
+    the run was started with where its row kept it, else the one in the project's ``grove.yml`` now. A layer that
+    cannot be read declares nothing.
+    """
+    kept = config.get("output")
+    method_dir = Path(str(run.get("method_dir") or "")) if run.get("method_dir") else None
+    if method_dir is None or not (method_dir / "method.yml").is_file():
+        try:
+            method_dir = resolve_method_dir(Path(project_dir), str(run.get("method_name") or ""))
+        except (OSError, ValueError):
+            method_dir = None
+    if isinstance(kept, Mapping) and kept:
+        project: Mapping[str, Any] = mapping(kept)
+    else:
+        project = _declared_in(Path(project_dir) / "grove.yml", _project_output)
+    layers = (
+        _declared_in(method_dir / "method.yml", _method_output) if method_dir is not None else {},
+        project,
+        read_patterns(run_dir) or {},
+    )
+    return compile_output(merge_output(*layers))
+
+
+def task_output(task_row: Mapping[str, Any], run_dir: Path, patterns: OutputPatterns | None = None) -> JobOutput:
+    """What the job of a task printed last, read with the run's declarations and the patterns its watch declared."""
+    declared = patterns if patterns is not None else _NOTHING
+    return read_job_output(log_path_of(task_row, run_dir), declared.with_regexes(metrics_regex_of(task_row)))
 
 
 def forget_job_outputs() -> None:
     """Empty what was read: for a test that starts over, and for nothing else."""
     _read.clear()
     _curves.clear()
+    _declared.clear()
 
 
 __all__ = [
@@ -259,6 +344,7 @@ __all__ = [
     "forget_job_outputs",
     "log_path_of",
     "metrics_regex_of",
+    "patterns_of_run",
     "read_job_output",
     "task_output",
 ]

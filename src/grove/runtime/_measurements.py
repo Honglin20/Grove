@@ -173,8 +173,15 @@ def _check_measurement_groups(metrics: Mapping[str, Any], result: Mapping[str, A
 
 
 def check_research_spec(spec: Mapping[str, Any]) -> None:
-    """Validate a ``research_spec.json`` document."""
-    require(set(spec.keys()) == {"directions", "metrics_schema", "result_schema"}, "Invalid research_spec keys")
+    """Validate a ``research_spec.json`` document. Besides its three parts it may say, under ``output``, what the
+    project's jobs print as progress and as readings (work order WP15); a template that cannot be read is refused."""
+    required = {"directions", "metrics_schema", "result_schema"}
+    keys = set(spec.keys())
+    require(required <= keys and keys <= required | {"output"}, "Invalid research_spec keys")
+    if "output" in spec:
+        from grove.runtime.patterns import normalise_output
+
+        normalise_output(spec["output"], where="research_spec output")
     directions = spec["directions"]
     require(isinstance(directions, Mapping), "directions must be an object")
     for name in ("metrics_schema", "result_schema"):

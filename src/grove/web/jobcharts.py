@@ -2,8 +2,9 @@
 (``docs/status/2026-12-23-node-page-work-order.md`` §4.7).
 
 One chart for each unit the metrics are in, the fullest first and at most ``MAX_CHARTS``; each carries the run's
-baseline where one of its metrics is one the baseline measured. Nothing here knows a method: it lays out what
-``grove.runtime.progress.parse_progress`` read.
+baseline where one of its curves is a reading of a metric the baseline measured. Nothing here knows a method or
+a field: it lays out what ``grove.runtime.progress.parse_progress`` read, and which curve is which metric of the
+baseline is declared (the curve's ``metric``, work order WP15) or said by its name.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 from grove.plot.charts import render_panel_svg
-from grove.runtime.progress import SPLITS
 from grove.spec import MAX_PANEL_POINTS, PanelType, split_metric_key
 from grove.web.baseline import enrich_panels_with_baseline
 
@@ -24,22 +24,18 @@ _TITLE_NAMES: Final[int] = 3
 
 _VIEWBOX_RE: Final[re.Pattern[str]] = re.compile(r'viewBox="0 0 ([0-9]+) ([0-9]+)"')
 
-# The split a curve's name starts with (``val acc``, ``test_acc``): not part of the metric it measures
-_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"^(?:" + "|".join(SPLITS) + r")[\s_\-]+", re.IGNORECASE)
 
-# Names a metric is written by that the baseline may be written by another way
-_ALIASES: Final[dict[str, tuple[str, ...]]] = {"acc": ("accuracy",), "accuracy": ("acc",)}
-
-
-def _metric_of(name: str, baseline: Mapping[str, Any] | None) -> str:
-    """The metric a curve is of, for the run's baseline: its name without the split it was printed with, written
-    the way the baseline writes it where it writes it another way (``test acc`` is the baseline's ``accuracy``)."""
-    base = _SPLIT_RE.sub("", name).strip() or name
+def metric_of(name: str, entry: Mapping[str, Any], baseline: Mapping[str, Any] | None) -> str | None:
+    """The metric of the run's baseline a curve is a reading of: the one its declaration names (``metric``), else
+    the curve's own name where that is the name the baseline writes for it, a unit suffix apart (``latency_us``
+    is the baseline's ``latency_ms``). ``None`` where the baseline has no such metric: the curve is drawn
+    without a baseline, and nothing more is made of it."""
+    declared = entry.get("metric")
+    if declared:
+        return str(declared)
+    stem = split_metric_key(name)[0].lower()
     measured = {split_metric_key(str(key))[0].lower() for key in (baseline or {}).get("metrics") or ()}
-    for candidate in (base, *_ALIASES.get(base.lower(), ())):
-        if candidate.lower() in measured:
-            return candidate
-    return base
+    return stem if stem in measured else None
 
 
 def thin_points(points: Sequence[Sequence[float]], limit: int) -> list[list[float]]:
@@ -70,7 +66,7 @@ def _title(unit: str | None, members: Sequence[tuple[str, Mapping[str, Any]]]) -
 
 
 def _x_label(members: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
-    """``第几次输出`` where every curve counts its prints, else ``步``: a declared pattern named the steps."""
+    """``第几次输出`` where every curve counts its prints, else ``步``: a pattern named the steps."""
     counted = all(
         [point[0] for point in entry["points"]] == [float(number) for number in range(1, len(entry["points"]) + 1)]
         for _, entry in members
@@ -78,39 +74,42 @@ def _x_label(members: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
     return "第几次输出" if counted else "步"
 
 
+def _curve(name: str, entry: Mapping[str, Any], baseline: Mapping[str, Any] | None, *, primary: bool) -> dict[str, Any]:
+    """One curve as a progress panel draws it: its points thinned, the metric of the baseline it is a reading of
+    where there is one, and the first of a chart marked as the primary one."""
+    metric = metric_of(name, entry, baseline)
+    return {
+        "name": name,
+        **({"metric": metric} if metric else {}),
+        "points": entry["points"],
+        "unit": entry.get("unit"),
+        **({"role": "primary"} if primary else {}),
+    }
+
+
 def chart_panels(
     series: Mapping[str, Mapping[str, Any]], baseline: Mapping[str, Any] | None = None, *, width: int = 860
 ) -> list[dict[str, Any]]:
     """The progress panels that draw what a job printed: one for each unit, the fullest first, at most
-    ``MAX_CHARTS``; the run's baseline is a reference line of each that measures one of its metrics.
+    ``MAX_CHARTS``; the run's baseline is a reference line of each that measures one of its curves' metrics.
 
-    Each curve names the metric it is of, so the baseline is found and converted into the unit the curve is in.
-    A chart carries no more points in all than it is wide.
+    Each curve says the metric it is a reading of where it is one of the baseline's, so the baseline is found and
+    converted into the unit the curve is in. A chart carries no more points in all than it is wide.
     """
     panels: list[dict[str, Any]] = []
     for number, (unit, members) in enumerate(_by_unit(series)[:MAX_CHARTS], 1):
         # A progress panel takes so many points in all: each curve gets its share, thinned to its latest shape
         share = max(2, min(MAX_PANEL_POINTS, width) // len(members))
+        curves = [_curve(name, entry, baseline, primary=index == 0) for index, (name, entry) in enumerate(members)]
+        for curve in curves:
+            curve["points"] = thin_points(curve["points"], share)
         panels.append(
             {
                 "id": f"job-metrics-{number}",
                 "type": PanelType.PROGRESS,
                 "title": _title(unit, members),
                 "span": 2,
-                "data": {
-                    "x": {"label": _x_label(members)},
-                    "y": {"label": unit or "", "unit": unit},
-                    "series": [
-                        {
-                            "name": name,
-                            "metric": _metric_of(name, baseline),
-                            "points": thin_points(entry["points"], share),
-                            "unit": entry.get("unit"),
-                            **({"role": "primary"} if index == 0 else {}),
-                        }
-                        for index, (name, entry) in enumerate(members)
-                    ],
-                },
+                "data": {"x": {"label": _x_label(members)}, "y": {"label": unit or "", "unit": unit}, "series": curves},
             }
         )
     return panels
@@ -139,4 +138,4 @@ def metrics_charts(
     return out
 
 
-__all__ = ["MAX_CHARTS", "chart_panels", "metrics_charts", "thin_points"]
+__all__ = ["MAX_CHARTS", "chart_panels", "metric_of", "metrics_charts", "thin_points"]

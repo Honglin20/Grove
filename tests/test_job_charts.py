@@ -1,9 +1,10 @@
 """WP5 of the 2026-12-23 node-page work order: what a job printed becomes its progress and its curves, with no
-script changed for it (A5.5-A5.11).
+script changed for it (A5.5-A5.11); WP15: what is read is what the run declared, in three layers (A15.5, A15.6,
+A15.9).
 
 The task page reads ``/api/task``: how far a running job is, and a chart for each unit its metrics are printed
-in, with the run's baseline where it measures one of them. A whole log is read in steps, so that asking again
-costs what the job printed since.
+in, with the run's baseline where one of its curves is declared, or named, to be a reading of a metric the
+baseline measured. A whole log is read in steps, so that asking again costs what the job printed since.
 """
 
 from __future__ import annotations
@@ -19,8 +20,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from grove.runtime._contracts import RunRow, TaskRow
+from grove.runtime.patterns import compile_output, patterns_record
 from grove.runtime.progress import parse_progress
 from grove.runtime.store import SQLiteStore
 from grove.web import joblog
@@ -39,6 +42,17 @@ BASELINE = {
 
 CONFIG = {"method": "nas_agent", "inputs": {"goal": "目标：时延减半，准确率不降。"}}
 
+# What the built-in methods declare in their ``method.yml``
+METHOD_OUTPUT = {
+    "progress": [
+        "Epoch {done-1}/{total}",
+        "step {done}/{total}",
+        "{percent}|{*}| {done}/{total} [{*}",
+        "{done}/{total} [{*}",
+    ]
+}
+DECLARED = compile_output(METHOD_OUTPUT)
+
 # What a training script prints on its own: two curves with no unit, one in microseconds, one value in percent
 TRAINING = (
     "Epoch 1/2\n"
@@ -48,6 +62,8 @@ TRAINING = (
     "latency_us=671.0\n"
     "epoch 1/2 test acc=98.72%\n"
 )
+
+_DEFAULT: Any = object()
 
 
 def _write(log: Path, text: bytes) -> None:
@@ -68,9 +84,19 @@ def _run(
     kind: str = "script",
     watch: list[str] | None = None,
     baseline: bool = True,
+    method_output: Any = _DEFAULT,
+    project_output: Any = None,
+    run_output: Any = None,
+    config: dict[str, Any] | None = None,
 ) -> tuple[Path, Path, Path]:
-    """``(grove home, project dir, run dir)`` of a run that measures accuracy and latency and has one job,
-    which printed ``log`` as a job writes it."""
+    """``(grove home, project dir, run dir)`` of a run that measures accuracy and latency and has one job, which
+    printed ``log`` as a job writes it.
+
+    What the run's jobs print is declared the three ways there are: ``method_output`` in the method's
+    ``method.yml`` (the built-in methods' declaration unless told otherwise; ``None`` for a method that declares
+    nothing), ``project_output`` in the project's ``grove.yml``, ``run_output`` by the run's prepare stage
+    (``patterns.json``).
+    """
     home, project = tmp_path / "grove_home", tmp_path / "proj"
     run_dir = project / ".grove" / "runs" / "r-1"
     (home / "projects").mkdir(parents=True)
@@ -78,6 +104,26 @@ def _run(
         json.dumps({"project_name": "proj", "project_dir": str(project), "updated_at": 1.0, "latest_run_id": "r-1"}),
         encoding="utf-8",
     )
+    method_dir = project / "methods" / "nas_agent"
+    method_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, Any] = {
+        "name": "nas_agent",
+        "spec": "3.2",
+        "description": "The method of a test",
+        "entry": "flow.py:Method",
+    }
+    if method_output is not None:
+        manifest["output"] = METHOD_OUTPUT if method_output is _DEFAULT else method_output
+    (method_dir / "method.yml").write_text(yaml.safe_dump(manifest, allow_unicode=True), encoding="utf-8")
+    if project_output is not None:
+        (project / "grove.yml").write_text(
+            yaml.safe_dump({"method": "nas_agent", "output": project_output}, allow_unicode=True), encoding="utf-8"
+        )
+    if run_output is not None:
+        (run_dir / "patterns.json").write_text(
+            json.dumps(patterns_record(run_output, task_id="t-0000", at=1.0), ensure_ascii=False), encoding="utf-8"
+        )
     log_file = run_dir / "tasks" / "t-0001" / "job.log"
     if log is not None:
         _write(log_file, log)
@@ -86,11 +132,11 @@ def _run(
             RunRow(
                 run_id="r-1",
                 method_name="nas_agent",
-                method_dir="methods/nas_agent",
+                method_dir=str(method_dir),
                 project_dir=str(project),
                 status="running",
                 seed=0,
-                config_json=json.dumps(CONFIG),
+                config_json=json.dumps(config if config is not None else CONFIG),
                 created_at=1.0,
             )
         )
@@ -165,12 +211,30 @@ def test_the_task_page_says_how_far_a_running_job_is_and_draws_what_it_printed(t
     # One chart for the curves with no unit, one for those in microseconds; a value printed once is no curve
     charts = detail["metrics_charts"]
     assert [(chart["title"], chart["unit"], chart["series"]) for chart in charts] == [
-        ("loss、val acc", None, ["loss", "val acc"]),
+        ("loss、val_acc", None, ["loss", "val_acc"]),
         ("latency（us）", "us", ["latency"]),
     ]
     for chart in charts:
         assert chart["svg_html"].startswith("<svg") and chart["size"][0] == 700
         assert all(name in chart["legend_html"] for name in chart["series"])
+
+
+def test_a_project_that_declares_nothing_is_read_by_the_plain_syntax_alone(tmp_path: Path) -> None:
+    """A15.9: a run whose method and project declare nothing shows no progress and only plain-syntax curves, and
+    the page does not fail."""
+    home, project, run_dir = _run(tmp_path / "a", TRAINING.encode(), method_output=None)
+    with _serving(home, project) as base:
+        status, detail = _ask(f"{base}/api/task?run_id=r-1&task_id=t-0001")
+    assert status == 200 and detail["progress"] is None
+    # Only what the plain syntax reads: the two curves written as ``name: value``; the stage and step lines say
+    # nothing now, and the microseconds curve is still a curve
+    assert [(chart["title"], chart["series"]) for chart in detail["metrics_charts"]] == [
+        ("loss、val_acc", ["loss", "val_acc"]),
+        ("latency（us）", ["latency"]),
+    ]
+    _, project, run_dir = _run(tmp_path / "b", TRAINING.encode(), method_output=None, project_output={})
+    detail = build_task_detail(run_dir, project, "r-1", "t-0001")
+    assert detail["progress"] is None and detail["metrics_charts"][0]["series"] == ["loss", "val_acc"]
 
 
 def test_charts_are_one_per_unit_and_at_most_three() -> None:
@@ -184,12 +248,13 @@ def test_charts_are_one_per_unit_and_at_most_three() -> None:
     ]
 
 
-def test_a_curve_of_a_metric_the_run_measures_carries_the_baseline(tmp_path: Path) -> None:
-    # The baseline is written in milliseconds and as ``accuracy``; the curves in microseconds and as ``val_acc``
-    log = b"val_acc: 0.9801\nval_acc: 0.9855\nlatency_us=675.2\nlatency_us=671.0\n"
-    _, project, run_dir = _run(tmp_path, log)
+def test_a_curve_carries_the_baseline_where_it_is_the_baseline_s_metric(tmp_path: Path) -> None:
+    """A15.6: by its name (a unit suffix apart), or by its declaration's ``metric``; not by a rule of the base."""
+    # The baseline is written in milliseconds; the curve in microseconds
+    log = b"accuracy: 0.9801\naccuracy: 0.9855\nlatency_us=675.2\nlatency_us=671.0\n"
+    _, project, run_dir = _run(tmp_path, log, method_output=None)
     charts = build_task_detail(run_dir, project, "r-1", "t-0001")["metrics_charts"]
-    assert [chart["title"] for chart in charts] == ["val acc", "latency（us）"]
+    assert [chart["title"] for chart in charts] == ["accuracy", "latency（us）"]
     for chart in charts:
         assert re.search(r'<g data-layer="ref-\d+" data-role="baseline">', chart["svg_html"])
         assert "基线：未改动的代码" in chart["legend_html"]
@@ -197,8 +262,26 @@ def test_a_curve_of_a_metric_the_run_measures_carries_the_baseline(tmp_path: Pat
     panels = chart_panels(parse_progress(log.decode())["series"], BASELINE)
     drawn = enrich_panels_with_baseline(panels, BASELINE)
     assert [[ref["value"] for ref in panel["data"]["refs"]] for panel in drawn] == [[0.9914], [1351.0]]
+    # Another name for the baseline's metric, and no declaration saying so: no baseline mark, and nothing said
+    other = b"val_acc: 0.9801\nval_acc: 0.9855\n"
+    _, project, run_dir = _run(tmp_path / "b", other, method_output=None)
+    (chart,) = build_task_detail(run_dir, project, "r-1", "t-0001")["metrics_charts"]
+    assert chart["series"] == ["val_acc"] and 'data-role="baseline"' not in chart["svg_html"]
+    assert "疑似" not in chart["legend_html"] + chart["svg_html"]
+    # Declared to be a reading of the baseline's ``accuracy``: the baseline is drawn, in the curve's unit
+    declared = {"metrics": [{"template": "val_acc: {value}", "metric": "accuracy"}]}
+    _, project, run_dir = _run(tmp_path / "c", other, method_output=None, project_output=declared)
+    (chart,) = build_task_detail(run_dir, project, "r-1", "t-0001")["metrics_charts"]
+    assert 'data-role="baseline"' in chart["svg_html"] and "基线：未改动的代码" in chart["legend_html"]
+    panels = chart_panels(
+        {"val_acc": {"unit": None, "points": [[1.0, 0.98], [2.0, 0.985]], "metric": "accuracy"}}, BASELINE
+    )
+    drawn = enrich_panels_with_baseline(panels, BASELINE)
+    assert [ref["value"] for ref in drawn[0]["data"]["refs"]] == [0.9914]
     # A run without a baseline draws none
-    _, project, run_dir = _run(tmp_path / "b", b"val_acc: 0.9801\nval_acc: 0.9855\n", baseline=False)
+    _, project, run_dir = _run(
+        tmp_path / "d", b"accuracy: 0.9801\naccuracy: 0.9855\n", method_output=None, baseline=False
+    )
     (chart,) = build_task_detail(run_dir, project, "r-1", "t-0001")["metrics_charts"]
     assert 'data-role="baseline"' not in chart["svg_html"]
 
@@ -228,6 +311,57 @@ def test_the_patterns_a_task_declared_are_the_ones_its_charts_are_read_with(tmp_
     assert chart["series"] == ["指标 1", "loss"]
 
 
+def test_what_a_run_declares_is_read_method_then_project_then_prepare(tmp_path: Path) -> None:
+    """A15.5: each list is the highest layer's that has it; the task page reads by it."""
+    method = {"progress": ["Stage {done}/{total}"], "metrics": ["m1 {value}"]}
+    project_layer = {"progress": ["Round {done}/{total}"]}
+    prepare = {"progress": ["Phase {done}/{total}"]}
+    stage = {"done": 3, "total": 9, "percent": 33, "label": "stage 3/9"}
+    round_ = {"done": 5, "total": 8, "percent": 62, "label": "round 5/8"}
+    phase = {"done": 2, "total": 4, "percent": 50, "label": "phase 2/4"}
+    # The same log, written with the word of each layer's template, says which layer was read
+    cases = {
+        "method": (b"Stage 3/9\n", {}, stage),
+        "project": (b"Round 5/8\n", {"project_output": project_layer}, round_),
+        "prepare": (b"Phase 2/4\n", {"run_output": prepare}, phase),
+        "all": (b"Stage 3/9\nRound 5/8\nPhase 2/4\n", {"project_output": project_layer, "run_output": prepare}, phase),
+    }
+    for name, (text, layers, expected) in cases.items():
+        _, project, run_dir = _run(tmp_path / name, text, method_output=method, **layers)
+        assert build_task_detail(run_dir, project, "r-1", "t-0001")["progress"] == expected, name
+    # A higher layer that declares only progress leaves the curves to the lower one; its progress replaces
+    _, project, run_dir = _run(
+        tmp_path / "curves", b"Round 5/8\nm1 0.5\nm1 0.4\n", method_output=method, project_output=project_layer
+    )
+    detail = build_task_detail(run_dir, project, "r-1", "t-0001")
+    assert detail["progress"] == round_
+    assert [(chart["title"], chart["series"]) for chart in detail["metrics_charts"]] == [("指标 1", ["指标 1"])]
+    # What the run's row kept of the project's declaration is the project's layer where it kept one
+    kept = {"output": {"progress": ["Kept {done}/{total}"]}}
+    _, project, run_dir = _run(
+        tmp_path / "kept",
+        b"Kept 1/6\nRound 5/8\n",
+        method_output=method,
+        project_output=project_layer,
+        config={**CONFIG, **kept},
+    )
+    detail = build_task_detail(run_dir, project, "r-1", "t-0001")
+    assert detail["progress"] == {"done": 1, "total": 6, "percent": 17, "label": "kept 1/6"}
+    # Over HTTP too, and the page is sent again when the prepare stage's declaration lands
+    home, project, run_dir = _run(
+        tmp_path / "http", b"Round 5/8\nPhase 2/4\n", method_output=method, project_output=project_layer
+    )
+    with _serving(home, project) as base:
+        url = f"{base}/api/task?run_id=r-1&task_id=t-0001"
+        _, detail = _ask(url)
+        assert detail["progress"] == round_
+        etag = _etag_of(url)
+        assert _ask(url, etag)[0] == 304
+        (run_dir / "patterns.json").write_text(json.dumps(patterns_record(prepare)), encoding="utf-8")
+        status, again = _ask(url, etag)
+    assert status == 200 and again["progress"] == phase
+
+
 def test_the_task_page_is_sent_again_when_its_job_prints(tmp_path: Path) -> None:
     home, project, run_dir = _run(tmp_path, TRAINING.encode())
     with _serving(home, project) as base:
@@ -238,7 +372,7 @@ def test_the_task_page_is_sent_again_when_its_job_prints(tmp_path: Path) -> None
         status, again = _ask(url, etag)
         assert _ask(url, _etag_of(url))[0] == 304
     assert status == 200 and again["progress"] == {"done": 1, "total": 2, "percent": 50, "label": "epoch 2/2"}
-    assert again["metrics_charts"][0]["series"] == ["loss", "val acc"]
+    assert again["metrics_charts"][0]["series"] == ["loss", "val_acc"]
 
 
 # ---- How a whole log is read
@@ -252,16 +386,21 @@ def test_curves_are_read_in_steps_and_match_the_whole_log(tmp_path: Path) -> Non
     readings = []
     for count in (10, 20, 30, 40, 50):
         _write(log, ("\n".join(lines[:count]) + "\n").encode())
-        readings.append(read_job_output(log, whole=True))
-    at_once = parse_progress("\n".join(lines) + "\n")["series"]
+        readings.append(read_job_output(log, DECLARED, whole=True))
+    at_once = parse_progress("\n".join(lines) + "\n", DECLARED)["series"]
     read_in_steps = readings[-1].series
     assert {name: entry["points"] for name, entry in read_in_steps.items()} == {
         name: entry["points"] for name, entry in at_once.items()
     }
-    assert {name: entry["count"] for name, entry in read_in_steps.items()} == {"loss": 50, "val acc": 50}
+    assert {name: entry["count"] for name, entry in read_in_steps.items()} == {"loss": 50, "val_acc": 50}
     # Each reading said what the log said then; the curves kept their own unit and numbering
     assert [reading.progress["label"] for reading in readings] == [f"step {count}/50" for count in (10, 20, 30, 40, 50)]
     assert read_in_steps["loss"]["x"] == "index" and read_in_steps["loss"]["points"][-1][0] == 50.0
+    # What was read with one declaration is not what is read with another: the same declaration, compiled
+    # twice, is one object, so a log is remembered by it
+    assert compile_output(METHOD_OUTPUT) is DECLARED
+    assert read_job_output(log, DECLARED, whole=True).series["loss"]["count"] == 50
+    assert read_job_output(log, compile_output(None), whole=True).progress is None
 
 
 def test_a_curve_that_changes_unit_is_read_in_the_unit_it_started_in(tmp_path: Path) -> None:
@@ -303,11 +442,12 @@ def test_a_half_written_line_is_neither_read_twice_nor_lost(tmp_path: Path) -> N
     _write(log, b"step 10/100 loss=0.5\n")
     _append(log, b"step 20/100 loss=0.4")
     # The job has not ended the line: what it says so far is shown, and nothing is made of it yet
-    half = read_job_output(log, whole=True)
+    half = read_job_output(log, DECLARED, whole=True)
     assert half.tail == "step 20/100 loss=0.4" and half.progress["label"] == "step 10/100"
-    assert half.series["loss"]["points"] == [[1.0, 0.5]] and read_job_output(log).progress["label"] == "step 10/100"
+    assert half.series["loss"]["points"] == [[1.0, 0.5]]
+    assert read_job_output(log, DECLARED).progress["label"] == "step 10/100"
     _append(log, b"5\n")
-    whole = read_job_output(log, whole=True)
+    whole = read_job_output(log, DECLARED, whole=True)
     assert whole.series["loss"]["points"] == [[1.0, 0.5], [2.0, 0.45]] and whole.progress["label"] == "step 20/100"
     # A job that is over prints no more: its last line counts as it is
     over = tmp_path / "over.log"
@@ -328,9 +468,9 @@ def test_a_long_log_costs_little_to_read_again(tmp_path: Path, monkeypatch: pyte
         return raw, where
 
     monkeypatch.setattr(joblog, "_read_from", counted)
-    first = read_job_output(log, whole=True)
+    first = read_job_output(log, DECLARED, whole=True)
     _append(log, b"loss: 0.1\n")
-    second = read_job_output(log, whole=True)
+    second = read_job_output(log, DECLARED, whole=True)
     assert reads == [len(line) * 4000, len(b"loss: 0.1\n")]
     assert second.series["loss"]["count"] == first.series["loss"]["count"] + 1
     # No more of a log is read at once than WHOLE_BYTES: the rest is left out, read from its first whole line
@@ -338,7 +478,7 @@ def test_a_long_log_costs_little_to_read_again(tmp_path: Path, monkeypatch: pyte
     long_log = tmp_path / "long.log"
     _write(long_log, line * 100)
     reads.clear()
-    from_end = read_job_output(long_log, whole=True)
+    from_end = read_job_output(long_log, DECLARED, whole=True)
     assert reads == [len(line) * 9] and from_end.series["loss"]["count"] == 9
 
 

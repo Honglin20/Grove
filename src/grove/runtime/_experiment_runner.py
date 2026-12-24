@@ -203,6 +203,8 @@ def run_prepare(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
         "baseline_run_dir": str(copied_last_run.resolve()),
         "baseline_files": _list_output_files(copied_last_run),
         "fixed": fixed,
+        # What the spec declared of the jobs' output, if anything: the runtime keeps it as the run's patterns.json
+        "output": spec.get("output") or {},
     }
 
 

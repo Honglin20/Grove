@@ -32,6 +32,7 @@ from grove.runtime._engine_context import (
 )
 from grove.runtime.baseline import write_baseline
 from grove.runtime.loader import LoadedMethod
+from grove.runtime.patterns import patterns_record, write_patterns
 from grove.runtime.store import SQLiteStore, write_json_atomic
 from grove.spec import (
     DispatchStatus,
@@ -71,6 +72,26 @@ class _EventFlush:
     event_task_id: str | None = None
     # The baseline the method set while delivering this event; ``None`` when it set none
     pending_baseline: dict[str, Any] | None = None
+    # What the task that finished declared of the jobs' output; ``None`` when it declared nothing readable
+    pending_patterns: dict[str, Any] | None = None
+
+
+def _declared_patterns(ev_row: EventRow, payload: Mapping[str, Any], now: float) -> tuple[dict[str, Any] | None, str]:
+    """``(what the event's task declared of the jobs' output, a line for the run's log when it could not be read)``.
+
+    A task whose output has an ``output`` section (the prepare stage: work order WP15) declares what the run's jobs
+    print as progress and as readings. The runtime keeps it as the run's ``patterns.json``, whatever the method.
+    """
+    if ev_row.kind is not EventKind.TASK_DONE:
+        return None, ""
+    output = payload.get("output_json")
+    section = output.get("output") if isinstance(output, Mapping) else None
+    if not isinstance(section, Mapping) or not section:
+        return None, ""
+    try:
+        return patterns_record(section, task_id=ev_row.task_id, at=now), ""
+    except ValueError as exc:
+        return None, f"[patterns_error] task {ev_row.task_id}: {exc}"
 
 
 def _flip_terminal_task_row(
@@ -327,6 +348,7 @@ def _deliver_event_in_tx(scope: DeliverScope, ev_row: EventRow, now: float) -> _
 
     payload: dict[str, Any] = json.loads(ev_row.payload_json or "{}")
     reset_stall = _flip_terminal_task_row(store, run_id, ev_row, payload, now)
+    pending_patterns, patterns_error = _declared_patterns(ev_row, payload, now)
 
     budget_cfg = (scope.cfg.get("run") or {}).get("budget") or {}
     metrics = compute_and_apply_metrics(scope.engine.budget, store, run, now)
@@ -392,13 +414,14 @@ def _deliver_event_in_tx(scope: DeliverScope, ev_row: EventRow, now: float) -> _
         export_on_commit=export_on_commit,
         reset_stall=reset_stall,
         pending_views=ctx._published_payload,
-        pending_logs=list(ctx._logs),
+        pending_logs=[*ctx._logs, *([patterns_error] if patterns_error else [])],
         jobs_to_terminate=jobs_to_terminate,
         pending_collections=tuple(ctx._pending_collections),
         event_task_id=ev_row.task_id,
         pending_baseline=(
             {**ctx._pending_baseline, "at": ctx._pending_baseline["at"] or now} if ctx._pending_baseline else None
         ),
+        pending_patterns=pending_patterns,
     )
 
 
@@ -455,6 +478,9 @@ def _flush_side_effects(scope: DeliverScope, flush: _EventFlush) -> bool:
     if flush.pending_baseline is not None:
         # The event is committed: the baseline is now a fact of the run, and the page re-reads the panels for it
         write_baseline(scope.rdir, flush.pending_baseline)
+    if flush.pending_patterns is not None:
+        # The same for what the prepare stage declared of the jobs' output
+        write_patterns(scope.rdir, flush.pending_patterns)
     ds_logs = _flush_dataset_collections(scope, flush)
     all_logs = [*flush.pending_logs, *ds_logs]
     if all_logs:

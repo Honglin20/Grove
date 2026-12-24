@@ -15,6 +15,7 @@ from typing import Any
 
 from grove.runtime.baseline import BASELINE_FILE
 from grove.runtime.engine_mark import ENGINE_FILE, engine_of
+from grove.runtime.patterns import PATTERNS_FILE
 from grove.spec import resolve_grove_home
 from grove.web.files import file_stamp
 from grove.web.payload import build_run_summary
@@ -143,6 +144,7 @@ class ProjectRegistryReader:
             file_stamp(run_dir / "grove.db-wal"),
             file_stamp(run_dir / "views.json"),
             file_stamp(run_dir / BASELINE_FILE),
+            file_stamp(run_dir / PATTERNS_FILE),
         )
         key = str(run_dir)
         remembered = self._plan_stamps.get(key)

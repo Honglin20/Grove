@@ -16,6 +16,7 @@ from typing import Any
 from grove.plot.charts import extract_pinned_stats, render_stats
 from grove.plot.validator import PanelValidator
 from grove.runtime.engine_mark import engine_of
+from grove.runtime.patterns import OutputPatterns
 from grove.runtime.plan import display_title, read_task_plan
 from grove.spec import MAX_PANEL_POINTS, PanelType
 from grove.web.baseline import enrich_panels_with_baseline, read_baseline
@@ -29,7 +30,7 @@ from grove.web.canvas import (
 )
 from grove.web.documents import goal_short, goal_text, run_documents
 from grove.web.files import is_number, mapping, open_db_readonly, safe_json_loads, seconds_between
-from grove.web.joblog import JobOutput, log_path_of, task_output
+from grove.web.joblog import JobOutput, log_path_of, patterns_of_run, task_output
 from grove.web.nodes import enrich_nodes, numeric_items
 from grove.web.status import (
     TERMINAL_RUN_STATUSES,
@@ -556,16 +557,17 @@ def _latest_error(
 
 
 def _running_progress(
-    all_tasks: list[dict[str, Any]], task_rows: list[dict[str, Any]], run_dir: Path
+    all_tasks: list[dict[str, Any]], task_rows: list[dict[str, Any]], run_dir: Path, patterns: OutputPatterns
 ) -> tuple[list[str], Callable[[Mapping[str, Any]], JobOutput]]:
-    """Say how far each running script is, from its log; come back as ``(the logs read, a reader of any task's
-    log, when a running job last wrote)``. The logs are what the caller watches to know when to read the run
-    again; when a job last wrote is when the run last changed, while its row does not move."""
+    """Say how far each running script is, from its log read with the run's ``patterns``; come back as ``(the logs
+    read, a reader of any task's log, when a running job last wrote)``. The logs are what the caller watches to
+    know when to read the run again; when a job last wrote is when the run last changed, while its row does not
+    move."""
     rows_by_id = {str(t["task_id"]): t for t in task_rows}
 
     def output_of(record: Mapping[str, Any]) -> JobOutput:
         row = rows_by_id.get(str(record["task_id"]))
-        return task_output(row, run_dir) if row is not None else JobOutput("", None, {}, None)
+        return task_output(row, run_dir, patterns) if row is not None else JobOutput("", None, {}, None)
 
     watched: list[str] = []
     printed: list[float] = []
@@ -615,7 +617,9 @@ def build_run_payload(
     status = str(run.get("status") or "running")
     proj_dir = _project_dir_of(run, run_dir)
     all_tasks = _records_of(run_dir, task_rows, plans_stamp)
-    watched_logs, output_of, newest_output = _running_progress(all_tasks, task_rows, run_dir)
+    # What the jobs of this run print as progress and as readings, as the run declared it (work order WP15)
+    patterns = patterns_of_run(run_dir, proj_dir, run=run, config=config)
+    watched_logs, output_of, newest_output = _running_progress(all_tasks, task_rows, run_dir, patterns)
     counts = count_tasks(task_status(t) for t in task_rows)
     last_activity = _last_activity(run, newest_output, *(t.get("finished_at") for t in all_tasks))
     engine, status_sentence = _engine_and_sentence(run_dir, status, _status_sentence_of(run, counts), last_activity)

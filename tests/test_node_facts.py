@@ -19,6 +19,7 @@ import pytest
 
 from grove.plot.validator import PanelValidator
 from grove.runtime._contracts import RunRow, TaskRow
+from grove.runtime.patterns import compile_output
 from grove.runtime.store import SQLiteStore
 from grove.web.canvas import _lineage_canvas
 from grove.web.documents import goal_short, read_run_document, run_documents
@@ -27,6 +28,19 @@ from grove.web.nodes import enrich_nodes, node_facts, numeric_items, result_sent
 from grove.web.payload import build_run_payload
 from grove.web.server import create_server
 from grove.web.views import name_nodes_after_their_plans
+
+# What the built-in methods declare of what their jobs print (``methods/*/method.yml``): a log read directly is
+# read with it, as the pages of a run of such a method are
+DECLARED = compile_output(
+    {
+        "progress": [
+            "Epoch {done-1}/{total}",
+            "step {done}/{total}",
+            "{percent}|{*}| {done}/{total} [{*}",
+            "{done}/{total} [{*}",
+        ]
+    }
+)
 
 BASELINE = {
     "label": "基线：未改动的代码",
@@ -261,7 +275,7 @@ def test_a_running_node_says_what_it_is_doing_and_how_far_it_is(tmp_path: Path) 
         "t-0007", "train", status="running", started_at=300.0, meta={"cand": "a0001"}, display_title="训练方案 1"
     )
     panel = _lineage(_node("a0001", name="通道减半", state="running"))
-    (node,) = enrich_nodes(panel, [train], None, tail_of=lambda t: read_job_output(log))
+    (node,) = enrich_nodes(panel, [train], None, tail_of=lambda t: read_job_output(log, DECLARED))
     assert node["activity"] == "训练方案 1 · epoch 1/2 test acc=98.72%"
     assert node["progress"] == {"done": 0, "total": 2, "percent": 0, "label": "epoch 1/2"}
     assert node["summary"] == node["activity"]
@@ -284,14 +298,14 @@ def test_the_job_log_is_read_once_per_state_of_the_file(tmp_path: Path) -> None:
     forget_job_outputs()
     log = tmp_path / "job.log"
     log.write_bytes(b"epoch 1/4 loss=0.5\n")
-    first = read_job_output(log)
+    first = read_job_output(log, DECLARED)
     assert (
         first.progress == {"done": 0, "total": 4, "percent": 0, "label": "epoch 1/4"}
         and first.at == log.stat().st_mtime
     )
-    assert read_job_output(log) is first
+    assert read_job_output(log, DECLARED) is first
     log.write_bytes(b"epoch 3/4 loss=0.3\n")
-    second = read_job_output(log)
+    second = read_job_output(log, DECLARED)
     assert second is not first and second.progress is not None and second.progress["done"] == 2
     assert read_job_output(tmp_path / "nope.log").tail == ""
 

@@ -153,3 +153,12 @@ inputs:
     type: array
     default: []
     description: 训练脚本输出的声明式指标正则数组（同上）
+# What the jobs of a run print as progress, so that the base reads it without the project saying so (the base
+# knows no field's words; it compiles these templates): the line that counts the stage that is running (one
+# less is done), a step line, and a bar that redraws its line
+output:
+  progress:
+    - "Epoch {done-1}/{total}"
+    - "step {done}/{total}"
+    - "{percent}|{*}| {done}/{total} [{*}"
+    - "{done}/{total} [{*}"
