@@ -10,6 +10,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
+from grove.plot._validate_comparative import COMPARATIVE_SHAPE_CHECKS
 from grove.spec import (
     VALID_AXIS_DIRECTIONS,
     VALID_NODE_STATES,
@@ -49,8 +50,19 @@ def _progress_axes_error(data: Mapping[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+def _series_nodes_error(idx: int, s: Mapping[str, Any], pt_count: int) -> tuple[str, str] | None:
+    nodes = s.get("nodes")
+    if nodes is None:
+        return None
+    if not _is_seq(nodes) or len(nodes) != pt_count:
+        return (f"data.series[{idx}].nodes", "series.nodes must match the length of points")
+    if any(n is not None and not isinstance(n, str) for n in nodes):
+        return (f"data.series[{idx}].nodes", "Each series node id must be a string or null")
+    return None
+
+
 def _progress_series_error(data: Mapping[str, Any]) -> tuple[str, str] | None:
-    """At least one series, each a mapping with [x, y] points of finite numbers and a known ``draw``."""
+    """At least one series, each with [x, y] or [x, y, node] points and optional parallel ``nodes``."""
     series = data.get("series")
     if not _is_seq(series) or len(series) == 0:
         return ("data.series", "progress requires at least one series")
@@ -61,18 +73,23 @@ def _progress_series_error(data: Mapping[str, Any]) -> tuple[str, str] | None:
         if not _is_seq(pts):
             return (f"data.series[{idx}].points", "Each series must provide a 'points' array")
         for p_idx, pt in enumerate(pts):
-            if not _is_seq(pt) or len(pt) != 2 or not _is_finite_number(pt[0]) or not _is_finite_number(pt[1]):
+            if not _is_seq(pt) or len(pt) not in (2, 3) or not _is_finite_number(pt[0]) or not _is_finite_number(pt[1]):
                 return (
                     f"data.series[{idx}].points[{p_idx}]",
-                    "Each series point must be [x, y] with finite numbers",
+                    "Each series point must be [x, y] or [x, y, node] with finite numbers",
                 )
+            if len(pt) == 3 and pt[2] is not None and not isinstance(pt[2], str):
+                return (f"data.series[{idx}].points[{p_idx}][2]", "Point node id must be a string or null")
+        n_err = _series_nodes_error(idx, s, len(pts))
+        if n_err is not None:
+            return n_err
         if s.get("draw") is not None and s["draw"] not in ("step", "line"):
             return (f"data.series[{idx}].draw", "series.draw must be 'step' or 'line'")
     return None
 
 
 def _progress_attempts_error(data: Mapping[str, Any]) -> tuple[str, str] | None:
-    """Each attempt starts with a finite x and then a finite y or null."""
+    """Each attempt starts with a finite x, a finite y or null, and an optional node id."""
     attempts = data.get("attempts")
     if attempts is not None:
         if not _is_seq(attempts):
@@ -82,6 +99,20 @@ def _progress_attempts_error(data: Mapping[str, Any]) -> tuple[str, str] | None:
                 return (f"data.attempts[{a_idx}]", "Each attempt must start with [x, y | null]")
             if att[1] is not None and not _is_finite_number(att[1]):
                 return (f"data.attempts[{a_idx}]", "Attempt y value must be a finite number or null")
+            if len(att) >= 3 and att[2] is not None and not isinstance(att[2], str):
+                return (f"data.attempts[{a_idx}][2]", "Attempt node id must be a string or null")
+    attempt_nodes = data.get("attempt_nodes")
+    if attempt_nodes is not None and (
+        not _is_seq(attempt_nodes) or any(n is not None and not isinstance(n, str) for n in attempt_nodes)
+    ):
+        return ("data.attempt_nodes", "attempt_nodes must be an array of strings or null")
+    milestones = data.get("milestones")
+    if milestones is not None:
+        if not _is_seq(milestones):
+            return ("data.milestones", "milestones must be an array of {x, y, ...} mappings")
+        for m_idx, ms in enumerate(milestones):
+            if not isinstance(ms, Mapping) or not _is_finite_number(ms.get("x")) or not _is_finite_number(ms.get("y")):
+                return (f"data.milestones[{m_idx}]", "Each milestone requires finite numeric 'x' and 'y'")
     return None
 
 
@@ -495,6 +526,13 @@ def _check_steps(data: Mapping[str, Any]) -> tuple[str, str] | None:
     return _check_step_edges(steps, seen_ids)
 
 
+def _check_graph(data: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Delegate composable ``graph`` shape checks to ``_validate_graph`` without a top-level cycle."""
+    from grove.plot._validate_graph import check_graph
+
+    return check_graph(data)
+
+
 SHAPE_CHECKS: dict[str, Callable[[Mapping[str, Any]], tuple[str, str] | None]] = {
     PanelType.PROGRESS: _check_progress,
     PanelType.SCATTER: _check_scatter,
@@ -505,6 +543,8 @@ SHAPE_CHECKS: dict[str, Callable[[Mapping[str, Any]], tuple[str, str] | None]] =
     PanelType.STEMS: _check_stems,
     PanelType.LINEAGE: _check_lineage,
     PanelType.STEPS: _check_steps,
+    PanelType.GRAPH: _check_graph,
+    **COMPARATIVE_SHAPE_CHECKS,
 }
 
 

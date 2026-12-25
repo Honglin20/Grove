@@ -9,7 +9,7 @@ from typing import Any
 
 from grove.plot._validate_shapes import SHAPE_CHECKS, _is_finite_number, _is_seq
 from grove.runtime import PanelValidationIssue
-from grove.spec import MAX_PANEL_POINTS, PANEL_ENVELOPE_KEYS, PanelType
+from grove.spec import MAX_PANEL_POINTS, PANEL_ENVELOPE_KEYS, VALID_PANEL_PLACES, PanelType
 
 
 def _sanitize_json(value: Any, *, field_path: str) -> Any:
@@ -70,6 +70,32 @@ def _tradeoff_point_count(data: Mapping[str, Any]) -> int:
     return total
 
 
+def _heatmap_point_count(data: Mapping[str, Any]) -> int:
+    """Total cell count in a heatmap matrix."""
+    values = data.get("values")
+    if not _is_seq(values):
+        return 0
+    return sum(len(row) for row in values if _is_seq(row))
+
+
+def _distribution_point_count(data: Mapping[str, Any]) -> int:
+    """Total observations across all groups (or group count when stats-only)."""
+    groups = data.get("groups")
+    if not _is_seq(groups):
+        return 0
+    total = 0
+    for g in groups:
+        if not isinstance(g, Mapping):
+            continue
+        vals = g.get("values")
+        total += len(vals) if _is_seq(vals) else 1
+    return total
+
+
+def _image_point_count(_data: Mapping[str, Any]) -> int:
+    return 1
+
+
 _POINT_COUNTS: dict[str, Callable[[Mapping[str, Any]], int]] = {
     PanelType.PROGRESS: _progress_point_count,
     PanelType.SCATTER: partial(_array_len, key="points"),
@@ -83,6 +109,10 @@ _POINT_COUNTS: dict[str, Callable[[Mapping[str, Any]], int]] = {
     PanelType.STEPS: partial(_array_len, key="steps"),
     PanelType.GROUPED: _grouped_point_count,
     PanelType.TRADEOFF: _tradeoff_point_count,
+    PanelType.HEATMAP: _heatmap_point_count,
+    PanelType.DISTRIBUTION: _distribution_point_count,
+    PanelType.IMAGE: _image_point_count,
+    PanelType.GALLERY: partial(_array_len, key="items"),
 }
 
 
@@ -91,7 +121,6 @@ def _count_panel_points(ptype: str, data: Mapping[str, Any]) -> int:
     counter = _POINT_COUNTS.get(ptype)
     if counter is not None:
         return counter(data)
-    # Unknown types: check common array keys
     for key in ("points", "rows", "items", "nodes", "steps"):
         arr = data.get(key)
         if _is_seq(arr):
@@ -111,11 +140,7 @@ def _panel_hints(raw_panel: Mapping[str, Any]) -> tuple[str | None, str | None]:
 def _header_error(
     raw_panel: Mapping[str, Any], seen_ids: set[str]
 ) -> tuple[str | None, str | None, tuple[str, str] | None]:
-    """The envelope's mandatory fields: the whitelist, id and type validity and uniqueness, the data mapping.
-
-    The id and type, as far as they were found valid, come back with the first fault, so an issue about a later
-    field can still name the panel it belongs to.
-    """
+    """The envelope's mandatory fields: the whitelist, id and type validity and uniqueness, the data mapping."""
     unknown_keys = sorted(set(raw_panel.keys()) - PANEL_ENVELOPE_KEYS)
     if unknown_keys:
         return None, None, (f"envelope.{unknown_keys[0]}", f"Unknown envelope keys not in whitelist: {unknown_keys}")
@@ -159,8 +184,31 @@ def _tools_error(tools: Any, present: bool) -> tuple[str, str] | None:
     return None
 
 
+def _views_envelope_error(views: Any, present: bool) -> tuple[str, str] | None:
+    """Optional multi-view tab switcher: 2..6 entries each with label and data mapping."""
+    if not present or views is None:
+        return None
+    if not _is_seq(views) or not (2 <= len(views) <= 6):
+        return ("views", "Envelope 'views' must be a sequence of 2 to 6 view mappings")
+    for v_idx, view in enumerate(views):
+        if not isinstance(view, Mapping):
+            return (f"views[{v_idx}]", "Each view must be a mapping")
+        lbl = view.get("label")
+        if not isinstance(lbl, str) or not lbl.strip():
+            return (f"views[{v_idx}].label", "Each view requires a non-empty string 'label'")
+        if not isinstance(view.get("data"), Mapping):
+            return (f"views[{v_idx}].data", "Each view requires a mapping 'data'")
+        v_type = view.get("type")
+        if v_type is not None and (not isinstance(v_type, str) or not v_type.strip()):
+            return (f"views[{v_idx}].type", "View 'type' must be a non-empty string when provided")
+        v_title = view.get("title")
+        if v_title is not None and not isinstance(v_title, str):
+            return (f"views[{v_idx}].title", "View 'title' must be a string when provided")
+    return None
+
+
 def _optional_field_error(raw_panel: Mapping[str, Any]) -> tuple[str, str] | None:
-    """The envelope's optional fields: string texts, a span of 1 or 2, a positive height, well-formed tools."""
+    """The envelope's optional fields: strings, span, height, place, order, tools, views."""
     for str_key in ("title", "overline", "caption"):
         if str_key in raw_panel and raw_panel[str_key] is not None and not isinstance(raw_panel[str_key], str):
             return (str_key, f"Envelope {str_key!r} must be a string when provided")
@@ -175,7 +223,20 @@ def _optional_field_error(raw_panel: Mapping[str, Any]) -> tuple[str, str] | Non
         if not _is_finite_number(h_v) or float(h_v) <= 0:
             return ("height", "Envelope 'height' must be a positive finite number")
 
-    return _tools_error(raw_panel.get("tools"), "tools" in raw_panel)
+    if "place" in raw_panel and raw_panel["place"] is not None:
+        place_v = raw_panel["place"]
+        if place_v not in VALID_PANEL_PLACES:
+            return ("place", f"Envelope 'place' must be one of {VALID_PANEL_PLACES}")
+
+    if "order" in raw_panel and raw_panel["order"] is not None:
+        order_v = raw_panel["order"]
+        if isinstance(order_v, bool) or not isinstance(order_v, int):
+            return ("order", "Envelope 'order' must be an integer")
+
+    err = _tools_error(raw_panel.get("tools"), "tools" in raw_panel)
+    if err is not None:
+        return err
+    return _views_envelope_error(raw_panel.get("views"), "views" in raw_panel)
 
 
 class PanelValidator:
@@ -277,7 +338,6 @@ class PanelValidator:
         if field_err is not None:
             return fail(*field_err)
 
-        # JSON serializability & finite float check across the entire panel
         try:
             cleaned_panel: dict[str, Any] = _sanitize_json(raw_panel, field_path="panel")
         except ValueError as exc:
@@ -287,7 +347,6 @@ class PanelValidator:
         cleaned_panel["type"] = ptype
         data: dict[str, Any] = cleaned_panel["data"]
 
-        # Total data points cap (<= 2000)
         point_count = _count_panel_points(ptype, data)
         if point_count > MAX_PANEL_POINTS:
             return fail(
@@ -295,18 +354,34 @@ class PanelValidator:
                 f"Panel contains {point_count} data points, exceeding maximum {MAX_PANEL_POINTS}",
             )
 
-        # Per-type minimal shape validation (panel-contract.md §7)
         type_err = self._validate_type_shape(ptype, data)
         if type_err is not None:
-            err_field, err_reason = type_err
-            return fail(err_field, err_reason)
+            return fail(*type_err)
 
-        return cleaned_panel, None
+        v_err = self._validate_views(ptype, cleaned_panel.get("views"))
+        return (fail(*v_err) if v_err is not None else (cleaned_panel, None))
+
+    def _validate_views(self, ptype: str, views: Any) -> tuple[str, str] | None:
+        if not _is_seq(views):
+            return None
+        for v_idx, view in enumerate(views):
+            v_type = str(view.get("type") or ptype).strip()
+            v_data = view["data"]
+            v_pts = _count_panel_points(v_type, v_data)
+            if v_pts > MAX_PANEL_POINTS:
+                return (
+                    f"views[{v_idx}].data",
+                    f"View contains {v_pts} data points, exceeding maximum {MAX_PANEL_POINTS}",
+                )
+            v_err = self._validate_type_shape(v_type, v_data)
+            if v_err is not None:
+                err_field, err_reason = v_err
+                return (f"views[{v_idx}].{err_field}", err_reason)
+        return None
 
     def _validate_type_shape(self, ptype: str, data: Mapping[str, Any]) -> tuple[str, str] | None:
         check = SHAPE_CHECKS.get(ptype)
         if check is None:
-            # grouped, tradeoff, deviation, slope, and unknown types validate envelope only (§7)
             return None
         return check(data)
 

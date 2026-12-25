@@ -27,6 +27,7 @@ from grove.spec import (
     FailReason,
     TaskKind,
     TaskStatus,
+    deliverable_rel_path,
 )
 
 SUBAGENT_WATCH_ORIGIN: Final[str] = "subagent_watch"
@@ -105,14 +106,18 @@ def _verify_active_dispatch(
 
 
 def _verify_deliverables_present(task: TaskRow, task_dir: Path) -> None:
-    deliverables: list[str] = json.loads(task.deliverables_json or "[]")
+    raw_deliverables = json.loads(task.deliverables_json or "[]")
     missing_or_empty: list[str] = []
-    for rel in deliverables:
-        candidate = (task_dir / rel).resolve()
-        if not candidate.is_relative_to(task_dir) or not candidate.is_file():
-            missing_or_empty.append(f"{rel} (missing at {task_dir / rel})")
-        elif candidate.stat().st_size == 0:
-            missing_or_empty.append(f"{rel} (empty 0-byte file at {task_dir / rel})")
+    if isinstance(raw_deliverables, list):
+        for entry in raw_deliverables:
+            rel = deliverable_rel_path(entry).strip()
+            if not rel:
+                continue
+            candidate = (task_dir / rel).resolve()
+            if not candidate.is_relative_to(task_dir) or not candidate.is_file():
+                missing_or_empty.append(f"{rel} (missing at {task_dir / rel})")
+            elif candidate.stat().st_size == 0:
+                missing_or_empty.append(f"{rel} (empty 0-byte file at {task_dir / rel})")
 
     if missing_or_empty:
         raise GroveDoneValidationError(

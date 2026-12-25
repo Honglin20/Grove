@@ -11,8 +11,8 @@ from grove.plot.charts._card import render_legend
 from grove.plot.charts._conf import finite
 from grove.plot.charts._frame import CollisionMap, PlotFrame
 from grove.plot.charts._numbers import decimals, fmt_axis_number, nice_ticks
-from grove.plot.charts._svg import line_d, svg_circle, svg_line, svg_path, svg_rect, svg_text
-from grove.plot.charts._text import place_text, reserve_polyline
+from grove.plot.charts._svg import esc, hit_group, hit_rect, line_d, svg_circle, svg_line, svg_path, svg_rect, svg_text
+from grove.plot.charts._text import fit_text, place_text, reserve_polyline
 
 
 @dataclass(frozen=True)
@@ -123,24 +123,28 @@ def _draw_tradeoff_line(drw: _TradeoffDrawing) -> None:
 
 
 def _draw_x_labels(drw: _TradeoffDrawing) -> None:
-    """Every position's label under the axis, bold where it is the selected one."""
+    """Every position's label under the axis, fitted to its slot width and bold when selected."""
     frame, cmap, parts, xs = drw.frame, drw.cmap, drw.parts, drw.xs
+    slot_w = (frame.x1 - frame.x0) / max(1, drw.n - 1) if drw.n > 1 else (frame.x1 - frame.x0)
+    max_w = max(42.0, slot_w - 12.0)
     for i in range(drw.n):
         on = i == drw.sel
         lbl = drw.x_labels[i]
-        cmap.add_reserved_box(*cmap.text_box(xs(i), frame.y0 + 20.0, lbl, font_px=13.0), as_label=True)
-        parts.append(
-            svg_text(
-                xs(i),
-                frame.y0 + 20.0,
-                lbl,
-                "val",
-                "middle",
-                role="ink" if on else "dim",
-                weight=700 if on else 400,
-                size=13.0,
-            )
+        shown = fit_text(lbl, max_w, font_px=12.0)
+        cmap.add_reserved_box(*cmap.text_box(xs(i), frame.y0 + 20.0, shown, font_px=12.0), as_label=True)
+        txt_el = svg_text(
+            xs(i),
+            frame.y0 + 20.0,
+            shown,
+            "val",
+            "middle",
+            role="ink" if on else "dim",
+            weight=700 if on else 400,
+            size=12.0,
         )
+        if shown != lbl:
+            txt_el = f"<g><title>{esc(lbl)}</title>{txt_el}</g>"
+        parts.append(txt_el)
 
 
 def _draw_line_axis(drw: _TradeoffDrawing) -> None:
@@ -256,6 +260,22 @@ def render_tradeoff(data: Mapping[str, Any], width: int = 560, height: int = 300
     _draw_bar_texts(drw, bar_tops=bar_tops)
     _draw_knee(drw)
 
+    raw_nodes = data.get("nodes") or bars_conf.get("nodes")
+    nodes_seq = raw_nodes if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)) else ()
+    slot_w = (frame.x1 - frame.x0) / max(1, n)
+    b_lbl = str(bars_conf.get("label") or "左轴")
+    l_lbl = str(line_conf.get("label") or "右轴")
+    hits: list[str] = []
+    for i in range(n):
+        lines = [x_labels[i]]
+        if bvals[i] is not None:
+            lines.append(f"{b_lbl} {fmt_axis_number(bvals[i], decimals(0.0, b_hi))}")
+        if lvals[i] is not None:
+            lines.append(f"{l_lbl} {lvals[i]:g}")
+        raw_nid = nodes_seq[i] if i < len(nodes_seq) else None
+        nid = raw_nid.strip() if isinstance(raw_nid, str) and raw_nid.strip() else None
+        hits.append(hit_rect(frame.x0 + i * slot_w, frame.y1, slot_w, frame.y0 - frame.y1, "\n".join(lines), node=nid))
+    out.append(hit_group(hits))
     out.append("</svg>")
     return "".join(out), _tradeoff_legend(drw)
 

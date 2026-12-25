@@ -30,6 +30,7 @@ from typing import Any
 from grove.plot.tokens import STATIC_DIR, chart_css
 from grove.spec import PACKAGE_VERSION
 from grove.web.archive import render_archive_html
+from grove.web.baseline import read_baseline
 from grove.web.canvas import chart_widths
 from grove.web.detail import (
     build_task_detail,
@@ -41,6 +42,13 @@ from grove.web.detail import (
 from grove.web.diffs import read_task_file
 from grove.web.documents import read_run_document
 from grove.web.files import atomic_write_text, file_stamp
+from grove.web.media import (
+    MediaForbiddenError,
+    MediaTooLargeError,
+    read_run_structured_preview,
+    resolve_run_media_bytes,
+)
+from grove.web.node_panels import load_node_panels, safe_node_panel_file
 from grove.web.payload import build_run_payload, build_run_summary, run_config
 from grove.web.registry import ProjectRegistryReader
 
@@ -160,6 +168,7 @@ class _Reply:
     download: str | None = None
     document: bool = False
     compressible: bool = False  # JSON large enough to be worth gzipping for a caller that takes it
+    extra_headers: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def json(cls, payload: Any, *, status: int = HTTPStatus.OK, etag: str | None = None) -> _Reply:
@@ -330,6 +339,53 @@ def _api_file(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     return _Reply.json(read_task_file(run_dir, proj_dir, run_id, task_id, rel_file))
 
 
+_SAFE_PREVIEW_TID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _api_task_media(reg: ProjectRegistryReader, request: _Request) -> _Reply:
+    run_id, task_id, rel_path = request.require("run_id", "task_id", "path")
+    run_dir, _, _, _ = _locate(reg, request, run_id)
+    data, mime, headers = resolve_run_media_bytes(run_dir, task_id, rel_path)
+    return _Reply(data, mime, extra_headers=tuple(headers.items()))
+
+
+def _api_node_panels(reg: ProjectRegistryReader, request: _Request) -> _Reply:
+    run_id, node_id = request.require("run_id", "node_id")
+    run_dir, _, _, _ = _locate(reg, request, run_id)
+    full_width, half_width = chart_widths(request.param("w"), request.param("hw"))
+    panel_file = safe_node_panel_file(run_dir, node_id)
+    if panel_file is None:
+        return _Reply.json({"node_id": node_id, "found": False, "panels": [], "issues": []})
+    etag = _etag_of(
+        (
+            "node-panels",
+            node_id,
+            full_width,
+            half_width,
+            file_stamp(panel_file),
+            file_stamp(run_dir / "baseline.json"),
+        )
+    )
+    if request.has(etag):
+        return _Reply.unchanged(etag)
+    payload = load_node_panels(
+        run_dir,
+        node_id,
+        baseline=read_baseline(run_dir),
+        full_units=full_width,
+        half_units=half_width,
+    )
+    return _Reply.json(payload, etag=etag)
+
+
+def _api_structured_preview(reg: ProjectRegistryReader, request: _Request) -> _Reply:
+    run_id, task_id, rel_path = request.require("run_id", "task_id", "path")
+    if _SAFE_PREVIEW_TID_RE.fullmatch(task_id) is None or ".." in task_id:
+        raise MediaForbiddenError(f"Unsafe task_id: {task_id!r}")
+    run_dir, _, _, _ = _locate(reg, request, run_id)
+    return _Reply.json(read_run_structured_preview(run_dir, task_id, rel_path))
+
+
 # The API: what answers each path. An endpoint reads, and answers with a ``_Reply``; it raises ``ValueError`` for
 # a request it cannot read (400) and ``KeyError`` or ``FileNotFoundError`` for something that is not there (404).
 _ENDPOINTS: dict[str, Callable[[ProjectRegistryReader, _Request], _Reply]] = {
@@ -339,6 +395,9 @@ _ENDPOINTS: dict[str, Callable[[ProjectRegistryReader, _Request], _Reply]] = {
     "/api/run": _api_run,
     "/api/archive": _api_archive,
     "/api/task": _api_task,
+    "/api/task-media": _api_task_media,
+    "/api/task-preview": _api_structured_preview,
+    "/api/node-panels": _api_node_panels,
     "/api/run-doc": _api_run_doc,
     "/api/job-log": _api_job_log,
     "/api/agent-transcript": _api_agent_transcript,
@@ -355,10 +414,12 @@ class _GroveRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _base_headers(self, *, document: bool = False) -> None:
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        if document:
+    def _base_headers(self, *, document: bool = False, skip: frozenset[str] = frozenset()) -> None:
+        if "x-content-type-options" not in skip:
+            self.send_header("X-Content-Type-Options", "nosniff")
+        if "referrer-policy" not in skip:
+            self.send_header("Referrer-Policy", "no-referrer")
+        if document and "content-security-policy" not in skip:
             self.send_header("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
 
     def _route(self, request: _Request) -> _Reply:
@@ -379,7 +440,10 @@ class _GroveRequestHandler(BaseHTTPRequestHandler):
         if reply.compressible and len(body) > _GZIP_MIN_BYTES and accepts_gzip:
             body, encoding = gzip.compress(body, _GZIP_LEVEL), "gzip"
         self.send_response(reply.status)
-        self._base_headers(document=reply.document)
+        extra_keys = frozenset(k.lower() for k, _ in reply.extra_headers)
+        self._base_headers(document=reply.document, skip=extra_keys)
+        for header_name, header_val in reply.extra_headers:
+            self.send_header(header_name, header_val)
         if reply.status != HTTPStatus.NOT_MODIFIED:
             self.send_header("Content-Type", reply.content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -398,6 +462,10 @@ class _GroveRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         try:
             reply = self._route(_Request(self.path, self.headers.get("If-None-Match")))
+        except MediaForbiddenError as exc:
+            reply = _Reply.json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+        except MediaTooLargeError as exc:
+            reply = _Reply.json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         except ValueError as exc:
             reply = _Reply.json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
         except (KeyError, FileNotFoundError) as exc:

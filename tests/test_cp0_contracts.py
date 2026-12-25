@@ -141,7 +141,7 @@ class TestSpecConstantsAndEnums:
         )
 
     def test_all_13_panel_types_including_steps(self) -> None:
-        expected_13 = (
+        expected = (
             "progress",
             "scatter",
             "bars",
@@ -155,12 +155,17 @@ class TestSpecConstantsAndEnums:
             "deviation",
             "slope",
             "steps",
+            "graph",
+            "heatmap",
+            "distribution",
+            "image",
+            "gallery",
         )
-        assert len(PANEL_TYPES) == 13
-        assert set(PANEL_TYPES) == set(expected_13)
+        assert len(PANEL_TYPES) == 18
+        assert set(PANEL_TYPES) == set(expected)
         assert "steps" in PANEL_TYPES
         assert "line" not in PANEL_TYPES  # merged into progress(draw="line") per panel-contract.md
-        assert set(PanelType) == set(expected_13)
+        assert set(PanelType) == set(expected)
 
     def test_color_roles_and_valid_node_states(self) -> None:
         expected_roles = {

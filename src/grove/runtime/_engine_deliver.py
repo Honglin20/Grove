@@ -75,6 +75,8 @@ class _EventFlush:
     pending_baseline: dict[str, Any] | None = None
     # What the task that finished declared of the jobs' output; ``None`` when it declared nothing readable
     pending_patterns: dict[str, Any] | None = None
+    # Node-scoped panels staged via ``ctx.publish_node(node_id, panels)``
+    pending_node_panels: tuple[tuple[str, tuple[list[dict[str, Any]], list[PanelValidationIssue]]], ...] = ()
 
 
 def _declared_patterns(ev_row: EventRow, payload: Mapping[str, Any], now: float) -> tuple[dict[str, Any] | None, str]:
@@ -427,6 +429,7 @@ def _deliver_event_in_tx(scope: DeliverScope, ev_row: EventRow, now: float) -> _
             {**ctx._pending_baseline, "at": ctx._pending_baseline["at"] or now} if ctx._pending_baseline else None
         ),
         pending_patterns=pending_patterns,
+        pending_node_panels=tuple(ctx._pending_node_panels.items()),
     )
 
 
@@ -478,6 +481,16 @@ def _flush_side_effects(scope: DeliverScope, flush: _EventFlush) -> bool:
                 "updated_at": flush.now,
                 "panels": valid_panels,
                 "issues": [iss.to_dict() for iss in issues],
+            },
+        )
+    for node_id, (node_panels, node_issues) in flush.pending_node_panels:
+        write_json_atomic(
+            scope.rdir / "views" / "nodes" / f"{node_id}.json",
+            {
+                "node_id": node_id,
+                "updated_at": flush.now,
+                "panels": node_panels,
+                "issues": [iss.to_dict() for iss in node_issues],
             },
         )
     if flush.pending_baseline is not None:

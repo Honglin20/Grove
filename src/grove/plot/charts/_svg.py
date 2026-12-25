@@ -46,20 +46,54 @@ def svg_open(w: float, h: float, *, cls: str = "", name: str = "") -> str:
     )
 
 
-def hit_circle(cx: float, cy: float, tip: str, *, r: float = 13.0, layer: str = "") -> str:
+def _hit_attrs(tip: str, *, layer: str = "", node: str | None = None, milestone: bool = False) -> str:
+    """Shared HTML attributes for SVG pointer hit targets."""
+    nid = str(node).strip() if isinstance(node, str) else ""
+    cls = "hit hit-node" if nid else "hit"
+    parts = [f'class="{cls}"', f'data-tip="{esc(tip)}"']
+    if nid:
+        parts.append(f'data-inspect-node="{esc(nid)}"')
+    if milestone:
+        parts.append('data-milestone="1"')
+    if layer:
+        parts.append(f'data-layer-ref="{esc(layer)}"')
+    return " ".join(parts)
+
+
+def hit_circle(
+    cx: float,
+    cy: float,
+    tip: str,
+    *,
+    r: float = 13.0,
+    layer: str = "",
+    node: str | None = None,
+    milestone: bool = False,
+) -> str:
     """An invisible target for the pointer. The page shows ``tip`` (lines separated by newlines) beside it.
 
     Its radius is above the 12.5 units up to which ``tests/test_ui_layout_dom.py`` counts a circle as a data
     marker: a target is not something a label can sit on. ``layer`` is the legend layer the point belongs to,
     so the target goes away with the layer when the legend hides it.
     """
-    layer_attr = f' data-layer-ref="{esc(layer)}"' if layer else ""
-    return f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" class="hit" data-tip="{esc(tip)}"{layer_attr}/>'
+    attrs = _hit_attrs(tip, layer=layer, node=node, milestone=milestone)
+    return f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" {attrs}/>'
 
 
-def hit_rect(x: float, y: float, w: float, h: float, tip: str) -> str:
+def hit_rect(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    tip: str,
+    *,
+    layer: str = "",
+    node: str | None = None,
+    milestone: bool = False,
+) -> str:
     """An invisible target for the pointer that covers a box (a bar's whole row). The page shows ``tip``."""
-    return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" class="hit" data-tip="{esc(tip)}"/>'
+    attrs = _hit_attrs(tip, layer=layer, node=node, milestone=milestone)
+    return f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(0.0, w):.1f}" height="{max(0.0, h):.1f}" {attrs}/>'
 
 
 def hit_group(targets: Iterable[str]) -> str:

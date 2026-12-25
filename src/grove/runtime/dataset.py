@@ -35,7 +35,7 @@ from grove.runtime._dataset_store import (
 )
 from grove.runtime._workspace_git import run_git, run_git_bytes
 from grove.runtime.store import SQLiteStore
-from grove.spec import ArtifactKind, CodeCaptureMode
+from grove.spec import ArtifactKind, CodeCaptureMode, deliverable_rel_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,10 +149,13 @@ def _extract_git_snapshot_code(
     )
 
 
-def _extract_fallback_task_code(run_dir: Path, source_task_id: str, deliverables: Sequence[str]) -> StagedCode:
+def _extract_fallback_task_code(run_dir: Path, source_task_id: str, deliverables: Sequence[Any]) -> StagedCode:
     tdir = run_dir / "tasks" / source_task_id
     files: dict[str, bytes] = {}
-    for rel_d in deliverables:
+    for entry in deliverables:
+        rel_d = deliverable_rel_path(entry).strip()
+        if not rel_d:
+            continue
         fp = tdir / rel_d
         if fp.is_file() and not fp.is_symlink():
             files[rel_d] = fp.read_bytes()
@@ -342,7 +345,12 @@ class DatasetIngestor:
         )
         if git_code is not None:
             return git_code
-        delivs = json.loads(t_row.deliverables_json or "[]") if t_row is not None else []
+        raw_delivs = json.loads(t_row.deliverables_json or "[]") if t_row is not None else []
+        delivs = (
+            [p for p in (deliverable_rel_path(d).strip() for d in raw_delivs) if p]
+            if isinstance(raw_delivs, list)
+            else []
+        )
         return _extract_fallback_task_code(scope.run_dir, source_task_id, delivs)
 
     def _stage_record_slots(

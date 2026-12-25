@@ -46,6 +46,7 @@ FORBIDDEN_METHOD_NAMES: frozenset[str] = frozenset(
         "llmatic",
         "rz_nas",
         "nader",
+        "atlas",
     }
 )
 

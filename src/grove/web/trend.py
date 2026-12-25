@@ -14,6 +14,7 @@ from typing import Any, Final, NamedTuple
 
 from grove.spec import MAX_PANEL_POINTS, PanelType, convert_metric_value, split_metric_key
 from grove.web.baseline import metric_reading
+from grove.web.files import clip
 
 TREND_PANEL_ID: Final[str] = "base-trend"
 
@@ -23,6 +24,12 @@ WAYS: Final[tuple[str, ...]] = ("min", "max")
 _NAME_UNIT_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|_)(?P<unit>[a-z%µ]+)$", re.IGNORECASE)
 
 _UNIT_TEXT: Final[dict[str, str]] = {"usec": "µs"}
+
+_MILESTONE_LABEL_CAP: Final[int] = 5
+_MILESTONE_TEXT_LIMIT: Final[int] = 24
+_STALL_MIN_STEPS: Final[int] = 6
+_Y_TAIL_IQR_MULT: Final[float] = 8.0
+_Y_TAIL_CUT_MULT: Final[float] = 3.0
 
 
 def finite(value: Any) -> float | None:
@@ -97,6 +104,9 @@ class _Reading(NamedTuple):
     at: float | None  # when the result came out, if that is known
     value: float
     order: int  # the node's place in its panel
+    node_id: str = ""
+    label: str = ""
+    brief: str = ""
 
 
 def measured_of(nodes: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -161,9 +171,131 @@ def _readings(
                 continue
             value = in_unit(value, entry.get("unit"), metric.get("unit"))
             if value is not None:
-                found.append(_Reading(finite(node.get("evaluated_at")), value, order))
+                nid = str(node.get("id") or "")
+                lbl = str(node.get("name") or node.get("label") or nid).strip()
+                brief = str(node.get("brief") or "").strip()
+                found.append(_Reading(finite(node.get("evaluated_at")), value, order, nid, lbl, brief))
             break
     return sorted(found, key=lambda r: (r.at is not None, r.at if r.at is not None else 0.0, r.order))
+
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = max(0.0, min(1.0, q)) * (len(sorted_vals) - 1)
+    lo = math.floor(pos)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _compute_y_tail(values: Sequence[float], direction: str) -> list[float] | None:
+    """Compute an automatic ``[cut, upper]`` broken-axis range for ``min`` curves with an extreme upper tail."""
+    if direction != "min" or len(values) < 4:
+        return None
+    sv = sorted(float(v) for v in values)
+    q1 = _percentile(sv, 0.25)
+    q3 = _percentile(sv, 0.75)
+    iqr = q3 - q1
+    upper = sv[-1]
+    if iqr <= 0.0 or (upper - q3) <= _Y_TAIL_IQR_MULT * iqr:
+        return None
+    cut = q3 + _Y_TAIL_CUT_MULT * iqr
+    if cut >= upper:
+        return None
+    return [round(cut, 6), round(upper, 6)]
+
+
+def _compact_milestone_label(reading: _Reading) -> str:
+    raw = reading.label or reading.brief or reading.node_id
+    return clip(raw.strip(), _MILESTONE_TEXT_LIMIT) if raw else ""
+
+
+def _build_milestones(
+    readings: Sequence[_Reading],
+    points: Sequence[Sequence[float]],
+    direction: str,
+) -> list[dict[str, Any]]:
+    """Collect best-so-far improvement jumps; trim labels to top-5 by gain plus the latest jump."""
+    lower_is_better = direction == "min"
+    raw: list[tuple[float, dict[str, Any]]] = []
+    best: float | None = None
+    for idx, (reading, pt) in enumerate(zip(readings, points, strict=True)):
+        val = reading.value
+        improved = best is not None and ((val < best) if lower_is_better else (val > best))
+        if best is None:
+            best = val
+            continue
+        if not improved:
+            continue
+        gain = abs(val - best)
+        diff = val - best
+        delta_str = f"{diff:+.4g}" if abs(diff) >= 1e-4 else f"{diff:+.2e}"
+        best = val
+        raw.append(
+            (
+                gain,
+                {
+                    "x": float(pt[0]),
+                    "y": float(val),
+                    "node": reading.node_id,
+                    "label": _compact_milestone_label(reading),
+                    "delta_text": delta_str,
+                    "gain": round(gain, 6),
+                    "_idx": idx,
+                },
+            )
+        )
+    if len(raw) > _MILESTONE_LABEL_CAP:
+        ranked = sorted(range(len(raw)), key=lambda i: (-raw[i][0], i))
+        keep_labels = set(ranked[:_MILESTONE_LABEL_CAP]) | {len(raw) - 1}
+        for i, (_g, ms) in enumerate(raw):
+            if i not in keep_labels:
+                ms["label"] = ""
+    out: list[dict[str, Any]] = []
+    for _g, ms in raw:
+        ms.pop("_idx", None)
+        out.append(ms)
+    return out
+
+
+def _build_stalls(points: Sequence[Sequence[float]]) -> list[dict[str, Any]]:
+    """Report plateau stretches where ``>= 6`` consecutive results failed to improve the running best."""
+    if len(points) < _STALL_MIN_STEPS + 1:
+        return []
+    stalls: list[dict[str, Any]] = []
+    run_start_x = float(points[0][0])
+    run_val = float(points[0][1])
+    run_start_idx = 0
+    for idx in range(1, len(points)):
+        px = float(points[idx][0])
+        py = float(points[idx][1])
+        if math.isclose(py, run_val, rel_tol=1e-12, abs_tol=1e-12):
+            continue
+        non_improving = idx - 1 - run_start_idx
+        if non_improving >= _STALL_MIN_STEPS:
+            stalls.append(
+                {
+                    "from": run_start_x,
+                    "to": float(points[idx - 1][0]),
+                    "at": run_val,
+                    "label": f"平台期 {non_improving} 次",
+                }
+            )
+        run_start_x = px
+        run_val = py
+        run_start_idx = idx
+    tail_non_improving = len(points) - 1 - run_start_idx
+    if tail_non_improving >= _STALL_MIN_STEPS:
+        stalls.append(
+            {
+                "from": run_start_x,
+                "to": float(points[-1][0]),
+                "at": run_val,
+                "label": f"平台期 {tail_non_improving} 次",
+            }
+        )
+    return stalls
 
 
 def build_trend(
@@ -173,8 +305,9 @@ def build_trend(
     baseline: Mapping[str, Any] | None = None,
     measured: Sequence[Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
-    """``{metric, label, direction, unit, points, baseline, source}``: the best so far of the primary metric at
-    every result, as ``[[1, best], [2, best], …]``; ``None`` where no node reads anything with a direction.
+    """``{metric, label, direction, unit, points, baseline, source, nodes, attempt_nodes, milestones, y_tail, stalls}``:
+    the best so far of the primary metric at every result, as ``[[1, best], [2, best], …]``; ``None`` where no node
+    reads anything with a direction.
 
     ``baseline`` is the run's baseline for the metric, in the trend's unit, or ``None``. ``measured`` is
     ``measured_of(nodes)`` where the caller has read it.
@@ -188,16 +321,30 @@ def build_trend(
         return None
     lower_is_better = metric["direction"] == "min"
     best = math.inf if lower_is_better else -math.inf
+    best_node = ""
     points: list[list[float]] = []
+    best_nodes: list[str] = []
+    attempt_nodes: list[str] = []
     for index, reading in enumerate(readings, 1):
-        best = min(best, reading.value) if lower_is_better else max(best, reading.value)
+        improved = (reading.value < best) if lower_is_better else (reading.value > best)
+        if not math.isfinite(best) or improved:
+            best = reading.value
+            best_node = reading.node_id
         points.append([float(index), best])
+        best_nodes.append(best_node)
+        attempt_nodes.append(reading.node_id)
     found = metric_reading(baseline, metric["metric"], metric["unit"]) if baseline is not None else None
+    y_tail = _compute_y_tail([r.value for r in readings], metric["direction"])
     trend: dict[str, Any] = {
         "metric": metric["metric"],
         "label": metric["label"],
         "direction": metric["direction"],
         "points": points,
+        "nodes": best_nodes,
+        "attempt_nodes": attempt_nodes,
+        "milestones": _build_milestones(readings, points, metric["direction"]),
+        "y_tail": y_tail,
+        "stalls": _build_stalls(points),
         "baseline": found.value if found is not None else None,
         "source": metric["source"],
     }
@@ -247,6 +394,8 @@ def trend_panel(
     thin = [points[index] for index in kept]
     name = str(trend.get("label") or trend["metric"])
     y: dict[str, Any] = {"label": name, "direction": trend["direction"], "metric": trend["metric"]}
+    if trend.get("y_tail"):
+        y["tail"] = list(trend["y_tail"])
     series: dict[str, Any] = {
         "id": "best",
         "name": "历史最优",
@@ -255,6 +404,9 @@ def trend_panel(
         "points": thin,
         "metric": trend["metric"],
     }
+    raw_nodes = trend.get("nodes")
+    if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)) and len(raw_nodes) == len(points):
+        series["nodes"] = [str(raw_nodes[index]) for index in kept]
     if trend.get("unit"):
         y["unit"] = trend["unit"]
         series["unit"] = trend["unit"]
@@ -262,7 +414,18 @@ def trend_panel(
     caption = "阶梯线是到每个结果为止最好的读数"
     if readings and len(readings) == len(points):
         data["attempts"] = [[points[index][0], float(readings[index])] for index in kept]
+        raw_att_nodes = trend.get("attempt_nodes")
+        if (
+            isinstance(raw_att_nodes, Sequence)
+            and not isinstance(raw_att_nodes, (str, bytes))
+            and len(raw_att_nodes) == len(points)
+        ):
+            data["attempt_nodes"] = [str(raw_att_nodes[index]) for index in kept]
         caption = "空心圆是每个结果的读数，阶梯线是到那时为止最好的读数"
+    if trend.get("milestones"):
+        data["milestones"] = [dict(m) for m in trend["milestones"] if isinstance(m, Mapping)]
+    if trend.get("stalls"):
+        data["stalls"] = [dict(s) for s in trend["stalls"] if isinstance(s, Mapping)]
     if trend.get("baseline") is not None:
         caption += "；虚线是基线"
     return {

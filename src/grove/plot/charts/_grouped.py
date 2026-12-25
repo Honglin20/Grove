@@ -10,7 +10,15 @@ from typing import Any
 from grove.plot.charts._conf import axis_conf, conf_range, finite
 from grove.plot.charts._frame import CollisionMap, PlotFrame
 from grove.plot.charts._numbers import decimals, fmt_sig, nice_ticks
-from grove.plot.charts._svg import axis_title_with_direction, esc, svg_path, svg_rect, svg_text
+from grove.plot.charts._svg import (
+    axis_title_with_direction,
+    esc,
+    hit_group,
+    hit_rect,
+    svg_path,
+    svg_rect,
+    svg_text,
+)
 from grove.plot.charts._text import fit_text, place_text
 from grove.plot.tokens import token_color
 from grove.spec import COMPARISON_SERIES_PALETTE
@@ -233,6 +241,21 @@ def render_grouped(data: Mapping[str, Any], width: int = 560, height: int = 300)
     _draw_value_labels(drw, bars=bars)
     _draw_group_labels(drw)
 
+    hits: list[str] = []
+    geom = drw.geom
+    for i, (g, vals) in enumerate(drw.groups):
+        gx = frame.x0 + i * geom.gw
+        nid_raw = g.get("node") or g.get("id")
+        nid = nid_raw.strip() if isinstance(nid_raw, str) and nid_raw.strip() else None
+        g_lbl = str(g.get("label") or f"#{i + 1}")
+        val_lines = [
+            f"{series[j]['label']} {fmt_sig(v, 4)}"
+            for j, v in enumerate(vals)
+            if v is not None and j < len(series)
+        ]
+        tip = "\n".join([g_lbl, *val_lines])
+        hits.append(hit_rect(gx, frame.y1, geom.gw, frame.y0 - frame.y1, tip, node=nid))
+    out.append(hit_group(hits))
     out.append("</svg>")
     return "".join(out), _grouped_legend(drw)
 

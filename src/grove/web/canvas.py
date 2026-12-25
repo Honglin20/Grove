@@ -21,7 +21,7 @@ from grove.web.status import COUNTED_STATUSES
 # (``docs/web/chart-style.md``: one unit is 12/11 px, so 1000 units are 1091 px)
 DEFAULT_CHART_UNITS: int = 1000
 
-_HALF_GAP_UNITS: int = 16
+_HALF_CHROME_UNITS: int = 60
 
 # Half of the content column is never laid out narrower than this; the canvas is this much narrower than the column
 _HALF_MIN_UNITS: int = 320
@@ -298,38 +298,132 @@ def _task_strip_canvas(
     return canvas, strip
 
 
+def _graph_canvas_node(node: Mapping[str, Any]) -> dict[str, Any]:
+    """A composable ``graph`` node as plain data for the page."""
+    nid = str(node.get("id") or "")
+    kind = str(node.get("kind") or "candidate")
+    clickable = node.get("clickable") is not False and kind != "summary"
+    default_ref: dict[str, Any] = {"name": nid} if kind in ("step", "gate", "start", "end") else {"meta": {"cand": nid}}
+    ref = node.get("ref") if isinstance(node.get("ref"), Mapping) else default_ref
+    quality = node.get("quality")
+    return {
+        "id": nid,
+        "kind": kind,
+        "label": str(node.get("label") or node.get("name") or nid),
+        "name": one_line(node.get("name")),
+        "summary": one_line(node.get("summary")),
+        "gen": int(node.get("gen") or 0),
+        "lane": str(node.get("lane") or node.get("group") or ""),
+        "group": str(node.get("group") or ""),
+        "parent": str(node.get("parent") or ""),
+        "state": str(node.get("state") or "done"),
+        "quality": float(quality) if is_number(quality) else None,
+        "badges": [str(b) for b in (node.get("badges") or ()) if str(b).strip()],
+        "outcome": str(node.get("outcome") or ""),
+        "clickable": clickable,
+        "ref": dict(ref) if clickable else None,
+    }
+
+
+def _graph_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """The canvas and overview strip for a composable ``graph`` panel."""
+    data = panel["data"]
+    raw_nodes = data.get("nodes") or []
+    raw_groups = [dict(g) for g in (data.get("groups") or ()) if isinstance(g, Mapping)]
+    candidates = [
+        n
+        for n in raw_nodes
+        if isinstance(n, Mapping) and n.get("kind") != "summary" and n.get("clickable") is not False
+    ]
+    best = data.get("best")
+    canvas = _canvas(
+        "graph",
+        str(panel.get("title") or "组合画布"),
+        _lineage_now_label(candidates, best, raw_nodes),
+        process_drawing(panel, width),
+        [_graph_canvas_node(n) for n in raw_nodes if isinstance(n, Mapping)],
+        groups=raw_groups,
+        best=best,
+    )
+    strip = [
+        {
+            "label": str(n.get("name") or n.get("label") or n["id"]),
+            "status": str(n.get("state") or "done"),
+            "id": str(n["id"]),
+        }
+        for n in candidates[-_STRIP_CANDIDATES:]
+    ]
+    return canvas, strip
+
+
 class _PlacedPanels(NamedTuple):
     """The panels of a run, each where the page shows it (`docs/web/pages.md` §3)."""
 
-    prose: list[str]  # markdown panels, rendered
-    tables: list[str]  # table panels, rendered
+    prose: list[str]  # markdown panels (or panels placed in overview), rendered
+    tables: list[str]  # table panels (or panels placed in tables), rendered
     charts: list[str]  # chart panels, rendered for the width they are shown at
     chart_meta: list[dict[str, Any]]  # what each drawing in ``charts`` is, for a page that lays them out by type
-    process: dict[str, Any] | None  # the steps or lineage panel, drawn as the canvas
+    process: dict[str, Any] | None  # the steps, lineage, or graph panel, drawn as the canvas
+
+
+def _default_place(kind: str) -> str:
+    if kind == PanelType.MARKDOWN:
+        return "overview"
+    if kind == PanelType.TABLE:
+        return "tables"
+    if kind in (PanelType.IMAGE, PanelType.GALLERY):
+        return "attachments"
+    return "charts"
+
+
+def _order_key(item: tuple[int, Mapping[str, Any]]) -> tuple[int, int, int]:
+    idx, panel = item
+    raw = panel.get("order")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return (0, raw, idx)
+    return (1, 0, idx)
 
 
 def place_panels(panels: Sequence[Mapping[str, Any]], full_units: int, half_units: int) -> _PlacedPanels:
-    """Sort the panels a method pushed into the places the page has for them."""
+    """Sort the panels a method pushed into the places the page has for them, honoring ``place`` and ``order``."""
     placed = _PlacedPanels([], [], [], [], None)
-    for panel in panels:
+    ordered = [panel for _, panel in sorted(enumerate(panels), key=_order_key)]
+    for panel in ordered:
         kind = panel["type"]
-        if kind == PanelType.MARKDOWN:
-            placed.prose.append(render_panel(panel))
-        elif kind == PanelType.TABLE:
-            placed.tables.append(render_panel(panel))
-        elif kind in (PanelType.STEPS, PanelType.LINEAGE):
+        raw_place = panel.get("place")
+        explicit_place = raw_place if raw_place in ("overview", "charts", "tables", "attachments") else None
+        if kind in (PanelType.STEPS, PanelType.LINEAGE, PanelType.GRAPH) and explicit_place is None:
             if placed.process is None:
                 placed = placed._replace(process=panel)
+            continue
+        dest = explicit_place or _default_place(str(kind))
+        span = int(panel.get("span") or 1)
+        rendered = (
+            render_panel(panel)
+            if kind in (PanelType.MARKDOWN, PanelType.TABLE)
+            else chart_card(panel, full_units if span >= 2 else half_units)
+        )
+        if dest == "overview":
+            placed.prose.append(rendered)
+        elif dest == "tables":
+            placed.tables.append(rendered)
         else:
-            span = int(panel.get("span") or 1)
-            placed.charts.append(chart_card(panel, full_units if span >= 2 else half_units))
-            placed.chart_meta.append({"id": str(panel.get("id") or ""), "type": str(kind), "span": span})
+            placed.charts.append(rendered)
+            placed.chart_meta.append(
+                {
+                    "id": str(panel.get("id") or ""),
+                    "type": str(kind),
+                    "span": span,
+                    "title": str(panel.get("title") or ""),
+                    "place": dest,
+                }
+            )
     return placed
 
 
 def half_chart_width(full_units: int) -> int:
     """The width of half of the content column, inside a card: what a drawing in a half-width card is laid out for."""
-    return max(_HALF_MIN_UNITS, (full_units - _HALF_GAP_UNITS) // 2)
+    return max(_HALF_MIN_UNITS, (full_units - _HALF_CHROME_UNITS) // 2)
 
 
 def chart_widths(raw_w: str | None, raw_hw: str | None) -> tuple[int, int]:
@@ -355,6 +449,8 @@ def canvas_of_run(
         return _steps_canvas(panel, width, status=status, status_sentence=status_sentence)
     if panel is not None and panel["type"] == PanelType.LINEAGE:
         return _lineage_canvas(panel, width)
+    if panel is not None and panel["type"] == PanelType.GRAPH:
+        return _graph_canvas(panel, width)
     return _task_strip_canvas(tasks, width, status_sentence=status_sentence)
 
 

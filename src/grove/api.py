@@ -18,7 +18,7 @@ from typing import Any, ClassVar, Protocol, TypeAlias, runtime_checkable
 from grove._api_checks import (
     ARTIFACT_ORIGINS,
     validate_artifact_subpath,
-    validate_deliverable_path,
+    validate_deliverable_entry,
     validate_env_mapping,
     validate_resources_mapping,
     validate_watch_mapping,
@@ -84,7 +84,7 @@ class Task:
     role: str | None = None
     title: str | None = None
     brief: str = ""
-    deliverables: Sequence[str] = ()
+    deliverables: Sequence[str | Mapping[str, Any]] = ()
     argv: Sequence[str] | None = None
     cwd: str | None = None
     workdir: Mapping[str, Any] | None = None
@@ -163,8 +163,8 @@ class Task:
             raise ValueError("Task.resources is only valid for script tasks")
 
         if isinstance(self.deliverables, (str, bytes)) or not isinstance(self.deliverables, Sequence):
-            raise TypeError("Task.deliverables must be a sequence of relative file path strings")
-        validated_deliv = tuple(validate_deliverable_path(d) for d in self.deliverables)
+            raise TypeError("Task.deliverables must be a sequence of relative file path strings or mappings")
+        validated_deliv = tuple(validate_deliverable_entry(d) for d in self.deliverables)
         object.__setattr__(self, "deliverables", validated_deliv)
 
     def _validate_script_task(self) -> None:
@@ -214,7 +214,7 @@ class Task:
             "role": self.role,
             "title": self.title,
             "brief": self.brief,
-            "deliverables": list(self.deliverables),
+            "deliverables": [dict(d) if isinstance(d, Mapping) else d for d in self.deliverables],
             "argv": list(self.argv) if self.argv is not None else None,
             "cwd": self.cwd,
             "workdir": thaw_json_value(self.workdir) if self.workdir is not None else None,
@@ -808,6 +808,15 @@ class ContextProtocol(Protocol):
 
 
 @runtime_checkable
+class NodePanelsContextProtocol(ContextProtocol, Protocol):
+    """Extended execution context supporting node-scoped panel publishing via ``ctx.publish_node(...)``."""
+
+    def publish_node(self, node_id: str, panels: Sequence[Mapping[str, Any]]) -> list[Any]:
+        """Atomically write ``views/nodes/<node_id>.json`` with validated node-scoped panels."""
+        ...
+
+
+@runtime_checkable
 class DatasetContextProtocol(ContextProtocol, Protocol):
     """Extended execution context supporting transactional dataset collection via ``ctx.collect(...)``."""
 
@@ -935,6 +944,7 @@ __all__ = [
     "Event",
     "Finish",
     "Method",
+    "NodePanelsContextProtocol",
     "Note",
     "ResolvedMetric",
     "Resumed",
