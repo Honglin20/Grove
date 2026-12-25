@@ -244,17 +244,19 @@ def read_job_output(
     return out
 
 
-def _execution_log_fallback(task_dir: Path) -> Path | None:
+def execution_log_fallback(task_dir: Path) -> Path | None:
+    """Newest non-empty ``run-*/execution.log`` under ``task_dir``, or ``None``."""
     if not task_dir.is_dir():
         return None
-    found = sorted(task_dir.glob("run-*/execution.log"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for cand in found:
+    newest: tuple[float, Path] | None = None
+    for cand in task_dir.glob("run-*/execution.log"):
         try:
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
+            st = cand.stat()
         except OSError:
             continue
-    return None
+        if st.st_size > 0 and (newest is None or st.st_mtime >= newest[0]):
+            newest = (st.st_mtime, cand)
+    return newest[1] if newest is not None else None
 
 
 def log_path_of(task_row: Mapping[str, Any], run_dir: Path) -> Path:
@@ -268,7 +270,7 @@ def log_path_of(task_row: Mapping[str, Any], run_dir: Path) -> Path:
             return primary
     except OSError:
         pass
-    return _execution_log_fallback(task_dir) or primary
+    return execution_log_fallback(task_dir) or primary
 
 
 def metrics_regex_of(task_row: Mapping[str, Any]) -> tuple[str, ...]:
@@ -362,6 +364,7 @@ __all__ = [
     "TAIL_BYTES",
     "WHOLE_BYTES",
     "JobOutput",
+    "execution_log_fallback",
     "forget_job_outputs",
     "log_path_of",
     "metrics_regex_of",

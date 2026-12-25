@@ -45,7 +45,11 @@ def _read_log_tail(log_path: str | None) -> str:
         with path.open("rb") as handle:
             if size > _LOG_TAIL_BYTES:
                 handle.seek(size - _LOG_TAIL_BYTES)
-            raw = handle.read()
+                raw = handle.read()
+                if b"\n" in raw:
+                    raw = raw.split(b"\n", 1)[1]
+            else:
+                raw = handle.read()
         return raw.decode("utf-8", errors="replace")
     except OSError:
         return ""
@@ -100,14 +104,31 @@ def _latest_readings(series: Mapping[str, Any], *, limit: int = 2) -> list[str]:
     return out
 
 
+def _fallback_exec_log(task_dir: Path) -> str | None:
+    if not task_dir.is_dir():
+        return None
+    newest: tuple[float, Path] | None = None
+    for cand in task_dir.glob("run-*/execution.log"):
+        try:
+            st = cand.stat()
+        except OSError:
+            continue
+        if st.st_size > 0 and (newest is None or st.st_mtime >= newest[0]):
+            newest = (st.st_mtime, cand)
+    return str(newest[1]) if newest is not None else None
+
+
 def _inspect_task_job_progress(
     task: TaskRow,
+    rdir: Path,
     jobs_for_task: Sequence[JobRow],
     base_patterns: OutputPatterns,
 ) -> tuple[dict[str, Any] | None, list[str], bool]:
     log_path = jobs_for_task[-1].log_path if jobs_for_task else task.log_path
     has_child = bool(jobs_for_task) and task.kind is TaskKind.AGENT
     tail = _read_log_tail(log_path)
+    if not tail.strip():
+        tail = _read_log_tail(_fallback_exec_log(rdir / "tasks" / task.task_id))
     if not tail.strip():
         return None, [], has_child
     parsed = parse_progress(tail, _task_patterns(base_patterns, task))
@@ -146,6 +167,37 @@ def _format_running_line(
     return f"正在执行「{display_title}」：{'，'.join(parts)}"
 
 
+def _active_task_entry(
+    task: TaskRow,
+    rdir: Path,
+    jobs_for_task: Sequence[JobRow],
+    base_patterns: OutputPatterns,
+    now: float,
+) -> tuple[dict[str, Any], str | None, str | None]:
+    disp_title = task_display_title(rdir, task.task_id, task.name, task.title)
+    item: dict[str, Any] = {
+        "task_id": task.task_id,
+        "name": task.name,
+        "title": task.title,
+        "display_title": disp_title,
+        "kind": str(task.kind),
+        "status": str(task.status),
+        "role": task.role,
+        "dispatch": task.dispatch_count,
+    }
+    if task.status is not TaskStatus.RUNNING:
+        return item, None, f"「{disp_title}」"
+    elapsed = round(max(0.0, now - float(task.started_at)), 1) if task.started_at is not None else None
+    item["elapsed_seconds"] = elapsed
+    prog, readings, has_child = _inspect_task_job_progress(task, rdir, jobs_for_task, base_patterns)
+    if prog is not None:
+        item["progress"] = prog
+    if readings:
+        item["latest_readings"] = readings
+    line = _format_running_line(disp_title, prog, readings, has_watched_child=has_child, elapsed_seconds=elapsed)
+    return item, line, None
+
+
 def build_active_tasks_and_summary(
     *,
     store: SQLiteStore,
@@ -158,53 +210,24 @@ def build_active_tasks_and_summary(
     """Return ``(active_tasks_payload, active_summary_lines)`` using semantic titles and live job progress."""
     cfg = json.loads(run.config_json or "{}")
     base_patterns = _resolve_run_patterns(project_dir, rdir, run, cfg)
-    active_jobs = store.list_jobs(run.run_id, active_only=True)
     jobs_by_task: dict[str, list[JobRow]] = {}
-    for job in active_jobs:
+    for job in store.list_jobs(run.run_id, active_only=True):
         jobs_by_task.setdefault(job.task_id, []).append(job)
 
     active_payload: list[dict[str, Any]] = []
     running_lines: list[str] = []
     ready_titles: list[str] = []
-
     for task in tasks:
         if task.status not in (TaskStatus.READY, TaskStatus.RUNNING):
             continue
-        disp_title = task_display_title(rdir, task.task_id, task.name, task.title)
-        item: dict[str, Any] = {
-            "task_id": task.task_id,
-            "name": task.name,
-            "title": task.title,
-            "display_title": disp_title,
-            "kind": str(task.kind),
-            "status": str(task.status),
-            "role": task.role,
-            "dispatch": task.dispatch_count,
-        }
-        if task.status is TaskStatus.RUNNING:
-            elapsed = round(max(0.0, now - float(task.started_at)), 1) if task.started_at is not None else None
-            item["elapsed_seconds"] = elapsed
-            prog, readings, has_child = _inspect_task_job_progress(
-                task,
-                jobs_by_task.get(task.task_id, ()),
-                base_patterns,
-            )
-            if prog is not None:
-                item["progress"] = prog
-            if readings:
-                item["latest_readings"] = readings
-            running_lines.append(
-                _format_running_line(
-                    disp_title,
-                    prog,
-                    readings,
-                    has_watched_child=has_child,
-                    elapsed_seconds=elapsed,
-                )
-            )
-        else:
-            ready_titles.append(f"「{disp_title}」")
+        item, run_line, ready_title = _active_task_entry(
+            task, rdir, jobs_by_task.get(task.task_id, ()), base_patterns, now
+        )
         active_payload.append(item)
+        if run_line is not None:
+            running_lines.append(run_line)
+        if ready_title is not None:
+            ready_titles.append(ready_title)
 
     summary_lines = running_lines[:_MAX_RUNNING_SUMMARY_ITEMS]
     extra_running = len(running_lines) - len(summary_lines)

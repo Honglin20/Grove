@@ -207,6 +207,29 @@ def verify_tree(root, commit, fixed):
     require(not dirty, f"Changes outside the run directory: {dirty[:1500]}")
 
 
+def _stream_child(argv, env, log_path):
+    with (
+        log_path.open("wb") as log,
+        subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc,
+    ):
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                log.write(chunk)
+                log.flush()
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+            raise
+        return proc.wait()
+
+
 def evaluate(cfg, task):
     out = task / f"run-{cfg['number']}"
     out.mkdir()
@@ -219,17 +242,9 @@ def evaluate(cfg, task):
     save(task / "execution.json", {**cfg, "command": argv})
     verify_tree(cfg["root"], cfg["commit"], cfg["fixed"])
     env = {k: v for k, v in os.environ.items() if k not in ("GROVE_OUTPUT_JSON", "OUTPUT_JSON")}
-    with (out / "execution.log").open("wb") as log:
-        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        assert proc.stdout is not None
-        for chunk in iter(proc.stdout.readline, b""):
-            log.write(chunk)
-            log.flush()
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
-        proc.wait()
+    returncode = _stream_child(argv, env, out / "execution.log")
     verify_tree(cfg["root"], cfg["commit"], cfg["fixed"])
-    require(proc.returncode == 0, f"Evaluator exit {proc.returncode}, see {out}/execution.log")
+    require(returncode == 0, f"Evaluator exit {returncode}, see {out}/execution.log")
     require(not out.is_symlink() and not any(p.is_symlink() for p in out.rglob("*")), "Symlink in outputs")
     metrics = load(out / "metrics.json")
     validate(metrics, load(local(cfg["spec"]))["metrics_schema"])

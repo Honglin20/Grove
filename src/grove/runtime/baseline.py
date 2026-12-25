@@ -173,12 +173,19 @@ def validate_baseline_config(raw: Any) -> dict[str, Any]:
     return out
 
 
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _resolve_baseline_from_prior_run(runs_root: Path, ref_run_id: str) -> dict[str, Any]:
     """Load baseline record (or terminal output readings) from a prior run under ``runs_root``."""
     if not runs_root.is_dir():
         raise ValueError(f"Cannot resolve run.baseline.from_run={ref_run_id!r}: no prior runs exist")
     candidates = (
-        sorted((p for p in runs_root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+        sorted((p for p in runs_root.iterdir() if p.is_dir()), key=_safe_mtime, reverse=True)
         if ref_run_id == "latest"
         else [runs_root / ref_run_id]
     )

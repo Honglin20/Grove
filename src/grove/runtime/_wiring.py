@@ -2,10 +2,10 @@
 
 ``RuntimeEngine`` talks to its collaborators through the contracts of ``grove.runtime`` and names no concrete
 class from the layers above it (``grove.plot``, ``grove.web``, ``grove.host``). This is the one module of the
-package that does: the panel validator and the exporter a run gets when none is given, and the two operations
+package that does: the panel validator and the exporter a run gets when none is given, and the three operations
 on the host layer that a run needs (the roles of a method compiled into the project; the bindings of agent
-sessions cleared). Each is imported when first used, so a process that never starts a run never loads those
-layers.
+sessions cleared; the session transcript of an active dispatch located). Each is imported when first used, so a
+process that never starts a run never loads those layers.
 """
 
 from __future__ import annotations

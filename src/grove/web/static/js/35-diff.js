@@ -135,10 +135,9 @@
   function diffFileSection(f, taskId, opening, wholeText) {
     const lang = detail.langOf(f.path);
     const isFull = wholeText !== undefined;
-    const hunks = (f.hunks || [])
-      .map((h) => (opening.mode === "split" ? splitLines(h, lang) : unifiedLines(h, lang)))
-      .join("");
-    const body = isFull ? `<pre class="code-full">${detail.highlight(String(wholeText), lang)}</pre>` : hunks;
+    const body = isFull
+      ? `<div class="full-file"><pre class="code-full">${detail.highlight(String(wholeText), lang)}</pre></div>`
+      : (f.hunks || []).map((h) => (opening.mode === "split" ? splitLines(h, lang) : unifiedLines(h, lang))).join("");
     const anchor = esc(f.path.replace(/[^A-Za-z0-9_-]/g, "_"));
     return `<section class="dl-file${f.path === opening.current ? " is-current" : ""}" data-key="file:${esc(f.path)}" id="df-${anchor}">
                 ${fileHeader(f, taskId, false, isFull)}

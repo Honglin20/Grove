@@ -25,21 +25,9 @@ from grove.web.files import (
     seconds_between,
 )
 from grove.web.jobcharts import metrics_charts
-from grove.web.joblog import log_path_of, metrics_regex_of, patterns_of_run, read_job_output
+from grove.web.joblog import execution_log_fallback, log_path_of, metrics_regex_of, patterns_of_run, read_job_output
 from grove.web.nodes import activity_sentence, numeric_items, read_against_baseline
 from grove.web.status import friendly_task_error, task_is_over, task_status
-
-
-def _non_empty_exec_log(task_dir: Path) -> Path | None:
-    if not task_dir.is_dir():
-        return None
-    for cand in sorted(task_dir.glob("run-*/execution.log"), key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
-        except OSError:
-            continue
-    return None
 
 
 def _resolve_task_log_path(
@@ -82,7 +70,7 @@ def _resolve_task_log_path(
                 return chosen
         except OSError:
             pass
-    return _non_empty_exec_log(task_dir) or chosen
+    return execution_log_fallback(task_dir) or chosen
 
 
 def task_log_file(run_dir: Path, task_id: str, *, job_id: str | None = None) -> Path | None:

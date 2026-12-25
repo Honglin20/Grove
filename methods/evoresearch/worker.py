@@ -107,24 +107,14 @@ def _auto_report(w, result):
     return f"{lead}\n\n{metrics_line}".strip()
 
 
-def _auto_complete_measured(ctx, w, event):
-    result = aggregate(
-        ctx.state["spec"],
-        [
-            r
-            for r in w["runs"]
-            if r["number"] in w["retained"] and r["commit"] == w["commit"] and r["status"] == "succeeded"
-        ],
-    )
-    report = _auto_report(w, result)
-    w["pending"] = {"status": "completed", "report": report, "result": result}
+def _schedule_archive(ctx, w, *, status, report, result, decision_path=None):
+    w["pending"] = {"status": status, "report": report, "result": result}
     w["stage"] = "archive"
     w["turn"] += 1
     cfg = {
         "spec": ctx.inputs["spec"],
-        "report_text": report,
         "report_digest": hashlib.sha256(report.encode()).hexdigest(),
-        "status": "completed",
+        "status": status,
         "runs": [
             [r["number"], r["dir"], digest(r["metrics"])]
             for r in w["runs"]
@@ -132,6 +122,10 @@ def _auto_complete_measured(ctx, w, event):
         ],
         "result_digest": digest(result),
     }
+    if decision_path is not None:
+        cfg["decision"] = decision_path
+    else:
+        cfg["report_text"] = report
     return [
         prompts.script(
             ctx,
@@ -142,6 +136,19 @@ def _auto_complete_measured(ctx, w, event):
             meta={"worker": w["id"], "turn": w["turn"]},
         )
     ]
+
+
+def _auto_complete_measured(ctx, w, event):
+    result = aggregate(
+        ctx.state["spec"],
+        [
+            r
+            for r in w["runs"]
+            if r["number"] in w["retained"] and r["commit"] == w["commit"] and r["status"] == "succeeded"
+        ],
+    )
+    report = _auto_report(w, result)
+    return _schedule_archive(ctx, w, status="completed", report=report, result=result)
 
 
 def _measured(ctx, w, event):
@@ -214,31 +221,14 @@ def _close(ctx, w, d, event):
                 if r["number"] in w["retained"] and r["commit"] == w["commit"] and r["status"] == "succeeded"
             ],
         )
-    w["pending"] = {"status": stage, "report": report, "result": result}
-    w["stage"] = "archive"
-    w["turn"] += 1
-    cfg = {
-        "spec": ctx.inputs["spec"],
-        "decision": str(event.task.dir / "decision.json"),
-        "report_digest": hashlib.sha256(report.encode()).hexdigest(),
-        "status": stage,
-        "runs": [
-            [r["number"], r["dir"], digest(r["metrics"])]
-            for r in w["runs"]
-            if result and r["number"] in result["selected_runs"]
-        ],
-        "result_digest": digest(result),
-    }
-    return [
-        prompts.script(
-            ctx,
-            "archive",
-            cfg,
-            "HEAD",
-            title=f"归档提案 {w['id']}（{prompts._short(w['description'])}）",
-            meta={"worker": w["id"], "turn": w["turn"]},
-        )
-    ]
+    return _schedule_archive(
+        ctx,
+        w,
+        status=stage,
+        report=report,
+        result=result,
+        decision_path=str(event.task.dir / "decision.json"),
+    )
 
 
 def _decide(ctx, w, event):

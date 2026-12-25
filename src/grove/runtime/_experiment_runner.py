@@ -290,6 +290,37 @@ def verify_tree(root: str, commit: str, fixed: list[str]) -> None:
     require(not dirty, f"Changes outside the output directory: {dirty[:1500]}")
 
 
+def _stream_evaluator(
+    argv: list[str], env: dict[str, str], log_path: Path, *, creationflags: int = 0
+) -> int:
+    with (
+        log_path.open("wb") as log,
+        subprocess.Popen(
+            argv,
+            env=env,
+            creationflags=creationflags,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as proc,
+    ):
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                log.write(chunk)
+                log.flush()
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+            raise
+        return proc.wait()
+
+
 def run_evaluate(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
     from grove.runtime import NO_WINDOW
 
@@ -313,23 +344,9 @@ def run_evaluate(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
     _save_json(task / "execution.json", {**cfg, "commit": expected_commit, "command": argv})
     verify_tree(root, expected_commit, fixed)
     env = {k: v for k, v in os.environ.items() if k not in ("GROVE_OUTPUT_JSON", "OUTPUT_JSON")}
-    with (out / "execution.log").open("wb") as log:
-        proc = subprocess.Popen(
-            argv,
-            env=env,
-            creationflags=NO_WINDOW,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        assert proc.stdout is not None
-        for chunk in iter(proc.stdout.readline, b""):
-            log.write(chunk)
-            log.flush()
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
-        proc.wait()
+    returncode = _stream_evaluator(argv, env, out / "execution.log", creationflags=NO_WINDOW)
     verify_tree(root, expected_commit, fixed)
-    require(proc.returncode == 0, f"Evaluator exit {proc.returncode}, see {out}/execution.log")
+    require(returncode == 0, f"Evaluator exit {returncode}, see {out}/execution.log")
     require(not out.is_symlink() and not any(p.is_symlink() for p in out.rglob("*")), "Symlink in outputs")
 
     metrics = _load_json(out / "metrics.json")
