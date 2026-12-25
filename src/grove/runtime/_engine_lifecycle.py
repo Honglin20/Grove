@@ -17,9 +17,11 @@ from grove.runtime._engine_context import (
     DEFAULT_GIT_EXCLUDES,
     ActiveRunExistsError,
     _is_git_repo,
+    compute_and_apply_metrics,
     write_stall_state,
 )
 from grove.runtime._engine_launch import prune_worktrees_safely
+from grove.runtime.baseline import resolve_configured_baseline, write_baseline
 from grove.runtime.loader import (
     LoadedMethod,
     ProjectConfig,
@@ -241,6 +243,24 @@ def refresh_declared_pools(
     method_name: str = "",
 ) -> bool:
     """Refresh ``run_cfg['resources']`` from current ``grove.yml`` when targeting the same method."""
+    return _refresh_runtime_knobs_from_project(
+        project_dir,
+        {"run": run_cfg},
+        method_dir=method_dir,
+        method_name=method_name,
+        pools_only=True,
+    )
+
+
+def _refresh_runtime_knobs_from_project(
+    project_dir: Path,
+    cfg: dict[str, Any],
+    *,
+    method_dir: str,
+    method_name: str = "",
+    pools_only: bool = False,
+) -> bool:
+    """Sync mutable runtime knobs (resources, budget, max_parallel, idle timeout, output) from ``grove.yml``."""
     try:
         proj_cfg = load_project_config(project_dir)
         current_dir = resolve_method_dir(project_dir, proj_cfg.method_ref)
@@ -257,7 +277,15 @@ def refresh_declared_pools(
             same_name = False
     if not same_dir and not same_name:
         return False
+    run_cfg = cfg.setdefault("run", {})
     run_cfg["resources"] = dict(proj_cfg.resources or {})
+    if not pools_only:
+        run_cfg["budget"] = dict(proj_cfg.budget or {})
+        run_cfg["max_parallel"] = int(proj_cfg.max_parallel)
+        if proj_cfg.agent_idle_timeout is not None:
+            run_cfg["agent_idle_timeout"] = proj_cfg.agent_idle_timeout
+        if proj_cfg.output:
+            cfg["output"] = proj_cfg.to_dict()["output"]
     return True
 
 
@@ -289,6 +317,13 @@ def create_run_locked(
 ) -> dict[str, Any]:
     """Create a new run of ``engine.project_dir`` while holding ``project_lock``."""
     require_idle_project(engine)
+    now = time.time()
+    initial_baseline = resolve_configured_baseline(
+        engine.project_dir,
+        engine.runs_root,
+        proj_cfg.baseline,
+        at=now,
+    )
     engine._drop_hook_bindings()
     refresh = engine._refresh_agents(loaded.name, loaded.agent_files)
 
@@ -314,7 +349,6 @@ def create_run_locked(
 
     root_commit = engine.workspace.capture_root_snapshot(engine.project_dir, new_run_id) if is_git else None
     seed = proj_cfg.seed if proj_cfg.seed is not None else secrets.randbelow(2**31 - 1) + 1
-    now = time.time()
 
     resolved_base_env = loaded.resolve_env(
         inputs=resolved_inputs,
@@ -337,6 +371,8 @@ def create_run_locked(
         config_snapshot["output"] = proj_cfg.to_dict()["output"]
     write_json_atomic(rdir / "config.json", config_snapshot)
     write_json_atomic(rdir / "views.json", {"run_id": new_run_id, "updated_at": now, "panels": [], "issues": []})
+    if initial_baseline is not None:
+        write_baseline(rdir, initial_baseline)
 
     run_row = RunRow(
         run_id=new_run_id,
@@ -403,36 +439,80 @@ def _requeue_interrupted_agents(store: SQLiteStore, run_id: str, now: float) -> 
         store.update_task(replace(in_flight, status=TaskStatus.READY))
 
 
+def _prepare_terminal_reopen(
+    engine: Any,
+    store: SQLiteStore,
+    run: RunRow,
+    cfg: Mapping[str, Any],
+    now: float,
+) -> None:
+    """Verify single-active-run & refreshed budget before reopening an interrupted terminal run."""
+    reason = str(run.finish_reason or "")
+    if run.status is RunStatus.FINISHED and not reason.startswith("budget_exceeded"):
+        raise ValueError(
+            f"Cannot resume run {run.run_id!r} in terminal state 'finished' (finish_reason={run.finish_reason!r})"
+        )
+    other_active = [r for r in list_resumable_runs(engine.runs_root) if r.run_id != run.run_id]
+    if other_active:
+        raise ActiveRunExistsError(other_active[0].run_id, str(other_active[0].status))
+    budget_cfg = ((cfg.get("run") or {}).get("budget")) or {}
+    if budget_cfg:
+        metrics = compute_and_apply_metrics(engine.budget, store, run, now)
+        still_exceeded = engine.budget.exceeded_reason(
+            metrics=metrics,
+            total_tasks=store.count_tasks(run.run_id),
+            budget_config=budget_cfg,
+        )
+        if still_exceeded is not None:
+            raise ValueError(
+                f"Run {run.run_id!r} cannot resume while budget {still_exceeded!r} is still exceeded; "
+                "increase run.budget in grove.yml first"
+            )
+
+
+def _requeue_cancelled_tasks(store: SQLiteStore, run_id: str) -> None:
+    """Return tasks cancelled during a stop or budget cutoff back to ``READY`` on terminal resume."""
+    for cancelled in store.list_tasks(run_id, statuses=(TaskStatus.CANCELLED,)):
+        store.update_task(replace(cancelled, status=TaskStatus.READY, finished_at=None))
+
+
 def resume_existing_run(engine: Any, run_id: str) -> dict[str, Any]:
-    """Resume a non-terminal run while holding ``run_lock``."""
+    """Resume a paused, stalled, interrupted, or terminal run while holding ``run_lock``."""
     rdir = engine.run_dir(run_id)
     now = time.time()
     with engine._open_store(run_id) as store:
         run = store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run {run_id!r} not found")
-        if run.status in TERMINAL_RUN_STATUSES:
-            raise ValueError(f"Run {run_id!r} is in terminal status {str(run.status)!r} and cannot be resumed")
+
+        was_terminal = run.status in TERMINAL_RUN_STATUSES
+        cfg = json.loads(run.config_json or "{}")
+        if _refresh_runtime_knobs_from_project(
+            engine.project_dir,
+            cfg,
+            method_dir=run.method_dir,
+            method_name=run.method_name,
+        ):
+            run.config_json = json.dumps(cfg, ensure_ascii=False)
+            write_json_atomic(rdir / "config.json", cfg)
+
+        if was_terminal:
+            _prepare_terminal_reopen(engine, store, run, cfg, now)
 
         undelivered = store.list_undelivered_events(run_id)
         all_events = store.list_events(run_id)
         last_ts = all_events[-1].created_at if all_events else run.updated_at
         after_sec = max(0.0, now - last_ts)
 
-        cfg = json.loads(run.config_json or "{}")
-        run_cfg = cfg.get("run") or {}
-        if refresh_declared_pools(
-            engine.project_dir,
-            run_cfg,
-            method_dir=run.method_dir,
-            method_name=run.method_name,
-        ):
-            run.config_json = json.dumps(cfg, ensure_ascii=False)
-
         write_stall_state(rdir, retries=0, wake_at=None, delay=0.0)
         with store.transaction():
             run.status = RunStatus.RUNNING
             run.attention_message = None
+            if was_terminal:
+                run.finished_at = None
+                run.finish_reason = None
+                run.finish_summary = None
+                _requeue_cancelled_tasks(store, run_id)
             run.updated_at = now
             store.update_run(run)
             _requeue_interrupted_agents(store, run_id, now)

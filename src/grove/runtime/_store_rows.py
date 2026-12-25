@@ -89,6 +89,7 @@ def _row_to_task(row: sqlite3.Row) -> TaskRow:
         timeout_seconds=float(row["timeout_seconds"]) if row["timeout_seconds"] is not None else None,
         dispatch_count=int(row["dispatch_count"]),
         retry_count=int(row["retry_count"]),
+        max_retries=int(row["max_retries"]) if "max_retries" in tuple(row.keys()) and row["max_retries"] else 0,
         parent_task_id=row["parent_task_id"],
         ref_task_ids_json=row["ref_task_ids_json"],
         worktree_path=row["worktree_path"],

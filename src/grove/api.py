@@ -85,6 +85,7 @@ class Task:
     env: Mapping[str, str] | None = None
     meta: Mapping[str, Any] = field(default_factory=dict)
     tag: str | None = None
+    max_retries: int = 0
 
     def __post_init__(self) -> None:
         try:
@@ -92,6 +93,11 @@ class Task:
         except ValueError as exc:
             raise ValueError(f"Task.kind must be 'agent' or 'script', got {self.kind!r}") from exc
         object.__setattr__(self, "kind", parsed_kind)
+
+        if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int) or self.max_retries < 0:
+            raise ValueError(f"Task.max_retries must be an integer >= 0, got {self.max_retries!r}")
+        if parsed_kind is TaskKind.AGENT and self.max_retries != 0:
+            raise ValueError("Task.max_retries is only valid for script tasks")
 
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Task.name must be a non-empty string")
@@ -209,6 +215,7 @@ class Task:
             "env": dict(self.env) if self.env is not None else None,
             "meta": thaw_json_value(self.meta),
             "tag": self.tag,
+            **({"max_retries": self.max_retries} if self.max_retries else {}),
         }
 
 
@@ -809,13 +816,49 @@ BaselineMetrics: TypeAlias = Mapping[str, float | int | Mapping[str, Any]]
 
 @runtime_checkable
 class BaselineContextProtocol(ContextProtocol, Protocol):
-    """Extended execution context that records the run's baseline through ``ctx.set_baseline(...)``."""
+    """Extended execution context that reads and records the run's baseline."""
+
+    @property
+    def baseline(self) -> Mapping[str, Any] | None:
+        """Read-only view of the run's active baseline (configured via ``run.baseline`` or ``set_baseline``)."""
+        ...
 
     def set_baseline(self, label: str | None, metrics: BaselineMetrics, task_id: str | None = None) -> None:
         """Record what the code the run started from measures. It becomes the baseline of the run: the base
         layer draws it on every chart whose axes name one of its metrics. Written once the event has
         committed; the last call of a run wins."""
         ...
+
+
+def get_baseline(ctx: ContextProtocol) -> dict[str, Any] | None:
+    """Return ``{label, metrics, values, task_id}`` when ``ctx`` carries a baseline, else ``None``."""
+    raw = getattr(ctx, "baseline", None)
+    if not isinstance(raw, Mapping):
+        return None
+    metrics_raw = raw.get("metrics")
+    if not isinstance(metrics_raw, Mapping) or not metrics_raw:
+        return None
+    metrics_out: dict[str, dict[str, Any]] = {}
+    values_out: dict[str, float] = {}
+    for key, entry in metrics_raw.items():
+        if isinstance(entry, Mapping) and isinstance(entry.get("value"), (int, float)) and not isinstance(
+            entry.get("value"), bool
+        ):
+            val = float(entry["value"])
+            metrics_out[str(key)] = {"value": val, "unit": entry.get("unit")}
+            values_out[str(key)] = val
+        elif isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            val = float(entry)
+            metrics_out[str(key)] = {"value": val, "unit": None}
+            values_out[str(key)] = val
+    if not values_out:
+        return None
+    return {
+        "label": str(raw.get("label") or "基线"),
+        "metrics": metrics_out,
+        "values": values_out,
+        "task_id": raw.get("task_id") if isinstance(raw.get("task_id"), str) else None,
+    }
 
 
 def set_baseline(ctx: ContextProtocol, label: str | None, metrics: BaselineMetrics, task_id: str | None = None) -> bool:
@@ -894,6 +937,7 @@ __all__ = [
     "TaskQueryProtocol",
     "TaskView",
     "collect_records",
+    "get_baseline",
     "metric_entry",
     "node_metrics",
     "prepare_baseline",

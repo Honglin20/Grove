@@ -80,6 +80,8 @@ class SQLiteStore(_StoreJobsLeasesMixin):
         task_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
         if "title" not in task_cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN title TEXT")
+        if "max_retries" not in task_cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self._conn.close()
@@ -343,7 +345,7 @@ class SQLiteStore(_StoreJobsLeasesMixin):
                     base_commit, head_commit, diff_stat, patch_path,
                     summary, output_json, error_reason, error_message,
                     matched_line, exit_code, log_path, created_event_seq,
-                    created_at, started_at, finished_at, title
+                    created_at, started_at, finished_at, title, max_retries
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
@@ -353,7 +355,7 @@ class SQLiteStore(_StoreJobsLeasesMixin):
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?, ?
+                    ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -395,6 +397,7 @@ class SQLiteStore(_StoreJobsLeasesMixin):
                     task.started_at,
                     task.finished_at,
                     task.title,
+                    task.max_retries,
                 ),
             )
 

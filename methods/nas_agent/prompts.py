@@ -27,6 +27,7 @@ _POISON_OUTCOMES = frozenset({"probe_failed", "coder_failed", "train_failed", "a
 BASELINE_LABELS: dict[str, str] = {
     "probe": "基线：未改动的代码",
     "prepare": "基线：起始代码",
+    "configured": "基线：已配置",
 }
 
 
@@ -50,7 +51,7 @@ def _targets_section(ctx: ContextProtocol, state: Mapping[str, Any]) -> str:
         lines.append(f"- Baseline (the code the run started from): {said}")
     p_metric, p_dir, s_metric, s_dir = effective_metrics(ctx, state)
     rules = target_rules(baseline, ctx.inputs, p_metric, p_dir, s_metric, s_dir)
-    for _, (metric, target, direction, why) in rules.items():
+    for metric, target, direction, why in rules.values():
         sign = ">=" if direction == "max" else "<="
         lines.append(f"- {metric} {sign} {target:.6g} (must reach; {why})")
     return "\n".join(lines) + "\n" if lines else ""

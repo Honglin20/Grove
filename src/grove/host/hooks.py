@@ -355,6 +355,58 @@ def _guard_verdict(
     return _deny_tool_response(tool_name, deny_reason)
 
 
+def _handle_pre_tool_use(
+    *,
+    resolved_proj: Path,
+    host: HostName | str,
+    payload: Mapping[str, Any],
+    guard: GuardProtocol | None,
+) -> tuple[int, str, str]:
+    tool_name = str(payload.get("tool_name") or payload.get("tool") or "").strip()
+    if not tool_name:
+        return (0, "", "")
+    raw_input = payload.get("tool_input")
+    tool_input: Mapping[str, Any] = raw_input if isinstance(raw_input, Mapping) else {}
+    norm_tool = tool_name.strip().lower().rsplit("__", 1)[-1]
+    subagent_id = extract_subagent_id(payload)
+
+    # Main session (no agent_id): never bind to a task order or apply subagent guard.
+    # Only record which main session is driving the run when it calls grove_start/next/wait.
+    if subagent_id is None:
+        from grove.runtime.driver import DRIVING_TOOL_NAMES, record_driver_session
+
+        if norm_tool in DRIVING_TOOL_NAMES:
+            raw_sid = payload.get("session_id")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                raw_rid = tool_input.get("run_id")
+                rid = raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None
+                record_driver_session(resolved_proj, raw_sid.strip(), run_id=rid)
+        return (0, "", "")
+
+    tx_path = _extract_transcript_path(payload)
+    bound = load_hook_binding(resolved_proj, subagent_id)
+    task = _bound_running_task(resolved_proj, bound, transcript_path=tx_path)
+
+    # 0. Fence reclaimed/superseded subagent dispatches so zombies cannot mutate a retried worktree.
+    if task is not None and task.fenced_reason is not None:
+        return (0, "", "") if norm_tool == "grove_done" else _deny_tool_response(tool_name, task.fenced_reason)
+
+    # 1. A subagent is bound to the task whose work order it reads, unless bound to a running task already
+    if task is None and norm_tool in HOOK_READ_TOOLS and _bind_to_order_task(
+        resolved_proj,
+        host,
+        tool_input,
+        subagent_id,
+        transcript_path=tx_path,
+    ):
+        return (0, "", "")
+
+    # 2. Enforce Layer-1 GuardProtocol.check_tool_access for bound subagents
+    if task is None:
+        return (0, "", "")
+    return _guard_verdict(resolved_proj, task, tool_name, tool_input, guard)
+
+
 def execute_hook_event(
     *,
     project_dir: Path,
@@ -400,54 +452,34 @@ def execute_hook_event(
             clear_bindings_fn=clear_hook_bindings,
         )
 
-    tool_name = str(payload.get("tool_name") or payload.get("tool") or "").strip()
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, Mapping):
-        tool_input = {}
-    if not tool_name:
-        return (0, "", "")
+    return _handle_pre_tool_use(
+        resolved_proj=resolved_proj,
+        host=host,
+        payload=payload,
+        guard=guard,
+    )
 
-    norm_tool = tool_name.strip().lower().rsplit("__", 1)[-1]
-    subagent_id = extract_subagent_id(payload)
 
-    # Main session (no agent_id): never bind to a task order or apply subagent guard.
-    # Only record which main session is driving the run when it calls grove_start/next/wait.
-    if subagent_id is None:
-        from grove.runtime.driver import DRIVING_TOOL_NAMES, record_driver_session
+def locate_dispatch_transcript(
+    project_dir: Path,
+    run_id: str,
+    task_id: str,
+    *,
+    agent_id: str | None = None,
+    exclude_agent_ids: tuple[str, ...] | list[str] = (),
+) -> Path | None:
+    """Discover the host session transcript file of an active subagent dispatch."""
+    from grove.host.transcripts import find_transcript
 
-        if norm_tool in DRIVING_TOOL_NAMES:
-            raw_sid = payload.get("session_id")
-            if isinstance(raw_sid, str) and raw_sid.strip():
-                raw_rid = tool_input.get("run_id")
-                rid = raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None
-                record_driver_session(resolved_proj, raw_sid.strip(), run_id=rid)
-        return (0, "", "")
-
-    tx_path = _extract_transcript_path(payload)
-    bound = load_hook_binding(resolved_proj, subagent_id)
-    task = _bound_running_task(resolved_proj, bound, transcript_path=tx_path)
-
-    # 0. Fence reclaimed/superseded subagent dispatches so zombies cannot mutate a retried worktree.
-    if task is not None and task.fenced_reason is not None:
-        if norm_tool == "grove_done":
-            return (0, "", "")
-        return _deny_tool_response(tool_name, task.fenced_reason)
-
-    # 1. A subagent is bound to the task whose work order it reads, unless bound to a running task already
-    unbound_read = task is None and norm_tool in HOOK_READ_TOOLS
-    if unbound_read and _bind_to_order_task(
-        resolved_proj,
-        host,
-        tool_input,
-        subagent_id,
-        transcript_path=tx_path,
-    ):
-        return (0, "", "")
-
-    # 2. Enforce Layer-1 GuardProtocol.check_tool_access for bound subagents
-    if task is None:
-        return (0, "", "")
-    return _guard_verdict(resolved_proj, task, tool_name, tool_input, guard)
+    loc = find_transcript(
+        project_dir,
+        run_id,
+        task_id,
+        agent_id=agent_id,
+        exclude_agent_ids=exclude_agent_ids,
+        running=True,
+    )
+    return loc.path if loc is not None else None
 
 
 __all__ = [
@@ -460,6 +492,7 @@ __all__ = [
     "extract_subagent_id",
     "hook_binding_path",
     "load_hook_binding",
+    "locate_dispatch_transcript",
     "resolve_guard",
     "save_hook_binding",
 ]

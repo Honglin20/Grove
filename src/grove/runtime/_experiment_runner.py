@@ -149,13 +149,45 @@ def _list_output_files(directory: Path) -> list[str]:
     return files
 
 
-def run_prepare(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
-    research = _local_path(str(cfg.get("research") or "research.md"))
-    spec_path = _local_path(str(cfg.get("spec") or "research_spec.json"))
-    settings, body = parse_research_markdown(research.read_text(encoding="utf-8-sig"))
-    spec = _load_json(spec_path)
-    check_research_spec(spec)
-    base_name = str(cfg.get("baseline_dir") or settings.get("base_branch") or "baseline")
+def _synthesize_configured_baseline(run_base: Mapping[str, Any], spec: Mapping[str, Any], task: Path) -> Path:
+    """Build ``task/baseline/{result.json,run-1/metrics.json}`` from ``<run_dir>/baseline.json``."""
+    from grove.api import resolve_metric
+
+    metrics_raw = run_base.get("metrics")
+    require(isinstance(metrics_raw, Mapping) and bool(metrics_raw), "Configured run.baseline has no metrics")
+    assert isinstance(metrics_raw, Mapping)
+    props = spec["metrics_schema"]["properties"]
+    groups: dict[str, dict[str, Any]] = {"primary": {}, "auxiliary": {}}
+    for group in ("primary", "auxiliary"):
+        for key in props[group]["properties"]:
+            resolved = resolve_metric(metrics_raw, str(key))
+            if resolved is not None:
+                groups[group][str(key)] = resolved.value
+    run_metrics = {"primary": groups["primary"], "auxiliary": groups["auxiliary"]}
+    validate_measurement(run_metrics, spec["metrics_schema"], "baseline")
+    result = {"selected_runs": [1], "primary": groups["primary"], "auxiliary": groups["auxiliary"]}
+    validate_measurement(result, spec["result_schema"], "baseline")
+    bdir = task / "baseline"
+    r1 = bdir / "run-1"
+    r1.mkdir(parents=True, exist_ok=True)
+    _save_json(bdir / "result.json", result)
+    _save_json(r1 / "metrics.json", run_metrics)
+    return r1
+
+
+def _load_or_synthesize_baseline(
+    base_name: str,
+    spec: Mapping[str, Any],
+    task: Path,
+) -> tuple[dict[str, Any], dict[str, float], Path, Path | None]:
+    candidate = Path(base_name)
+    run_base_path = task.parent.parent / "baseline.json"
+    if not candidate.exists() and run_base_path.is_file():
+        copied_run = _synthesize_configured_baseline(_load_json(run_base_path), spec, task)
+        result = _load_json(task / "baseline" / "result.json")
+        noise_std = {str(k): 0.0 for k in spec["directions"]}
+        return result, noise_std, copied_run, None
+
     baseline = _local_path(base_name)
     require(not any(p.is_symlink() for p in baseline.rglob("*")), "Symlink in baseline evidence")
     expected = _load_json(baseline / "result.json")
@@ -170,6 +202,18 @@ def run_prepare(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
     result = aggregate_runs(spec, runs)
     _compare_baseline(result, expected, spec["directions"])
     noise_std = compute_noise_std(spec, runs)
+    shutil.copytree(baseline, task / "baseline", symlinks=True, dirs_exist_ok=True)
+    return result, noise_std, task / "baseline" / last_run_dir.name, baseline
+
+
+def run_prepare(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
+    research = _local_path(str(cfg.get("research") or "research.md"))
+    spec_path = _local_path(str(cfg.get("spec") or "research_spec.json"))
+    settings, body = parse_research_markdown(research.read_text(encoding="utf-8-sig"))
+    spec = _load_json(spec_path)
+    check_research_spec(spec)
+    base_name = str(cfg.get("baseline_dir") or settings.get("base_branch") or "baseline")
+    result, noise_std, copied_last_run, tracked_baseline = _load_or_synthesize_baseline(base_name, spec, task)
 
     argv = list(cfg.get("evaluator") or [])
     require(
@@ -184,15 +228,17 @@ def run_prepare(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
 
     fixed_raw = list(cfg.get("fixed_paths") or [])
     require(bool(fixed_raw), "Freeze the evaluation code via fixed_paths")
-    fixed = [p.as_posix() for p in (research, spec_path, baseline, *(_local_path(str(x)) for x in fixed_raw))]
+    tracked_paths: list[Path] = [research, spec_path]
+    if tracked_baseline is not None:
+        tracked_paths.append(tracked_baseline)
+    tracked_paths.extend(_local_path(str(x)) for x in fixed_raw)
+    fixed = [p.as_posix() for p in tracked_paths]
     root = _git("rev-parse", "HEAD")
     for path in fixed:
         _git("rev-parse", "--verify", f"{root}:{path}")
 
     shutil.copyfile(research, task / "research.md")
     shutil.copyfile(spec_path, task / "research_spec.json")
-    shutil.copytree(baseline, task / "baseline", symlinks=True, dirs_exist_ok=True)
-    copied_last_run = task / "baseline" / last_run_dir.name
     return {
         "root": root,
         "limits": settings,

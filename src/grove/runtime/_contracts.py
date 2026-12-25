@@ -198,6 +198,7 @@ class TaskRow:
     timeout_seconds: float | None = None
     dispatch_count: int = 0
     retry_count: int = 0
+    max_retries: int = 0
     parent_task_id: str | None = None
     ref_task_ids_json: str = "[]"
     worktree_path: str | None = None
@@ -502,7 +503,8 @@ class WaitOutcome:
 
                 default_instruction = (
                     "RUN STILL ACTIVE (wait window expired without a state change). "
-                    f"Do NOT end your response or go idle. Immediately call grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
+                    "Do NOT end your response or go idle. Immediately call "
+                    f"grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
                     "again to continue monitoring until terminal == true."
                 )
                 object.__setattr__(self, "instruction", default_instruction)

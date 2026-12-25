@@ -234,6 +234,7 @@ class _DeliveryContext(ContextProtocol):
         commits: CommitQueryProtocol,
         rng: random.Random,
         panel_validator: PanelValidatorProtocol,
+        baseline: Mapping[str, Any] | None = None,
     ) -> None:
         self._wall_seconds = wall_seconds
         self.state = state
@@ -244,6 +245,7 @@ class _DeliveryContext(ContextProtocol):
         self.commits = commits
         self.rng = rng
         self._panel_validator = panel_validator
+        self._initial_baseline: dict[str, Any] | None = dict(baseline) if isinstance(baseline, Mapping) else None
         self._published_payload: tuple[list[dict[str, Any]], list[PanelValidationIssue]] | None = None
         self._pending_collections: list[Any] = []
         # The baseline the method set during this event, written to the run directory once it has committed
@@ -255,6 +257,11 @@ class _DeliveryContext(ContextProtocol):
     @property
     def wall_seconds(self) -> float:
         return self._wall_seconds
+
+    @property
+    def baseline(self) -> Mapping[str, Any] | None:
+        active = self._pending_baseline if self._pending_baseline is not None else self._initial_baseline
+        return MappingProxyType(dict(active)) if active is not None else None
 
     def set_baseline(self, label: str | None, metrics: Any, task_id: str | None = None) -> None:
         self._pending_baseline = baseline_record(label, metrics, task_id=task_id)

@@ -23,7 +23,9 @@ from grove.api import (
     TaskDone,
     TaskFailed,
     collect_records,
+    get_baseline,
     prepare_baseline,
+    resolve_metric,
     set_baseline,
     thaw_json_value,
 )
@@ -132,6 +134,13 @@ class MCTS(Method):
         ctx.headline(f"MCTS 0/{ctx.inputs['max_total_tasks']} · 初始化并行搜索树", notify=False)
         if rmode:
             return [self._make_prepare_task(ctx)]
+        pre = get_baseline(ctx)
+        if pre is not None:
+            s["tree"]["nodes"]["root"]["metrics"] = dict(pre["values"])
+            found = resolve_metric(pre["values"], effective_score_key(ctx))
+            if found is not None:
+                s["baseline_score"] = float(found.value)
+                s["best_score"] = float(found.value)
         return self.refill(ctx)
 
     def _on_prepare_task(self, ctx: ContextProtocol, event: TaskDone | TaskFailed) -> list[Action]:

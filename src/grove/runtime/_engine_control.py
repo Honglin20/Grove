@@ -28,6 +28,8 @@ from grove.runtime._engine_context import (
     write_stall_state,
 )
 from grove.runtime._engine_launch import prune_worktrees_safely
+from grove.runtime.baseline import read_baseline
+from grove.runtime.driver import bump_driver_progress, mark_driver_yielded
 from grove.runtime.loader import parse_method_manifest, resolve_method_dir
 from grove.runtime.notes import enqueue_user_note
 from grove.runtime.plan import task_display_title
@@ -37,7 +39,6 @@ from grove.runtime.schedule import (
     reclaim_exited_agents,
     validate_and_record_done,
 )
-from grove.runtime.driver import bump_driver_progress, mark_driver_yielded
 from grove.runtime.store import SQLiteStore, write_json_atomic
 from grove.spec import (
     DEFAULT_WAIT_SECONDS,
@@ -70,14 +71,15 @@ def _build_next_step_instruction(
     if dispatches:
         return (
             f"Launch all {len(dispatches)} dispatched task(s) in parallel in the background, then DO NOT end "
-            f"your response or go idle — immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}) and "
+            "your response or go idle — immediately call "
+            f"grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}) and "
             f"re-call grove_next(run_id={run_id!r}) once terminal == true."
         )
     if wait_needed:
         return (
             f"Run {run_id!r} is still active ({status}) with in-flight work. DO NOT end your response or go idle "
-            f"— immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}), keep calling grove_wait while "
-            f"terminal == false, and call grove_next(run_id={run_id!r}) once terminal == true."
+            f"— immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}), keep calling "
+            f"grove_wait while terminal == false, and call grove_next(run_id={run_id!r}) once terminal == true."
         )
     return f"Call grove_next(run_id={run_id!r}) again to check for newly ready work or terminal status."
 
@@ -376,6 +378,7 @@ def _run_stop_on_finish(
             commits=_StoreCommitQuery(store, run.run_id),
             rng=random.Random(f"{run.seed}:stop"),
             panel_validator=engine.panel_validator,
+            baseline=read_baseline(rdir),
         )
         try:
             loaded.instance.on_finish(ctx, "stopped")

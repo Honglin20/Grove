@@ -23,7 +23,9 @@ from grove.api import (
     TaskDone,
     TaskFailed,
     collect_records,
+    get_baseline,
     prepare_baseline,
+    resolve_metric,
     set_baseline,
     thaw_json_value,
 )
@@ -186,6 +188,15 @@ class Evotrias(Method):
             best_raw_score=None,
             bare=0,
         )
+        if not rmode:
+            pre = get_baseline(ctx)
+            if pre is not None:
+                s["baseline"] = dict(pre["values"])
+                found = resolve_metric(pre["values"], effective_score_key(ctx))
+                if found is not None:
+                    v = float(found.value)
+                    s["best_raw_score"] = v
+                    s["best_fitness"] = -v if effective_direction(ctx) == "min" else v
         ctx.publish(lineage.panels(s))
         if rmode:
             return [self._make_prepare_task(ctx)]

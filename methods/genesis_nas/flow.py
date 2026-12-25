@@ -2,16 +2,32 @@
 
 import json
 import math
+import subprocess
+from pathlib import Path
 
-from grove.api import Attention, Finish, Method, Note, Resumed, Started, Task, TaskFailed, set_baseline, thaw_json_value
+from grove.api import (
+    Attention,
+    Finish,
+    Method,
+    Note,
+    Resumed,
+    Started,
+    Task,
+    TaskFailed,
+    get_baseline,
+    resolve_metric,
+    set_baseline,
+    thaw_json_value,
+)
 
 from . import orders, research
 from .contracts import (
     admit,
+    chain,
     children,
     effective_cfg,
     gate,
-     inside,
+    inside,
     is_research_contract,
     objective,
     rank,
@@ -287,6 +303,63 @@ def _task(ctx, n, event):
     return _measure(ctx, n, n["stage"], out, event.task.id)
 
 
+def _inspect_project_checkout(project_dir: Path, scope: str) -> tuple[str, dict[str, str]]:
+    head = "HEAD"
+    if (project_dir / ".git").exists():
+        try:
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"],
+                cwd=project_dir,
+                text=True,
+                encoding="utf-8",
+            ).strip()
+        except Exception:
+            head = "HEAD"
+    ancestors = set(chain(scope))
+    records: dict[str, str] = {}
+    if project_dir.is_dir():
+        for candidate in sorted(project_dir.rglob("CONTEXT.md")):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            rel = candidate.relative_to(project_dir).as_posix()
+            if rel in ancestors or inside(rel, scope):
+                body = candidate.read_text(encoding="utf-8")
+                records[rel] = (
+                    body if len(body) <= 4096 else body[:4096] + "\n[Excerpt. Read the full contract with git show.]"
+                )
+    return head, records
+
+
+def _try_adopt_configured_baseline(ctx, baseline):
+    pre = get_baseline(ctx)
+    if pre is None:
+        return None
+    cfg = effective_cfg(ctx)
+    s = ctx.state
+    pre_metrics = dict(pre["values"])
+    for key in (cfg["primary_metric"], cfg["secondary_metric"], "params", "latency_ms", "proxy_score"):
+        if key and key not in pre_metrics:
+            found = resolve_metric(pre["values"], key)
+            if found is not None:
+                pre_metrics[key] = float(found.value)
+    p_key = cfg["primary_metric"]
+    s_key = cfg["secondary_metric"]
+    has_primary = (p_key in pre_metrics) or (not cfg["train_cmd"] and "proxy_score" in pre_metrics)
+    if not (has_primary and s_key in pre_metrics):
+        return None
+    head, ctx_records = _inspect_project_checkout(Path(ctx.paths.project_dir), cfg["module_root"])
+    baseline.update(base=head, commit=head, probe=dict(pre_metrics))
+    if cfg["train_cmd"] and p_key in pre_metrics:
+        baseline["train"] = {p_key: pre_metrics[p_key]}
+    s["score_source"] = p_key if (cfg["train_cmd"] or p_key in pre_metrics) else "proxy_score"
+    baseline["scores"] = objective(cfg, baseline["probe"], baseline.get("train", {}), s["score_source"])
+    point = {k: baseline[k] for k in ("id", "commit", "task", "scores")}
+    admit(cfg, s, point)
+    s["current"] = point
+    s["contexts"] = ctx_records
+    return _outcome(ctx, baseline, "accepted", f"Pareto {point['scores']}")
+
+
 def _on_prepare(ctx, event):
     s = ctx.state
     s["preparing"] = False
@@ -300,6 +373,9 @@ def _on_prepare(ctx, event):
     baseline = orders.node(s, "baseline", cfg["module_root"], cfg["goal"])
     baseline["task"] = None
     s["baseline"] = baseline["id"]
+    adopted = _try_adopt_configured_baseline(ctx, baseline)
+    if adopted is not None:
+        return adopted
     return [orders.script(ctx, baseline, "probe")]
 
 
@@ -329,6 +405,9 @@ def _on_started(ctx):
     baseline = orders.node(s, "baseline", ctx.inputs["module_root"], ctx.inputs["goal"])
     baseline["task"] = None
     s["baseline"] = baseline["id"]
+    adopted = _try_adopt_configured_baseline(ctx, baseline)
+    if adopted is not None:
+        return adopted
     return [orders.script(ctx, baseline, "probe")]
 
 

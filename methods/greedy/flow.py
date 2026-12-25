@@ -32,7 +32,9 @@ from grove.api import (
     TaskDone,
     TaskFailed,
     collect_records,
+    get_baseline,
     prepare_baseline,
+    resolve_metric,
     set_baseline,
     thaw_json_value,
 )
@@ -137,6 +139,13 @@ class Greedy(Method):
         if rmode:
             ctx.state["preparing"] = True
             return [self._make_prepare_task(ctx)]
+        pre = get_baseline(ctx)
+        if pre is not None:
+            ctx.state["baseline"] = dict(pre["values"])
+            found = resolve_metric(pre["values"], effective_score_key(ctx))
+            if found is not None:
+                ctx.state["best_score"] = float(found.value)
+                ctx.state["first_score"] = float(found.value)
         return self._refill(ctx)
 
     def _on_prepare_event(self, ctx: ContextProtocol, event: TaskDone | TaskFailed) -> list[Action]:
@@ -587,11 +596,7 @@ class Greedy(Method):
 
         parent_id = resolve_anchor_parent(s, user_note) if tag == "user" else anchor
         parent_cand = s["candidates"].get(parent_id) if parent_id else None
-        anchor_score = (
-            parent_cand["score"]
-            if parent_cand is not None
-            else (s["best_score"] if s.get("research_mode") else None)
-        )
+        anchor_score = parent_cand["score"] if parent_cand is not None else s["best_score"]
         gen = (int(parent_cand["gen"]) + 1) if parent_cand is not None else 0
         focus_name = assign_diversified_focus(ctx, parent_id=parent_id, tag=tag)
         min_col = (int(parent_cand["col"]) + 1) if parent_cand is not None else 0

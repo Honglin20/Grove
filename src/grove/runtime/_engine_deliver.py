@@ -30,7 +30,7 @@ from grove.runtime._engine_context import (
     compute_and_apply_metrics,
     write_stall_state,
 )
-from grove.runtime.baseline import write_baseline
+from grove.runtime.baseline import read_baseline, write_baseline
 from grove.runtime.loader import LoadedMethod
 from grove.runtime.patterns import patterns_record, write_patterns
 from grove.runtime.store import SQLiteStore, write_json_atomic
@@ -40,6 +40,7 @@ from grove.spec import (
     FailReason,
     JobStatus,
     RunStatus,
+    TaskKind,
     TaskStatus,
 )
 
@@ -254,6 +255,7 @@ def _insert_scheduled_task(
             env_json=json.dumps(t_dict["env"] or {}, ensure_ascii=False),
             meta_json=json.dumps(t_dict["meta"], ensure_ascii=False),
             timeout_seconds=act.timeout_seconds,
+            max_retries=act.max_retries,
             parent_task_id=parent_tid,
             ref_task_ids_json=json.dumps(ref_tids, ensure_ascii=False),
             created_event_seq=seq,
@@ -331,6 +333,7 @@ def _build_delivery_context(scope: DeliverScope, run: RunRow, seq: int) -> _Deli
         commits=_StoreCommitQuery(scope.store, scope.run_id),
         rng=random.Random(f"{run.seed}:{seq}"),
         panel_validator=scope.engine.panel_validator,
+        baseline=read_baseline(scope.rdir),
     )
 
 
@@ -492,11 +495,79 @@ def _flush_side_effects(scope: DeliverScope, flush: _EventFlush) -> bool:
     return False
 
 
+def _contain_method_failure(scope: DeliverScope, ev_row: EventRow, err_msg: str) -> EventRow | None:
+    """Contain an ``on_event`` exception: convert a rejected ``TASK_DONE`` into ``TASK_FAILED``; else ``ATTENTION``."""
+    now = time.time()
+    if ev_row.kind is EventKind.TASK_DONE and ev_row.task_id:
+        with scope.store.transaction():
+            cur_run = scope.store.get_run(scope.run_id)
+            if cur_run is None:
+                return None
+            t_row = scope.store.get_task(scope.run_id, ev_row.task_id)
+            reason = (
+                FailReason.AGENT_FAILED
+                if (t_row is not None and t_row.kind is TaskKind.AGENT)
+                else FailReason.EXIT
+            )
+            if t_row is not None:
+                scope.store.update_task(
+                    replace(
+                        t_row,
+                        status=TaskStatus.FAILED,
+                        error_reason=reason,
+                        error_message=err_msg,
+                        finished_at=now,
+                    )
+                )
+            cur_run.event_cursor = max(cur_run.event_cursor, ev_row.seq)
+            cur_run.updated_at = now
+            scope.store.update_run(cur_run)
+            scope.store.mark_event_delivered(
+                scope.run_id,
+                ev_row.seq,
+                state_json=cur_run.state_json,
+                delivered_at=now,
+            )
+            orig_payload = json.loads(ev_row.payload_json or "{}")
+            fail_ev = scope.store.enqueue_event(
+                scope.run_id,
+                EventKind.TASK_FAILED,
+                task_id=ev_row.task_id,
+                created_at=now,
+                idempotency_key=f"task_contract_fail:{ev_row.seq}",
+                payload={
+                    "reason": str(reason),
+                    "message": err_msg,
+                    "output_json": orig_payload.get("output_json") or {},
+                    "exit_code": orig_payload.get("exit_code"),
+                    "duration": float(orig_payload.get("duration") or 0.0),
+                    "log_path": orig_payload.get("log_path"),
+                    "finished_at": now,
+                },
+            )
+        append_run_logs(scope.rdir, ev_row.seq, [f"[on_event_contract_rejected] {err_msg}"])
+        return fail_ev
+
+    with scope.store.transaction():
+        cur_run = scope.store.get_run(scope.run_id)
+        if cur_run is not None:
+            cur_run.status = RunStatus.ATTENTION
+            cur_run.attention_message = err_msg
+            cur_run.waiter_lease_until = None
+            cur_run.updated_at = now
+            scope.store.update_run(cur_run)
+    append_run_logs(scope.rdir, ev_row.seq, [f"[on_event_rollback] {err_msg}"])
+    return None
+
+
 def phase2_deliver(scope: DeliverScope) -> None:
     """Process each undelivered event in ``seq`` order inside one ``BEGIN IMMEDIATE`` transaction."""
     (scope.rdir / "work").mkdir(parents=True, exist_ok=True)
-    undelivered = scope.store.list_undelivered_events(scope.run_id)
-    for ev_row in undelivered:
+    queue = list(scope.store.list_undelivered_events(scope.run_id))
+    idx = 0
+    while idx < len(queue):
+        ev_row = queue[idx]
+        idx += 1
         run_check = scope.store.get_run(scope.run_id)
         if run_check is None or run_check.status is not RunStatus.RUNNING:
             break
@@ -510,15 +581,10 @@ def phase2_deliver(scope: DeliverScope) -> None:
                 f"Method.on_event raised {type(failure.cause).__name__} on event #{ev_row.seq} "
                 f"({ev_row.kind}): {failure.cause}"
             )
-            with scope.store.transaction():
-                cur_run = scope.store.get_run(scope.run_id)
-                if cur_run is not None:
-                    cur_run.status = RunStatus.ATTENTION
-                    cur_run.attention_message = err_msg
-                    cur_run.waiter_lease_until = None
-                    cur_run.updated_at = time.time()
-                    scope.store.update_run(cur_run)
-            append_run_logs(scope.rdir, ev_row.seq, [f"[on_event_rollback] {err_msg}"])
+            replacement = _contain_method_failure(scope, ev_row, err_msg)
+            if replacement is not None:
+                queue.insert(idx, replacement)
+                continue
             break
 
         if flush is None:

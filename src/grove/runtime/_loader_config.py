@@ -18,7 +18,7 @@ from grove.spec import parse_duration_seconds
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 _ALLOWED_GROVE_TOP_KEYS: frozenset[str] = frozenset({"method", "run", "inputs", "output"})
 _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
-    {"max_parallel", "seed", "resources", "workspace", "budget", "dataset", "agent_idle_timeout"}
+    {"max_parallel", "seed", "resources", "workspace", "budget", "dataset", "agent_idle_timeout", "baseline"}
 )
 _ALLOWED_WORKSPACE_KEYS: frozenset[str] = frozenset(
     {"mounts", "env", "python_editable_redirect", "protected_paths", "hidden_paths"}
@@ -89,6 +89,7 @@ class ProjectConfig:
     workspace: Mapping[str, Any] = field(default_factory=dict)
     budget: Mapping[str, Any] = field(default_factory=dict)
     dataset: Mapping[str, Any] = field(default_factory=dict)
+    baseline: Mapping[str, Any] = field(default_factory=dict)
     agent_idle_timeout: str | float | None = None
     raw_inputs: Mapping[str, Any] = field(default_factory=dict)
     # What the project's jobs print as progress and as readings (``grove.yml`` ``output:``), as declared
@@ -106,6 +107,8 @@ class ProjectConfig:
         }
         if self.dataset:
             run_section["dataset"] = copy.deepcopy(dict(self.dataset))
+        if self.baseline:
+            run_section["baseline"] = copy.deepcopy(dict(self.baseline))
         if self.agent_idle_timeout is not None:
             run_section["agent_idle_timeout"] = self.agent_idle_timeout
         out: dict[str, Any] = {
@@ -224,6 +227,14 @@ def _validate_output_section(raw_output: Any) -> dict[str, Any]:
     return normalise_output(raw_output, where="grove.yml output")
 
 
+def _validate_baseline_section(raw_baseline: Any) -> dict[str, Any]:
+    if raw_baseline is None:
+        return {}
+    from grove.runtime.baseline import validate_baseline_config
+
+    return validate_baseline_config(raw_baseline)
+
+
 def load_project_config(project_dir: Path) -> ProjectConfig:
     """Read and validate ``<project_dir>/grove.yml`` (Spec v3.2 §3.5)."""
     resolved_proj = Path(project_dir).resolve()
@@ -263,6 +274,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
     cleaned_resources = _validate_resources_section(run_raw.get("resources") or {})
     cleaned_workspace = _validate_workspace_section(run_raw.get("workspace") or {})
     cleaned_budget = _validate_budget_section(run_raw.get("budget") or {})
+    cleaned_baseline = _validate_baseline_section(run_raw.get("baseline"))
     cleaned_dataset: dict[str, Any] = {}
     if run_raw.get("dataset") is not None:
         from grove.runtime._dataset_schema import parse_dataset_config
@@ -293,6 +305,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         workspace=MappingProxyType(cleaned_workspace),
         budget=MappingProxyType(cleaned_budget),
         dataset=MappingProxyType(cleaned_dataset),
+        baseline=MappingProxyType(cleaned_baseline),
         agent_idle_timeout=agent_idle_raw,
         raw_inputs=MappingProxyType(copy.deepcopy(dict(inputs_raw))),
         output=MappingProxyType(cleaned_output),
