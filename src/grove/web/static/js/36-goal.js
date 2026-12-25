@@ -74,9 +74,20 @@
     route.go(route.build({ view: "goal", runId: r.runId }, { params: { project } }));
   }
 
+  function openDocPill(el, _t, ev) {
+    ev.preventDefault();
+    const doc = el.getAttribute("data-open-doc") || null;
+    const r = route.current;
+    const project = r.project || (G.store.run && G.store.run.project_id) || null;
+    route.go(route.build({ view: "goal", runId: r.runId }, { params: { project, doc } }), {
+      replace: r.view === "goal",
+    });
+  }
+
   for (const [selector, action] of [
     ["[data-select-doc]", selectDoc],
     ["[data-open-goal]", openGoal],
+    ["[data-open-doc]", openDocPill],
   ]) {
     G.onClick(selector, action);
   }

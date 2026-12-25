@@ -29,7 +29,7 @@ from grove.web.canvas import (
     place_panels,
 )
 from grove.web.detail import deliverables_of_task
-from grove.web.documents import goal_short, goal_text, run_documents
+from grove.web.documents import goal_short, research_goal_text, run_documents
 from grove.web.files import is_number, mapping, open_db_readonly, safe_json_loads, seconds_between
 from grove.web.joblog import JobOutput, log_path_of, metrics_regex_of, patterns_of_run, read_job_output, task_output
 from grove.web.nodes import enrich_nodes, numeric_items
@@ -137,6 +137,19 @@ def _nodes_of_panels(panels: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     return out
 
 
+def _has_progress_panel(method_panels: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the method already published its own ``progress`` convergence chart with plotted points."""
+    for panel in method_panels:
+        if not isinstance(panel, Mapping) or panel.get("type") != PanelType.PROGRESS:
+            continue
+        data = mapping(panel.get("data"))
+        if any(isinstance(s, Mapping) and (s.get("points") or ()) for s in (data.get("series") or ())):
+            return True
+        if data.get("attempts"):
+            return True
+    return False
+
+
 def base_chart_panels(
     nodes: Sequence[Mapping[str, Any]],
     *,
@@ -148,15 +161,14 @@ def base_chart_panels(
     """What the base layer draws from what the nodes measured (``docs/status/2026-12-23-node-page-work-order.md``
     §4.9): ``(trend, panels)``.
 
-    The trend of the best so far is drawn wherever a node reads something with a direction. A trade-off between
-    two metrics better in opposite directions is drawn wherever a method pushed no scatter of its own. The
-    panels come validated, so one that does not pass the contract is left out; ``budget`` is how many points
-    the trend chart may carry.
+    The trend of the best so far is drawn wherever a node reads something with a direction and the method did not
+    already publish its own progress chart. A 2D Pareto trade-off scatter is drawn wherever two directed metrics
+    exist and the method pushed no scatter of its own.
     """
     measured = measured_of(nodes)  # each node's metrics, read once for both drawings
     trend = build_trend(nodes, best_metric=best_metric, baseline=baseline, measured=measured)
     made: list[dict[str, Any]] = []
-    if trend is not None:
+    if trend is not None and not _has_progress_panel(method_panels):
         made.append(trend_panel(trend, readings=readings_of(nodes, trend, measured=measured), budget=budget))
     if not any(isinstance(panel, Mapping) and panel.get("type") == PanelType.SCATTER for panel in method_panels):
         tradeoff = build_tradeoff(
@@ -194,30 +206,9 @@ def _project_id_of(project_dir: Path) -> str:
     return hashlib.sha1(str(project_dir).encode("utf-8")).hexdigest()[:12]
 
 
-def _fallback_goal_from_inputs(inputs: Mapping[str, Any], *, limit: int = 3) -> str:
-    """Concise ``key=value`` summary of scalar, non-path inputs when a run declares no goal."""
-    parts: list[str] = []
-    for key, val in inputs.items():
-        if isinstance(val, bool) or val is None:
-            continue
-        if isinstance(val, (int, float)):
-            txt = f"{val:g}" if isinstance(val, float) else str(val)
-        elif isinstance(val, str):
-            txt = val.strip()
-            if not txt or len(txt) > 32 or "/" in txt or "\\" in txt or "$" in txt:
-                continue
-        else:
-            continue
-        parts.append(f"{key}={txt}")
-        if len(parts) >= limit:
-            break
-    return " · ".join(parts)
-
-
-def _goal_of(config: Mapping[str, Any]) -> str:
-    """What the run is for: the goal the person wrote, else what the method's inputs say."""
-    goal = goal_text(config)
-    return goal if goal else _fallback_goal_from_inputs(mapping(config.get("inputs")))
+def _goal_of(config: Mapping[str, Any], project_dir: Path | None = None) -> str:
+    """What the run is for: the explicit goal, else the heading and goal statement from ``research.md``."""
+    return research_goal_text(config, project_dir)
 
 
 def _status_sentence_of(run: Mapping[str, Any], counts: Mapping[str, int]) -> str:
@@ -314,7 +305,7 @@ def build_run_summary(
         run_dir, str(run.get("status") or "running"), _status_sentence_of(run, counts), last_activity
     )
     config = mapping(safe_json_loads(run.get("config_json"), {}))
-    goal = _goal_of(config)
+    goal = _goal_of(config, proj_dir)
     panels, _issues = load_views_and_validate(run_dir)
     pinned = extract_pinned_stats(panels)
     baseline = read_baseline(run_dir)
@@ -745,7 +736,7 @@ def build_run_payload(
     events, unread_notes = _read_events(event_rows)
     progress = home_progress(pinned, nodes_with_result=sum(1 for node in nodes if node.get("metrics")))
     newest_event = str(event_rows[0]["kind"]) if event_rows else ""
-    goal = _goal_of(config)
+    goal = _goal_of(config, proj_dir)
     if job_logs is not None:
         job_logs.extend(watched_logs)
     return {

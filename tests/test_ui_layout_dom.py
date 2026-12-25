@@ -2726,6 +2726,11 @@ def test_the_goal_view_shows_each_document_as_it_is_on_file_and_keeps_its_addres
     }
     page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
     try:
+        _open_ready(page, f"{base}/#/run/r-1/overview?project={project_id}", "light")
+        assert page.locator('header.top [data-open-doc="research"]').inner_text().strip() == "research.md"
+        page.locator('header.top [data-open-doc="spec"]').click()
+        _wait_drawn(page, '[data-key="page:goal"]')
+        assert _hash(page) == f"{goal_at}&doc=spec", _hash(page)
         _open_ready(page, f"{base}/{goal_at}", "light")
         _wait_drawn(page, '[data-key="page:goal"]')
         listed = sorted(

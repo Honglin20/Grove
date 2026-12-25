@@ -7,15 +7,32 @@ from .contracts import effective_cfg, rank
 
 def _metrics(cfg, s, n):
     """What the model of ``n`` measured, the way the base layer reads it: the two numbers it is ranked by
-    first (the primary metric, then the secondary), then the model limits when they are not among them."""
+    first (the primary metric, then the secondary), else its short-probe readings when screened out."""
     scores = n.get("scores")
+    measured = {**n.get("probe", {}), **n.get("train", {})}
     if not scores:
-        return None
+        if not measured:
+            return None
+        source = s.get("score_source", cfg["primary_metric"])
+        candidates = [
+            (source, cfg["primary_direction"]),
+            (cfg["primary_metric"], cfg["primary_direction"]),
+            ("proxy_score", "max"),
+            (cfg["secondary_metric"], cfg["secondary_direction"]),
+            ("params", "min"),
+            ("latency_ms", "min"),
+        ]
+        seen = set()
+        specs = []
+        for key, direction in candidates:
+            if key and key not in seen:
+                seen.add(key)
+                specs.append((key, direction))
+        return node_metrics(measured, specs) or None
     out = [
         metric_entry(s.get("score_source", cfg["primary_metric"]), scores[0], cfg["primary_direction"]),
         metric_entry(cfg["secondary_metric"], scores[1], cfg["secondary_direction"]),
     ]
-    measured = {**n.get("probe", {}), **n.get("train", {})}
     named = {entry["id"] for entry in out}
     limits = node_metrics(measured, [("params", "min"), ("latency_ms", "min")])
     out.extend(entry for entry in limits if entry["id"] not in named)

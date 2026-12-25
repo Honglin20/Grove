@@ -69,9 +69,28 @@ def chart_card(panel: Mapping[str, Any], width: int) -> str:
     return drawn_before("card", panel, width, lambda w: str(render_panel(panel, width=w)))
 
 
+def _without_transient_activity(panel: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Strip transient job-log ``activity`` strings that ``render_panel_svg`` never draws, keeping canvas cache warm."""
+    data = panel.get("data")
+    if not isinstance(data, Mapping):
+        return panel
+    changed = False
+    clean_data = dict(data)
+    for key in ("nodes", "steps"):
+        items = data.get(key)
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+            continue
+        if any(isinstance(it, Mapping) and "activity" in it for it in items):
+            clean_data[key] = [
+                {k: v for k, v in it.items() if k != "activity"} if isinstance(it, Mapping) else it for it in items
+            ]
+            changed = True
+    return {**panel, "data": clean_data} if changed else panel
+
+
 def process_drawing(panel: Mapping[str, Any], width: int) -> tuple[str, str]:
     """The drawing and the legend of the panel the canvas shows, drawn once for its content and width."""
-    return drawn_before("canvas", panel, width, lambda w: render_panel_svg(panel, width=w))
+    return drawn_before("canvas", _without_transient_activity(panel), width, lambda w: render_panel_svg(panel, width=w))
 
 
 def _canvas(
@@ -79,11 +98,13 @@ def _canvas(
 ) -> dict[str, Any]:
     """The process canvas: a drawing that is laid out already, and the same content as data for the page."""
     svg_html, legend_html = drawing
+    sig = hashlib.sha1(svg_html.encode("utf-8")).hexdigest()[:16] if svg_html else ""
     return {
         "kind": kind,
         "title": title,
         "now_label": now_label,
         "svg_html": svg_html,
+        "canvas_sig": sig,
         "legend_html": legend_html,
         "nodes": nodes,
         "size": _svg_units(svg_html),

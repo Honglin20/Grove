@@ -412,3 +412,24 @@ def test_progress_is_counted_in_the_methods_own_units(loop):
 def test_without_a_quota_the_progress_says_how_many_not_out_of_how_many(tmp_path):
     loop = Loop(tmp_path, max_proposals=None)
     assert "total" not in _items(loop)["proposals"]
+
+
+def test_multi_primary_spec_pins_lead_best_with_companion_metrics():
+    loaded = load_method(ROOT, "evoresearch")
+    pkg = loaded.method_cls.__module__.rsplit(".", 1)[0]
+    panels_mod = importlib.import_module(f"{pkg}.panels")
+
+    state = {
+        "baseline": {"primary": {"throughput": 3.0, "reliability": 0.90}, "auxiliary": {}},
+        "spec": {"directions": {"throughput": "max", "reliability": "max"}},
+        "workers": {
+            "W0001": {
+                "stage": "completed",
+                "result": {"primary": {"throughput": 3.45, "reliability": 0.92}, "auxiliary": {}},
+            }
+        },
+    }
+    best = panels_mod._best(state, front=["W0001"])
+    assert best is not None
+    assert best["best"] is True and best["metric"] == "throughput" and best["value"] == 3.45
+    assert "W0001" in best["compare"] and "reliability=0.92" in best["compare"]

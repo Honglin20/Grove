@@ -573,16 +573,36 @@ describe("the page and its data", () => {
     );
     // What a task wrote of itself is not what the overview says
     assert.ok(!html.includes("Y".repeat(400)) && !html.includes("S".repeat(400)));
+    // Primary KPI leads with method-unit 进展 (no "已完成的任务" or "进行中的任务" primary KPI cards)
+    assert.ok(html.includes('<div class="kpi-k">进展</div>'));
+    assert.ok(!html.includes('<div class="kpi-k">已完成的任务</div>'));
+    assert.ok(!html.includes('<div class="kpi-k">进行中的任务</div>'));
     // The run's time counts from its start while it runs
     assert.match(html, /<div class="kpi"><div class="kpi-k">用时<\/div><div class="kpi-v" data-elapsed="1000">/);
-    // The top bar says what the run is for in one sentence, and has the way into the goal view
-    const long = { ...NODES, goal: "第一句话只是说项目。目标：把时延减半，准确率不降。", goal_short: "目标：把时延减半，准确率不降。", docs: [{ id: "goal", label: "目标", name: "inputs.goal" }] };
+    // The top bar says what the run is for in one sentence, and renders direct clickable document pills
+    const long = {
+      ...NODES,
+      status: "finished",
+      nodes: [NODES.nodes[0]],
+      goal: "第一句话只是说项目。目标：把时延减半，准确率不降。",
+      goal_short: "目标：把时延减半，准确率不降。",
+      docs: [
+        { id: "goal", label: "目标", name: "inputs.goal" },
+        { id: "research", label: "研究说明", name: "research.md" },
+        { id: "spec", label: "指标契约", name: "research_spec.json" },
+      ],
+    };
     const other = drawnPage([LIST, long]);
     other.page.location.hash = "#/run/r-1/overview?project=p-1";
     await other.G.renderRoute();
-    const top = other.drawings.at(-1).match(/<header class="top"[\s\S]*?<\/header>/)[0];
+    const otherHtml = other.drawings.at(-1);
+    const top = otherHtml.match(/<header class="top"[\s\S]*?<\/header>/)[0];
     assert.match(top, /<span class="goal-text" title="第一句话只是说项目。目标：把时延减半，准确率不降。">目标：把时延减半，准确率不降。<\/span>/);
     assert.match(top, /<a class="btn-ctl" href="#\/run\/r-1\/goal\?project=p-1" data-open-goal[^>]*>[^<]*<svg[^>]*>.*?<\/svg>目标与输入<\/a>/);
+    assert.match(top, /data-open-doc="research"[^>]*>research\.md<\/a>/);
+    assert.match(top, /data-open-doc="spec"[^>]*>research_spec\.json<\/a>/);
+    // Terminal run with 0 unfinished nodes keeps symmetric equal-height card saying all nodes completed
+    assert.ok(otherHtml.includes('data-key="ov-active"') && otherHtml.includes("运行已结束，全部节点均已完成"));
   });
 
   test("a node that has a result shows it against the baseline and the target, then what it delivered and its steps", async () => {

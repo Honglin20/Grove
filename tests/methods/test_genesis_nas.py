@@ -531,3 +531,30 @@ def test_progress_is_counted_in_the_methods_own_units(tmp_path):
     sim.done(plan, delegate("model/a", "model/b"))
     after = {item["id"]: item for item in sim.panels["status"]["items"]}
     assert after["nodes"]["value"] == 3 and after["nodes"]["compare"] == "本轮已分配 3 个，共 6 个"
+
+
+def test_screened_out_genesis_node_carries_measured_probe_metrics():
+    loaded = load_method(ROOT, "genesis_nas")
+    pkg = loaded.method_cls.__module__.rsplit(".", 1)[0]
+    panels_mod = importlib.import_module(f"{pkg}.panels")
+
+    cfg = {
+        "primary_metric": "accuracy",
+        "primary_direction": "max",
+        "secondary_metric": "params",
+        "secondary_direction": "min",
+    }
+    node = {
+        "id": "E0002",
+        "stage": "screened_out",
+        "scores": None,
+        "probe": {"proxy_score": 0.875, "params": 42000, "latency_ms": 0.91},
+        "train": {},
+    }
+    metrics = panels_mod._metrics(cfg, {}, node)
+    assert metrics is not None
+    assert [(m["id"], m["value"], m["direction"]) for m in metrics] == [
+        ("proxy_score", 0.875, "max"),
+        ("params", 42000, "min"),
+        ("latency_ms", 0.91, "min"),
+    ]

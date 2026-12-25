@@ -728,3 +728,41 @@ def test_node_facts_computes_percentage_delta_prioritizes_primary_metrics_and_ke
     # Second enrichment pass over the mutated panel preserves node.brief
     (node_again,) = enrich_nodes(panel, [coder, probe], BASELINE)
     assert node_again["brief"] == "将标准卷积替换为深度可分离卷积并精简分类头"
+
+
+def test_research_goal_extraction_english_sentence_split_nested_numeric_items_and_canvas_dedup(
+    server: tuple[str, Path], tmp_path: Path
+) -> None:
+    from grove.web.documents import research_goal_text
+
+    assert goal_short("Project TinyNet. Goal: halve latency without losing accuracy. Extra notes.") == (
+        "Goal: halve latency without losing accuracy."
+    )
+    proj = tmp_path / "evoproj"
+    proj.mkdir()
+    (proj / "research.md").write_text(
+        "---\nbase_branch: main\n---\n"
+        "# 链路自适应谱效率优化\n\n目标：在保持误块率不超过 10% 的前提下提升平均谱效率。\n",
+        encoding="utf-8",
+    )
+    extracted = research_goal_text({"inputs": {"research": "research.md", "spec": "research_spec.json"}}, proj)
+    assert "链路自适应谱效率优化" in extracted and "目标：" in extracted
+    assert goal_short(extracted).startswith("目标：")
+    assert research_goal_text({"inputs": {"research": "missing.md", "spec": "research_spec.json"}}, proj) == ""
+
+    # Nested unified runner & evoresearch JSON measurement outputs unwrap cleanly
+    unified = numeric_items({"metrics": {"primary": {"accuracy": 0.992}, "auxiliary": {"latency_ms": 0.64}}})
+    assert [(m["id"], m["value"]) for m in unified] == [("accuracy", 0.992), ("latency_ms", 0.64)]
+    raw_meas = json.dumps({"primary": {"se": 3.45}, "auxiliary": {"bler": 0.08}})
+    evo_meas = numeric_items({"commit": "abc", "number": 1, "measurement": raw_meas})
+    assert [(m["id"], m["value"]) for m in evo_meas] == [("se", 3.45), ("bler", 0.08)]
+
+    # have_canvas omits unchanged process_canvas SVG on polling ticks
+    base, _ = server
+    status, first = _get(f"{base}/api/run?run_id=r-1")
+    assert status == 200 and first["process_canvas"]["svg_html"].startswith("<svg")
+    sig = first["process_canvas"]["canvas_sig"]
+    assert sig
+    status2, second = _get(f"{base}/api/run?run_id=r-1&have_canvas={sig}")
+    assert status2 == 200
+    assert second["process_canvas"]["unchanged"] is True and second["process_canvas"]["svg_html"] is None

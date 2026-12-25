@@ -40,11 +40,15 @@ _LANG_BY_SUFFIX: Final[dict[str, str]] = {
 
 _SCRIPT_SUFFIXES: Final[tuple[str, ...]] = (".py", ".sh", ".ps1", ".bat", ".cmd")
 
-# Where a sentence ends
+# Where a primary sentence ends (Chinese punctuation, exclamation/question, or newline)
 _SENTENCE_END_RE: Final[re.Pattern[str]] = re.compile(r"[^。！？!?\n]+[。！？!?]?")
+# Finer clause splitter (including English '. ') used to isolate an explicit 'Goal: ...' / '目标：...' sentence
+_CLAUSE_END_RE: Final[re.Pattern[str]] = re.compile(r".+?(?:[。！？!?\n]|(?<!\d)\.(?=\s|$)|$)")
 
 # A sentence that says itself what the run is for outranks the first sentence, which often only names the project
 _GOAL_OPENINGS: Final[str] = "目标|目的|希望|想要|旨在|要求|goal|aim|purpose|objective|we want|i want"
+
+_FRONTMATTER_RE: Final[re.Pattern[str]] = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n?", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,53 @@ def _inside_project(project_dir: Path, raw: Any) -> Path | None:
     return resolved
 
 
+def research_goal_text(config: Mapping[str, Any], project_dir: Path | None = None) -> str:
+    """What the run is for: explicit ``goal_text``, else the heading and goal statement read from ``research.md``."""
+    explicit = goal_text(config)
+    if explicit or project_dir is None:
+        return explicit
+    inputs = mapping(config.get("inputs"))
+    research_path = _inside_project(project_dir, inputs.get("research") or DEFAULT_RESEARCH)
+    if research_path is None:
+        return ""
+    try:
+        with research_path.open("rb") as handle:
+            raw = handle.read(16 * 1024).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    body = _FRONTMATTER_RE.sub("", raw).strip()
+    if not body:
+        return ""
+    heading = ""
+    prose_lines: list[str] = []
+    in_fence = False
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped:
+            continue
+        if stripped.startswith("#"):
+            clean_h = stripped.lstrip("#").strip()
+            if clean_h and not heading:
+                heading = clean_h
+            continue
+        clean_p = re.sub(r"^[-*+]\s+", "", stripped).strip()
+        if clean_p:
+            prose_lines.append(clean_p)
+            if len(prose_lines) >= 6:
+                break
+    goal_line = next((ln for ln in prose_lines if re.match(_GOAL_OPENINGS, ln, re.IGNORECASE)), "")
+    if heading and goal_line:
+        return f"{heading}。{goal_line}"
+    if goal_line:
+        return goal_line
+    if heading and prose_lines:
+        return f"{heading}。{prose_lines[0]}"
+    return heading or (prose_lines[0] if prose_lines else "")
+
+
 def _script_of(project_dir: Path, argv: Any) -> Path | None:
     """The script a command line runs, when it is one inside the project (``probe.py`` of ``python probe.py``)."""
     if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)):
@@ -111,8 +162,12 @@ def goal_short(goal: Any) -> str:
     text = " ".join(str(goal or "").split())
     if not text:
         return ""
+    clauses = [part.strip() for part in _CLAUSE_END_RE.findall(text) if part.strip()]
+    explicit = next((part for part in clauses if re.match(_GOAL_OPENINGS, part, re.IGNORECASE)), None)
+    if explicit is not None:
+        return explicit[:GOAL_SHORT_LIMIT] + ("…" if len(explicit) > GOAL_SHORT_LIMIT else "")
     sentences = [part.strip() for part in _SENTENCE_END_RE.findall(text) if part.strip()]
-    chosen = next((part for part in sentences if re.match(_GOAL_OPENINGS, part, re.IGNORECASE)), sentences[0])
+    chosen = sentences[0] if sentences else text
     return chosen[:GOAL_SHORT_LIMIT] + ("…" if len(chosen) > GOAL_SHORT_LIMIT else "")
 
 
@@ -182,5 +237,6 @@ __all__ = [
     "goal_short",
     "goal_text",
     "read_run_document",
+    "research_goal_text",
     "run_documents",
 ]

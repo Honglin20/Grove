@@ -67,23 +67,52 @@ def with_unit(number: str, unit: Any) -> str:
 _NOT_READINGS: Final[frozenset[str]] = frozenset({"number", "index", "id", "attempt", "run", "seed", "pid", "port"})
 
 
+def _collect_numeric_pairs(source: Mapping[str, Any], out: list[tuple[str, float]], seen: set[str], limit: int) -> None:
+    for raw_key, raw in source.items():
+        if len(out) >= limit:
+            return
+        key = str(raw_key)
+        if not _is_number(raw) or key.strip().lower() in _NOT_READINGS or key in seen:
+            continue
+        seen.add(key)
+        out.append((key, float(raw)))
+
+
 def numeric_items(output: Any, *, limit: int = 16) -> list[dict[str, Any]]:
     """``[{id, label, value, unit}]`` of the plain numbers an evaluation wrote to its output JSON, in its order.
 
-    A key that ends in a unit (``latency_us``) gives the unit. Text, booleans, empty and nested values are not
-    results, nor is a number that only says which one this was (``_NOT_READINGS``).
+    Reads top-level numbers as well as structured ``metrics`` mappings (``{primary, auxiliary}`` or flat) and
+    JSON-encoded ``measurement`` payloads, ignoring index/identifier fields (``_NOT_READINGS``).
     """
-    items: list[dict[str, Any]] = []
     if not isinstance(output, Mapping):
-        return items
-    for raw_key, raw in output.items():
-        if not _is_number(raw) or str(raw_key).strip().lower() in _NOT_READINGS:
-            continue
-        key = str(raw_key)
-        items.append({"id": key, "label": key, "value": float(raw), "unit": split_metric_key(key)[1]})
-        if len(items) >= limit:
-            break
-    return items
+        return []
+    pairs: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    _collect_numeric_pairs(output, pairs, seen, limit)
+    nested = output.get("metrics")
+    if isinstance(nested, Mapping):
+        if isinstance(nested.get("primary"), Mapping) or isinstance(nested.get("auxiliary"), Mapping):
+            for group in ("primary", "auxiliary"):
+                sub = nested.get(group)
+                if isinstance(sub, Mapping):
+                    _collect_numeric_pairs(sub, pairs, seen, limit)
+        else:
+            _collect_numeric_pairs(nested, pairs, seen, limit)
+    meas = output.get("measurement")
+    if isinstance(meas, str) and len(meas) <= 65536 and meas.strip().startswith("{"):
+        try:
+            parsed = json.loads(meas)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            if isinstance(parsed.get("primary"), Mapping) or isinstance(parsed.get("auxiliary"), Mapping):
+                for group in ("primary", "auxiliary"):
+                    sub = parsed.get(group)
+                    if isinstance(sub, Mapping):
+                        _collect_numeric_pairs(sub, pairs, seen, limit)
+            else:
+                _collect_numeric_pairs(parsed, pairs, seen, limit)
+    return [{"id": k, "label": k, "value": v, "unit": split_metric_key(k)[1]} for k, v in pairs[:limit]]
 
 
 def _verdict(metric: Mapping[str, Any]) -> str:
