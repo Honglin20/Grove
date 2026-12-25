@@ -75,14 +75,15 @@ def _x_label(members: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
 
 
 def _curve(name: str, entry: Mapping[str, Any], baseline: Mapping[str, Any] | None, *, primary: bool) -> dict[str, Any]:
-    """One curve as a progress panel draws it: its points thinned, the metric of the baseline it is a reading of
-    where there is one, and the first of a chart marked as the primary one."""
+    """One curve as a progress panel draws it: a polyline with its points thinned, the metric of the baseline it is
+    a reading of where there is one, and the first of a chart marked as the primary one."""
     metric = metric_of(name, entry, baseline)
     return {
         "name": name,
         **({"metric": metric} if metric else {}),
         "points": entry["points"],
         "unit": entry.get("unit"),
+        "draw": "line",
         **({"role": "primary"} if primary else {}),
     }
 

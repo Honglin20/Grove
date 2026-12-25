@@ -596,16 +596,13 @@ describe("the page and its data", () => {
     assert.ok(!done.includes('class="tabs"'), "a node's page has no tabs: it is left by 返回");
     assert.match(
       done,
-      /<th>指标<\/th><th class="r">本方案<\/th><th class="r">基线<\/th><th class="r">目标<\/th><th>判定<\/th>/,
+      /<th>指标<\/th><th class="r">本方案<\/th><th class="r">基线<\/th><th class="r">较基线<\/th><th class="r">目标<\/th><th>判定<\/th>/,
     );
     assert.match(
       done,
-      /<td>accuracy<span class="cell-sub">越大越好<\/span><\/td><td class="r nowrap mono">98\.99%<\/td><td class="r nowrap mono">99\.14%<\/td><td class="r nowrap mono">—<\/td><td><span class="verdict" data-tone="bad">未达标<\/span><\/td>/,
+      /<td>accuracy<span class="cell-sub">越大越好<\/span><\/td><td class="r nowrap mono">98\.99%<\/td><td class="r nowrap mono">99\.14%<\/td><td class="r nowrap mono"><span class="nd-delta" data-tone="bad">-0\.15%<\/span><\/td><td class="r nowrap mono">—<\/td><td><span class="verdict" data-tone="bad">未达标<\/span><\/td>/,
     );
-    assert.match(
-      done,
-      /<tr class="clickable" data-key="artifact:t-0001" data-open-task="t-0001" tabindex="0"><td>把通道数减半<\/td><td class="nowrap"><span class="chip" data-tone="good"><i class="dot"><\/i>完成<\/span><\/td><\/tr>/,
-    );
+    assert.match(done, /data-key="node-artifacts"[\s\S]*?主要交付件[\s\S]*?评估方案 c1/);
     assert.equal((done.match(/data-key="step:t-000\d"/g) || []).length, 2);
     // The page is on screen before the curves of its evaluation are asked for (they are asked for after
     // the drawing): a placeholder stands where they will be
@@ -615,8 +612,12 @@ describe("the page and its data", () => {
     assert.ok(!drawings.at(-1).includes("指标曲线"));
   });
 
-  test("a node at work shows what it is doing, how far along it is and for how long; its evaluation's curves are asked for apart", async () => {
-    const { page, drawings } = drawnPage([LIST, NODES]);
+  test("a node at work shows what it is doing, how far along it is and for how long; its live job's curves are asked for apart", async () => {
+    const { page, drawings, asked: liveAsked } = drawnPage([
+      LIST,
+      NODES,
+      { task_id: "t-0003", metrics_charts: [{ title: "train_loss", svg_html: "<svg data-live-train></svg>", legend_html: "" }] },
+    ]);
     page.location.hash = "#/run/r-1/node/c2?project=p-1";
     await page.Grove.renderRoute();
     const running = drawings.at(-1);
@@ -624,8 +625,12 @@ describe("the page and its data", () => {
       running,
       /<h2 class="card-title">当前活动<\/h2><\/div>\s*<div class="activity"><div class="activity-text">训练方案 · epoch 1\/2 · loss=0\.31<\/div><div class="pgbar"><span class="pgbar-track"><i style="width:50%"><\/i><\/span><span class="pgbar-label">epoch 1\/2<\/span><\/div><dl class="kv-grid kv-elapsed"><dt>已用时间<\/dt><dd><span data-elapsed="[\d.]+">[^<]*<\/span><\/dd><\/dl><\/div>/,
     );
-    // The page was drawn before anything but the run was read: no task's detail was asked for
+    // The page was drawn before anything but the run was read: no task's detail was asked for synchronously
     assert.equal(drawings.length, 2, "the placeholder, the page");
+    await later();
+    assert.match(liveAsked.find((url) => url.startsWith("/api/task?")), /[?&]task_id=t-0003[&?]/);
+    assert.match(drawings.at(-1), /<svg data-live-train><\/svg>/);
+
     const withCurve = drawnPage([LIST, NODES, { task_id: "t-0002", metrics_charts: [{ title: "loss", svg_html: "<svg data-loss></svg>", legend_html: "<div class='glegend'></div>" }] }]);
     withCurve.page.location.hash = "#/run/r-1/node/c1?project=p-1";
     await withCurve.G.renderRoute();
@@ -644,6 +649,86 @@ describe("the page and its data", () => {
     const widthOf = (url, name) => Number(new URLSearchParams(url.split("?")[1]).get(name));
     assert.ok(widthOf(taskRead, "w") >= 480);
     assert.ok(widthOf(taskRead, "w") <= widthOf(runRead, "w"));
+  });
+
+  test("a multi-stage node shows brief, true deliverables, and stage pills defaulting to the live training stage", async () => {
+    const multiRun = {
+      ...NODES,
+      nodes: [
+        {
+          id: "c9",
+          title: "深度可分离卷积",
+          brief: "将前两层标准卷积替换为深度可分离卷积，探测通过后启动完整训练。",
+          label: "c9",
+          state: "running",
+          stage: { label: "完整训练" },
+          metrics: [{ id: "latency_ms", label: "latency", value: 0.65, unit: "ms", baseline: 1.351, delta_text: "-51.89%", delta_tone: "good", verdict: "达标", direction: "min" }],
+          summary: "latency 0.65 ms（基线 1.351 ms）达标",
+          activity: "完整训练 · step 12/20",
+          progress: { done: 12, total: 20, percent: 60, label: "step 12/20" },
+          task_ids: ["t-10", "t-11", "t-12"],
+          evaluated_at: 1500,
+        },
+      ],
+      all_tasks: [
+        {
+          task_id: "t-10",
+          name: "coder",
+          role: "coder",
+          kind: "agent",
+          display_title: "实现深度可分离卷积",
+          status: "done",
+          created_at: 1100,
+          started_at: 1200,
+          finished_at: 1400,
+          duration: 200,
+          has_artifact: true,
+          head_commit: "a1b2c3d4e5f6",
+          diff_stat: "1 file changed, 18 insertions(+), 9 deletions(-)",
+          changed_files: ["model.py"],
+          deliverables: [{ path: "impl.json", exists: true, size_bytes: 210 }],
+        },
+        {
+          task_id: "t-11",
+          name: "probe",
+          kind: "script",
+          display_title: "快训探测 c9",
+          status: "done",
+          created_at: 1410,
+          started_at: 1420,
+          finished_at: 1500,
+          duration: 80,
+          result: [{ id: "latency_ms", label: "latency", value: 0.65 }],
+        },
+        {
+          task_id: "t-12",
+          name: "train",
+          kind: "script",
+          display_title: "完整训练 c9",
+          status: "running",
+          created_at: 1510,
+          started_at: 1520,
+        },
+      ],
+    };
+    const { page, drawings, asked } = drawnPage([
+      LIST,
+      multiRun,
+      { task_id: "t-12", metrics_charts: [{ title: "acc", svg_html: "<svg data-full-train></svg>", legend_html: "" }] },
+    ]);
+    page.location.hash = "#/run/r-1/node/c9?project=p-1";
+    await page.Grove.renderRoute();
+    await later();
+    const html = drawings.at(-1);
+    assert.match(html, /data-key="node-brief"[^>]*>将前两层标准卷积替换为深度可分离卷积/);
+    assert.match(html, /data-key="node-live-activity"[\s\S]*?完整训练 · step 12\/20/);
+    assert.match(html, /data-node-stage="t-11"[\s\S]*?快训探测 c9/);
+    assert.match(html, /class="stage-pill on" data-node-stage="t-12"[\s\S]*?完整训练 c9/);
+    assert.match(asked.find((url) => url.startsWith("/api/task?")), /[?&]task_id=t-12[&?]/);
+    assert.match(html, /<svg data-full-train><\/svg>/);
+    assert.match(html, /代码改动[\s\S]*?a1b2c3d[\s\S]*?model\.py/);
+    assert.match(html, /方案与交付文档[\s\S]*?impl\.json/);
+    assert.match(html, /评测与训练日志[\s\S]*?查看日志/);
   });
 
   test("a task's page is the node's page with one step: what came of it, its curves, how it ran, and what there is to read", async () => {

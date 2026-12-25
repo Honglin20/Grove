@@ -283,17 +283,41 @@ def _dispatch_history(
     return out
 
 
-def _deliverables_of(task_dir: Path, names: Any) -> list[dict[str, Any]]:
-    """The files a task promised: each with whether it is there and how big it is."""
-    if not isinstance(names, list):
-        return []
+_INTERNAL_TASK_FILES: frozenset[str] = frozenset(
+    {
+        "order.md",
+        "plan.md",
+        "job.log",
+        "output.json",
+        "patch.diff",
+        "execution.json",
+        "command.json",
+        "research.md",
+        "research_spec.json",
+    }
+)
+
+
+def deliverables_of_task(task_dir: Path, names: Any) -> list[dict[str, Any]]:
+    """The files a task promised, plus any non-internal top-level deliverable written in ``task_dir``."""
     out: list[dict[str, Any]] = []
-    for rel in names:
-        if not isinstance(rel, str):
-            continue
-        path = task_dir / rel
-        exists = path.is_file()
-        out.append({"path": rel, "exists": exists, "size_bytes": path.stat().st_size if exists else 0})
+    seen: set[str] = set()
+    if isinstance(names, list):
+        for rel in names:
+            if not isinstance(rel, str) or not rel.strip():
+                continue
+            seen.add(rel)
+            path = task_dir / rel
+            exists = not path.is_symlink() and path.is_file()
+            out.append({"path": rel, "exists": exists, "size_bytes": path.stat().st_size if exists else 0})
+    if task_dir.is_dir():
+        for entry in sorted(task_dir.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            if name.startswith(".") or name in _INTERNAL_TASK_FILES or name in seen:
+                continue
+            if not entry.is_symlink() and entry.is_file():
+                seen.add(name)
+                out.append({"path": name, "exists": True, "size_bytes": entry.stat().st_size})
     return out
 
 
@@ -315,23 +339,31 @@ _JOB_FACTS: dict[str, Any] = {
 
 
 def _job_facts(
-    td: Mapping[str, Any], run_dir: Path, title: str, *, width: int, patterns: OutputPatterns
+    td: Mapping[str, Any],
+    run_dir: Path,
+    title: str,
+    *,
+    width: int,
+    patterns: OutputPatterns,
+    log_file: Path | None = None,
 ) -> dict[str, Any]:
     """What a task's job said (``docs/status/2026-12-23-node-page-work-order.md`` §4.5): the numbers it reported
     when it finished, how far along it is and what it printed last while it runs, and the curves of what it
     printed, read with the run's ``patterns`` and against the run's baseline. ``warnings`` says where one of the
     numbers it reported looks not to be in the unit of the run's baseline (§4.2 of the work order)."""
-    if str(td.get("kind")) != "script":
+    is_script = str(td.get("kind")) == "script"
+    resolved_log = log_file if log_file is not None else (log_path_of(td, run_dir) if is_script else None)
+    if not is_script and (resolved_log is None or not resolved_log.is_file()):
         return dict(_JOB_FACTS)
     running = task_status(td) == "running"
     # A job that is over will print no more: its last line is read as it is, ended or not
     declared = patterns.with_regexes(metrics_regex_of(td))
-    output = read_job_output(log_path_of(td, run_dir), declared, whole=True, final=not running)
+    output = read_job_output(resolved_log, declared, whole=True, final=not running)
     baseline = read_baseline(run_dir)
     charts = metrics_charts(output.series, baseline, width=width)
     if not running:
         done = str(td.get("status")) == "done"
-        result = numeric_items(safe_json_loads(td.get("output_json"), {})) if done else []
+        result = numeric_items(safe_json_loads(td.get("output_json"), {})) if (is_script and done) else []
         return {
             "result": result,
             "progress": None,
@@ -387,7 +419,7 @@ def build_task_detail(
             head_commit=td.get("head_commit"),
         )
     )
-    deliverables = _deliverables_of(task_dir, safe_json_loads(td.get("deliverables_json"), []))
+    deliverables = deliverables_of_task(task_dir, safe_json_loads(td.get("deliverables_json"), []))
     changed_files = [
         {"path": f["path"], "additions": f["additions"], "deletions": f["deletions"]} for f in parsed_files
     ]
@@ -410,7 +442,7 @@ def build_task_detail(
         "title": td.get("title"),
         "plan": plan,
         "display_title": title,
-        **_job_facts(td, run_dir, title, width=chart_width, patterns=patterns),
+        **_job_facts(td, run_dir, title, width=chart_width, patterns=patterns, log_file=log_file),
         "kind": td["kind"],
         "role": td.get("role"),
         "status": td["status"],
@@ -440,6 +472,7 @@ def build_task_detail(
 
 __all__ = [
     "build_task_detail",
+    "deliverables_of_task",
     "enrich_transcript",
     "locate_agent_transcript",
     "read_agent_transcript",

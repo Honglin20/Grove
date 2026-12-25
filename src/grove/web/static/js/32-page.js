@@ -49,6 +49,26 @@
   }
 
   const figureCell = (text) => `<td class="r nowrap mono">${esc(text)}</td>`;
+  const isNumber = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
+
+  function deltaToneOf(direction, diff) {
+    if (direction === "min") return diff < 0 ? "good" : "bad";
+    if (direction === "max") return diff > 0 ? "good" : "bad";
+    return "";
+  }
+
+  function deltaCell(m) {
+    let txt = m.delta_text || "";
+    let tone = m.delta_tone || "";
+    if (!txt && isNumber(m.value) && isNumber(m.baseline) && Math.abs(Number(m.baseline)) > 1e-12) {
+      const diff = Number(m.value) - Number(m.baseline);
+      const pct = (diff / Math.abs(Number(m.baseline))) * 100;
+      txt = Math.abs(pct) < 0.005 ? "持平" : `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+      tone = Math.abs(pct) < 0.005 ? "" : deltaToneOf(m.direction, diff);
+    }
+    if (!txt) return figureCell("—");
+    return `<td class="r nowrap mono"><span class="nd-delta"${tone ? ` data-tone="${esc(tone)}"` : ""}>${esc(txt)}</span></td>`;
+  }
 
   // One metric of the node: what it measured, against the run's baseline and the target, and whether it holds
   function metricRow(m) {
@@ -57,7 +77,7 @@
     const verdict = met
       ? `<span class="verdict" data-tone="${m.verdict === "达标" ? "good" : "bad"}">${esc(m.verdict)}</span>`
       : '<span class="dim">—</span>';
-    return `<tr data-key="metric:${esc(m.id || m.label || "")}"><td>${esc(m.label || m.id || "")}${way ? `<span class="cell-sub">${way}</span>` : ""}</td>${figureCell(withUnit(m.value, m.unit))}${figureCell(withUnit(m.baseline, m.unit))}${figureCell(withUnit(m.target, m.unit))}<td>${verdict}</td></tr>`;
+    return `<tr data-key="metric:${esc(m.id || m.label || "")}"><td>${esc(m.label || m.id || "")}${way ? `<span class="cell-sub">${way}</span>` : ""}</td>${figureCell(withUnit(m.value, m.unit))}${figureCell(withUnit(m.baseline, m.unit))}${deltaCell(m)}${figureCell(withUnit(m.target, m.unit))}<td>${verdict}</td></tr>`;
   }
 
   // What looks like a reading not in the unit of the run's baseline (the server's ``warnings``): said in full
@@ -68,18 +88,24 @@
     return `<div class="activity-text warn" data-key="result-warning" role="status">${icon("alert", 15)}<span>${esc(said.join("；"))}</span></div>`;
   }
 
+  function nodeBriefBlock(node) {
+    const brief = String((node && node.brief) || "").trim();
+    if (!brief || brief === String((node && node.title) || "").trim()) return "";
+    return `<p class="node-brief" data-key="node-brief">${esc(brief)}</p>`;
+  }
+
   // What the node measured: a row for each metric
   function metricsCard(node) {
     const at = node.evaluated_at ? `<span class="sec-n">${esc(fmtDateTimeSeconds(node.evaluated_at))} 评测</span>` : "";
     const warning = warningText(node.warnings);
+    const brief = nodeBriefBlock(node);
     return `<section class="card" data-key="node-result">
         <div class="card-h"><h2 class="card-title">结果</h2>${at}</div>
-        <div class="tbl-scroll"><table class="bt metrics"><thead><tr><th>指标</th><th class="r">本方案</th><th class="r">基线</th><th class="r">目标</th><th>判定</th></tr></thead><tbody>${node.metrics.map(metricRow).join("")}</tbody></table></div>
+        ${brief}
+        <div class="tbl-scroll"><table class="bt metrics"><thead><tr><th>指标</th><th class="r">本方案</th><th class="r">基线</th><th class="r">较基线</th><th class="r">目标</th><th>判定</th></tr></thead><tbody>${node.metrics.map(metricRow).join("")}</tbody></table></div>
         ${warning ? `<div class="activity">${warning}</div>` : ""}
       </section>`;
   }
-
-  const isNumber = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
 
   // How far along something is, as a bar: the share the output named, else done of total
   function progressBar(progress) {
@@ -129,16 +155,17 @@
     ];
   }
 
-  // What the node is doing now, it having no result yet; with nothing to say either, what there is of it
-  function activityCard(node, tasks) {
+  // What the node is doing now; ``key`` distinguishes the primary card from a companion live card below prior metrics
+  function activityCard(node, tasks, key = "node-result", showBrief = true) {
     const running = node.state === "running";
     const unfinished = node.state === "unfinished";
     const [from, until] = spanOf(tasks);
-    // A node the method left running where the run is over stopped when the run did
     const stopped = unfinished ? Number((store.run && store.run.finished_at) || 0) || until : until;
     const took = `<dl class="kv-grid kv-elapsed"><dt>已用时间</dt><dd>${elapsed(from, running ? undefined : stopped)}</dd></dl>`;
-    return `<section class="card" data-key="node-result">
+    const brief = showBrief ? nodeBriefBlock(node) : "";
+    return `<section class="card" data-key="${esc(key)}">
         <div class="card-h"><h2 class="card-title">${running ? "当前活动" : unfinished ? "未完成" : "结果"}</h2></div>
+        ${brief}
         <div class="activity">${activityLines(node, tasks).join("")}${took}</div>
       </section>`;
   }
@@ -146,21 +173,28 @@
   // ---------- the curves of what an evaluation or a job printed ----------
 
   // The curves of a task's job, each a chart card: a placeholder while the detail is being read, and nothing
-  // once it is read and the job printed no curve
-  function chartsCard(taskId) {
+  // once it is read and the job printed no curve (unless multiple stages exist, so the person can switch stages)
+  function chartsCard(taskId, stages) {
     if (!taskId) return "";
     const d = detail.taskOf(taskId);
     const charts = (d && d.metrics_charts) || [];
-    if (d && !charts.length) return "";
-    const cards = d
-      ? charts
-          .map(
-            (c, i) =>
-              `<section class="gcard" data-panel-id="metric-${i}" data-panel-type="progress" style="--span:2"><header class="gh"><div class="ght"><h3>${esc(c.title)}</h3></div></header><div class="gplot">${c.svg_html}</div>${c.legend_html || ""}</section>`,
-          )
-          .join("")
-      : region(detail.skeleton(2, [60]), 'data-key="charts-waiting"');
-    return `<section class="page-sec" data-key="page-charts"><h2 class="sec-title">指标曲线</h2><div class="ggrid">${cards}</div></section>`;
+    const many = stages && stages.length > 1;
+    if (d && !charts.length && !many) return "";
+    const cards = !d
+      ? region(detail.skeleton(2, [60]), 'data-key="charts-waiting"')
+      : charts.length
+        ? charts
+            .map(
+              (c, i) =>
+                `<section class="gcard" data-panel-id="metric-${i}" data-panel-type="progress" style="--span:2"><header class="gh"><div class="ght"><h3>${esc(c.title)}</h3></div></header><div class="gplot">${c.svg_html}</div>${c.legend_html || ""}</section>`,
+            )
+            .join("")
+        : '<div class="card"><div class="activity"><div class="sec-empty">该阶段尚未输出可绘制的指标曲线（至少需 2 次读数）。</div></div></div>';
+    const switcher = many && detail.stageSwitcher ? detail.stageSwitcher(stages, taskId) : "";
+    const head = switcher
+      ? `<div class="sec-head"><h2 class="sec-title">指标曲线</h2>${switcher}</div>`
+      : '<h2 class="sec-title">指标曲线</h2>';
+    return `<section class="page-sec" data-key="page-charts">${head}<div class="ggrid">${cards}</div></section>`;
   }
 
   // ---------- the node's tasks: as what it delivered, and as its steps ----------
@@ -174,22 +208,6 @@
 
   const openable = (key, t) =>
     `class="clickable" data-key="${key}:${esc(t.task_id)}" data-open-task="${esc(t.task_id)}" tabindex="0"`;
-
-  // What the node's tasks delivered, a row each, opening the page of that task
-  function artifactsCard(tasks) {
-    const delivered = tasks.filter((t) => t.has_artifact);
-    if (!delivered.length) return "";
-    const rows = delivered
-      .map(
-        (t) =>
-          `<tr ${openable("artifact", t)}><td>${esc(views.taskLabel(t))}</td><td class="nowrap">${chip(t.status)}</td></tr>`,
-      )
-      .join("");
-    return `<section class="card" data-key="node-artifacts">
-        <div class="card-h"><h2 class="card-title">交付件</h2><span class="sec-n">${delivered.length} 个</span></div>
-        <div class="tbl-scroll"><table class="bt"><thead><tr><th>任务</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>
-      </section>`;
-  }
 
   // The steps of the node: its tasks in time order, a row each, opening the page of that task
   function stepsCard(tasks) {
@@ -219,11 +237,20 @@
     if (!node)
       return `<div class="container page"><div class="state" role="status">${icon("branch", 32)}<h2>这次运行里没有这个节点</h2><p>地址里的节点不在这份运行数据里。</p></div></div>`;
     const tasks = detail.tasksOfNode(node);
-    const result = node.metrics && node.metrics.length ? metricsCard(node) : activityCard(node, tasks);
+    const hasMetrics = Boolean(node.metrics && node.metrics.length);
+    const result = hasMetrics ? metricsCard(node) : activityCard(node, tasks);
+    const liveCompanion =
+      hasMetrics && node.state === "running" ? activityCard(node, tasks, "node-live-activity", false) : "";
+    const stages = detail.curveTasksOf ? detail.curveTasksOf(node) : [];
+    const activeStage = detail.activeCurveTaskOf
+      ? detail.activeCurveTaskOf(node, route.current.get("stage"))
+      : detail.evaluationOf(node);
+    const artifacts = detail.nodeArtifactsCard ? detail.nodeArtifactsCard(node, tasks) : "";
     return `<div class="container page" data-key="page:node">
       ${result}
-      ${chartsCard((detail.evaluationOf(node) || {}).task_id)}
-      ${artifactsCard(tasks)}
+      ${liveCompanion}
+      ${chartsCard((activeStage || {}).task_id, stages)}
+      ${artifacts}
       ${stepsCard(tasks)}
     </div>`;
   }

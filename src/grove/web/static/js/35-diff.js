@@ -114,6 +114,7 @@
   }
 
   detail.loadFullFile = ensureFullFile;
+  detail.fullFileOf = (taskId, path) => fullFiles.get(k(`${taskId}|${path}`));
   // How many files were read whole, for the page to know whether a load read anything
   detail.filesRead = () => fullFiles.size;
 
@@ -131,7 +132,7 @@
       .join("");
     const body =
       wholeText !== undefined
-        ? `<div class="full-file-toolbar"><button type="button" class="btn-ctl" data-close-full-file="1">${icon("chevron-right", 14)}返回差异</button></div><pre class="code-full">${detail.highlight(String(wholeText), lang)}</pre>`
+        ? `<div class="full-file-toolbar"><button type="button" class="btn-ctl" data-close-full-file="1">${icon("chevron-left", 14)}返回差异</button></div><pre class="code-full">${detail.highlight(String(wholeText), lang)}</pre>`
         : hunks;
     const anchor = esc(f.path.replace(/[^A-Za-z0-9_-]/g, "_"));
     return `<section class="dl-file${f.path === opening.current ? " is-current" : ""}" data-key="file:${esc(f.path)}" id="df-${anchor}">
@@ -233,16 +234,20 @@
   function openDiff(el) {
     const taskId = el.getAttribute("data-open-diff");
     const fileHint = el.getAttribute("data-diff-file");
-    if (taskId)
-      detail.openView({
-        view: "diff",
-        diff: fileHint || null,
-        mode: null,
-        full: null,
-        file: null,
-        all: null,
-        dispatch: null,
-      });
+    if (!taskId) return;
+    if (route.current.view !== "task" || route.current.taskId !== taskId) {
+      if (detail.openTaskView) detail.openTaskView(taskId, "diff", { diff: fileHint || null });
+      return;
+    }
+    detail.openView({
+      view: "diff",
+      diff: fileHint || null,
+      mode: null,
+      full: null,
+      file: null,
+      all: null,
+      dispatch: null,
+    });
   }
 
   function selectDiffFile(el) {

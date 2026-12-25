@@ -392,8 +392,9 @@ def _draw_series(drw: _ProgressDrawing, *, primary_end: tuple[float, float] | No
             continue
         role = series_roles[s_idx]
         is_primary = role == "primary"
+        is_line = s.get("draw") == "line"
 
-        drawer = line_d if s.get("draw") == "line" else step_d
+        drawer = line_d if is_line else step_d
         curve = svg_path(
             drawer(pts_s, frame.x, frame.y),
             "ln glow" if is_primary else "ln",
@@ -402,8 +403,13 @@ def _draw_series(drw: _ProgressDrawing, *, primary_end: tuple[float, float] | No
             op=None if is_primary else 0.85,
             dash=s.get("dash"),
         )
-        ep = endpoint_svg if (is_primary and primary_end == pts_s[-1]) else ""
-        parts.append(f'<g data-layer="series-{s_idx}">{curve}{ep}</g>')
+        has_ep = is_primary and primary_end == pts_s[-1]
+        dots = ""
+        if is_line and 2 <= len(pts_s) <= 32:
+            dot_pts = pts_s[:-1] if has_ep else pts_s
+            dots = "".join(svg_circle(frame.x(pt[0]), frame.y(pt[1]), 2.5, "dot", role=role) for pt in dot_pts)
+        ep = endpoint_svg if has_ep else ""
+        parts.append(f'<g data-layer="series-{s_idx}">{curve}{dots}{ep}</g>')
 
 
 def _draw_marks(drw: _ProgressDrawing) -> None:

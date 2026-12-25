@@ -28,9 +28,10 @@ from grove.web.canvas import (
     half_chart_width,
     place_panels,
 )
+from grove.web.detail import deliverables_of_task
 from grove.web.documents import goal_short, goal_text, run_documents
 from grove.web.files import is_number, mapping, open_db_readonly, safe_json_loads, seconds_between
-from grove.web.joblog import JobOutput, log_path_of, patterns_of_run, task_output
+from grove.web.joblog import JobOutput, log_path_of, metrics_regex_of, patterns_of_run, read_job_output, task_output
 from grove.web.nodes import enrich_nodes, numeric_items
 from grove.web.status import (
     TERMINAL_RUN_STATUSES,
@@ -295,6 +296,10 @@ def build_run_summary(
             if {"kind", "status", "log_path"} <= columns
             else []
         )
+        watch_logs: list[Path] = []
+        with contextlib.suppress(sqlite3.OperationalError):
+            jrows = conn.execute("SELECT log_path FROM jobs WHERE run_id = ? AND status = 'running'", (run_id,))
+            watch_logs.extend(Path(str(jrow["log_path"])) for jrow in jrows if jrow["log_path"])
     finally:
         conn.close()
 
@@ -303,7 +308,7 @@ def build_run_summary(
     last_activity = _last_activity(
         run,
         ended[0] if ended else None,
-        _newest_output([log_path_of(dict(row), run_dir) for row in printing]),
+        _newest_output([*(log_path_of(dict(row), run_dir) for row in printing), *watch_logs]),
     )
     engine, sentence = _engine_and_sentence(
         run_dir, str(run.get("status") or "running"), _status_sentence_of(run, counts), last_activity
@@ -383,6 +388,8 @@ _TASK_COLUMNS: tuple[str, ...] = (
     "finished_at",
     "deliverables_json",
     "head_commit",
+    "diff_stat",
+    "patch_path",
     "meta_json",
     "output_json",
     "log_path",
@@ -396,6 +403,31 @@ def _task_columns(conn: sqlite3.Connection) -> tuple[str, ...]:
     return tuple(name for name in _TASK_COLUMNS if name in present)
 
 
+def _changed_files_from_patch(patch_path_raw: Any, task_dir: Path | None) -> list[str]:
+    """File paths touched by ``patch.diff`` without spawning git; read once and cached with ``_task_record``."""
+    candidates: list[Path] = []
+    if isinstance(patch_path_raw, str) and patch_path_raw.strip():
+        candidates.append(Path(patch_path_raw.strip()))
+    if task_dir is not None:
+        candidates.append(task_dir / "patch.diff")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as handle:
+                text = handle.read(256 * 1024).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        seen: list[str] = []
+        for line in text.splitlines():
+            if line.startswith("+++ b/"):
+                rel = line[6:].strip()
+                if rel and rel != "/dev/null" and rel not in seen:
+                    seen.append(rel)
+        return seen
+    return []
+
+
 def _task_record(task: Mapping[str, Any], run_dir: Path | None = None) -> dict[str, Any]:
     """One task as the pages print it: its status in this version's words, and a failure a person can read.
 
@@ -403,9 +435,18 @@ def _task_record(task: Mapping[str, Any], run_dir: Path | None = None) -> dict[s
     the method's title, else its role.
     """
     started_at, finished_at = task.get("started_at"), task.get("finished_at")
+    task_dir = (run_dir / "tasks" / str(task["task_id"])) if run_dir is not None else None
     delivs = safe_json_loads(task.get("deliverables_json"), [])
-    has_artifact = bool(task.get("head_commit")) or any(
-        isinstance(x, str) and not x.lower().endswith(".json") for x in (delivs if isinstance(delivs, list) else ())
+    deliverables = deliverables_of_task(task_dir, delivs) if task_dir is not None else []
+    changed_files = _changed_files_from_patch(task.get("patch_path"), task_dir)
+    head_commit = str(task["head_commit"]) if task.get("head_commit") else None
+    has_artifact = (
+        bool(head_commit)
+        or bool(changed_files)
+        or any(d["exists"] for d in deliverables)
+        or any(
+            isinstance(x, str) and not x.lower().endswith(".json") for x in (delivs if isinstance(delivs, list) else ())
+        )
     )
     title = task.get("title")
     plan = read_task_plan(run_dir, str(task["task_id"])) if run_dir is not None else ""
@@ -429,6 +470,10 @@ def _task_record(task: Mapping[str, Any], run_dir: Path | None = None) -> dict[s
         "finished_at": finished_at,
         "duration": seconds_between(started_at, finished_at),
         "has_artifact": has_artifact,
+        "head_commit": head_commit,
+        "diff_stat": str(task.get("diff_stat") or ""),
+        "changed_files": changed_files,
+        "deliverables": deliverables,
         "meta": safe_json_loads(task.get("meta_json"), {}),
     }
     if str(task.get("kind")) == "script":
@@ -557,27 +602,43 @@ def _latest_error(
 
 
 def _running_progress(
-    all_tasks: list[dict[str, Any]], task_rows: list[dict[str, Any]], run_dir: Path, patterns: OutputPatterns
-) -> tuple[list[str], Callable[[Mapping[str, Any]], JobOutput]]:
-    """Say how far each running script is, from its log read with the run's ``patterns``; come back as ``(the logs
-    read, a reader of any task's log, when a running job last wrote)``. The logs are what the caller watches to
-    know when to read the run again; when a job last wrote is when the run last changed, while its row does not
-    move."""
+    all_tasks: list[dict[str, Any]],
+    task_rows: list[dict[str, Any]],
+    run_dir: Path,
+    patterns: OutputPatterns,
+    job_logs_by_task: Mapping[str, str] | None = None,
+) -> tuple[list[str], Callable[[Mapping[str, Any]], JobOutput], float | None]:
+    """Say how far each running job (script or watched agent command) is, from its log read with the run's
+    ``patterns``; come back as ``(the logs read, a reader of any task's log, when a running job last wrote)``."""
     rows_by_id = {str(t["task_id"]): t for t in task_rows}
+    known_logs = job_logs_by_task or {}
 
     def output_of(record: Mapping[str, Any]) -> JobOutput:
-        row = rows_by_id.get(str(record["task_id"]))
-        return task_output(row, run_dir, patterns) if row is not None else JobOutput("", None, {}, None)
+        tid = str(record["task_id"])
+        row = rows_by_id.get(tid)
+        if row is None:
+            return JobOutput("", None, {}, None)
+        if tid in known_logs and not row.get("log_path"):
+            declared = patterns.with_regexes(metrics_regex_of(row))
+            return read_job_output(Path(known_logs[tid]), declared)
+        return task_output(row, run_dir, patterns)
 
     watched: list[str] = []
     printed: list[float] = []
     for record in all_tasks:
-        if record["kind"] == "script" and record["status"] == "running":
+        tid = str(record["task_id"])
+        row = rows_by_id.get(tid) or {}
+        has_log = bool(tid in known_logs or row.get("log_path"))
+        record["has_job_log"] = has_log
+        if record["status"] == "running" and (record["kind"] == "script" or has_log):
             output = output_of(record)
             record["progress"] = output.progress
             if output.at:
                 printed.append(output.at)
-            watched.append(str(log_path_of(rows_by_id[str(record["task_id"])], run_dir)))
+            log_target = (
+                Path(known_logs[tid]) if (tid in known_logs and not row.get("log_path")) else log_path_of(row, run_dir)
+            )
+            watched.append(str(log_target))
     return watched, output_of, max(printed, default=None)
 
 
@@ -610,6 +671,13 @@ def build_run_payload(
         task_rows = [dict(r) for r in conn.execute(task_sql, (run_id,)).fetchall()]
         event_sql = "SELECT * FROM events WHERE run_id = ? ORDER BY seq DESC"
         event_rows = [dict(r) for r in conn.execute(event_sql, (run_id,)).fetchall()]
+        job_logs_by_task: dict[str, str] = {}
+        with contextlib.suppress(sqlite3.OperationalError):
+            for jrow in conn.execute(
+                "SELECT task_id, log_path FROM jobs WHERE run_id = ? ORDER BY started_at ASC", (run_id,)
+            ):
+                if jrow["task_id"] and jrow["log_path"]:
+                    job_logs_by_task[str(jrow["task_id"])] = str(jrow["log_path"])
     finally:
         conn.close()
 
@@ -619,7 +687,9 @@ def build_run_payload(
     all_tasks = _records_of(run_dir, task_rows, plans_stamp)
     # What the jobs of this run print as progress and as readings, as the run declared it (work order WP15)
     patterns = patterns_of_run(run_dir, proj_dir, run=run, config=config)
-    watched_logs, output_of, newest_output = _running_progress(all_tasks, task_rows, run_dir, patterns)
+    watched_logs, output_of, newest_output = _running_progress(
+        all_tasks, task_rows, run_dir, patterns, job_logs_by_task
+    )
     counts = count_tasks(task_status(t) for t in task_rows)
     last_activity = _last_activity(run, newest_output, *(t.get("finished_at") for t in all_tasks))
     engine, status_sentence = _engine_and_sentence(run_dir, status, _status_sentence_of(run, counts), last_activity)
