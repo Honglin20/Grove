@@ -75,6 +75,7 @@ def publish(ctx):
     keys = list(s["baseline"]["primary"])
     nodes = []
     rows = []
+    row_nodes = []
     depths = {}
     points = {"baseline": {"description": "Baseline", "stage": "completed", "result": s["baseline"]}, **s["workers"]}
     for i, (key, w) in enumerate(points.items()):
@@ -85,6 +86,7 @@ def publish(ctx):
         stage = w["stage"]
         status = {"completed": "done", "abandoned": "failed", "failed": "failed"}.get(stage, "running")
         metrics = (w.get("result") or {}).get("primary", {})
+        row_nodes.append(key if i else None)
         rows.append([key, parent or "—", stage, *(metrics.get(k) for k in keys), w["description"][:100]])
         brief_txt = str(w.get("assignment") or w.get("memory") or w["description"] or "")[:240]
         node = {
@@ -139,7 +141,7 @@ def publish(ctx):
                 "id": "results",
                 "title": "正式测量",
                 "span": 2,
-                "data": {"columns": ["Worker", "父代", "阶段", *keys, "假设"], "rows": rows},
+                "data": {"columns": ["Worker", "父代", "阶段", *keys, "假设"], "rows": rows, "row_nodes": row_nodes},
             },
         ]
     )

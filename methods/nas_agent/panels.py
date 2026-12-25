@@ -126,6 +126,12 @@ def _build_stats_panel(
 
 def _build_progress_panel(ctx: ContextProtocol, state: Mapping[str, Any]) -> dict[str, Any]:
     p_metric, p_dir, _, _ = effective_metrics(ctx, state)
+    archs = [a for a in state.get("architectures", []) if isinstance(a, Mapping)]
+    idx_to_arch: dict[int, Mapping[str, Any]] = {
+        int(a["eval_index"]): a
+        for a in archs
+        if isinstance(a.get("eval_index"), int) and not isinstance(a.get("eval_index"), bool)
+    }
 
     best_curve = [
         [int(pt[0]), float(pt[1])]
@@ -146,6 +152,34 @@ def _build_progress_panel(ctx: ContextProtocol, state: Mapping[str, Any]) -> dic
         if len(attempts_pts) > 980:
             step_a = max(1, (len(attempts_pts) - 1) // 979)
             attempts_pts = [*attempts_pts[::step_a][:979], attempts_pts[-1]]
+
+    best_nodes: list[str | None] = [
+        str(idx_to_arch[pt[0]]["id"]) if pt[0] in idx_to_arch else None for pt in best_curve
+    ]
+    attempt_nodes: list[str | None] = [
+        str(idx_to_arch[att[0]]["id"]) if att[0] in idx_to_arch else None for att in attempts_pts
+    ]
+    milestones: list[dict[str, Any]] = []
+    prev_y: float | None = None
+    for idx, pt in enumerate(best_curve):
+        cur_y = float(pt[1])
+        improved = prev_y is None or (cur_y < prev_y if p_dir == "min" else cur_y > prev_y)
+        nid = best_nodes[idx]
+        if improved and nid:
+            arch = idx_to_arch.get(pt[0]) or {}
+            gain = abs(cur_y - prev_y) if prev_y is not None else 0.0
+            milestones.append(
+                {
+                    "x": pt[0],
+                    "y": cur_y,
+                    "node": nid,
+                    "gain": round(gain, 6),
+                    "label": str(arch.get("arch_name") or nid)[:24],
+                    "delta_text": f"{cur_y - prev_y:+.4g}" if prev_y is not None else "起点",
+                    "role": "primary",
+                }
+            )
+        prev_y = cur_y
 
     marks_raw = [
         {
@@ -169,10 +203,14 @@ def _build_progress_panel(ctx: ContextProtocol, state: Mapping[str, Any]) -> dic
                 "role": "primary",
                 "draw": "step",
                 "points": best_curve,
+                "nodes": best_nodes,
             }
         ],
         "attempts": attempts_pts,
+        "attempt_nodes": attempt_nodes,
     }
+    if milestones:
+        prog_data["milestones"] = milestones[-12:]
     if marks_raw:
         prog_data["marks"] = marks_raw[-12:]
     prog_caption = f"阶梯主线追踪迄今满足硬件约束架构的最优 {p_metric}；圆环为各架构评估值，底端 × 为淘汰或异常尝试。"
@@ -196,20 +234,30 @@ def _build_pareto_panel(
     front_ids: set[str],
 ) -> dict[str, Any] | None:
     p_metric, p_dir, s_metric, s_dir = effective_metrics(ctx, state)
+    if not str(s_metric or "").strip():
+        return None
 
-    scatter_points = [
-        {
-            "id": str(a["id"]),
-            "x": xv,
-            "y": yv,
-            "front": str(a["id"]) in front_ids,
-        }
-        for a in archs
-        if a.get("feasible") is True
-        and (xv := pareto.finite_float(a.get("secondary_val"))) is not None
-        and (yv := pareto.finite_float(a.get("primary_val"))) is not None
-    ]
-    if not scatter_points:
+    scatter_points: list[dict[str, Any]] = []
+    for a in archs:
+        xv = pareto.finite_float(a.get("secondary_val"))
+        yv = pareto.finite_float(a.get("primary_val"))
+        if xv is None or yv is None:
+            continue
+        aid = str(a["id"])
+        feasible = a.get("feasible") is True
+        group_lbl = str(a.get("base_arch_id") or a.get("category") or "root")
+        scatter_points.append(
+            {
+                "id": aid,
+                "node": aid,
+                "x": xv,
+                "y": yv,
+                "group": group_lbl,
+                "feasible": feasible,
+                "front": (aid in front_ids) if feasible else False,
+            }
+        )
+    if not scatter_points or not any(pt["feasible"] for pt in scatter_points):
         return None
 
     scatter_sampled = False
@@ -233,7 +281,7 @@ def _build_pareto_panel(
     constraint_cfg = _build_scatter_constraint(ctx.inputs, s_metric)
     if constraint_cfg is not None:
         scatter_data["constraint"] = constraint_cfg
-    scatter_caption = "实心高亮节点与阶梯线标示非支配 Pareto 前沿架构；空心圆环为满足约束但被支配的候选架构。"
+    scatter_caption = "实心高亮节点与阶梯线标示非支配 Pareto 前沿架构；空心圆环为被支配候选，淡色空心环为近界违约点。"
     if scatter_sampled:
         scatter_caption += "（已抽样）"
     return {
@@ -269,6 +317,7 @@ def _build_table_panel(
     has_baseline = isinstance(state.get("baseline"), Mapping)
 
     table_rows: list[list[Any]] = []
+    row_nodes: list[str] = []
     for a in sorted(archs, key=lambda rec: _table_sort_key(rec, p_sign, s_sign)):
         aid = str(a["id"])
         aname = str(a.get("arch_name") or "").strip()
@@ -283,6 +332,7 @@ def _build_table_panel(
         if aid in front_ids and stage in ("completed", "reflecting"):
             status_lbl = f"★ Pareto前沿 ({status_lbl})"
 
+        row_nodes.append(aid)
         table_rows.append(
             [
                 disp_arch,
@@ -304,6 +354,7 @@ def _build_table_panel(
         "data": {
             "columns": ["架构", "基线父代", s_metric, "latency_ms", "proxy_score", p_metric, "状态"],
             "rows": table_rows[:1980],
+            "row_nodes": row_nodes[:1980],
             "highlight": 5,
             "direction_col": 5,
             "direction": p_dir,

@@ -187,26 +187,53 @@ def _build_progress_panel(ctx: ContextProtocol) -> dict[str, Any]:
 
     running_best: float | None = None
     full_best_by_idx: dict[int, float] = {}
+    full_best_node_by_idx: dict[int, str | None] = {}
+    running_best_node: str | None = None
+    milestones: list[dict[str, Any]] = []
+    nodes_map = s.get("tree", {}).get("nodes", {})
     for idx, entry in enumerate(attempts_log):
         sc = entry.get("score")
+        nid = str(entry.get("node") or "") or None
         if isinstance(sc, (int, float)) and not isinstance(sc, bool):
             sc_f = float(sc)
             if _is_better(sc_f, running_best, direction):
+                prev_best = running_best
                 running_best = sc_f
+                running_best_node = nid
+                if nid:
+                    nd_obj = nodes_map.get(nid) or {}
+                    lbl = _node_name(nd_obj) if nd_obj else nid
+                    milestones.append(
+                        {
+                            "x": int(entry["seq"]),
+                            "y": sc_f,
+                            "node": nid,
+                            "gain": round(abs(sc_f - prev_best), 6) if prev_best is not None else 0.0,
+                            "label": str(lbl)[:24],
+                            "delta_text": f"{sc_f - prev_best:+.4g}" if prev_best is not None else "起点",
+                            "role": "primary",
+                        }
+                    )
         if running_best is not None:
             full_best_by_idx[idx] = running_best
+            full_best_node_by_idx[idx] = running_best_node
 
     best_points: list[list[float]] = []
+    best_nodes: list[str | None] = []
     attempt_points: list[list[float | None]] = []
+    attempt_nodes: list[str | None] = []
     user_marks: list[dict[str, Any]] = []
     for idx in sampled_indices:
         entry = attempts_log[idx]
         x_seq = int(entry["seq"])
         sc = entry.get("score")
         sc_clean = float(sc) if (isinstance(sc, (int, float)) and not isinstance(sc, bool)) else None
+        nid = str(entry.get("node") or "") or None
         attempt_points.append([x_seq, sc_clean])
+        attempt_nodes.append(nid)
         if idx in full_best_by_idx:
             best_points.append([x_seq, full_best_by_idx[idx]])
+            best_nodes.append(full_best_node_by_idx.get(idx))
         if entry.get("tag") == "user" and sc_clean is not None and len(user_marks) < 8:
             user_marks.append({"x": x_seq, "y": sc_clean, "label": str(entry["node"]), "role": "amber"})
 
@@ -217,9 +244,21 @@ def _build_progress_panel(ctx: ContextProtocol) -> dict[str, Any]:
     progress_data: dict[str, Any] = {
         "x": x_axis,
         "y": {"label": score_key, "direction": direction},
-        "series": [{"id": "best", "name": "历史最优", "role": "primary", "draw": "step", "points": best_points}],
+        "series": [
+            {
+                "id": "best",
+                "name": "历史最优",
+                "role": "primary",
+                "draw": "step",
+                "points": best_points,
+                "nodes": best_nodes,
+            }
+        ],
         "attempts": attempt_points,
+        "attempt_nodes": attempt_nodes,
     }
+    if milestones:
+        progress_data["milestones"] = milestones[-12:]
     baseline_sc = s.get("baseline_score")
     if isinstance(baseline_sc, (int, float)) and not isinstance(baseline_sc, bool):
         progress_data["refs"] = [{"value": float(baseline_sc), "label": "首轮基线"}]
@@ -387,6 +426,7 @@ def _build_table_panel(
         ranked_nodes = ranked_nodes[:_NODE_SAMPLE_CAP]
 
     table_rows: list[list[Any]] = []
+    row_nodes: list[str] = []
     default_parent = _start_label(inp)
     for nd in ranked_nodes:
         n_vis = int(nd["visits"])
@@ -398,6 +438,7 @@ def _build_table_panel(
         summary_cell = str(nd.get("action_summary") or nd.get("focus") or "—")
         if len(summary_cell) > 96:
             summary_cell = summary_cell[:93] + "..."
+        row_nodes.append(str(nd["id"]))
         table_rows.append(
             [
                 str(nd["id"]),
@@ -426,6 +467,7 @@ def _build_table_panel(
         "data": {
             "columns": ["节点", "父节点", "主分支", "深度", score_key, "均值 Q", "访问 n", "状态", "策略摘要"],
             "rows": table_rows,
+            "row_nodes": row_nodes,
             "highlight": 4,
             "direction_col": 4,
             "direction": direction,
