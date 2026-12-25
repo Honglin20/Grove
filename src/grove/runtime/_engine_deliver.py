@@ -195,17 +195,19 @@ def _invoke_on_event(
         raise _MethodExecutionFailure(exc) from exc
 
 
+class _ActionConfigPause(Exception):
+    """Configuration gap (e.g. undeclared resource pool): pause in ATTENTION and keep the event undelivered."""
+
+
 def _validate_returned_actions(actions: Sequence[Action], declared_pools: set[str]) -> None:
     """Verify declared resource pools and ensure terminal signals appear alone."""
     for act in actions:
         if isinstance(act, Task):
             for pool_name in act.to_dict().get("resources") or {}:
                 if str(pool_name) not in declared_pools:
-                    raise _MethodExecutionFailure(
-                        ValueError(
-                            f"Script task {act.name!r} requests undeclared resource pool {pool_name!r}; "
-                            f"declare it under run.resources in grove.yml and resume the run"
-                        )
+                    raise _ActionConfigPause(
+                        f"Script task {act.name!r} requests undeclared resource pool {pool_name!r}; "
+                        f"declare it under run.resources in grove.yml and resume the run"
                     )
     signals = [act for act in actions if isinstance(act, (Finish, Attention))]
     if len(signals) > 1 or (signals and len(actions) != 1):
@@ -495,10 +497,12 @@ def _flush_side_effects(scope: DeliverScope, flush: _EventFlush) -> bool:
     return False
 
 
-def _contain_method_failure(scope: DeliverScope, ev_row: EventRow, err_msg: str) -> EventRow | None:
+def _contain_method_failure(
+    scope: DeliverScope, ev_row: EventRow, err_msg: str, *, keep_undelivered: bool = False
+) -> EventRow | None:
     """Contain an ``on_event`` exception: convert a rejected ``TASK_DONE`` into ``TASK_FAILED``; else ``ATTENTION``."""
     now = time.time()
-    if ev_row.kind is EventKind.TASK_DONE and ev_row.task_id:
+    if not keep_undelivered and ev_row.kind is EventKind.TASK_DONE and ev_row.task_id:
         with scope.store.transaction():
             cur_run = scope.store.get_run(scope.run_id)
             if cur_run is None:
@@ -576,6 +580,10 @@ def phase2_deliver(scope: DeliverScope) -> None:
         try:
             with scope.store.transaction():
                 flush = _deliver_event_in_tx(scope, ev_row, now)
+        except _ActionConfigPause as pause:
+            err_msg = f"Method.on_event raised ValueError on event #{ev_row.seq} ({ev_row.kind}): {pause}"
+            _contain_method_failure(scope, ev_row, err_msg, keep_undelivered=True)
+            break
         except _MethodExecutionFailure as failure:
             err_msg = (
                 f"Method.on_event raised {type(failure.cause).__name__} on event #{ev_row.seq} "

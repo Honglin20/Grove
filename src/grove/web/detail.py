@@ -30,31 +30,59 @@ from grove.web.nodes import activity_sentence, numeric_items, read_against_basel
 from grove.web.status import friendly_task_error, task_is_over, task_status
 
 
+def _non_empty_exec_log(task_dir: Path) -> Path | None:
+    if not task_dir.is_dir():
+        return None
+    for cand in sorted(task_dir.glob("run-*/execution.log"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def _resolve_task_log_path(
     conn: sqlite3.Connection,
     run_dir: Path,
     task_dict: Mapping[str, Any],
     job_id: str | None = None,
 ) -> Path | None:
+    task_id = str(task_dict["task_id"])
+    task_dir = run_dir / "tasks" / task_id
+    chosen: Path | None = None
     if job_id:
         j_row = conn.execute("SELECT log_path FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         if j_row and j_row["log_path"] and Path(j_row["log_path"]).is_file():
-            return Path(j_row["log_path"])
+            chosen = Path(j_row["log_path"])
 
-    lp = task_dict.get("log_path")
-    if isinstance(lp, str) and lp and Path(lp).is_file():
-        return Path(lp)
+    if chosen is None:
+        lp = task_dict.get("log_path")
+        if isinstance(lp, str) and lp and Path(lp).is_file():
+            chosen = Path(lp)
 
-    j_rows = conn.execute(
-        "SELECT log_path FROM jobs WHERE task_id = ? ORDER BY started_at DESC",
-        (task_dict["task_id"],),
-    ).fetchall()
-    for jr in j_rows:
-        if jr["log_path"] and Path(jr["log_path"]).is_file():
-            return Path(jr["log_path"])
+    if chosen is None:
+        j_rows = conn.execute(
+            "SELECT log_path FROM jobs WHERE task_id = ? ORDER BY started_at DESC",
+            (task_id,),
+        ).fetchall()
+        for jr in j_rows:
+            if jr["log_path"] and Path(jr["log_path"]).is_file():
+                chosen = Path(jr["log_path"])
+                break
 
-    fallback = run_dir / "tasks" / str(task_dict["task_id"]) / "job.log"
-    return fallback if fallback.is_file() else None
+    if chosen is None:
+        fallback = task_dir / "job.log"
+        if fallback.is_file():
+            chosen = fallback
+
+    if chosen is not None:
+        try:
+            if chosen.stat().st_size > 0:
+                return chosen
+        except OSError:
+            pass
+    return _non_empty_exec_log(task_dir) or chosen
 
 
 def task_log_file(run_dir: Path, task_id: str, *, job_id: str | None = None) -> Path | None:

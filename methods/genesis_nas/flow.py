@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from grove.api import (
+    EXPERIMENT_RUNNER_ARGV,
     Attention,
     Finish,
     Method,
@@ -14,6 +15,7 @@ from grove.api import (
     Started,
     Task,
     TaskFailed,
+    build_prepare_request,
     get_baseline,
     resolve_metric,
     set_baseline,
@@ -37,17 +39,13 @@ from .contracts import (
 )
 from .panels import publish
 
-_PREPARE_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner", "prepare")
+_PREPARE_ARGV = (*EXPERIMENT_RUNNER_ARGV, "prepare")
 # What the unchanged model measured is called on every chart of the run
 _BASELINE_LABEL = "基线：未改动的代码"
 
 
 def _make_prepare_task(ctx):
-    req = {
-        k: thaw_json_value(ctx.inputs[k])
-        for k in ("research", "spec", "baseline_dir", "evaluator", "profiles", "fixed_paths")
-        if k in ctx.inputs
-    }
+    req = build_prepare_request(ctx.inputs)
     if not req.get("fixed_paths"):
         ev = [str(x) for x in (req.get("evaluator") or ())]
         script_tok = next((t for t in ev if t.endswith(".py") and not t.startswith(("$", "-"))), "evaluator.py")

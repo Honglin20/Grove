@@ -314,14 +314,20 @@ def run_evaluate(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
     verify_tree(root, expected_commit, fixed)
     env = {k: v for k, v in os.environ.items() if k not in ("GROVE_OUTPUT_JSON", "OUTPUT_JSON")}
     with (out / "execution.log").open("wb") as log:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             env=env,
             creationflags=NO_WINDOW,
-            stdout=log,
+            stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            check=False,
         )
+        assert proc.stdout is not None
+        for chunk in iter(proc.stdout.readline, b""):
+            log.write(chunk)
+            log.flush()
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        proc.wait()
     verify_tree(root, expected_commit, fixed)
     require(proc.returncode == 0, f"Evaluator exit {proc.returncode}, see {out}/execution.log")
     require(not out.is_symlink() and not any(p.is_symlink() for p in out.rglob("*")), "Symlink in outputs")
@@ -382,11 +388,16 @@ def run_archive(cfg: Mapping[str, Any], task: Path) -> dict[str, Any]:
 def main() -> None:
     task = Path(os.environ["GROVE_TASK_DIR"])
     target = Path(os.environ["GROVE_OUTPUT_JSON"])
+    cmd = sys.argv[1]
     try:
         cfg = json.loads(os.environ.pop("GROVE_EXPERIMENT_REQUEST"))
         handlers = {"prepare": run_prepare, "evaluate": run_evaluate, "archive": run_archive}
-        result = handlers[sys.argv[1]](cfg, task)
+        result = handlers[cmd](cfg, task)
         _save_json(target, result)
+        if cmd == "prepare":
+            print(f"[prepare] verified spec & baseline root={str(result.get('root', ''))[:8]}", flush=True)
+        elif cmd == "archive":
+            print(f"[archive] status={result.get('status')} report={result.get('report_path')}", flush=True)
     except Exception as exc:
         _save_json(target, {"error": str(exc)})
         raise

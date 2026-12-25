@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from grove.api import (
+    EXPERIMENT_RUNNER_ARGV,
     Action,
     ArtifactSource,
     Attention,
@@ -31,6 +32,7 @@ from grove.api import (
     Task,
     TaskDone,
     TaskFailed,
+    build_prepare_request,
     collect_records,
     get_baseline,
     prepare_baseline,
@@ -70,7 +72,7 @@ from .state import (
     resolve_anchor_parent,
 )
 
-_RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+_RUNNER_ARGV = EXPERIMENT_RUNNER_ARGV
 # The name of what was measured of the starting code before the run, on every chart of the run
 _BASELINE_LABEL = "基线：起始代码"
 
@@ -107,11 +109,7 @@ class Greedy(Method):
     """First-principles Best-of-k Hill-Climbing state machine."""
 
     def _make_prepare_task(self, ctx: ContextProtocol) -> Task:
-        req = {
-            k: thaw_json_value(ctx.inputs[k])
-            for k in ("research", "spec", "baseline_dir", "evaluator", "profiles", "fixed_paths")
-            if k in ctx.inputs
-        }
+        req = build_prepare_request(ctx.inputs)
         return Task(
             kind="script",
             name="prepare",

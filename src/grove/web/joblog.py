@@ -244,10 +244,31 @@ def read_job_output(
     return out
 
 
+def _execution_log_fallback(task_dir: Path) -> Path | None:
+    if not task_dir.is_dir():
+        return None
+    found = sorted(task_dir.glob("run-*/execution.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for cand in found:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def log_path_of(task_row: Mapping[str, Any], run_dir: Path) -> Path:
-    """The log of a task's job: where its row says, else the usual place in the run directory."""
+    """The log of a task's job: where its row says, else the usual place in the run directory.
+    When the primary log file is empty (0 bytes), fall back to a non-empty ``run-*/execution.log``."""
     named = str(task_row.get("log_path") or "").strip()
-    return Path(named) if named else run_dir / "tasks" / str(task_row.get("task_id") or "") / "job.log"
+    task_dir = run_dir / "tasks" / str(task_row.get("task_id") or "")
+    primary = Path(named) if named else task_dir / "job.log"
+    try:
+        if primary.is_file() and primary.stat().st_size > 0:
+            return primary
+    except OSError:
+        pass
+    return _execution_log_fallback(task_dir) or primary
 
 
 def metrics_regex_of(task_row: Mapping[str, Any]) -> tuple[str, ...]:

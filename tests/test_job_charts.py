@@ -30,8 +30,18 @@ from grove.web import joblog
 from grove.web.baseline import enrich_panels_with_baseline
 from grove.web.detail import build_task_detail
 from grove.web.jobcharts import MAX_CHARTS, chart_panels, metrics_charts
-from grove.web.joblog import forget_job_outputs, read_job_output
+from grove.web.joblog import forget_job_outputs, log_path_of, read_job_output
 from grove.web.server import create_server
+
+
+def test_log_path_of_falls_back_to_non_empty_execution_log(tmp_path: Path) -> None:
+    task_dir = tmp_path / "tasks" / "t-0001"
+    exec_log = task_dir / "run-1" / "execution.log"
+    exec_log.parent.mkdir(parents=True)
+    exec_log.write_text("epoch 1/2 loss=0.4\n", encoding="utf-8")
+    empty_job = task_dir / "job.log"
+    empty_job.write_text("", encoding="utf-8")
+    assert log_path_of({"task_id": "t-0001", "log_path": str(empty_job)}, tmp_path) == exec_log
 
 BASELINE = {
     "label": "基线：未改动的代码",
