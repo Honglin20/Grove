@@ -27,6 +27,7 @@ from grove.api import (
     Task,
     TaskDone,
     TaskFailed,
+    build_prepare_request,
     collect_records,
     get_baseline,
     set_baseline,
@@ -36,6 +37,7 @@ from grove.api import (
 from . import memory, pareto
 from .decisions import (
     _extract_runner_or_direct_payload,
+    complete_or_reflect,
     handle_archive_event,
     handle_probe_event,
     handle_reflector_event,
@@ -53,7 +55,6 @@ from .prompts import (
     _build_architect_brief,
     _build_coder_task,
     _build_probe_task,
-    _build_reflector_task,
     _clean_str_list,
     _normalize_proposal,
     _resolve_commit_dict,
@@ -347,11 +348,7 @@ class NasAgent(Method):
     """Reflective Multi-Agent Git-Worktree Neural Architecture Search state machine."""
 
     def _make_prepare_task(self, ctx: ContextProtocol) -> Task:
-        req = {
-            k: thaw_json_value(ctx.inputs[k])
-            for k in ("research", "spec", "baseline_dir", "evaluator", "profiles", "fixed_paths")
-            if k in ctx.inputs
-        }
+        req = build_prepare_request(ctx.inputs)
         return Task(
             kind="script",
             name="prepare",
@@ -623,8 +620,7 @@ class NasAgent(Method):
             arch["terminal_outcome"] = "coder_failed"
             commit_dict = _resolve_commit_dict(ctx, arch, event.commit)
             if arch.get("coder_task_id"):
-                arch["stage"] = "reflecting"
-                return [_build_reflector_task(ctx, state, arch, commit_dict)]
+                return complete_or_reflect(ctx, state, arch, commit_dict)
             memory.record_reflection(state["memory"], arch=arch, raw_reflection=None, commit_info=commit_dict)
             arch["stage"] = "failed"
             return []
@@ -660,8 +656,7 @@ class NasAgent(Method):
                         merge=True,
                     ),
                 )
-                arch["stage"] = "reflecting"
-                return [_build_reflector_task(ctx, state, arch, commit_dict)]
+                return complete_or_reflect(ctx, state, arch, commit_dict)
 
         arch["stage"] = "probing"
         return [_build_probe_task(ctx, arch)]

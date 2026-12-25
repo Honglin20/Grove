@@ -220,7 +220,14 @@ def evaluate(cfg, task):
     verify_tree(cfg["root"], cfg["commit"], cfg["fixed"])
     env = {k: v for k, v in os.environ.items() if k not in ("GROVE_OUTPUT_JSON", "OUTPUT_JSON")}
     with (out / "execution.log").open("wb") as log:
-        proc = subprocess.run(argv, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert proc.stdout is not None
+        for chunk in iter(proc.stdout.readline, b""):
+            log.write(chunk)
+            log.flush()
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        proc.wait()
     verify_tree(cfg["root"], cfg["commit"], cfg["fixed"])
     require(proc.returncode == 0, f"Evaluator exit {proc.returncode}, see {out}/execution.log")
     require(not out.is_symlink() and not any(p.is_symlink() for p in out.rglob("*")), "Symlink in outputs")
@@ -231,7 +238,12 @@ def evaluate(cfg, task):
 
 def archive(cfg, task):
     """Re-open evidence before delivery. Changes after measurement invalidate the result."""
-    report = load(Path(cfg["decision"]))["report"].strip()
+    raw_report = cfg.get("report_text")
+    report = (
+        raw_report.strip()
+        if isinstance(raw_report, str) and raw_report.strip()
+        else load(Path(cfg["decision"]))["report"].strip()
+    )
     require(hashlib.sha256(report.encode()).hexdigest() == cfg["report_digest"], "Report changed after submission")
     if cfg["status"] == "completed":
         runs = []
@@ -249,10 +261,15 @@ def archive(cfg, task):
 def main():
     task = Path(os.environ["GROVE_TASK_DIR"])
     target = Path(os.environ["GROVE_OUTPUT_JSON"])
+    cmd = sys.argv[1]
     try:
         cfg = json.loads(os.environ.pop("EVORESEARCH_REQUEST"))
-        result = {"prepare": prepare, "evaluate": evaluate, "archive": archive}[sys.argv[1]](cfg, task)
+        result = {"prepare": prepare, "evaluate": evaluate, "archive": archive}[cmd](cfg, task)
         save(target, result)
+        if cmd == "prepare":
+            print(f"[prepare] verified spec & baseline root={str(result.get('root', ''))[:8]}", flush=True)
+        elif cmd == "archive":
+            print(f"[archive] status={result.get('status')}", flush=True)
     except Exception as exc:
         save(target, {"error": str(exc)})
         raise

@@ -15,7 +15,6 @@ from grove.api import (
     TaskDone,
     TaskFailed,
     collect_records,
-    thaw_json_value,
 )
 
 from . import memory, pareto
@@ -34,14 +33,9 @@ from .prompts import (
 
 def _extract_runner_or_direct_payload(out: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Unpack either unified ``{metrics: {primary, auxiliary}}`` or direct flat JSON output."""
-    raw_m = out.get("metrics")
-    if isinstance(raw_m, Mapping) and isinstance(raw_m.get("primary"), Mapping):
-        pri = dict(thaw_json_value(raw_m["primary"]))
-        aux = dict(thaw_json_value(raw_m.get("auxiliary") or {}))
-        flat = {**aux, **pri}
-        return flat, pri, aux
-    flat_direct = dict(thaw_json_value(out))
-    return flat_direct, {}, {}
+    from grove.api import unpack_evaluation_output
+
+    return unpack_evaluation_output(out)
 
 
 def _refresh_stepping_stones(state: dict[str, Any], s_dir: str, p_dir: str) -> None:
@@ -278,6 +272,53 @@ def _check_probe_gates(
     return constraint_violations, proxy_violations
 
 
+def complete_or_reflect(
+    ctx: ContextProtocol,
+    state: dict[str, Any],
+    arch: dict[str, Any],
+    commit_dict: dict[str, Any] | None,
+) -> list[Action]:
+    mode = str(ctx.inputs.get("reflect_mode") or "frontier_only")
+    should_reflect = mode == "all" or (
+        mode == "frontier_only"
+        and bool(arch.get("feasible"))
+        and bool(arch.get("on_pareto_front") or arch.get("is_stepping_stone"))
+    )
+    if should_reflect:
+        arch["stage"] = "reflecting"
+        return [_build_reflector_task(ctx, state, arch, commit_dict)]
+
+    lesson = memory.record_reflection(
+        state["memory"],
+        arch=arch,
+        raw_reflection=None,
+        commit_info=commit_dict,
+    )
+    return _finalize_arch_stage(ctx, state, arch, lesson, None)
+
+
+def _finalize_arch_stage(
+    ctx: ContextProtocol,
+    state: dict[str, Any],
+    arch: dict[str, Any],
+    lesson: Mapping[str, Any],
+    raw_refl: Any,
+) -> list[Action]:
+    outcome = str(arch.get("terminal_outcome") or "")
+    if arch.get("feasible") is True and pareto.finite_float(arch.get("primary_val")) is not None:
+        arch["stage"] = "completed"
+    elif outcome in ("constraint_rejected", "proxy_rejected", "abandoned"):
+        arch["stage"] = "rejected"
+    else:
+        arch["stage"] = "failed"
+
+    if state.get("research_mode") and arch.get("coder_task_id"):
+        rep = _compose_reflection_report(ctx, state, arch, lesson, raw_refl)
+        arch_status = "abandoned" if outcome == "abandoned" else "completed"
+        return [make_nas_archive_task(str(arch["id"]), rep, arch_status, order=int(arch.get("order") or 0))]
+    return []
+
+
 def handle_probe_event(
     ctx: ContextProtocol,
     state: dict[str, Any],
@@ -304,8 +345,7 @@ def handle_probe_event(
         arch["terminal_outcome"] = "probe_failed"
         arch["failure_detail"] = fail_diag
         record_final_evaluation(ctx, state, arch, primary_val=None)
-        arch["stage"] = "reflecting"
-        return [_build_reflector_task(ctx, state, arch, _resolve_commit_dict(ctx, arch))]
+        return complete_or_reflect(ctx, state, arch, _resolve_commit_dict(ctx, arch))
 
     assert isinstance(event, TaskDone)
     arch["probe_task_id"] = event.task.id
@@ -343,8 +383,7 @@ def handle_probe_event(
         record_final_evaluation(ctx, state, arch, primary_val=None)
         # Zero survivor bias: archive rejected hardware/latency sample with measured latency & ONNX!
         _collect_arch_phase1(ctx, state, arch, stage_fidelity="quick", outcome=str(arch["terminal_outcome"]))
-        arch["stage"] = "reflecting"
-        return [_build_reflector_task(ctx, state, arch, _resolve_commit_dict(ctx, arch))]
+        return complete_or_reflect(ctx, state, arch, _resolve_commit_dict(ctx, arch))
 
     arch["feasible"] = True
     arch["gate_passed"] = True
@@ -359,8 +398,7 @@ def handle_probe_event(
     )
     out_lbl = str(arch.get("terminal_outcome") or "evaluated")
     _collect_arch_phase1(ctx, state, arch, stage_fidelity="default", outcome=out_lbl)
-    arch["stage"] = "reflecting"
-    return [_build_reflector_task(ctx, state, arch, _resolve_commit_dict(ctx, arch))]
+    return complete_or_reflect(ctx, state, arch, _resolve_commit_dict(ctx, arch))
 
 
 def handle_train_event(
@@ -384,8 +422,7 @@ def handle_train_event(
         arch["terminal_outcome"] = "train_failed"
         arch["failure_detail"] = "; ".join(parts)
         record_final_evaluation(ctx, state, arch, primary_val=None)
-        arch["stage"] = "reflecting"
-        return [_build_reflector_task(ctx, state, arch, _resolve_commit_dict(ctx, arch))]
+        return complete_or_reflect(ctx, state, arch, _resolve_commit_dict(ctx, arch))
 
     arch["train_task_id"] = event.task.id
     flat, pri_map, aux_map = _extract_runner_or_direct_payload(event.output_json)
@@ -409,8 +446,7 @@ def handle_train_event(
         t_out_lbl = str(arch.get("terminal_outcome") or "evaluated")
         _collect_arch_phase1(ctx, state, arch, stage_fidelity="full", outcome=t_out_lbl)
 
-    arch["stage"] = "reflecting"
-    return [_build_reflector_task(ctx, state, arch, _resolve_commit_dict(ctx, arch))]
+    return complete_or_reflect(ctx, state, arch, _resolve_commit_dict(ctx, arch))
 
 
 def handle_reflector_event(
@@ -427,20 +463,7 @@ def handle_reflector_event(
         raw_reflection=raw_refl,
         commit_info=commit_dict,
     )
-
-    outcome = str(arch.get("terminal_outcome") or "")
-    if arch.get("feasible") is True and pareto.finite_float(arch.get("primary_val")) is not None:
-        arch["stage"] = "completed"
-    elif outcome in ("constraint_rejected", "proxy_rejected", "abandoned"):
-        arch["stage"] = "rejected"
-    else:
-        arch["stage"] = "failed"
-
-    if state.get("research_mode") and arch.get("coder_task_id"):
-        rep = _compose_reflection_report(ctx, state, arch, lesson, raw_refl)
-        arch_status = "abandoned" if outcome == "abandoned" else "completed"
-        return [make_nas_archive_task(str(arch["id"]), rep, arch_status, order=int(arch.get("order") or 0))]
-    return []
+    return _finalize_arch_stage(ctx, state, arch, lesson, raw_refl)
 
 
 def handle_archive_event(

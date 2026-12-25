@@ -400,26 +400,7 @@ def test_one_line_method_switch_across_all_six_methods_populates_unified_dataset
     )
     eng.complete_task(run_id=r_er, task_id=rev_tid, dispatch=1, status="ok", summary="approved")
     nxt = _await_agent_or_terminal(eng, r_er)
-    ev_dec = nxt["dispatch"][0]["task_id"]
-    (proj / ".grove" / "runs" / r_er / "tasks" / ev_dec / "decision.json").write_text(
-        json.dumps({"dispatch": 1, "action": "evaluate"}), encoding="utf-8"
-    )
-    eng.complete_task(run_id=r_er, task_id=ev_dec, dispatch=1, status="ok", summary="eval")
-    nxt = _await_agent_or_terminal(eng, r_er)
-    cw_tid = nxt["dispatch"][0]["task_id"]
-    (proj / ".grove" / "runs" / r_er / "tasks" / cw_tid / "decision.json").write_text(
-        json.dumps(
-            {
-                "dispatch": 1,
-                "action": "complete_worker",
-                "status": "completed",
-                "report": "# EvoResearch Report\nReached 9.75us latency.",
-            }
-        ),
-        encoding="utf-8",
-    )
-    eng.complete_task(run_id=r_er, task_id=cw_tid, dispatch=1, status="ok", summary="done W0001")
-    nxt = _await_agent_or_terminal(eng, r_er)
+    assert nxt["dispatch"][0]["role"] == "researcher"
     fin_res = nxt["dispatch"][0]["task_id"]
     (proj / ".grove" / "runs" / r_er / "tasks" / fin_res / "decision.json").write_text(
         json.dumps({"dispatch": 1, "mode": "finish", "recommend": "W0001", "summary": "W0001 best"}),

@@ -6,11 +6,59 @@ A part of ``grove.api``, held to its rule of importing ``spec`` alone
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 from grove.spec import convert_metric_value, split_metric_key
+
+EXPERIMENT_RUNNER_ARGV: tuple[str, str, str] = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+PREPARE_INPUT_KEYS: tuple[str, ...] = (
+    "research",
+    "spec",
+    "baseline_dir",
+    "evaluator",
+    "profiles",
+    "fixed_paths",
+)
+
+
+def _plain_json(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _plain_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(v) for v in value]
+    return value
+
+
+def build_prepare_request(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the plain JSON-serializable preparation request fields from method inputs."""
+    return {k: _plain_json(inputs[k]) for k in PREPARE_INPUT_KEYS if k in inputs}
+
+
+def unpack_evaluation_output(output: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Unpack unified ``{metrics: {primary, auxiliary}}``, JSON ``measurement``, or flat JSON output."""
+    if not isinstance(output, Mapping):
+        return {}, {}, {}
+    raw_m = output.get("metrics")
+    if isinstance(raw_m, str) and raw_m.strip():
+        try:
+            raw_m = json.loads(raw_m)
+        except ValueError:
+            raw_m = None
+    if not isinstance(raw_m, Mapping) and isinstance(output.get("measurement"), str):
+        try:
+            raw_m = json.loads(output["measurement"])
+        except ValueError:
+            raw_m = None
+    if isinstance(raw_m, Mapping) and isinstance(raw_m.get("primary"), Mapping):
+        pri = dict(_plain_json(raw_m["primary"]))
+        aux = dict(_plain_json(raw_m.get("auxiliary") or {}))
+        flat = {**aux, **pri}
+        return flat, pri, aux
+    flat_direct = dict(_plain_json(output))
+    return flat_direct, {}, {}
 
 
 class ResolvedMetric(NamedTuple):
@@ -172,4 +220,15 @@ def prepare_baseline(data: Mapping[str, Any]) -> dict[str, float]:
     return {**_means(reported.get("primary")), **_means(reported.get("auxiliary"))}
 
 
-__all__ = ["DIRECTIONS", "ResolvedMetric", "metric_entry", "node_metrics", "prepare_baseline", "resolve_metric"]
+__all__ = [
+    "DIRECTIONS",
+    "EXPERIMENT_RUNNER_ARGV",
+    "PREPARE_INPUT_KEYS",
+    "ResolvedMetric",
+    "build_prepare_request",
+    "metric_entry",
+    "node_metrics",
+    "prepare_baseline",
+    "resolve_metric",
+    "unpack_evaluation_output",
+]

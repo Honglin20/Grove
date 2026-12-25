@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from grove.api import CommitInfo, ContextProtocol, Task, thaw_json_value
+from grove.api import EXPERIMENT_RUNNER_ARGV, CommitInfo, ContextProtocol, Task, thaw_json_value
 
 from . import memory, pareto
 from .metrics import target_rules, targets_text
@@ -20,7 +20,7 @@ PROBE_ABORT_REGEX: tuple[str, ...] = (
 )
 
 _ARCH_ID_MENTION_RE = re.compile(r"\b(a[0-9]{4})\b", re.IGNORECASE)
-_RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+_RUNNER_ARGV = EXPERIMENT_RUNNER_ARGV
 _POISON_OUTCOMES = frozenset({"probe_failed", "coder_failed", "train_failed", "abandoned", "architect_failed"})
 
 # How the run's baseline is named by where it was measured
@@ -490,9 +490,12 @@ def _build_coder_task(
         f"## Deliverable Contract\n"
         f"1. Edit source code cleanly inside your isolated Git worktree "
         f"(leave zero untracked temporary files; never edit frozen evaluation files).\n"
-        f"2. Write `impl.json` in your task directory (`{{action: \"evaluate\"|\"abandon\", arch_name, mode, "
+        f"2. Do **NOT** run the full `probe_cmd`, `train_cmd`, or multi-epoch `evaluator` inside this turn — "
+        f"Grove schedules formal evaluation immediately after check-in. Run only sub-second import / 1-batch "
+        f"forward & shape sanity checks.\n"
+        f"3. Write `impl.json` in your task directory (`{{action: \"evaluate\"|\"abandon\", arch_name, mode, "
         f"modified_files, motif_tags, summary, report}}`).\n"
-        f"3. Call `grove_done` before ending your turn.\n"
+        f"4. Call `grove_done` before ending your turn.\n"
     )
 
     return Task(

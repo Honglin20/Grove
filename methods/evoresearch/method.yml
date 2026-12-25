@@ -41,6 +41,10 @@ inputs:
     type: string
     default: ""
     description: 发给 Researcher 的初始研究指导
+  auto_complete_evaluation:
+    type: boolean
+    default: true
+    description: 单档评测成功后直接聚合指标并结题（零额外冷启动 decide 子代理；若评测报错、存在多档 profiles 或 Worker 声明 follow_up=true 则仍进入 decide）
 # What the jobs of a run print as progress, so that the base reads it without the project saying so (the base
 # knows no field's words; it compiles these templates): the line that counts the stage that is running (one
 # less is done), a step line, and a bar that redraws its line

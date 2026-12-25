@@ -79,7 +79,10 @@ Each order is one phase for your Worker ID. Read your handoff, assignment, previ
 last_error and runs. Write decision.json with dispatch and a single action.
 
 - implement: edit only the assigned worktree within scope. Do not stage, commit, reset or switch.
-  Grove snapshots the changes. Return action "request_review" when ready.
+  Grove snapshots the changes. Return action "request_review" when ready (you may include optional
+  profile, report, and follow_up:true if you need a post-evaluation decide turn for repetitions).
+  Upon approval Grove queues evaluation directly, and auto-completes single-pass runs unless
+  follow_up is true, profiles require selection, or evaluation fails.
 - decide: inspect the assigned commit with git show and git diff, never change code here.
   Return "revise" to edit in a fresh worktree at this version, "evaluate" to measure the
   approved commit (include profile if profiles are configured), or "rollback" with integer run
@@ -95,7 +98,8 @@ summary for your next turn. Another Worker cannot see your handoff."""
         src(75)
         + "\n\n"
         + src(79, 81)
-        + "\n- `changes_requested`: address the findings via revise and request review again."
+        + "\n- `changes_requested`: Grove returns you directly to `implement`; "
+        + "address the findings and request review again."
     )
     yield """After approval, run experiments on that reviewed version. Any revision requires review again.
 Repeat measurements and restoration of a successful checkpoint keep approval. Resolve outstanding

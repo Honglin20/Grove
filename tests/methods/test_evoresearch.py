@@ -92,15 +92,22 @@ class Loop:
     def done(self, *args, **kwargs):
         return self.send(self.event(*args, **kwargs))
 
-    def review(self, task, sha, summary="handoff", base=BASE):
-        (review,) = self.done(task, {"action": "request_review"}, commit=CommitInfo(base, sha), summary=summary)
+    def review(self, task, sha, summary="handoff", base=BASE, **extra):
+        (review,) = self.done(
+            task, {"action": "request_review", **extra}, commit=CommitInfo(base, sha), summary=summary
+        )
         return review
 
     def approve(self, review):
-        (decision,) = self.done(
+        (task,) = self.done(
             review, {"commit": review.meta["commit"], "decision": "approved", "findings": "verified"}
         )
-        return decision
+        return task
+
+    def approve_actions(self, review):
+        return self.done(
+            review, {"commit": review.meta["commit"], "decision": "approved", "findings": "verified"}
+        )
 
     def measured(self, task, value):
         return self.done(
@@ -161,7 +168,7 @@ def test_three_interleaved_memories_stale_dispatch_and_evaluation_queue(loop):
     old = loop.event(two, {"dispatch": 1, "action": "request_review"}, dispatch=2, summary="obsolete")
     (retry,) = loop.send(old)
     assert "stale dispatch" in retry.brief and "obsolete" not in retry.brief
-    review_b = loop.review(retry, "b" * 40, "B-only")
+    review_b = loop.review(retry, "b" * 40, "B-only", follow_up=True)
     assert loop.send(old) == []
     review_c = loop.review(three, "c" * 40, "C-only")
     review_a = loop.review(one, "d" * 40, "A-only")
@@ -169,31 +176,29 @@ def test_three_interleaved_memories_stale_dispatch_and_evaluation_queue(loop):
         assert "-only" not in review.brief
     (bad,) = loop.done(review_b, {"commit": "c" * 40, "decision": "approved", "findings": "wrong"})
     assert loop.state["workers"]["W0002"]["approved"] is None
-    a, b, c = (loop.approve(review) for review in (review_a, bad, review_c))
-    for name, decision in zip("ABC", (a, b, c), strict=True):
-        assert f"{name}-only" in decision.brief and decision.brief.count("-only") == 1
-    (first,) = loop.done(b, {"action": "evaluate"})
-    assert loop.done(a, {"action": "evaluate"}) == []
-    assert loop.done(c, {"action": "evaluate"}) == []
+    first = loop.approve(bad)
+    assert first.kind == "script" and first.name == "evaluate"
+    assert loop.approve_actions(review_a) == []
+    assert loop.approve_actions(review_c) == []
     b2, second = loop.measured(first, 88.1)
     assert b2.meta["worker"] == "W0002" and second.meta["worker"] == "W0001"
+    assert "B-only" in b2.brief and b2.brief.count("-only") == 1
     a2, third = loop.done(second, {"error": "timeout"}, failed=True)
     assert "timeout" in a2.brief and third.meta["worker"] == "W0003"
+    assert "A-only" in a2.brief and a2.brief.count("-only") == 1
     (c2,) = loop.measured(third, "not a number")
     assert "expected" in c2.brief and not loop.state["workers"]["W0003"]["retained"]
+    assert "C-only" in c2.brief and c2.brief.count("-only") == 1
 
 
 def test_worse_parent_immediate_refill_before_other_worker_and_explorer(loop):
     one, two = loop.done(loop.research, {"actions": [proposal("A"), proposal("B")]})
-    a = loop.approve(loop.review(one, "d" * 40))
-    (evaluation,) = loop.done(a, {"action": "evaluate"})
-    (again,) = loop.measured(evaluation, 12)
-    (archive,) = loop.done(
-        again,
-        {"action": "complete_worker", "status": "completed", "report": "worse than baseline"},
-        summary="hold threads fixed",
-    )
+    evaluation = loop.approve(loop.review(one, "d" * 40, summary="hold threads fixed", report="worse than baseline"))
+    assert evaluation.kind == "script" and evaluation.name == "evaluate"
+    (archive,) = loop.measured(evaluation, 12)
+    assert archive.kind == "script" and archive.name == "archive"
     (research,) = loop.done(archive, {"status": "completed"})
+    assert loop.state["workers"]["W0001"]["stage"] == "completed"
     assert loop.state["workers"][two.meta["worker"]]["stage"] == "implement"
     child, explorer = loop.done(
         research, {"actions": [proposal("C", "W0001"), {"action": "explore", "question": "why?"}]}
@@ -214,8 +219,10 @@ def test_proposal_deadline_rejects_late_actions_but_allows_review_and_repetition
     (late,) = loop.done(new, {"actions": [proposal("B")]})
     assert "budget exhausted" in late.brief
     assert loop.done(late, {"mode": "wait"}) == []
-    a = loop.approve(loop.review(one, "b" * 40))
-    for value in (88.1, None, 88.3):
+    run = loop.approve(loop.review(one, "b" * 40, follow_up=True))
+    assert run.kind == "script" and run.name == "evaluate"
+    (a,) = loop.measured(run, 88.1)
+    for value in (None, 88.3):
         (run,) = loop.done(a, {"action": "evaluate"})
         (a,) = loop.measured(run, value) if value else loop.done(run, {"error": "exit 3"}, failed=True)
     (archive,) = loop.done(a, {"action": "complete_worker", "status": "completed", "report": "unstable"})
@@ -232,11 +239,11 @@ def test_review_required_per_commit_and_restored_checkpoint(loop):
     (change,) = loop.done(
         first, {"commit": "b" * 40, "decision": "changes_requested", "findings": "restore evaluation"}
     )
+    assert change.kind == "agent" and change.name == "implement" and "restore evaluation" in change.brief
     (revise,) = loop.done(change, {"action": "evaluate"})
-    assert "before measuring" in revise.brief
-    (b,) = loop.done(revise, {"action": "revise"})
-    approved = loop.approve(loop.review(b, "c" * 40, base="b" * 40))
-    (run,) = loop.done(approved, {"action": "evaluate"})
+    assert "request_review" in revise.brief
+    run = loop.approve(loop.review(revise, "c" * 40, base="b" * 40, follow_up=True))
+    assert run.kind == "script" and run.name == "evaluate"
     (decide,) = loop.measured(run, 90)
     (c,) = loop.done(decide, {"action": "revise"})
     review = loop.review(c, "d" * 40, base="c" * 40)
@@ -245,6 +252,7 @@ def test_review_required_per_commit_and_restored_checkpoint(loop):
     (error,) = loop.done(retry, {}, failed=True)
     assert "Review failed" in error.brief
     (denied,) = loop.done(error, {"action": "evaluate"})
+    assert "before measuring" in denied.brief
     (restored,) = loop.done(denied, {"action": "rollback", "run": 1})
     (restored_run,) = loop.done(restored, {"action": "evaluate"})
     assert restored_run.meta["commit"] == "c" * 40 and restored_run.meta["number"] == 2
@@ -309,19 +317,48 @@ def test_proposal_quota_and_evaluation_profiles(loop):
 
 def test_no_completion_without_current_measurement(loop):
     (one,) = loop.done(loop.research, {"actions": [proposal("A")]})
-    decision = loop.approve(loop.review(one, "b" * 40))
-    (run,) = loop.done(decision, {"action": "evaluate"})
+    run = loop.approve(loop.review(one, "b" * 40, follow_up=True))
     (again,) = loop.measured(run, 88.1)
     (revise,) = loop.done(again, {"action": "revise"})
-    second = loop.approve(loop.review(revise, "c" * 40, base="b" * 40))
+    loop.inputs = {**loop.inputs, "profiles": {"quick": []}}
+    second = loop.approve(loop.review(revise, "c" * 40, base="b" * 40, follow_up=True))
     (denied,) = loop.done(second, {"action": "complete_worker", "status": "completed", "report": "previous score"})
     assert "No retained successful run" in denied.brief
-    (run,) = loop.done(denied, {"action": "evaluate"})
+    (run,) = loop.done(denied, {"action": "evaluate", "profile": "quick"})
     (another,) = loop.measured(run, 90)
     loop.done(another, {"action": "complete_worker", "status": "completed", "report": "current version"})
     w = loop.state["workers"]["W0001"]
     assert w["pending"]["result"]["selected_runs"] == [2]
     assert len(w["runs"]) == 2
+
+
+def test_ac_e1_e2_e3_zero_redundant_decide_subagents(loop):
+    """AC-E1..AC-E3: approved -> evaluate directly (0 decide); changes_requested -> implement directly (0 decide);
+    single-pass successful evaluate auto-completes via archive script with <= 2 Worker/Reviewer agent dispatches."""
+    (impl1,) = loop.done(loop.research, {"actions": [proposal("FastGate")]})
+    assert impl1.kind == "agent" and impl1.name == "implement"
+
+    # AC-E2: changes_requested returns Worker(implement) directly with 0 intermediate decide turn
+    rev1 = loop.review(impl1, "b" * 40, summary="drafted gate")
+    (impl2,) = loop.done(rev1, {"commit": "b" * 40, "decision": "changes_requested", "findings": "fix shape"})
+    assert impl2.kind == "agent" and impl2.name == "implement" and "fix shape" in impl2.brief
+
+    # AC-E1: approved returns script Task(name="evaluate") directly with 0 intermediate decide turn
+    rev2 = loop.review(impl2, "c" * 40, base="b" * 40, summary="fixed gate shape", report="Halved gate parameters")
+    eval_task = loop.approve(rev2)
+    assert eval_task.kind == "script" and eval_task.name == "evaluate"
+
+    # AC-E3: successful single-pass evaluation emits archive script (0 decide LLM turns) and writes report.md
+    (archive_task,) = loop.measured(eval_task, 4.2)
+    assert archive_task.kind == "script" and archive_task.name == "archive"
+    req = json.loads(archive_task.env["EVORESEARCH_REQUEST"])
+    assert "Halved gate parameters" in req["report_text"] and "mse=4.2" in req["report_text"]
+    (next_researcher,) = loop.done(archive_task, {"status": "completed"})
+    w = loop.state["workers"]["W0001"]
+    assert w["stage"] == "completed"
+    assert w["result"]["primary"]["mse"] == pytest.approx(4.2)
+    assert "Halved gate parameters" in w["report"] and "mse=4.2" in w["report"]
+    assert next_researcher.kind == "agent" and next_researcher.role == "researcher"
 
 
 # ---------- WP10: the start point as the baseline, what each node measured, progress ----------
@@ -342,8 +379,7 @@ def _readings(node):
 def _work_on(loop, name):
     """Take one proposal from the researcher's word to its running evaluation."""
     (one,) = loop.done(loop.research, {"actions": [proposal(name)]})
-    decision = loop.approve(loop.review(one, "d" * 40))
-    (run,) = loop.done(decision, {"action": "evaluate"})
+    run = loop.approve(loop.review(one, "d" * 40))
     return one, run
 
 
@@ -354,14 +390,12 @@ def test_the_start_point_is_reported_as_the_baseline(loop):
 
 def test_nodes_carry_what_they_measured(loop):
     (one, two) = loop.done(loop.research, {"actions": [proposal("A"), proposal("B")]})
-    decision = loop.approve(loop.review(one, "d" * 40))
-    (run,) = loop.done(decision, {"action": "evaluate"})
+    run = loop.approve(loop.review(one, "d" * 40))
     cards = _cards(loop)
     # The starting code carries what was measured of it; a proposal still being worked on says nothing
     assert _readings(cards["baseline"]) == [("mse", 6.8, "min")]
     assert "metrics" not in cards[one.meta["worker"]] and "metrics" not in cards[two.meta["worker"]]
-    (again,) = loop.measured(run, 5.5)
-    (archive,) = loop.done(again, {"action": "complete_worker", "status": "completed", "report": "better"})
+    (archive,) = loop.measured(run, 5.5)
     loop.done(archive, {"status": "completed"})
     cards = _cards(loop)
     assert _readings(cards[one.meta["worker"]]) == [("mse", 5.5, "min")]
@@ -372,10 +406,8 @@ def test_what_a_node_says_of_itself_is_text_not_its_readings(loop):
     """A10.7 (2026-12-24). A node's ``summary`` used to be its readings as Python writes a dict
     (``{'mse': 5.5}``); what it says of itself is text now, and its readings are its ``metrics``."""
     (one, _two) = loop.done(loop.research, {"actions": [proposal("A"), proposal("B")]})
-    decision = loop.approve(loop.review(one, "d" * 40))
-    (run,) = loop.done(decision, {"action": "evaluate"})
-    (again,) = loop.measured(run, 5.5)
-    (archive,) = loop.done(again, {"action": "complete_worker", "status": "completed", "report": "better"})
+    run = loop.approve(loop.review(one, "d" * 40))
+    (archive,) = loop.measured(run, 5.5)
     loop.done(archive, {"status": "completed"})
     for card in _cards(loop).values():
         assert not card["summary"].startswith("{"), card["summary"]
@@ -401,8 +433,7 @@ def test_progress_is_counted_in_the_methods_own_units(loop):
     assert items["frontier"]["value"] == "baseline"
     _, run = _work_on(loop, "A")
     assert _items(loop)["proposals"]["compare"] == "已完成 0 个 · 在研 1 个"
-    (again,) = loop.measured(run, 5.5)
-    (archive,) = loop.done(again, {"action": "complete_worker", "status": "completed", "report": "better"})
+    (archive,) = loop.measured(run, 5.5)
     loop.done(archive, {"status": "completed"})
     after = _items(loop)
     assert (after["proposals"]["value"], after["proposals"]["compare"]) == (1, "已完成 1 个 · 在研 0 个")

@@ -25,7 +25,16 @@ from grove._api_checks import (
     validate_workdir_mapping,
     validated_argv,
 )
-from grove._api_metrics import ResolvedMetric, metric_entry, node_metrics, prepare_baseline, resolve_metric
+from grove._api_metrics import (
+    EXPERIMENT_RUNNER_ARGV,
+    ResolvedMetric,
+    build_prepare_request,
+    metric_entry,
+    node_metrics,
+    prepare_baseline,
+    resolve_metric,
+    unpack_evaluation_output,
+)
 from grove.spec import (
     EventKind,
     FailReason,
@@ -912,6 +921,7 @@ class Method(ABC):
 
 
 __all__ = [
+    "EXPERIMENT_RUNNER_ARGV",
     "Action",
     "ArtifactSource",
     "Attention",
@@ -936,6 +946,7 @@ __all__ = [
     "TaskFailed",
     "TaskQueryProtocol",
     "TaskView",
+    "build_prepare_request",
     "collect_records",
     "get_baseline",
     "metric_entry",
@@ -943,5 +954,6 @@ __all__ = [
     "prepare_baseline",
     "resolve_metric",
     "set_baseline",
+    "unpack_evaluation_output",
     "validate_artifact_subpath",
 ]
