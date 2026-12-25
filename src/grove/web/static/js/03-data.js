@@ -107,10 +107,26 @@
         });
       return getJSON("/api/projects");
     },
-    run() {
-      if (G.ARCHIVE) return Promise.resolve(G.ARCHIVE.run);
+    async run(opts) {
+      if (G.ARCHIVE) return G.ARCHIVE.run;
       layout.used = `${layout.full}x${layout.half}`;
-      return getJSON(`/api/run?${runParams({ w: layout.full, hw: layout.half })}`);
+      const haveCanvas = opts && opts.haveCanvas ? String(opts.haveCanvas) : "";
+      const prev = store.run;
+      const data = await getJSON(`/api/run?${runParams({ w: layout.full, hw: layout.half, have_canvas: haveCanvas })}`);
+      if (
+        data &&
+        data.process_canvas &&
+        data.process_canvas.unchanged &&
+        prev &&
+        prev.process_canvas &&
+        prev.process_canvas.svg_html
+      ) {
+        return {
+          ...data,
+          process_canvas: { ...data.process_canvas, svg_html: prev.process_canvas.svg_html, unchanged: false },
+        };
+      }
+      return data;
     },
     // One of the documents a run was started from: what it is for, its research note, spec, evaluator, config
     runDoc(docId) {

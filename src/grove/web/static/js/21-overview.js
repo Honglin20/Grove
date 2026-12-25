@@ -73,29 +73,84 @@
     return `<div class="kpi-v">${esc(fmtDuration((until > 0 ? until : from + Number((run.metrics || {}).wall_seconds || 0)) - from))}</div>`;
   }
 
-  // The base's own numbers: how far the run is, how long it took, how much is under way, what is left of the budget
+  function progressKpi(run, tc) {
+    const p = run.progress;
+    const doneTasks = Number(tc.done || 0);
+    const totalTasks = Number(tc.total || 0);
+    const runningTasks = Number(tc.running || 0);
+    const failedTasks = Number(tc.failed || 0);
+    let valHtml = esc(run.progress_text || "尚无进展");
+    let bar = "";
+    if (p && Number.isFinite(Number(p.done))) {
+      const hasTotal = Number(p.total) > 0;
+      const totalPart = hasTotal ? ` / ${fmtScore(p.total)}` : "";
+      const unitPart = p.unit ? `<span class="unit">${esc(p.unit)}</span>` : "";
+      valHtml = `<b>${fmtScore(p.done)}</b>${totalPart}${unitPart}`;
+      if (hasTotal) {
+        const pct = Math.min(100, Math.max(0, Math.round((Number(p.done) / Number(p.total)) * 100)));
+        bar = `<div class="kpi-bar"><i style="width:${pct}%"></i></div>`;
+      }
+    }
+    const failPart = failedTasks ? ` · 失败 ${fmtScore(failedTasks)}` : "";
+    const sub = `任务 ${fmtScore(doneTasks)} / ${fmtScore(totalTasks)} · 进行中 ${fmtScore(runningTasks)}${failPart}`;
+    return `<div class="kpi" data-key="kpi:progress"><div class="kpi-k">进展</div><div class="kpi-v">${valHtml}</div>${bar}<div class="kpi-s">${sub}</div></div>`;
+  }
+
+  function bestKpi(run) {
+    const b = run.best;
+    if (!b) return "";
+    const hasVal = b.value !== null && b.value !== undefined && b.number;
+    const num = hasVal ? esc(b.number) : "—";
+    const metric = b.metric ? `<span class="unit">${esc(b.metric)}</span>` : "";
+    const sub = b.compare ? `<div class="kpi-s">${esc(b.compare)}</div>` : "";
+    return `<div class="kpi" data-key="kpi:best"><div class="kpi-k">当前最佳</div><div class="kpi-v">${num}${metric}</div>${sub}</div>`;
+  }
+
+  function extraPinnedStats(run) {
+    let skippedProgress = Boolean(run.progress);
+    let skippedBest = Boolean(run.best);
+    const out = [];
+    for (const it of run.pinned_stats || []) {
+      if (skippedProgress && it.progress) {
+        skippedProgress = false;
+        continue;
+      }
+      if (skippedBest && it.best) {
+        skippedBest = false;
+        continue;
+      }
+      out.push(it);
+      if (out.length >= 2) break;
+    }
+    return out;
+  }
+
+  // Primary key numbers of the run: method-unit progress, current best, elapsed time, budget, and extra method pins
   function baseKpis(run) {
     const tc = run.task_counts || {};
     const m = run.metrics || {};
-    const done = Number(tc.done || 0);
-    const total = Number(tc.total || 0);
-    const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
-    const pinned = (run.pinned_stats || []).slice(0, 4);
-    return `<section class="base-kpis" aria-label="关键数字" style="--n:${kpiColumns(4 + pinned.length)}">
-        <div class="kpi"><div class="kpi-k">已完成的任务</div><div class="kpi-v"><b>${fmtScore(done)}</b> / ${fmtScore(total)}</div><div class="kpi-bar"><i style="width:${pct}%"></i></div><div class="kpi-s">失败 ${fmtScore(tc.failed || 0)} · 作废 ${fmtScore(tc.cancelled || 0)}</div></div>
+    const best = bestKpi(run);
+    const extra = extraPinnedStats(run);
+    const count = 3 + (best ? 1 : 0) + extra.length;
+    return `<section class="base-kpis" aria-label="关键数字" style="--n:${kpiColumns(count)}">
+        ${progressKpi(run, tc)}
+        ${best}
         <div class="kpi"><div class="kpi-k">用时</div>${wallOf(run)}<div class="kpi-s">活跃 ${esc(fmtDuration(m.active_seconds))} · 子代理 ${esc(fmtDuration(m.agent_seconds))}</div></div>
-        <div class="kpi"><div class="kpi-k">进行中的任务</div><div class="kpi-v">${fmtScore(tc.running || 0)}</div><div class="kpi-s">排队中 ${fmtScore(tc.ready || 0)} 个</div></div>
         <div class="kpi"><div class="kpi-k">预算</div>${budgetHTML(run.budget || { unset: true, items: [] })}</div>
-        ${pinned.map(pinnedCard).join("")}
+        ${extra.map(pinnedCard).join("")}
       </section>`;
   }
 
-  // The run's progress chart, across the whole width. The base's trend of the best so far comes first where
-  // there is one; the trade-off and the method's other charts are on the charts tab (the overview stays within
-  // two screens)
+  // The run's progress chart, across the whole width
   function progressCard(run) {
     const idx = (run.chart_meta || []).findIndex((c) => c.type === "progress");
     return idx >= 0 ? region(String(run.chart_panels[idx]), 'class="full-span"') : "";
+  }
+
+  function processStripCard(run) {
+    const strip = run.process_strip || [];
+    if (!strip.length) return "";
+    return `<section class="card pstrip-card" data-key="ov-strip">${region(processStrip(strip), 'class="pstrip"')}</section>`;
   }
 
   // ---------- the two cards: what came out, and what is going on ----------
@@ -117,14 +172,25 @@
     return `<span data-elapsed="${from}">${esc(fmtDuration(Date.now() / 1000 - from))}</span>`;
   }
 
-  // A line of one of the two cards: what it is called on top, one thing more under it. The whole line opens
-  // the page of the node
-  function nodeLine(node, said) {
-    return `<a class="ov-row" href="${esc(detail.nodeHref(node.id))}" data-open-node="${esc(node.id)}"><span class="ov-row-t">${esc(nodeTitle(node))}</span><span class="ov-row-s">${said}</span></a>`;
+  // A line of one of the two cards: what it is called on top, one thing more under it
+  function nodeBadges(node) {
+    const out = [];
+    if (node.best) out.push(`<span class="ov-badge" data-tone="good">当前最佳</span>`);
+    const lead = (node.metrics || []).find((m) => m && m.delta_text);
+    if (lead)
+      out.push(`<span class="ov-badge mono" data-tone="${lead.tone || "neutral"}">${esc(lead.delta_text)}</span>`);
+    return out.join("");
   }
 
-  // A node that has a result says what it measured
-  const resultLine = (node) => nodeLine(node, esc(node.summary || "—"));
+  function nodeLine(node, said, badges = "") {
+    const head = badges
+      ? `<span class="ov-row-head"><span class="ov-row-t">${esc(nodeTitle(node))}</span>${badges}</span>`
+      : `<span class="ov-row-t">${esc(nodeTitle(node))}</span>`;
+    return `<a class="ov-row" href="${esc(detail.nodeHref(node.id))}" data-open-node="${esc(node.id)}">${head}<span class="ov-row-s">${said}</span></a>`;
+  }
+
+  // A node that has a result says what it measured, with best/baseline-% badges beside its title
+  const resultLine = (node) => nodeLine(node, esc(node.summary || "—"), nodeBadges(node));
 
   // A node at work says where it is in the procedure, or what it is doing, and for how long
   function activeLine(node) {
@@ -132,51 +198,44 @@
     return nodeLine(node, `${esc(stage)}${stage ? " · " : ""}已用 ${nodeElapsed(node)}`);
   }
 
-  // A node the method left running where the run is over: nothing is at work any more, and it stopped when
-  // the run did
+  // A node the method left running where the run is over
   const unfinishedLine = (node) =>
     nodeLine(node, `没有做完 · 已用 ${nodeElapsed(node, (store.run && store.run.finished_at) || 0)}`);
 
-  // One of the two cards: its title, a way out of it, what stands fixed above its lines, and the lines inside
-  // a region that scrolls when there are many
-  function twoCard({ key, title, link, to, fixed = "", lines = "", empty }) {
+  // One of the two symmetric cards: identical header and scrollable list geometry
+  function twoCard({ key, title, link, to, lines = "", empty }) {
     return `<section class="card ov-card" data-key="${key}">
           <div class="card-h"><h2 class="card-title">${title}</h2><a class="link" href="${esc(to)}">${link}${icon("arrow-right", 13)}</a></div>
-          ${fixed}
           <div class="card-scroll">${lines || `<div class="sec-empty">${empty}</div>`}</div>
         </section>`;
   }
 
-  // The card of what is at work: the procedure in short stands fixed above the lines
-  function activeCard(strip, lines, to, empty, title = "进行中") {
-    return twoCard({
-      key: "ov-active",
-      title,
-      link: "打开流程",
-      to,
-      fixed: region(processStrip(strip), 'class="pstrip"'),
-      lines,
-      empty,
-    });
+  function activeCard(lines, to, empty, title = "进行中") {
+    return twoCard({ key: "ov-active", title, link: "打开流程", to, lines, empty });
   }
 
-  // The nodes that have a result, and the nodes at work now (those that have no result yet: their pages say
-  // what they are doing)
+  // The nodes that have a result, and the nodes at work now
   function cardsOfNodes(run, project) {
-    // A node has a result where it measured something or, in a run recorded before nodes carried readings,
-    // where it is done and the method said what came of it
-    const resulted = (n) =>
-      (n.metrics || []).length > 0 || (n.state === "done" && n.clickable !== false && !!n.summary);
     const has = (n) => (n.metrics || []).length > 0;
-    const results = (run.nodes || []).filter(resulted);
+    const results = (run.nodes || []).filter(has);
     const active = (run.nodes || []).filter((n) => n.state === "running" && !has(n));
-    // A run that is over has nothing at work: the card says what was left unfinished instead
     const unfinished = active.length ? [] : (run.nodes || []).filter((n) => n.state === "unfinished");
+    const over = G.TERMINAL_STATUSES.has(run.status);
     const to = shell.runHref(run.run_id, "process", { project });
     const lines = (unfinished.length ? unfinished : active).map(unfinished.length ? unfinishedLine : activeLine);
+    const rightTitle = unfinished.length || (over && !active.length) ? "未完成" : "进行中";
+    const rightEmpty =
+      over && !active.length && !unfinished.length ? "运行已结束，全部节点均已完成" : "现在没有进行中的节点";
     return `<div class="ov-two-col">
-        ${twoCard({ key: "ov-results", title: "已出结果", link: "全部结果", to, lines: results.map(resultLine).join(""), empty: "还没有出结果的节点" })}
-        ${activeCard(run.process_strip || [], lines.join(""), to, "现在没有进行中的节点", unfinished.length ? "未完成" : "进行中")}
+        ${twoCard({
+          key: "ov-results",
+          title: "已出结果",
+          link: "全部结果",
+          to,
+          lines: results.map(resultLine).join(""),
+          empty: "还没有出结果的节点",
+        })}
+        ${activeCard(lines.join(""), to, rightEmpty, rightTitle)}
       </div>`;
   }
 
@@ -186,21 +245,29 @@
     return `<span data-elapsed="${Number(t.started_at)}">${esc(fmtDuration(Date.now() / 1000 - t.started_at))}</span>`;
   }
 
-  // A line of one of the two cards of a run without nodes: the task by what it is for, and one thing more
+  // A line of one of the two cards of a run without nodes
   function taskLine(t, said) {
     return `<a class="ov-row" href="${esc(detail.taskHref(t.task_id))}" data-open-task="${esc(t.task_id)}"><span class="ov-row-t">${esc(views.taskLabel(t))}</span><span class="ov-row-s">${said}</span></a>`;
   }
 
-  // A run whose method says nothing of its nodes: the same two cards by task. A task is called by what it is
-  // for, never by the summary it wrote of itself
   function cardsOfTasks(run, project) {
     const done = run.recent_done_tasks || [];
     const active = run.active_tasks || [];
+    const over = G.TERMINAL_STATUSES.has(run.status);
     const doneLines = done.map((t) => taskLine(t, `用时 ${esc(fmtShortDuration(t.duration))}`)).join("");
     const activeLines = active.map((t) => taskLine(t, `${chip(t.status)} 已用 ${soFar(t)}`)).join("");
+    const rightTitle = over && !active.length ? "未完成" : "进行中";
+    const rightEmpty = over && !active.length ? "运行已结束，全部任务均已完成" : "现在没有进行中的任务";
     return `<div class="ov-two-col">
-        ${twoCard({ key: "ov-results", title: "已出结果", link: "全部任务", to: shell.runHref(run.run_id, "tables", { project, status: "done" }), lines: doneLines, empty: "还没有完成的任务" })}
-        ${activeCard(run.process_strip || [], activeLines, shell.runHref(run.run_id, "process", { project }), "现在没有进行中的任务")}
+        ${twoCard({
+          key: "ov-results",
+          title: "已出结果",
+          link: "全部任务",
+          to: shell.runHref(run.run_id, "tables", { project, status: "done" }),
+          lines: doneLines,
+          empty: "还没有完成的任务",
+        })}
+        ${activeCard(activeLines, shell.runHref(run.run_id, "process", { project }), rightEmpty, rightTitle)}
       </div>`;
   }
 
@@ -210,6 +277,7 @@
       ${latestErrorBanner(run.latest_error)}
       ${baseKpis(run)}
       ${progressCard(run)}
+      ${processStripCard(run)}
       ${(run.nodes || []).length ? cardsOfNodes(run, project) : cardsOfTasks(run, project)}
       ${(run.overview_markdown || []).join("")}
     </div>`;

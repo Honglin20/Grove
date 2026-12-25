@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds REAL,
     dispatch_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 0,
     parent_task_id TEXT,
     ref_task_ids_json TEXT NOT NULL DEFAULT '[]',
     worktree_path TEXT,

@@ -327,7 +327,14 @@ class RuntimeEngine:
         return list_resumable_runs(self.runs_root)
 
     def _phase1_reconcile(self, store: SQLiteStore, resource_pool: ResourcePoolProtocol, run_id: str) -> None:
-        phase1_reconcile(self.supervisor, store, resource_pool, run_id)
+        phase1_reconcile(
+            self.supervisor,
+            store,
+            resource_pool,
+            run_id,
+            run_dir=self.run_dir(run_id),
+            project_dir=self.project_dir,
+        )
 
     def _build_sdk_event(
         self,

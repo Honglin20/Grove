@@ -238,7 +238,10 @@ def read_task_file(run_dir: Path, project_dir: Path, run_id: str, task_id: str, 
 
     # Fallback to task directory deliverable
     task_dir = (run_dir / "tasks" / task_id).resolve()
-    candidate = (task_dir / norm_path).resolve()
+    raw_candidate = task_dir / norm_path
+    if raw_candidate.is_symlink():
+        raise FileNotFoundError(f"Snapshot file {norm_path!r} not found for task {task_id!r}")
+    candidate = raw_candidate.resolve()
     if candidate.is_relative_to(task_dir) and candidate.is_file():
         return {
             "task_id": task_id,

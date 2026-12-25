@@ -55,10 +55,32 @@
   }
 
   // The task whose numbers are a node's evaluation: of its script tasks that finished and reported numbers, the
-  // last one. Its curves are what the node's page draws.
+  // last one.
   function evaluationOf(node) {
     const done = tasksOfNode(node).filter((t) => t.kind === "script" && t.status === "done" && (t.result || []).length);
     return done.length ? done[done.length - 1] : null;
+  }
+
+  // Every task of a node that can print a job log with metric curves (a script task or an agent task watching a job)
+  function curveTasksOf(node) {
+    return tasksOfNode(node).filter((t) => t.kind === "script" || Boolean(t.has_job_log));
+  }
+
+  // Which task's curves the node page displays: the chosen stage if requested, else a live running job, else the
+  // node's evaluation or latest finished job
+  function activeCurveTaskOf(node, stageId) {
+    const candidates = curveTasksOf(node);
+    if (!candidates.length) return null;
+    if (stageId) {
+      const chosen = candidates.find((t) => t.task_id === stageId);
+      if (chosen) return chosen;
+    }
+    const live = candidates.filter((t) => t.status === "running");
+    if (live.length) return live[live.length - 1];
+    const evalTask = evaluationOf(node);
+    if (evalTask) return evalTask;
+    const finished = candidates.filter((t) => t.status === "done");
+    return finished.length ? finished[finished.length - 1] : candidates[candidates.length - 1];
   }
 
   // The task a group of tasks opens on: what is under way or broken, else the latest agent task (its order, its
@@ -116,10 +138,10 @@
   // A reading view (a work order, a conversation, the log, the diff) covers the page of the task it belongs to
   detail.covered = () => route.current.view === "task" && VIEWS.includes(route.current.get("view"));
 
-  // The task whose detail the page reads: the task of a task's page, or the task whose numbers are a node's
+  // The task whose detail the page reads: the task of a task's page, or the active curve stage of a node's page
   function taskRead(r) {
     if (r.view === "task") return r.taskId;
-    if (r.view === "node") return (evaluationOf(nodeData(r.nodeId)) || {}).task_id || null;
+    if (r.view === "node") return (activeCurveTaskOf(nodeData(r.nodeId), r.get("stage")) || {}).task_id || null;
     return null;
   }
 
@@ -363,6 +385,8 @@
   detail.nodeData = nodeData;
   detail.tasksOfNode = tasksOfNode;
   detail.evaluationOf = evaluationOf;
+  detail.curveTasksOf = curveTasksOf;
+  detail.activeCurveTaskOf = activeCurveTaskOf;
   detail.chooseTask = chooseTask;
   detail.byTime = byTime;
   detail.clearView = clearView;

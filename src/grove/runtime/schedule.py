@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import time
@@ -234,6 +235,92 @@ def _dispatch_effective_activity(disp: DispatchRow) -> float:
     return activity
 
 
+_GROVE_ORDER_NAMES: frozenset[str] = frozenset({"order.md", "orders"})
+
+
+def _recent_tree_mtime(directory: Path | None, *, after: float, skip_orders: bool = False) -> float:
+    """Latest subagent-written file mtime strictly after ``after`` inside ``directory``, or ``0.0``."""
+    if directory is None or not directory.is_dir():
+        return 0.0
+    latest = 0.0
+    try:
+        for child in directory.rglob("*"):
+            rel_parts = child.relative_to(directory).parts
+            if not rel_parts or ".git" in rel_parts:
+                continue
+            if skip_orders and rel_parts[0] in _GROVE_ORDER_NAMES:
+                continue
+            try:
+                if child.is_file():
+                    mtime = float(child.stat().st_mtime)
+                    if mtime > after:
+                        latest = max(latest, mtime)
+            except OSError:
+                continue
+    except OSError:
+        return latest
+    return latest
+
+
+def _refresh_live_dispatch_activity(
+    store: SQLiteStore,
+    run_id: str,
+    task: Any,
+    running_disps: Sequence[DispatchRow],
+    *,
+    run_dir: Path | None,
+    project_dir: Path | None,
+) -> float:
+    """Probe live transcript and post-dispatch worktree/task-dir writes, persisting fresh activity."""
+    fallback_ts = float(task.started_at or task.created_at)
+    best = max((_dispatch_effective_activity(d) for d in running_disps), default=fallback_ts)
+    disp_start = max((float(d.started_at or 0.0) for d in running_disps), default=0.0)
+    post_dispatch_floor = max(float(task.started_at or 0.0), disp_start) + 0.5
+    wt_dir = Path(task.worktree_path) if getattr(task, "worktree_path", None) else None
+    t_dir = (run_dir / "tasks" / task.task_id) if run_dir is not None else None
+    fs_mtime = max(
+        _recent_tree_mtime(wt_dir, after=post_dispatch_floor),
+        _recent_tree_mtime(t_dir, after=post_dispatch_floor, skip_orders=True),
+    )
+    best = max(best, fs_mtime)
+
+    if not running_disps:
+        return best
+
+    latest_disp = running_disps[-1]
+    tx_path_str = latest_disp.transcript_path
+    if not tx_path_str and project_dir is not None:
+        from grove.runtime._wiring import locate_dispatch_transcript
+
+        sib_ids = [
+            str(d.agent_session_id)
+            for d in store.list_dispatches(run_id, task_id=task.task_id)
+            if d.dispatch != latest_disp.dispatch and d.agent_session_id
+        ]
+        found_tx = locate_dispatch_transcript(
+            project_dir,
+            run_id,
+            task.task_id,
+            agent_id=latest_disp.agent_session_id,
+            exclude_agent_ids=sib_ids,
+        )
+        if found_tx is not None:
+            tx_path_str = str(found_tx)
+            with contextlib.suppress(OSError):
+                best = max(best, float(found_tx.stat().st_mtime))
+
+    prev_act = float(latest_disp.last_activity_at or 0.0)
+    if tx_path_str != latest_disp.transcript_path or best > prev_act:
+        store.update_dispatch(
+            replace(
+                latest_disp,
+                transcript_path=tx_path_str,
+                last_activity_at=max(prev_act, best),
+            )
+        )
+    return best
+
+
 def reclaim_stale_agents(
     *,
     store: SQLiteStore,
@@ -242,6 +329,8 @@ def reclaim_stale_agents(
     run_id: str,
     idle_timeout_seconds: float,
     now: float | None = None,
+    run_dir: Path | None = None,
+    project_dir: Path | None = None,
 ) -> list[str]:
     """Reclaim orphaned ``RUNNING`` agent tasks that exceeded ``idle_timeout_seconds`` without activity."""
     if idle_timeout_seconds <= 0.0:
@@ -273,10 +362,20 @@ def reclaim_stale_agents(
         running_disps = [
             d for d in store.list_dispatches(run_id, task_id=task.task_id) if d.status is DispatchStatus.RUNNING
         ]
-        if not running_disps:
-            last_act = float(task.started_at or task.created_at)
-        else:
-            last_act = max(_dispatch_effective_activity(d) for d in running_disps)
+        last_act = (
+            max(_dispatch_effective_activity(d) for d in running_disps)
+            if running_disps
+            else float(task.started_at or task.created_at)
+        )
+        if (ts - last_act) >= idle_timeout_seconds:
+            last_act = _refresh_live_dispatch_activity(
+                store,
+                run_id,
+                task,
+                running_disps,
+                run_dir=run_dir,
+                project_dir=project_dir,
+            )
         if (ts - last_act) < idle_timeout_seconds:
             continue
 

@@ -90,7 +90,7 @@
  "marks": [{"x": 11, "y": 0.0880, "label": "P1", "role": "good"}]}
 ```
 
-**基线**（2026-12-24）。运行有基线时（`<运行目录>/baseline.json`：`{"label", "metrics": {"accuracy": {"value", "unit"}, …}, "task_id", "at"}`，方法用 `ctx.set_baseline(label, metrics, task_id)` 记，一次运行以最后一次为准），基座在收面板时把它补到四类面板上，方法自己给了的不动：
+**基线**（2026-12-25 更新）。运行有基线时（`<运行目录>/baseline.json`：`{"label", "metrics": {"accuracy": {"value", "unit"}, …}, "task_id", "at"}`，可在启动时由 `grove.yml` 的 `run.baseline`（支持 `metrics` / `file` / `from_run` 或 `"latest"`）自动解析落盘，或由方法调用 `ctx.set_baseline(label, metrics, task_id)` 写入，一次运行以最后一次为准；方法可通过 `get_baseline(ctx)` 或 `ctx.baseline` 读取以跳过重复标定），基座在收面板时把它补到四类面板上，方法自己给了的不动：
 
 - `progress`：系列用 `metric` 点名了基线的指标时，自动加一条 `role: "baseline"` 的参考线（已经有一条带这个角色的就不加）；系列没点名的看纵轴；每个指标一条。
 - `scatter`：两个轴都对得上基线的指标时自动填 `baseline`，`label` 是基线的名字。

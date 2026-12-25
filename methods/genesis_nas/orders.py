@@ -57,6 +57,40 @@ def _unified_request(ctx, cfg, stage):
     }
 
 
+def _short(value, limit=26):
+    line = " ".join(str(value or "").splitlines()[0:1]).strip()
+    return line if len(line) <= limit else f"{line[: limit - 1]}…"
+
+
+def _script_title(node, stage):
+    rnd = int(node.get("round") or 0)
+    if rnd == 0:
+        return "基线完整训练（未改动模型）" if stage == "train" else "基线快速评测（未改动模型）"
+    obj = _short(node.get("objective") or node["scope"])
+    labels = {
+        "check": f"检查模块 {node['scope']}（第 {rnd} 轮）",
+        "compose": f"集成子模块至 {node['scope']}（第 {rnd} 轮）",
+        "probe": f"快速评测第 {rnd} 轮模型（{obj}）",
+        "train": f"完整训练第 {rnd} 轮候选模型（{obj}）",
+    }
+    return labels.get(stage, f"执行 {stage}（第 {rnd} 轮）")
+
+
+def _agent_title(node, stage):
+    rnd = int(node.get("round") or 0)
+    scope = node["scope"]
+    obj = _short(node.get("objective") or scope)
+    labels = {
+        "propose": f"提出第 {rnd} 轮并行研究假设",
+        "select": f"筛选第 {rnd} 轮组合复测与长训候选",
+        "plan": f"拆解模块 {scope} 改造方案（第 {rnd} 轮）",
+        "investigate": f"调研模块 {scope} 接口与约束",
+        "execute": f"改造模块 {scope}：{obj}",
+        "review": f"审查模块 {scope} 集成改动",
+    }
+    return labels.get(stage, f"执行模块 {scope} 阶段 {stage}")
+
+
 def script(ctx, node, stage, children=()):
     cfg = effective_cfg(ctx)
     req = {**snapshot(node), "base": node["base"], "stage": stage, "fixed": list(cfg["fixed_paths"])}
@@ -84,6 +118,7 @@ def script(ctx, node, stage, children=()):
     return Task(
         kind="script",
         name=stage,
+        title=_script_title(node, stage),
         meta=ticket(node, stage),
         argv=["$GROVE_PYTHON", "-I", str(ctx.paths.method_dir / "runner.py")],
         env={"GENESIS_REQUEST": encode(req)},
@@ -181,6 +216,7 @@ def agent(ctx, node, stage):
         kind="agent",
         role=role,
         name=stage,
+        title=_agent_title(node, stage),
         brief=encode(data),
         meta=meta,
         deliverables=["decision.json"],

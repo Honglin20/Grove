@@ -23,18 +23,21 @@ from grove.api import (
     Method,
     Note,
     Resumed,
-    set_baseline,
     Started,
     Task,
     TaskDone,
     TaskFailed,
+    build_prepare_request,
     collect_records,
+    get_baseline,
+    set_baseline,
     thaw_json_value,
 )
 
 from . import memory, pareto
 from .decisions import (
     _extract_runner_or_direct_payload,
+    complete_or_reflect,
     handle_archive_event,
     handle_probe_event,
     handle_reflector_event,
@@ -48,15 +51,14 @@ from .prompts import (
     _RUNNER_ARGV,
     BASELINE_LABELS,
     PROBE_ABORT_REGEX,
-    _watch_of,
     _arch_map,
     _build_architect_brief,
     _build_coder_task,
     _build_probe_task,
-    _build_reflector_task,
     _clean_str_list,
     _normalize_proposal,
     _resolve_commit_dict,
+    _watch_of,
     effective_max_architectures,
     effective_metrics,
     has_two_stage_train,
@@ -205,7 +207,13 @@ def _calibrates(ctx: ContextProtocol, state: Mapping[str, Any]) -> bool:
 
 
 def _baseline_from(
-    ctx: ContextProtocol, state: dict[str, Any], flat: Mapping[str, Any], *, source: str, task_id: str | None
+    ctx: ContextProtocol,
+    state: dict[str, Any],
+    flat: Mapping[str, Any],
+    *,
+    source: str,
+    task_id: str | None,
+    record: bool = True,
 ) -> dict[str, Any] | None:
     """The baseline as one evaluation of the unmodified code read it: its primary and secondary metrics, in the
     units the run measures them in; ``None`` when the output says neither.
@@ -234,12 +242,13 @@ def _baseline_from(
     if primary is not None:
         state["best_primary"] = float(primary)
     state["best_arch_id"] = None
-    metrics: dict[str, float] = {}
-    if primary is not None:
-        metrics[p_metric] = float(primary)
-    if secondary is not None:
-        metrics[s_metric] = secondary
-    set_baseline(ctx, BASELINE_LABELS[source], metrics, task_id=task_id)
+    if record:
+        metrics: dict[str, float] = {}
+        if primary is not None:
+            metrics[p_metric] = float(primary)
+        if secondary is not None:
+            metrics[s_metric] = secondary
+        set_baseline(ctx, BASELINE_LABELS[source], metrics, task_id=task_id)
     return baseline
 
 
@@ -339,11 +348,7 @@ class NasAgent(Method):
     """Reflective Multi-Agent Git-Worktree Neural Architecture Search state machine."""
 
     def _make_prepare_task(self, ctx: ContextProtocol) -> Task:
-        req = {
-            k: thaw_json_value(ctx.inputs[k])
-            for k in ("research", "spec", "baseline_dir", "evaluator", "profiles", "fixed_paths")
-            if k in ctx.inputs
-        }
+        req = build_prepare_request(ctx.inputs)
         return Task(
             kind="script",
             name="prepare",
@@ -486,29 +491,35 @@ class NasAgent(Method):
         actions.extend(_refill(ctx, state))
         return self._finish_or_actions(ctx, state, actions)
 
+    def _handle_started(self, ctx: ContextProtocol, state: dict[str, Any]) -> list[Action]:
+        if state.get("research_mode"):
+            state["preparing"] = True
+            publish_panels(ctx, state)
+            return [self._make_prepare_task(ctx)]
+        pre = get_baseline(ctx)
+        if pre is not None:
+            _baseline_from(ctx, state, pre["values"], source="configured", task_id=pre["task_id"], record=False)
+        if _calibrates(ctx, state):
+            # The code the run starts from is measured first: nothing is proposed before it
+            state["calibrating"] = True
+            publish_panels(ctx, state)
+            return [_make_baseline_task(ctx)]
+        actions = _refill(ctx, state)
+        if actions:
+            p_m, p_d, s_m, s_d = effective_metrics(ctx, state)
+            ctx.headline(
+                f"[nas_agent] Started search across up to {effective_max_architectures(ctx, state)} architectures "
+                f"({p_m} {p_d} vs {s_m} {s_d})",
+                notify=True,
+            )
+        publish_panels(ctx, state)
+        return actions
+
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         state = _ensure_state(ctx)
 
         if isinstance(event, Started):
-            if state.get("research_mode"):
-                state["preparing"] = True
-                publish_panels(ctx, state)
-                return [self._make_prepare_task(ctx)]
-            if _calibrates(ctx, state):
-                # The code the run starts from is measured first: nothing is proposed before it
-                state["calibrating"] = True
-                publish_panels(ctx, state)
-                return [_make_baseline_task(ctx)]
-            actions = _refill(ctx, state)
-            if actions:
-                p_m, p_d, s_m, s_d = effective_metrics(ctx, state)
-                ctx.headline(
-                    f"[nas_agent] Started search across up to {effective_max_architectures(ctx, state)} architectures "
-                    f"({p_m} {p_d} vs {s_m} {s_d})",
-                    notify=True,
-                )
-            publish_panels(ctx, state)
-            return actions
+            return self._handle_started(ctx, state)
 
         if isinstance(event, Note):
             txt = event.text.strip()
@@ -609,8 +620,7 @@ class NasAgent(Method):
             arch["terminal_outcome"] = "coder_failed"
             commit_dict = _resolve_commit_dict(ctx, arch, event.commit)
             if arch.get("coder_task_id"):
-                arch["stage"] = "reflecting"
-                return [_build_reflector_task(ctx, state, arch, commit_dict)]
+                return complete_or_reflect(ctx, state, arch, commit_dict)
             memory.record_reflection(state["memory"], arch=arch, raw_reflection=None, commit_info=commit_dict)
             arch["stage"] = "failed"
             return []
@@ -646,8 +656,7 @@ class NasAgent(Method):
                         merge=True,
                     ),
                 )
-                arch["stage"] = "reflecting"
-                return [_build_reflector_task(ctx, state, arch, commit_dict)]
+                return complete_or_reflect(ctx, state, arch, commit_dict)
 
         arch["stage"] = "probing"
         return [_build_probe_task(ctx, arch)]

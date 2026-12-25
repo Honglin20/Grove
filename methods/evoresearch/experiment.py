@@ -124,23 +124,55 @@ def _compare_baseline(result, expected, directions):
             require(matches, f"Baseline does not match its measurements at {group}.{key}")
 
 
+def _synthesize_configured_baseline(run_base, spec, task):
+    from grove.api import resolve_metric
+
+    metrics_raw = run_base.get("metrics") if isinstance(run_base, dict) else None
+    require(isinstance(metrics_raw, dict) and bool(metrics_raw), "Configured run.baseline has no metrics")
+    props = spec["metrics_schema"]["properties"]
+    groups = {"primary": {}, "auxiliary": {}}
+    for group in ("primary", "auxiliary"):
+        for key in props[group]["properties"]:
+            resolved = resolve_metric(metrics_raw, str(key))
+            if resolved is not None:
+                groups[group][str(key)] = resolved.value
+    run_metrics = {"primary": groups["primary"], "auxiliary": groups["auxiliary"]}
+    validate(run_metrics, spec["metrics_schema"], "baseline")
+    result = {"selected_runs": [1], "primary": groups["primary"], "auxiliary": groups["auxiliary"]}
+    validate(result, spec["result_schema"], "baseline")
+    bdir = task / "baseline"
+    r1 = bdir / "run-1"
+    r1.mkdir(parents=True, exist_ok=True)
+    save(bdir / "result.json", result)
+    save(r1 / "metrics.json", run_metrics)
+    return result
+
+
 def prepare(cfg, task):
     research = local(cfg["research"])
     spec_path = local(cfg["spec"])
     settings = limits(research.read_text(encoding="utf-8-sig"))
     spec = load(spec_path)
     check_spec(spec)
-    baseline = local(cfg["baseline_dir"] or settings.get("base_branch", ""))
-    require(not any(p.is_symlink() for p in baseline.rglob("*")), "Symlink in baseline evidence")
-    expected = load(baseline / "result.json")
-    validate(expected, spec["result_schema"], "baseline")
-    runs = []
-    for n in expected["selected_runs"]:
-        require(type(n) is int, "Expected integer baseline run number")
-        directory = local(str(baseline / f"run-{n}"))
-        runs.append({"number": n, "metrics": load(directory / "metrics.json")})
-    result = aggregate(spec, runs)
-    _compare_baseline(result, expected, spec["directions"])
+    base_name = cfg["baseline_dir"] or settings.get("base_branch", "") or "baseline"
+    run_base_file = task.parent.parent / "baseline.json"
+    tracked_baseline = None
+    if not Path(base_name).exists() and run_base_file.is_file():
+        result = _synthesize_configured_baseline(load(run_base_file), spec, task)
+    else:
+        baseline = local(cfg["baseline_dir"] or settings.get("base_branch", ""))
+        require(not any(p.is_symlink() for p in baseline.rglob("*")), "Symlink in baseline evidence")
+        expected = load(baseline / "result.json")
+        validate(expected, spec["result_schema"], "baseline")
+        runs = []
+        for n in expected["selected_runs"]:
+            require(type(n) is int, "Expected integer baseline run number")
+            directory = local(str(baseline / f"run-{n}"))
+            runs.append({"number": n, "metrics": load(directory / "metrics.json")})
+        result = aggregate(spec, runs)
+        _compare_baseline(result, expected, spec["directions"])
+        shutil.copytree(baseline, task / "baseline", symlinks=True)
+        tracked_baseline = baseline
     argv = cfg["evaluator"]
     require(
         argv and all(isinstance(a, str) and a for a in argv) and argv.count("{output_dir}") == 1,
@@ -150,13 +182,18 @@ def prepare(cfg, task):
     for name, opts in cfg["profiles"].items():
         require(name and isinstance(opts, list) and all(isinstance(a, str) for a in opts), "Invalid profile")
     require(cfg["fixed_paths"], "Freeze the evaluation code via fixed_paths")
-    fixed = [p.as_posix() for p in (research, spec_path, baseline, *map(local, cfg["fixed_paths"]))]
+    tracked = [
+        research,
+        spec_path,
+        *([tracked_baseline] if tracked_baseline is not None else []),
+        *map(local, cfg["fixed_paths"]),
+    ]
+    fixed = [p.as_posix() for p in tracked]
     root = git("rev-parse", "HEAD")
     for path in fixed:
         git("rev-parse", "--verify", f"{root}:{path}")
     shutil.copyfile(research, task / "research.md")
     shutil.copyfile(spec_path, task / "research_spec.json")
-    shutil.copytree(baseline, task / "baseline", symlinks=True)
     return {"root": root, "limits": settings, "spec": spec, "baseline": result, "fixed": fixed}
 
 
@@ -168,6 +205,29 @@ def verify_tree(root, commit, fixed):
     )
     dirty = git("status", "--porcelain", "--untracked-files=all")
     require(not dirty, f"Changes outside the run directory: {dirty[:1500]}")
+
+
+def _stream_child(argv, env, log_path):
+    with (
+        log_path.open("wb") as log,
+        subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc,
+    ):
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                log.write(chunk)
+                log.flush()
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+            raise
+        return proc.wait()
 
 
 def evaluate(cfg, task):
@@ -182,10 +242,9 @@ def evaluate(cfg, task):
     save(task / "execution.json", {**cfg, "command": argv})
     verify_tree(cfg["root"], cfg["commit"], cfg["fixed"])
     env = {k: v for k, v in os.environ.items() if k not in ("GROVE_OUTPUT_JSON", "OUTPUT_JSON")}
-    with (out / "execution.log").open("wb") as log:
-        proc = subprocess.run(argv, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
+    returncode = _stream_child(argv, env, out / "execution.log")
     verify_tree(cfg["root"], cfg["commit"], cfg["fixed"])
-    require(proc.returncode == 0, f"Evaluator exit {proc.returncode}, see {out}/execution.log")
+    require(returncode == 0, f"Evaluator exit {returncode}, see {out}/execution.log")
     require(not out.is_symlink() and not any(p.is_symlink() for p in out.rglob("*")), "Symlink in outputs")
     metrics = load(out / "metrics.json")
     validate(metrics, load(local(cfg["spec"]))["metrics_schema"])
@@ -194,7 +253,12 @@ def evaluate(cfg, task):
 
 def archive(cfg, task):
     """Re-open evidence before delivery. Changes after measurement invalidate the result."""
-    report = load(Path(cfg["decision"]))["report"].strip()
+    raw_report = cfg.get("report_text")
+    report = (
+        raw_report.strip()
+        if isinstance(raw_report, str) and raw_report.strip()
+        else load(Path(cfg["decision"]))["report"].strip()
+    )
     require(hashlib.sha256(report.encode()).hexdigest() == cfg["report_digest"], "Report changed after submission")
     if cfg["status"] == "completed":
         runs = []
@@ -212,10 +276,15 @@ def archive(cfg, task):
 def main():
     task = Path(os.environ["GROVE_TASK_DIR"])
     target = Path(os.environ["GROVE_OUTPUT_JSON"])
+    cmd = sys.argv[1]
     try:
         cfg = json.loads(os.environ.pop("EVORESEARCH_REQUEST"))
-        result = {"prepare": prepare, "evaluate": evaluate, "archive": archive}[sys.argv[1]](cfg, task)
+        result = {"prepare": prepare, "evaluate": evaluate, "archive": archive}[cmd](cfg, task)
         save(target, result)
+        if cmd == "prepare":
+            print(f"[prepare] verified spec & baseline root={str(result.get('root', ''))[:8]}", flush=True)
+        elif cmd == "archive":
+            print(f"[archive] status={result.get('status')}", flush=True)
     except Exception as exc:
         save(target, {"error": str(exc)})
         raise

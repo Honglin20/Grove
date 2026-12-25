@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from pathlib import Path
 
 from grove.runtime._contracts import (
     JobRow,
@@ -141,11 +142,51 @@ def _resolve_agent_idle_timeout(run: RunRow | None) -> float | None:
         return DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS
 
 
+def _job_fail_reason(inspected: JobRow) -> FailReason:
+    if inspected.term_reason is not None:
+        return inspected.term_reason
+    if inspected.status is JobStatus.KILLED:
+        return FailReason.KILLED
+    if inspected.status is JobStatus.LOST:
+        return FailReason.LOST
+    return FailReason.EXIT
+
+
+_NON_RETRYABLE_SCRIPT_REASONS: frozenset[FailReason] = frozenset(
+    {FailReason.GUARD_VIOLATION, FailReason.KILLED, FailReason.MATCHED_ABORT}
+)
+
+
+def _try_retry_transient_script(store: SQLiteStore, run_id: str, inspected: JobRow) -> bool:
+    """Re-queue ``inspected.task_id`` as ``READY`` when a transient script failure has remaining ``max_retries``."""
+    if inspected.status is JobStatus.EXITED and inspected.exit_code == 0 and inspected.term_reason is None:
+        return False
+    reason = _job_fail_reason(inspected)
+    if reason in _NON_RETRYABLE_SCRIPT_REASONS:
+        return False
+    from dataclasses import replace
+
+    t_row = store.get_task(run_id, inspected.task_id)
+    if t_row is None or t_row.retry_count >= t_row.max_retries:
+        return False
+    store.update_task(
+        replace(
+            t_row,
+            status=TaskStatus.READY,
+            retry_count=t_row.retry_count + 1,
+        )
+    )
+    return True
+
+
 def phase1_reconcile(
     supervisor: ProcessSupervisorProtocol,
     store: SQLiteStore,
     resource_pool: ResourcePoolProtocol,
     run_id: str,
+    *,
+    run_dir: Path | None = None,
+    project_dir: Path | None = None,
 ) -> None:
     """Phase 1 (Reconcile): inspect active script jobs, release finished leases, and reclaim stale agents."""
     active_jobs = store.list_jobs(run_id, origin="script", active_only=True)
@@ -159,6 +200,8 @@ def phase1_reconcile(
 
         resource_pool.release_for_holder(run_id=run_id, holder_id=inspected.job_id)
         store.release_leases_for_holder(run_id, inspected.job_id, released_at=inspected.finished_at or now)
+        if _try_retry_transient_script(store, run_id, inspected):
+            continue
         detail = lost_job_detail(supervisor, inspected) if inspected.status is JobStatus.LOST else None
         _enqueue_reconciled_job_event(store, run_id, inspected, now, lost_detail=detail)
 
@@ -171,6 +214,8 @@ def phase1_reconcile(
             run_id=run_id,
             idle_timeout_seconds=idle_timeout,
             now=now,
+            run_dir=run_dir,
+            project_dir=project_dir,
         )
 
 

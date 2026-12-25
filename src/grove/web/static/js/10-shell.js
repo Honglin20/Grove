@@ -208,19 +208,32 @@
         <span class="method-badge" title="方法">${esc(run.method_name || "")}</span>`;
   }
 
+  function docPill(run, doc) {
+    const href = route.build(
+      { view: "goal", runId: run.run_id },
+      { params: { project: run.project_id || null, doc: doc.id } },
+    );
+    return `<a class="doc-pill mono" href="${esc(href)}" data-open-doc="${esc(doc.id)}" title="${esc(doc.label || doc.name)}：${esc(doc.name)}">${esc(doc.name)}</a>`;
+  }
+
   // What the run is for, in one sentence (the whole of it, and what the run was started from, in the goal view),
-  // with how long the run has taken and the controls: the top bar's second row, so that a long goal or a long
-  // status sentence makes its row two lines taller at the most
+  // with direct document pills, how long the run has taken and the controls
   function runGoal(run) {
     const goal = run.goal || "";
+    const docs = run.docs || [];
+    const fileDocs = docs.filter((d) => d && d.id !== "goal");
     const toGoal = route.build({ view: "goal", runId: run.run_id }, { params: { project: run.project_id || null } });
     const entry =
-      goal || (run.docs || []).length
+      goal || docs.length
         ? `<a class="btn-ctl" href="${esc(toGoal)}" data-open-goal title="目标的全文，和这次运行据以开始的研究说明、规格、评测脚本、配置">${icon("file", 14)}目标与输入</a>`
         : "";
+    const pills = fileDocs.length
+      ? `<span class="doc-pills" aria-label="输入文档直链">${fileDocs.map((d) => docPill(run, d)).join("")}</span>`
+      : "";
     return `<div class="top-row top-goal">
         ${goal ? `<span class="goal-text" title="${esc(goal)}">${esc(run.goal_short || goal)}</span>` : ""}
         ${entry}
+        ${pills}
         ${runClock(run)}
         ${controlsHTML(run)}
       </div>`;
@@ -439,7 +452,8 @@
     applyList(list);
     let changed = listChanged;
     if (G.isRunPage(r)) {
-      const run = await api.run();
+      const haveCanvas = (store.run && store.run.process_canvas && store.run.process_canvas.canvas_sig) || "";
+      const run = await api.run({ haveCanvas });
       if (run !== store.run) {
         store.run = run;
         changed = true;

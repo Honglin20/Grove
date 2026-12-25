@@ -55,14 +55,19 @@ def pick_axes(
     nodes: Sequence[Mapping[str, Any]], *, primary: str | None, measured: Sequence | None = None
 ) -> tuple[dict[str, Any], ...] | None:
     """The two metrics the trade-off is between: ``primary`` (else the first metric a node reads with a
-    direction) on the y axis, and the first other one whose direction is the opposite, on the x axis; ``None``
-    where there is no such pair. ``measured`` is ``measured_of(nodes)`` where the caller has read it."""
+    direction) on the y axis, and the first other metric (preferring one in the opposite direction, else the next
+    distinct directed metric) on the x axis; ``None`` where fewer than two directed metrics exist."""
     axes = _axes_in_order(nodes, measured)
-    if not axes:
+    if len(axes) < 2:
         return None
     first = next((axis for axis in axes if axis["metric"] == primary), None) if primary else None
     first = first or axes[0]
-    second = next((axis for axis in axes if axis["direction"] != first["direction"]), None)
+    second = next(
+        (axis for axis in axes if axis["metric"] != first["metric"] and axis["direction"] != first["direction"]),
+        None,
+    )
+    if second is None:
+        second = next((axis for axis in axes if axis["metric"] != first["metric"]), None)
     return (first, second) if second is not None else None
 
 

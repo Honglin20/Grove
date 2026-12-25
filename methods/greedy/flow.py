@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from grove.api import (
+    EXPERIMENT_RUNNER_ARGV,
     Action,
     ArtifactSource,
     Attention,
@@ -31,8 +32,11 @@ from grove.api import (
     Task,
     TaskDone,
     TaskFailed,
+    build_prepare_request,
     collect_records,
+    get_baseline,
     prepare_baseline,
+    resolve_metric,
     set_baseline,
     thaw_json_value,
 )
@@ -68,7 +72,7 @@ from .state import (
     resolve_anchor_parent,
 )
 
-_RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+_RUNNER_ARGV = EXPERIMENT_RUNNER_ARGV
 # The name of what was measured of the starting code before the run, on every chart of the run
 _BASELINE_LABEL = "基线：起始代码"
 
@@ -105,14 +109,11 @@ class Greedy(Method):
     """First-principles Best-of-k Hill-Climbing state machine."""
 
     def _make_prepare_task(self, ctx: ContextProtocol) -> Task:
-        req = {
-            k: thaw_json_value(ctx.inputs[k])
-            for k in ("research", "spec", "baseline_dir", "evaluator", "profiles", "fixed_paths")
-            if k in ctx.inputs
-        }
+        req = build_prepare_request(ctx.inputs)
         return Task(
             kind="script",
             name="prepare",
+            title="校验研究协议与基线证据",
             workdir={"from": "HEAD"},
             argv=[*_RUNNER_ARGV, "prepare"],
             env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
@@ -123,6 +124,7 @@ class Greedy(Method):
         return Task(
             kind="script",
             name="archive",
+            title=f"归档候选方案 {cand['id']}",
             cwd=".",
             argv=[*_RUNNER_ARGV, "archive"],
             env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
@@ -137,6 +139,13 @@ class Greedy(Method):
         if rmode:
             ctx.state["preparing"] = True
             return [self._make_prepare_task(ctx)]
+        pre = get_baseline(ctx)
+        if pre is not None:
+            ctx.state["baseline"] = dict(pre["values"])
+            found = resolve_metric(pre["values"], effective_score_key(ctx))
+            if found is not None:
+                ctx.state["best_score"] = float(found.value)
+                ctx.state["first_score"] = float(found.value)
         return self._refill(ctx)
 
     def _on_prepare_event(self, ctx: ContextProtocol, event: TaskDone | TaskFailed) -> list[Action]:
@@ -587,11 +596,7 @@ class Greedy(Method):
 
         parent_id = resolve_anchor_parent(s, user_note) if tag == "user" else anchor
         parent_cand = s["candidates"].get(parent_id) if parent_id else None
-        anchor_score = (
-            parent_cand["score"]
-            if parent_cand is not None
-            else (s["best_score"] if s.get("research_mode") else None)
-        )
+        anchor_score = parent_cand["score"] if parent_cand is not None else s["best_score"]
         gen = (int(parent_cand["gen"]) + 1) if parent_cand is not None else 0
         focus_name = assign_diversified_focus(ctx, parent_id=parent_id, tag=tag)
         min_col = (int(parent_cand["col"]) + 1) if parent_cand is not None else 0
@@ -661,10 +666,14 @@ class Greedy(Method):
 
     def _make_implement_task(self, ctx: ContextProtocol, cand: dict[str, Any]) -> Task:
         cand["stage"] = "implement"
+        focus_raw = str(cand.get("user_note") or cand.get("focus") or "启发式变异").strip()
+        focus_short = focus_raw if len(focus_raw) <= 28 else f"{focus_raw[:27]}…"
+        rnd_prefix = f"第 {cand['round']} 轮" if cand.get("round") else "插队"
         return Task(
             kind="agent",
             name="implement",
             role="mutator",
+            title=f"实现{rnd_prefix}候选 {cand['id']}（{focus_short}）",
             tag=str(cand["tag"]),
             brief=build_implement_brief(ctx, cand, in_flight_candidates(ctx.state)),
             deliverables=self._deliverables_for_code_task(ctx),
@@ -684,6 +693,7 @@ class Greedy(Method):
             kind="agent",
             name="debug",
             role="mutator",
+            title=f"修复候选 {cand['id']} 实现（第 {max(1, int(cand.get('debug_attempts') or 1))} 次重试）",
             tag=str(cand["tag"]),
             brief=build_debug_brief(ctx, cand, error_msg=error_msg),
             deliverables=self._deliverables_for_code_task(ctx),
@@ -693,6 +703,7 @@ class Greedy(Method):
 
     def _make_evaluate_task(self, ctx: ContextProtocol, cand: dict[str, Any]) -> Task:
         cand["stage"] = "evaluate"
+        eval_title = f"评测候选方案 {cand['id']}"
         raw_res = ctx.inputs.get("eval_resources")
         resources = dict(raw_res) if isinstance(raw_res, Mapping) and len(raw_res) > 0 else None
         if ctx.state.get("research_mode"):
@@ -718,6 +729,7 @@ class Greedy(Method):
             return Task(
                 kind="script",
                 name="evaluate",
+                title=eval_title,
                 workdir={"from": f"task:{code_tid}", "parents": [code_tid]},
                 timeout=timeout_val,
                 resources=resources,
@@ -730,6 +742,7 @@ class Greedy(Method):
         return Task(
             kind="script",
             name="evaluate",
+            title=eval_title,
             cwd=cwd,
             timeout=ctx.inputs["eval_timeout"],
             resources=resources,

@@ -98,11 +98,150 @@ def write_baseline(run_dir: Path, record: Mapping[str, Any]) -> Path:
     return target
 
 
+_BASELINE_CONFIG_KEYS: Final[frozenset[str]] = frozenset({"label", "metrics", "file", "from_run"})
+_NON_READING_FILE_KEYS: Final[frozenset[str]] = frozenset(
+    {"number", "index", "id", "attempt", "run", "seed", "pid", "port", "selected_runs", "at"}
+)
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _extract_metrics_from_json_payload(payload: Any) -> dict[str, Any]:
+    """Extract numeric readings from a JSON mapping (baseline record, primary/auxiliary map, or flat dict)."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Baseline JSON file must contain a JSON object")
+    nested_metrics = payload.get("metrics")
+    if isinstance(nested_metrics, Mapping) and isinstance(nested_metrics.get("primary"), Mapping):
+        payload = nested_metrics
+    if isinstance(payload.get("primary"), Mapping):
+        merged: dict[str, Any] = {}
+        for group in ("auxiliary", "primary"):
+            grp_map = payload.get(group)
+            if isinstance(grp_map, Mapping):
+                for key, val in grp_map.items():
+                    if _is_finite_num(val):
+                        merged[str(key)] = float(val)
+        if not merged:
+            raise ValueError("Baseline JSON primary/auxiliary sections contain no finite numeric readings")
+        return merged
+    if isinstance(nested_metrics, Mapping) and nested_metrics:
+        return dict(nested_metrics)
+    flat = {
+        str(k): v
+        for k, v in payload.items()
+        if str(k).strip().lower() not in _NON_READING_FILE_KEYS
+        and (_is_finite_num(v) or (isinstance(v, Mapping) and _is_finite_num(v.get("value"))))
+    }
+    if not flat:
+        raise ValueError("Baseline JSON file contains no finite numeric metric readings")
+    return flat
+
+
+def validate_baseline_config(raw: Any) -> dict[str, Any]:
+    """Validate ``grove.yml`` ``run.baseline`` (inline ``metrics``, ``file``, or ``from_run``)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("grove.yml run.baseline must be a mapping")
+    if not raw:
+        return {}
+    if not (set(raw.keys()) & _BASELINE_CONFIG_KEYS):
+        normalized = normalize_baseline_metrics(raw)
+        return {"metrics": normalized}
+    unknown = set(raw.keys()) - _BASELINE_CONFIG_KEYS
+    if unknown:
+        raise ValueError(f"Unknown keys in grove.yml run.baseline: {sorted(unknown)}")
+    sources = [k for k in ("metrics", "file", "from_run") if raw.get(k) is not None]
+    if len(sources) != 1:
+        raise ValueError("grove.yml run.baseline must specify exactly one of 'metrics', 'file', or 'from_run'")
+    out: dict[str, Any] = {}
+    if raw.get("label") is not None:
+        lbl = raw["label"]
+        if not isinstance(lbl, str) or not lbl.strip():
+            raise ValueError("grove.yml run.baseline.label must be a non-empty string")
+        out["label"] = lbl.strip()
+    src = sources[0]
+    if src == "metrics":
+        out["metrics"] = normalize_baseline_metrics(raw["metrics"])
+    else:
+        val = raw[src]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"grove.yml run.baseline.{src} must be a non-empty string")
+        out[src] = val.strip()
+    return out
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _resolve_baseline_from_prior_run(runs_root: Path, ref_run_id: str) -> dict[str, Any]:
+    """Load baseline record (or terminal output readings) from a prior run under ``runs_root``."""
+    if not runs_root.is_dir():
+        raise ValueError(f"Cannot resolve run.baseline.from_run={ref_run_id!r}: no prior runs exist")
+    candidates = (
+        sorted((p for p in runs_root.iterdir() if p.is_dir()), key=_safe_mtime, reverse=True)
+        if ref_run_id == "latest"
+        else [runs_root / ref_run_id]
+    )
+    for rdir in candidates:
+        existing = read_baseline(rdir)
+        if existing is not None:
+            return existing
+        tasks_dir = rdir / "tasks"
+        if tasks_dir.is_dir():
+            for out_file in sorted(tasks_dir.glob("*/output.json"), reverse=True):
+                try:
+                    extracted = _extract_metrics_from_json_payload(json.loads(out_file.read_text(encoding="utf-8")))
+                    return baseline_record(f"基线：{rdir.name}", extracted)
+                except (OSError, ValueError, TypeError):
+                    continue
+    raise ValueError(f"Cannot resolve baseline readings from run {ref_run_id!r} under {runs_root}")
+
+
+def resolve_configured_baseline(
+    project_dir: Path,
+    runs_root: Path,
+    baseline_cfg: Mapping[str, Any],
+    *,
+    at: float | None = None,
+) -> dict[str, Any] | None:
+    """Materialize a ``baseline_record`` from validated ``run.baseline`` config at run creation."""
+    if not baseline_cfg:
+        return None
+    label = baseline_cfg.get("label")
+    if "metrics" in baseline_cfg:
+        return baseline_record(label, baseline_cfg["metrics"], at=at)
+    if "file" in baseline_cfg:
+        root = project_dir.resolve()
+        rel = Path(str(baseline_cfg["file"]))
+        target = (rel if rel.is_absolute() else (root / rel)).resolve()
+        if not target.is_relative_to(root) or target.is_symlink() or not target.is_file():
+            raise ValueError(f"run.baseline.file must be a regular file inside project_dir: {baseline_cfg['file']!r}")
+        payload = json.loads(target.read_text(encoding="utf-8-sig"))
+        inferred_label = label or (
+            payload.get("label") if isinstance(payload, Mapping) and isinstance(payload.get("label"), str) else None
+        )
+        metrics = _extract_metrics_from_json_payload(payload)
+        return baseline_record(inferred_label or f"基线：{rel.as_posix()}", metrics, at=at)
+    if "from_run" in baseline_cfg:
+        prior = _resolve_baseline_from_prior_run(runs_root, str(baseline_cfg["from_run"]))
+        return baseline_record(label or prior["label"], prior["metrics"], at=at)
+    return None
+
+
 __all__ = [
     "BASELINE_FILE",
     "DEFAULT_BASELINE_LABEL",
     "baseline_record",
     "normalize_baseline_metrics",
     "read_baseline",
+    "resolve_configured_baseline",
+    "validate_baseline_config",
     "write_baseline",
 ]

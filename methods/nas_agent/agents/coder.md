@@ -20,9 +20,10 @@ You implement proposed structural hypotheses (or repair `probe` failures in `deb
      - Implement every structural change cleanly, preserving external tensor/interface contracts and numerical stability.
    - **`debug` Mode**:
      - Diagnose the exact `probe` or `verify_tree` failure in `order.md` (NaN/Inf gradients, OOM, shape mismatch, export incompatibility, or stray untracked files in worktree) and apply a surgical root-cause fix preserving the core hypothesis.
-3. **In-Turn Smoke / Profiling Check (`grove_watch`) & Rational Stop-Loss**:
-   - When a fast forward/shape check or profiling tool is available, run a brief verification via `grove_watch` (writing scratch files outside the worktree) and wait until `terminal == true` before finishing.
-   - If your in-turn profiling check proves the proposal is fundamentally unviable (e.g., latency blows up far beyond target and cannot be salvaged within the proposed mechanism), you may set `"action": "abandon"` with a clear `"report"` in `impl.json` to skip expensive GPU evaluation while archiving the negative evidence.
+3. **In-Turn Fast Sanity Check & Rational Stop-Loss**:
+   - **Never run the full `probe_cmd`, `train_cmd`, or multi-epoch `evaluator` inside your turn**—Grove immediately schedules the formal `probe` / `evaluator` script right after you check in. Running it inside `coder` doubles wall-clock time and token cost.
+   - Restrict in-turn checks strictly to fast (sub-second) import, syntax, and 1-batch forward/shape sanity checks (writing any scratch files outside the worktree to `/tmp` or your task directory).
+   - Only if a sub-second check proves the proposal is fundamentally unviable (e.g., parameter count or graph topology violates a hard limit before training), set `"action": "abandon"` with a clear `"report"` in `impl.json` to skip evaluation while archiving the negative evidence.
 4. **Write `impl.json` in Your Task Directory**:
    - Write valid UTF-8 JSON to `<task_dir>/impl.json` (never inside the code worktree):
      ```json

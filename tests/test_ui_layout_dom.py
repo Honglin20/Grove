@@ -1621,8 +1621,8 @@ def _leave_page(page: Page) -> None:
 
 def _code_step(page: Page) -> Any:
     """The step of a node's page that is its code task."""
-    step = page.locator('[data-key^="step:"]').filter(has_text="debug")
-    return step.first if step.count() else page.locator('[data-key^="step:"]').filter(has_text="implement").first
+    step = page.locator('[data-key^="step:"]').filter(has_text="修复")
+    return step.first if step.count() else page.locator('[data-key^="step:"]').filter(has_text="executor").first
 
 
 def _assert_back_at_top_left(page: Page, button: str) -> None:
@@ -1696,7 +1696,7 @@ def test_a_node_opens_a_page_of_its_own_and_back_returns_to_where_the_person_was
         assert page.locator(".pagebar-side .chip").first.inner_text().strip() == "完成"
         result = page.locator('[data-key="node-result"]')
         heads = [head.strip() for head in result.locator("th").all_inner_texts()]
-        assert heads == ["指标", "本方案", "基线", "目标", "判定"], heads
+        assert heads == ["指标", "本方案", "基线", "较基线", "目标", "判定"], heads
         assert result.locator("tbody tr").count() == len(node["metrics"])
         assert page.locator('[data-key^="step:"]').count() == len(node["task_ids"])
         # A6.3: title, status and result in the first screen; A6.4: 返回 at the top left
@@ -1927,14 +1927,15 @@ def test_the_reading_views_and_the_goal_view_open_over_their_pages_and_keep_thei
         page.goto("about:blank")
         page.goto(f"{base}/#/run/{evo.run_id}/node/c0002{query}")
         _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
-        page.locator('[data-key^="step:"]').filter(has_text="evaluate").last.click()
+        page.locator('[data-key^="step:"]').filter(has_text="脚本").last.click()
         page.wait_for_selector('[data-key="page:task"] [data-read-open="log"]')
+        eval_title = page.locator(".page-title").inner_text().strip()
         log_at = _hash(page)
         page.locator('[data-read-open="log"]').click()
         page.wait_for_selector("#read-overlay:not([hidden]) .ov-title")
         page.wait_for_timeout(200)
         assert "view=log" in _hash(page), _hash(page)
-        _assert_view_bar(page, "#read-overlay", "evaluate", "日志")
+        _assert_view_bar(page, "#read-overlay", eval_title, "日志")
         page.locator("#read-overlay [data-back]").click()
         page.wait_for_timeout(150)
         assert page.locator("#read-overlay").is_hidden()
@@ -2160,7 +2161,7 @@ def test_full_matrix_live_server_views_and_interactions(
         _leave_page(page)
         page.wait_for_selector('[data-key="node-steps"] [data-key^="step:"]')
         assert _hash(page) == node_at, _hash(page)
-        page.locator('[data-key^="step:"]').filter(has_text="evaluate").last.click()
+        page.locator('[data-key^="step:"]').filter(has_text="脚本").last.click()
         page.wait_for_function(
             "() => (document.querySelector('[data-key=\"page:task\"]')?.innerText || '').includes('[eval] step=')"
         )
@@ -2725,6 +2726,11 @@ def test_the_goal_view_shows_each_document_as_it_is_on_file_and_keeps_its_addres
     }
     page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
     try:
+        _open_ready(page, f"{base}/#/run/r-1/overview?project={project_id}", "light")
+        assert page.locator('header.top [data-open-doc="research"]').inner_text().strip() == "research.md"
+        page.locator('header.top [data-open-doc="spec"]').click()
+        _wait_drawn(page, '[data-key="page:goal"]')
+        assert _hash(page) == f"{goal_at}&doc=spec", _hash(page)
         _open_ready(page, f"{base}/{goal_at}", "light")
         _wait_drawn(page, '[data-key="page:goal"]')
         listed = sorted(

@@ -16,24 +16,38 @@ def _metrics(s, result):
     return node_metrics(measured, [(key, directions[key]) for key in measured if key in directions]) or None
 
 
-def _best(s):
-    """What the best proposal measures on the primary metric, where there is one; nobody's while the baseline
-    holds the front."""
-    (key, base), *rest = s["baseline"]["primary"].items()
-    if rest:
+def _best(s, front=()):
+    """What the best proposal measures on the lead primary metric (including multi-objective primary specs);
+    summarizes companion primary metrics in ``compare`` when more than one primary metric is declared."""
+    primaries = list(s["baseline"]["primary"].items())
+    if not primaries:
         return None
+    (key, base), *rest = primaries
     sign = 1 if s["spec"]["directions"][key] == "max" else -1
     item = {"id": "best", "caption": f"最优 {key}", "metric": key, "best": True, "pin": True}
     ahead = {}
-    for worker, w in s["workers"].items():
+    front_set = set(front or ())
+    for worker_id, w in s["workers"].items():
         reading = (w.get("result") or {}).get("primary") or {}
-        if w["stage"] == "completed" and key in reading and sign * (reading[key] - base) > 0:
-            ahead[worker] = reading[key]
+        if w["stage"] != "completed" or key not in reading:
+            continue
+        beats_lead = sign * (reading[key] - base) > 0
+        on_front = worker_id in front_set and worker_id != "baseline"
+        if beats_lead or (rest and on_front):
+            ahead[worker_id] = reading
     if not ahead:
         return {**item, "value": "—", "compare": "尚无提案超过基线"}
-    top = max(ahead, key=lambda worker: sign * ahead[worker])
-    gain = f"高 {ahead[top] - base:+.4g}" if sign == 1 else f"低 {abs(ahead[top] - base):.4g}"
-    return {**item, "value": ahead[top], "compare": f"{top} · 比基线{gain}"}
+    top = max(ahead, key=lambda wid: (sign * ahead[wid][key], wid in front_set))
+    top_val = ahead[top][key]
+    diff = top_val - base
+    if abs(diff) <= 1e-12:
+        delta_txt = "与基线持平"
+    else:
+        word = "高" if diff > 0 else "低"
+        delta_txt = f"比基线{word} {abs(diff):.4g}"
+    extra = [f"{rk}={ahead[top][rk]:.4g}" for rk, _ in rest if isinstance(ahead[top].get(rk), (int, float))]
+    compare = " · ".join([top, delta_txt, *extra])
+    return {**item, "value": top_val, "compare": compare}
 
 
 def _progress(s):
@@ -72,6 +86,7 @@ def publish(ctx):
         status = {"completed": "done", "abandoned": "failed", "failed": "failed"}.get(stage, "running")
         metrics = (w.get("result") or {}).get("primary", {})
         rows.append([key, parent or "—", stage, *(metrics.get(k) for k in keys), w["description"][:100]])
+        brief_txt = str(w.get("assignment") or w.get("memory") or w["description"] or "")[:240]
         node = {
             "id": key,
             "label": key,
@@ -80,6 +95,7 @@ def publish(ctx):
             "parent": parent,
             "order": i,
             "name": w["description"][:64],
+            "brief": brief_txt,
             "state": status,
             "badges": [stage],
             # What it says of itself is text: what went wrong, or what the worker handed on. Its readings are
@@ -94,7 +110,7 @@ def publish(ctx):
         if measured:
             node["metrics"] = measured
         nodes.append(node)
-    best = _best(s)
+    best = _best(s, front)
     items = [_progress(s), {"id": "frontier", "caption": "主指标前沿", "value": ", ".join(front), "pin": True}]
     if best:
         items.insert(0, best)

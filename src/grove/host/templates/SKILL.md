@@ -52,23 +52,24 @@ Print **one concise startup banner** showing `run_id`, `method`, `status`, and `
 If roles were refreshed by this call or a checkpoint is still pending, run Section 4 with the affected agent
 before the first `grove_next`. Otherwise enter Section 2.
 
-## 2. Continuous No-Idle Event Loop (`grove_next` + `grove_wait`)
+## 2. Continuous No-Idle Event Loop (`grove_next` + `grove_wait`) & Semantic Progress Reporting
 
-While a run is `running` or `stalled`, the foreground session **MUST NOT go idle or end its turn** (enforced by Grove's `Stop` hook). Drive the run continuously with this loop:
+While a run is `running` or `stalled`, the foreground session **MUST NOT go idle or end its turn** (enforced by Grove's `Stop` hook). At the same time, **NEVER loop silently on `grove_wait` and NEVER speak raw internal IDs (`t-0001`, `t-0005`, `j-0001`) as subjects to the user** — always narrate using semantic titles (`display_title`, `active_summary`, proposal/candidate names):
 
 1. Call `grove_next(run_id="<run_id>", exited=[...])` (passing any business `task_id`s from `<task-notification>` messages that just completed, if any).
-2. **If `headline` is returned**: print that single line verbatim. Otherwise print **nothing** (keep main-session context lean).
+2. **Report concise semantic progress (1–2 sentences)**:
+   - Print `headline` if returned, and briefly summarize what just completed or is now running/dispatched using `active_summary` and `display_title` (e.g. “正在执行「训练方案 3（深度可分离卷积）」，进度 40%，已耗时 1m20s”, NEVER “`t-0005` 的 coder 在跑”).
 3. **If `finished` is returned**: print a short completion summary referencing `finished.summary_md`, `finished.archive_html`, and—when `finished.apply_command` (or `finished.task_id`) is present—show the exact `grove apply` command so the user can inspect or apply the result into their working tree, then stop.
 4. **If `attention` is returned**: report the `attention` message to the user and pause until the user instructs you to resume via `grove_start(run_id)`.
-5. **If `dispatch` is non-empty**: launch every item in parallel using the host subagent tool with `{{BG_PARAM}}: true`, `description="<display_title> (<task_id>)"`, agent `grove-<method>-<role>`, and the exact two-line prompt:
+5. **If `dispatch` is non-empty**: launch every item in parallel using the host subagent tool with `{{BG_PARAM}}: true`, `description="<display_title>"`, agent `grove-<method>-<role>`, and the exact two-line prompt:
    ```text
    grove-work-order: <order_path>
    Read the work order file above first, execute it, and call grove_done before ending your response.
    ```
    If the host rejects an item because the agent type is unknown, follow Section 4 instead of retrying blindly. Never launch the same item twice.
 6. **If `wait_needed == true` (or `status` is `running` or `stalled`)**: **DO NOT end your response or go idle!** Immediately call `grove_wait(run_id="<run_id>", seconds=180)` directly in this main session (zero-token server-side blocking for both background scripts and running subagents):
-   - **While `grove_wait` returns `terminal == false` (`must_continue == true`)**: DO NOT end your response! Immediately call `grove_wait(run_id="<run_id>", seconds=180)` again.
-   - **Once `grove_wait` returns `terminal == true`**: immediately return to Step 1 (`grove_next`).
+   - **Whenever `grove_wait` returns `terminal == false` (`must_continue == true`)**: DO NOT loop silently and DO NOT end your response! First inspect `active_summary` and `headline` in the returned payload and print a concise 1–2 sentence human-readable progress update in the user's language (current semantic tasks, live progress `%`/stage, elapsed time; never raw `t-000x` IDs), then **immediately** call `grove_wait(run_id="<run_id>", seconds=180)` again in the same turn.
+   - **Once `grove_wait` returns `terminal == true`**: immediately return to Step 1 (`grove_next`), which will inspect and summarize the new progress before continuing.
 
 ## 3. User Interjection
 

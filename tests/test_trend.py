@@ -405,3 +405,32 @@ def test_every_built_in_method_gets_the_trend_and_the_trade_off_where_there_is_o
     assert [
         panel["id"] for panel in base_chart_panels(single, best_metric=None, baseline=None, method_panels=[])[1]
     ] == ["base-trend"]
+
+
+def test_same_direction_multi_objective_gets_pareto_scatter_and_method_progress_avoids_duplicate_trend() -> None:
+    dual_max = [
+        _node("w0001", ("throughput", 3.1, "max"), ("reliability", 0.99, "max")),
+        _node("w0002", ("throughput", 3.6, "max"), ("reliability", 0.94, "max")),
+        _node("w0003", ("throughput", 3.2, "max"), ("reliability", 0.93, "max")),
+    ]
+    tradeoff = build_tradeoff(dual_max, primary="throughput")
+    assert tradeoff is not None
+    assert (tradeoff["y"]["metric"], tradeoff["x"]["metric"]) == ("throughput", "reliability")
+    assert [(p["id"], p["front"]) for p in tradeoff["points"]] == [
+        ("w0001", True),
+        ("w0002", True),
+        ("w0003", False),
+    ]
+
+    own_progress = [
+        {
+            "id": "m-progress",
+            "type": "progress",
+            "title": "历史最优",
+            "data": {"series": [{"id": "best", "points": [[1, 3.1], [2, 3.6]]}]},
+        }
+    ]
+    trend, panels = base_chart_panels(dual_max, best_metric="throughput", baseline=None, method_panels=own_progress)
+    assert trend is not None and trend["points"][-1][1] == 3.6
+    # Method already published a progress chart -> only base-tradeoff is added, zero duplicate progress chart
+    assert [p["id"] for p in panels] == ["base-tradeoff"]

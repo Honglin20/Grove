@@ -78,10 +78,17 @@
   // The files a task changed, as its detail lists them with their hunks (the offline page carries the same detail)
   const diffFilesOf = (d) => (Array.isArray(d.parsed_diff) ? d.parsed_diff : []);
 
-  function fileHeader(f, taskId, fileOnly) {
+  function fileHeader(f, taskId, fileOnly, isFull = false) {
+    let action = "";
+    if (!fileOnly) {
+      const toggle = isFull
+        ? `<button type="button" class="btn-ctl on" data-close-full-file="1" title="返回差异视图">${icon("chevron-left", 14)}返回差异</button>`
+        : `<button type="button" class="btn-ctl" data-open-full-file="${esc(f.path)}" data-task="${esc(taskId)}" title="看这个文件改完之后的全文">${icon("file", 14)}完整文件</button>`;
+      action = `<span class="df-n"><span class="add-num">+${esc(f.additions)}</span> <span class="del-num">−${esc(f.deletions)}</span></span>${toggle}`;
+    }
     return `<div class="diff-pane-h" data-file-head="${esc(f.path)}">
       <span class="df-path mono">${icon("file", 14)}${esc(f.path)}</span>
-      ${fileOnly ? "" : `<span class="df-n"><span class="add-num">+${esc(f.additions)}</span> <span class="del-num">−${esc(f.deletions)}</span></span><button type="button" class="btn-ctl" data-open-full-file="${esc(f.path)}" data-task="${esc(taskId)}" title="看这个文件改完之后的全文">${icon("file", 14)}完整文件</button>`}
+      ${action}
     </div>`;
   }
 
@@ -114,6 +121,7 @@
   }
 
   detail.loadFullFile = ensureFullFile;
+  detail.fullFileOf = (taskId, path) => fullFiles.get(k(`${taskId}|${path}`));
   // How many files were read whole, for the page to know whether a load read anything
   detail.filesRead = () => fullFiles.size;
 
@@ -126,16 +134,13 @@
   // One file of the diff: its header, then its hunks, or its whole new text where that was asked for and read
   function diffFileSection(f, taskId, opening, wholeText) {
     const lang = detail.langOf(f.path);
-    const hunks = (f.hunks || [])
-      .map((h) => (opening.mode === "split" ? splitLines(h, lang) : unifiedLines(h, lang)))
-      .join("");
-    const body =
-      wholeText !== undefined
-        ? `<div class="full-file-toolbar"><button type="button" class="btn-ctl" data-close-full-file="1">${icon("chevron-right", 14)}返回差异</button></div><pre class="code-full">${detail.highlight(String(wholeText), lang)}</pre>`
-        : hunks;
+    const isFull = wholeText !== undefined;
+    const body = isFull
+      ? `<div class="full-file"><pre class="code-full">${detail.highlight(String(wholeText), lang)}</pre></div>`
+      : (f.hunks || []).map((h) => (opening.mode === "split" ? splitLines(h, lang) : unifiedLines(h, lang))).join("");
     const anchor = esc(f.path.replace(/[^A-Za-z0-9_-]/g, "_"));
     return `<section class="dl-file${f.path === opening.current ? " is-current" : ""}" data-key="file:${esc(f.path)}" id="df-${anchor}">
-                ${fileHeader(f, taskId, false)}
+                ${fileHeader(f, taskId, false, isFull)}
                 ${body}
               </section>`;
   }
@@ -233,16 +238,20 @@
   function openDiff(el) {
     const taskId = el.getAttribute("data-open-diff");
     const fileHint = el.getAttribute("data-diff-file");
-    if (taskId)
-      detail.openView({
-        view: "diff",
-        diff: fileHint || null,
-        mode: null,
-        full: null,
-        file: null,
-        all: null,
-        dispatch: null,
-      });
+    if (!taskId) return;
+    if (route.current.view !== "task" || route.current.taskId !== taskId) {
+      if (detail.openTaskView) detail.openTaskView(taskId, "diff", { diff: fileHint || null });
+      return;
+    }
+    detail.openView({
+      view: "diff",
+      diff: fileHint || null,
+      mode: null,
+      full: null,
+      file: null,
+      all: null,
+      dispatch: null,
+    });
   }
 
   function selectDiffFile(el) {

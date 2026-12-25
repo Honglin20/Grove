@@ -229,11 +229,14 @@ Task(
         "idle_timeout": "20m",
         "output_regex": r"val_acc[\s:=]+(?P<val_acc>[0-9.]+)",
     },
+    max_retries=1,
     meta={"cand": "c0007"},
 )
 ```
 
 关键原子字段说明：
+- **`title`（`agent` 与 `script` 均可用）**：面向用户的语义化任务标题（例如「实现方案 1」「评测提案 W0001」），在 `grove_status`、`grove_wait` 的 `active_summary` 与看板视图中替代裸 `task_id` 呈现。
+- **`max_retries`（`script` 专用，默认 `0`）**：对非防作弊违规、非人工终止的瞬时脚本异常退出（`EXIT` / `LOST` / `IDLE_TIMEOUT`）自动重试的次数上限，避免单次抖动导致长训直接报废。
 - **`workdir`（`agent` 与 `script` 均可用）**：申请独立 Git Worktree（见 4.8）。`from` 可取 `"HEAD"`（默认，指运行启动时的根快照 `refs/grove/<run_id>/root`）、任意 Git ref 或 `"task:<task_id>"`。可选 `parents: list[str]` 记录多父代/参考任务号（如交叉变异的 inspiration），基座原样存入 `tasks.ref_task_ids` 供 Git 谱系 DAG 回溯渲染。
 - **`cwd`（`script` 专用）**：未申请独立 `workdir` 时，可写 `"task:<task_id>"` 复用指定任务的工作树目录，或留空默认在项目目录/只读快照运行。
 - **`watch`（`script` 专用，纯流式监控原语）**：
@@ -246,7 +249,7 @@ Task(
 
 ### 3.4 工单（`order.md`）与 `grove_done` 自交单契约
 
-主会话派发子代理时，提示词固定只有极简两行（`description` 固定填 `<task_id>`）：
+主会话派发子代理时，提示词固定只有极简两行（`description` 填纯语义化的 `<display_title>`，禁止将裸 `<task_id>` 作为面向用户的主语）：
 ```text
 grove-work-order: .grove/runs/r-20261211-090000/tasks/t-0021/order.md
 Read the work order file above first, execute it, and call grove_done before ending your response.
@@ -306,6 +309,11 @@ run:                                     # 基座运行配置段（全段可省�
     walltime: 72h                        # 可选：总日历跨度上限
     active_time: 48h                     # 可选：实际活跃运行上限（自动扣除关机离线空窗）
     tasks: 10000                         # 可选：总任务数上限
+  baseline:                              # 可选：启动时一次性解析落盘为 <run_dir>/baseline.json（方法通过 get_baseline(ctx) / ctx.baseline 读取，免去重复标定）
+    label: "已标定基线"                   # 可选
+    metrics:                             # 三选一：metrics（内联数值）/ file（项目内 JSON 路径）/ from_run（历史 Run ID 或 "latest"）
+      accuracy: 0.9914
+      latency_ms: 1.351
 
 inputs:                                  # 方法专属输入段，按 methods/<name>/method.yml 严格校验
   goal: ...

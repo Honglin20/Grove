@@ -2,10 +2,10 @@
 
 ``RuntimeEngine`` talks to its collaborators through the contracts of ``grove.runtime`` and names no concrete
 class from the layers above it (``grove.plot``, ``grove.web``, ``grove.host``). This is the one module of the
-package that does: the panel validator and the exporter a run gets when none is given, and the two operations
+package that does: the panel validator and the exporter a run gets when none is given, and the three operations
 on the host layer that a run needs (the roles of a method compiled into the project; the bindings of agent
-sessions cleared). Each is imported when first used, so a process that never starts a run never loads those
-layers.
+sessions cleared; the session transcript of an active dispatch located). Each is imported when first used, so a
+process that never starts a run never loads those layers.
 """
 
 from __future__ import annotations
@@ -44,9 +44,30 @@ def clear_hook_bindings(project_dir: Path, **scope: str) -> None:
     forget_sessions(project_dir, **scope)
 
 
+def locate_dispatch_transcript(
+    project_dir: Path,
+    run_id: str,
+    task_id: str,
+    *,
+    agent_id: str | None = None,
+    exclude_agent_ids: Sequence[str] = (),
+) -> Path | None:
+    """Discover the host session transcript file of an active subagent dispatch (``grove.host.hooks``)."""
+    from grove.host.hooks import locate_dispatch_transcript as find_session_transcript
+
+    return find_session_transcript(
+        project_dir,
+        run_id,
+        task_id,
+        agent_id=agent_id,
+        exclude_agent_ids=tuple(exclude_agent_ids),
+    )
+
+
 __all__ = [
     "clear_hook_bindings",
     "default_exporter",
     "default_panel_validator",
+    "locate_dispatch_transcript",
     "refresh_method_agents",
 ]

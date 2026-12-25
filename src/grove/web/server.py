@@ -238,8 +238,9 @@ def _api_run(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     (run_id,) = request.require("run_id")
     run_dir, _, project_name, pid = _locate(reg, request, run_id)
     full_width, half_width = chart_widths(request.param("w"), request.param("hw"))
+    have_canvas = str(request.param("have_canvas") or "").strip()
     stamp = reg.run_stamp(run_dir)
-    etag = _etag_of((stamp, full_width, half_width))
+    etag = _etag_of((stamp, full_width, half_width, have_canvas))
     if request.has(etag):
         return _Reply.unchanged(etag)
     # The logs of the running jobs say how far along they are; the registry watches them from now on
@@ -255,9 +256,12 @@ def _api_run(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     )
     reg.note_status(run_dir, str(payload.get("status") or ""))
     reg.note_job_logs(run_dir, job_logs)
+    canvas = payload.get("process_canvas")
+    if have_canvas and isinstance(canvas, dict) and canvas.get("canvas_sig") == have_canvas:
+        payload = {**payload, "process_canvas": {**canvas, "svg_html": None, "unchanged": True}}
     # The stamp now holds the logs just read: it is what the next unchanged answer is known by. The plans
     # were looked at a moment ago in this same answer and are not walked again
-    etag = _etag_of((reg.run_stamp(run_dir, plans=stamp[1]), full_width, half_width))
+    etag = _etag_of((reg.run_stamp(run_dir, plans=stamp[1]), full_width, half_width, have_canvas))
     return _Reply.json(payload, etag=etag)
 
 

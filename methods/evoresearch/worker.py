@@ -99,6 +99,58 @@ def refill(ctx):
     return tasks
 
 
+def _auto_report(w, result):
+    lead = w.get("draft_report") or w.get("memory") or w["description"]
+    pri = ", ".join(f"{k}={v}" for k, v in (result.get("primary") or {}).items())
+    aux = ", ".join(f"{k}={v}" for k, v in (result.get("auxiliary") or {}).items())
+    metrics_line = f"Primary metrics: {pri}" + (f" | Auxiliary: {aux}" if aux else "")
+    return f"{lead}\n\n{metrics_line}".strip()
+
+
+def _schedule_archive(ctx, w, *, status, report, result, decision_path=None):
+    w["pending"] = {"status": status, "report": report, "result": result}
+    w["stage"] = "archive"
+    w["turn"] += 1
+    cfg = {
+        "spec": ctx.inputs["spec"],
+        "report_digest": hashlib.sha256(report.encode()).hexdigest(),
+        "status": status,
+        "runs": [
+            [r["number"], r["dir"], digest(r["metrics"])]
+            for r in w["runs"]
+            if result and r["number"] in result["selected_runs"]
+        ],
+        "result_digest": digest(result),
+    }
+    if decision_path is not None:
+        cfg["decision"] = decision_path
+    else:
+        cfg["report_text"] = report
+    return [
+        prompts.script(
+            ctx,
+            "archive",
+            cfg,
+            "HEAD",
+            title=f"归档提案 {w['id']}（{prompts._short(w['description'])}）",
+            meta={"worker": w["id"], "turn": w["turn"]},
+        )
+    ]
+
+
+def _auto_complete_measured(ctx, w, event):
+    result = aggregate(
+        ctx.state["spec"],
+        [
+            r
+            for r in w["runs"]
+            if r["number"] in w["retained"] and r["commit"] == w["commit"] and r["status"] == "succeeded"
+        ],
+    )
+    report = _auto_report(w, result)
+    return _schedule_archive(ctx, w, status="completed", report=report, result=result)
+
+
 def _measured(ctx, w, event):
     m = event.task.meta
     require(m["commit"] == w["commit"] == w["approved"] and m["number"] == len(w["runs"]) + 1, "Stale run")
@@ -130,6 +182,13 @@ def _measured(ctx, w, event):
         w["error"] = None
     except (KeyError, TypeError, ValueError) as exc:
         w["error"] = record["error"] = str(exc)
+    if (
+        w["error"] is None
+        and ctx.inputs.get("auto_complete_evaluation", True)
+        and not w.get("follow_up")
+        and not ctx.inputs["profiles"]
+    ):
+        return _auto_complete_measured(ctx, w, event)
     return [prompts.work(ctx, w, "decide")]
 
 
@@ -162,22 +221,14 @@ def _close(ctx, w, d, event):
                 if r["number"] in w["retained"] and r["commit"] == w["commit"] and r["status"] == "succeeded"
             ],
         )
-    w["pending"] = {"status": stage, "report": report, "result": result}
-    w["stage"] = "archive"
-    w["turn"] += 1
-    cfg = {
-        "spec": ctx.inputs["spec"],
-        "decision": str(event.task.dir / "decision.json"),
-        "report_digest": hashlib.sha256(report.encode()).hexdigest(),
-        "status": stage,
-        "runs": [
-            [r["number"], r["dir"], digest(r["metrics"])]
-            for r in w["runs"]
-            if result and r["number"] in result["selected_runs"]
-        ],
-        "result_digest": digest(result),
-    }
-    return [prompts.script(ctx, "archive", cfg, "HEAD", meta={"worker": w["id"], "turn": w["turn"]})]
+    return _schedule_archive(
+        ctx,
+        w,
+        status=stage,
+        report=report,
+        result=result,
+        decision_path=str(event.task.dir / "decision.json"),
+    )
 
 
 def _decide(ctx, w, event):
@@ -192,7 +243,19 @@ def _decide(ctx, w, event):
             action == "request_review" and event.commit and event.commit.base_commit == w["commit"],
             "Expected request_review on the assigned worktree",
         )
-        w.update(code_task=event.task.id, commit=event.commit.head_commit, approved=None, retained=[])
+        prof = d.get("profile")
+        profiles = ctx.inputs["profiles"]
+        require(prof is None or prof in profiles, "Select one of the allowed profiles")
+        draft = d.get("report").strip() if isinstance(d.get("report"), str) else ""
+        w.update(
+            code_task=event.task.id,
+            commit=event.commit.head_commit,
+            approved=None,
+            retained=[],
+            requested_profile=prof,
+            follow_up=bool(d.get("follow_up", False)),
+            draft_report=draft,
+        )
         return [prompts.work(ctx, w, "review")]
     if action == "request_review":
         require(w["approved"] is None, "Commit is already approved")
@@ -223,7 +286,12 @@ def _review(ctx, w, event):
     if d["decision"] == "approved":
         w["approved"] = w["commit"]
         w.setdefault("approvals", {})[w["commit"]] = w["review"]
-    return [prompts.work(ctx, w, "decide")]
+        profiles = ctx.inputs["profiles"]
+        req_prof = w.get("requested_profile")
+        if not profiles or req_prof in profiles:
+            return _queue(ctx, w, {"profile": req_prof})
+        return [prompts.work(ctx, w, "decide")]
+    return [prompts.work(ctx, w, "implement")]
 
 
 def _archived(ctx, w, event):

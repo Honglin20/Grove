@@ -320,6 +320,7 @@ def _primary_endpoint(drw: _ProgressDrawing) -> tuple[tuple[float, float] | None
     end_txt = fmt_axis_number(primary_end[1], dec)
     end_box = cmap.text_box(frame.x1 + 12.0, ey + 5.0, end_txt, anchor="start", font_px=16.0, mono=False)
     cmap.add_reserved_box(*end_box, as_label=True)
+    cmap.add_marker_circle(ex, ey, 5.0)
     # The last value stands in the accent's ink colour, which keeps 4.5:1 on the surface (the accent itself
     # does not)
     endpoint_svg = svg_circle(ex, ey, 5.0, "dot glow", role="primary") + svg_text(
@@ -385,15 +386,16 @@ def _draw_attempts(drw: _ProgressDrawing) -> None:
 
 def _draw_series(drw: _ProgressDrawing, *, primary_end: tuple[float, float] | None, endpoint_svg: str) -> None:
     """Each series' curve in its own layer, the primary one ending in the large last value."""
-    frame, parts, series_roles = drw.frame, drw.parts, drw.series_roles
+    frame, cmap, parts, series_roles = drw.frame, drw.cmap, drw.parts, drw.series_roles
     for s_idx, s in enumerate(drw.series):
         pts_s = s["points"]
         if not pts_s:
             continue
         role = series_roles[s_idx]
         is_primary = role == "primary"
+        is_line = s.get("draw") == "line"
 
-        drawer = line_d if s.get("draw") == "line" else step_d
+        drawer = line_d if is_line else step_d
         curve = svg_path(
             drawer(pts_s, frame.x, frame.y),
             "ln glow" if is_primary else "ln",
@@ -402,8 +404,16 @@ def _draw_series(drw: _ProgressDrawing, *, primary_end: tuple[float, float] | No
             op=None if is_primary else 0.85,
             dash=s.get("dash"),
         )
-        ep = endpoint_svg if (is_primary and primary_end == pts_s[-1]) else ""
-        parts.append(f'<g data-layer="series-{s_idx}">{curve}{ep}</g>')
+        has_ep = is_primary and primary_end == pts_s[-1]
+        dots_parts: list[str] = []
+        if is_primary and is_line and not drw.scaled_attempts and 2 <= len(pts_s) <= 32:
+            for pt in pts_s[:-1] if has_ep else pts_s:
+                cx, cy = frame.x(pt[0]), frame.y(pt[1])
+                cmap.add_marker_circle(cx, cy, 2.5)
+                dots_parts.append(svg_circle(cx, cy, 2.5, "dot", role=role))
+        dots = "".join(dots_parts)
+        ep = endpoint_svg if has_ep else ""
+        parts.append(f'<g data-layer="series-{s_idx}">{curve}{dots}{ep}</g>')
 
 
 def _draw_marks(drw: _ProgressDrawing) -> None:

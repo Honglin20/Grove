@@ -353,14 +353,21 @@ if __name__ == "__main__":
     wt = proj / ".grove" / "wt" / run_id / w_tid
     (wt / "solver.py").write_text("def predict(x):\n    return x * x\n", encoding="utf-8")
     (proj / ".grove" / "runs" / run_id / "tasks" / w_tid / "decision.json").write_text(
-        json.dumps({"dispatch": 1, "action": "request_review"}), encoding="utf-8"
+        json.dumps(
+            {
+                "dispatch": 1,
+                "action": "request_review",
+                "report": "# W0001 Report\nHypothesis confirmed: MSE reached 0.0.",
+            }
+        ),
+        encoding="utf-8",
     )
     eng.complete_task(run_id, w_tid, 1, status="ok", summary="implemented x*x")
     commit_sha = subprocess.check_output(
         ["git", "rev-parse", f"refs/grove/{run_id}/{w_tid}"], cwd=proj, text=True
     ).strip()
 
-    # 3. Reviewer approves
+    # 3. Reviewer approves -> evaluate + archive scripts run automatically with 0 decide turns!
     nxt = _drive_scripts()
     rev_tid = nxt["dispatch"][0]["task_id"]
     (proj / ".grove" / "runs" / run_id / "tasks" / rev_tid / "review.json").write_text(
@@ -369,31 +376,7 @@ if __name__ == "__main__":
     )
     eng.complete_task(run_id, rev_tid, 1, status="ok", summary="approved")
 
-    # 4. Worker triggers formal evaluation
-    nxt = _drive_scripts()
-    dec_tid = nxt["dispatch"][0]["task_id"]
-    (proj / ".grove" / "runs" / run_id / "tasks" / dec_tid / "decision.json").write_text(
-        json.dumps({"dispatch": 1, "action": "evaluate"}), encoding="utf-8"
-    )
-    eng.complete_task(run_id, dec_tid, 1, status="ok", summary="evaluating")
-
-    # 5. Worker completes with scientific report -> archive script runs -> declarative rule collects!
-    nxt = _drive_scripts()
-    comp_tid = nxt["dispatch"][0]["task_id"]
-    (proj / ".grove" / "runs" / run_id / "tasks" / comp_tid / "decision.json").write_text(
-        json.dumps(
-            {
-                "dispatch": 1,
-                "action": "complete_worker",
-                "status": "completed",
-                "report": "# W0001 Report\nHypothesis confirmed: MSE reached 0.0.",
-            }
-        ),
-        encoding="utf-8",
-    )
-    eng.complete_task(run_id, comp_tid, 1, status="ok", summary="completed W0001")
-
-    # Wait for archive script to finish and wake researcher
+    # Wait for evaluate + archive scripts to finish and wake researcher
     nxt = _drive_scripts()
     assert nxt["dispatch"] and nxt["dispatch"][0]["role"] == "researcher"
 

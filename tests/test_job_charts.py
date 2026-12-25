@@ -30,8 +30,18 @@ from grove.web import joblog
 from grove.web.baseline import enrich_panels_with_baseline
 from grove.web.detail import build_task_detail
 from grove.web.jobcharts import MAX_CHARTS, chart_panels, metrics_charts
-from grove.web.joblog import forget_job_outputs, read_job_output
+from grove.web.joblog import forget_job_outputs, log_path_of, read_job_output
 from grove.web.server import create_server
+
+
+def test_log_path_of_falls_back_to_non_empty_execution_log(tmp_path: Path) -> None:
+    task_dir = tmp_path / "tasks" / "t-0001"
+    exec_log = task_dir / "run-1" / "execution.log"
+    exec_log.parent.mkdir(parents=True)
+    exec_log.write_text("epoch 1/2 loss=0.4\n", encoding="utf-8")
+    empty_job = task_dir / "job.log"
+    empty_job.write_text("", encoding="utf-8")
+    assert log_path_of({"task_id": "t-0001", "log_path": str(empty_job)}, tmp_path) == exec_log
 
 BASELINE = {
     "label": "基线：未改动的代码",
@@ -186,9 +196,9 @@ def _etag_of(url: str) -> str:
 
 
 def _points(svg_html: str) -> dict[str, int]:
-    """How many points each curve of a chart drew: its path's steps, and the one it starts at."""
+    """How many points each curve of a chart drew: its polyline segments, and the one it starts at."""
     drawn = re.findall(r'<g data-layer="(series-\d+)">\s*<path d="([^"]+)"', svg_html)
-    return {layer: path.count("H") + 1 for layer, path in drawn}
+    return {layer: path.count("L") + 1 for layer, path in drawn}
 
 
 @pytest.fixture(autouse=True)
@@ -491,3 +501,65 @@ def test_a_chart_carries_no_more_points_than_it_has_pixels() -> None:
         assert sum(_points(chart["svg_html"]).values()) <= width + len(chart["series"])
         assert set(_points(chart["svg_html"])) == {"series-0", "series-1"}
     assert len(series["loss"]["points"]) == 2000
+
+
+def test_job_curves_render_polylines_and_subagent_watch_logs_produce_live_curves(tmp_path: Path) -> None:
+    from grove.runtime._contracts import JobRow, TaskRow
+    from grove.runtime.store import SQLiteStore
+    from grove.web.detail import deliverables_of_task
+    from grove.web.payload import build_run_payload
+
+    text = "loss=0.80\nloss=0.52\nloss=0.31\n"
+    (chart,) = metrics_charts(parse_progress(text)["series"])
+    drawn_paths = re.findall(r'<g data-layer="series-\d+">\s*<path d="([^"]+)"', chart["svg_html"])
+    assert len(drawn_paths) == 1
+    assert " L" in drawn_paths[0] and "H" not in drawn_paths[0] and "V" not in drawn_paths[0]
+
+    _home, project, run_dir = _run(tmp_path, None)
+    watch_log = run_dir / "tasks" / "t-watch" / "watch-j1.log"
+    _write(watch_log, TRAINING.encode())
+    report_file = run_dir / "tasks" / "t-watch" / "report.md"
+    report_file.write_text("# 训练报告\n\n收敛正常。\n", encoding="utf-8")
+    (run_dir / "tasks" / "t-watch" / "order.md").write_text("# internal order\n", encoding="utf-8")
+
+    with SQLiteStore(run_dir / "grove.db") as store:
+        store.insert_task(
+            TaskRow(
+                task_id="t-watch",
+                run_id="r-1",
+                name="coder",
+                title="执行长时训练并监控收敛",
+                kind="agent",
+                role="coder",
+                status="running",
+                created_at=20.0,
+                started_at=21.0,
+            )
+        )
+        store.insert_job(
+            JobRow(
+                job_id="j-watch-1",
+                run_id="r-1",
+                task_id="t-watch",
+                origin="subagent_watch",
+                argv_json=json.dumps(["python", "train.py"]),
+                cwd=str(project),
+                status="running",
+                log_path=str(watch_log),
+                started_at=22.0,
+            )
+        )
+
+    detail = build_task_detail(run_dir, project, "r-1", "t-watch", chart_width=720)
+    assert detail["progress"] == {"done": 0, "total": 2, "percent": 0, "label": "epoch 1/2"}
+    assert len(detail["metrics_charts"]) == 2
+    assert [d["path"] for d in deliverables_of_task(run_dir / "tasks" / "t-watch", ["impl.json"])] == [
+        "impl.json",
+        "report.md",
+        "watch-j1.log",
+    ]
+
+    run_payload = build_run_payload(run_dir)
+    watch_rec = next(t for t in run_payload["all_tasks"] if t["task_id"] == "t-watch")
+    assert watch_rec["has_job_log"] is True
+    assert watch_rec["progress"] == {"done": 0, "total": 2, "percent": 0, "label": "epoch 1/2"}

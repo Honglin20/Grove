@@ -395,6 +395,7 @@ class TestManifestPurityAndHostInstall:
             "train_output_regex",
             "probe_metrics_regex",
             "train_metrics_regex",
+            "reflect_mode",
         }
         assert set(manifest["inputs_schema"].keys()) == expected_inputs
 
@@ -913,6 +914,7 @@ class TestNasAgentStateMachine:
                 "max_params": 1500,
                 "max_latency_ms": 5.0,
                 "proxy_threshold": 0.60,
+                "reflect_mode": "all",
             },
         )
         # Arch 1: Exceeds max_params (3000 > 1500) -> skips train -> goes straight to reflector!
@@ -1269,6 +1271,7 @@ class TestBaselineAndTargets:
                 "secondary_metric": "latency_ms",
                 "secondary_direction": "min",
                 "secondary_target_ratio": 0.5,
+                "reflect_mode": "all",
             },
         )
         probe_tid = _to_probe(drv, {"accuracy": 0.9914, "latency_ms": 1.351})
@@ -1861,7 +1864,7 @@ class TestAdditionalEdgeCasesAndDownsampling:
     def test_architect_failure_retry_and_train_failure_reflection(self, tmp_path: Path) -> None:
         drv = _HarnessDriver(
             tmp_path,
-            overrides={"max_architectures": 2, "max_concurrent": 1, "max_coder_retries": 0},
+            overrides={"max_architectures": 2, "max_concurrent": 1, "max_coder_retries": 0, "reflect_mode": "all"},
         )
         # a0001 architect fails once -> retries once -> succeeds; then async train fails with OOM!
         [(a1_try1, _)] = drv.step(Started())
@@ -1956,3 +1959,60 @@ class TestAdditionalEdgeCasesAndDownsampling:
         assert "已抽样" in by_id["nas-lineage"]["caption"]
         assert "已抽样" in by_id["nas-table"]["caption"]
 
+    def test_ac_e4_frontier_only_skips_reflector_on_rejected_and_failed(self, tmp_path: Path) -> None:
+        drv = _HarnessDriver(
+            tmp_path,
+            overrides={
+                "max_architectures": 3,
+                "max_concurrent": 1,
+                "max_params": 1500,
+                "max_coder_retries": 0,
+                "train_cmd": [],
+            },
+        )
+        assert drv.inputs["reflect_mode"] == "frontier_only"
+        # 1. constraint_rejected -> 0 reflector, deterministic lesson recorded, moves directly to a0002
+        [(a1, _)] = drv.step(Started())
+        assert a1 is not None
+        [(c1, _)] = drv.complete_agent(a1, deliverables={"proposal.json": {"arch_name": "TooHeavy"}})
+        assert c1 is not None
+        [(p1, _)] = drv.complete_agent(c1, deliverables={"impl.json": {}})
+        assert p1 is not None
+        [(a2, a2_task)] = drv.complete_script(
+            p1, output_json={"params": 3000, "latency_ms": 2.0, "proxy_score": 0.9}
+        )
+        assert a2 is not None and isinstance(a2_task, Task) and a2_task.role == "architect"
+        assert drv.state["architectures"][0]["stage"] == "rejected"
+        assert len(drv.state["memory"]["lessons"]) == 1
+
+        # 2. probe_failed -> 0 reflector, deterministic lesson recorded, moves directly to a0003
+        [(c2, _)] = drv.complete_agent(a2, deliverables={"proposal.json": {"arch_name": "BrokenShape"}})
+        assert c2 is not None
+        [(p2, _)] = drv.complete_agent(c2, deliverables={"impl.json": {}})
+        assert p2 is not None
+        [(a3, a3_task)] = drv.fail_task(p2, reason=FailReason.EXIT, message="shape mismatch")
+        assert a3 is not None and isinstance(a3_task, Task) and a3_task.role == "architect"
+        assert drv.state["architectures"][1]["stage"] == "failed"
+        assert len(drv.state["memory"]["lessons"]) == 2
+
+        # 3. feasible frontier candidate -> spawns reflector as expected
+        [(c3, _)] = drv.complete_agent(a3, deliverables={"proposal.json": {"arch_name": "FrontierNet"}})
+        assert c3 is not None
+        [(p3, _)] = drv.complete_agent(c3, deliverables={"impl.json": {}})
+        assert p3 is not None
+        [(refl, refl_task)] = drv.complete_script(
+            p3, output_json={"params": 800, "latency_ms": 0.8, "proxy_score": 0.9, "accuracy": 0.95}
+        )
+        assert refl is not None and isinstance(refl_task, Task) and refl_task.role == "reflector"
+        [(_, fin)] = drv.complete_agent(refl, deliverables={"reflection.json": {"outcome": "pareto_advance"}})
+        assert isinstance(fin, Finish)
+
+    def test_ac_e5_coder_forbids_full_probe_in_turn(self, tmp_path: Path) -> None:
+        coder_md = (NAS_METHOD_DIR / "agents" / "coder.md").read_text(encoding="utf-8")
+        assert "Never run the full `probe_cmd`" in coder_md
+        drv = _HarnessDriver(tmp_path, overrides={"max_architectures": 1, "train_cmd": []})
+        [(a1, _)] = drv.step(Started())
+        assert a1 is not None
+        [(_, coder_task)] = drv.complete_agent(a1, deliverables={"proposal.json": {"arch_name": "LeanNet"}})
+        assert isinstance(coder_task, Task) and coder_task.role == "coder"
+        assert "Do **NOT** run the full `probe_cmd`" in coder_task.brief

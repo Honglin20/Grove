@@ -47,11 +47,11 @@ def _reply(name, step, order, wt):
         assert "Mean error" in order
         return "decision", {"mode": "finish", "recommend": "W0001", "summary": "Better than baseline"}
     if name == "implement":
-        if step == 4:
+        if step == 3:
             assert "needs work" in order
             assert "return 1" in (wt / "solver.py").read_text()
         (wt / "solver.py").write_text("def predict(x): return " + ("1" if step == 1 else "2") + "\n")
-        return "decision", {"action": "request_review"}
+        return "decision", {"action": "request_review", "follow_up": True}
     if name == "review":
         commit = re.search(r"Commit: ([a-f0-9]{40})", order)[1]
         return "review", {
@@ -60,13 +60,11 @@ def _reply(name, step, order, wt):
             "findings": "needs work" if step == 2 else "good",
         }
     assert name == "decide"
-    if step == 3:
-        return "decision", {"action": "revise"}
-    if step in (6, 7):
+    if step == 5:
         return "decision", {"action": "evaluate"}
-    if step == 8:
+    if step == 6:
         return "decision", {"action": "rollback", "run": 1}
-    assert step == 9
+    assert step == 7
     return "decision", {"action": "complete_worker", "status": "completed", "report": "Mean error 2.8"}
 
 
@@ -91,15 +89,15 @@ def test_review_revision_measure_repeat_rollback_apply(tmp_path):
             order = order_path.read_text(encoding="utf-8")
             header = parse_order_header(order)
             name = header["task_name"]
-            if len(steps) == 7 and header["dispatch"] == 1:
+            if len(steps) == 5 and header["dispatch"] == 1:
                 # Simulate a host reconnect between measurement and the next Worker decision.
                 interrupted = tid
                 engine = RuntimeEngine(project)
                 engine.start_or_resume(rid)
                 continue
-            if len(steps) == 7:
+            if len(steps) == 5:
                 assert tid == interrupted and header["dispatch"] == 2
-                assert "handoff 7" in order and "2.8" in order
+                assert "handoff 4" in order and "2.8" in order
             wt = project / ".grove" / "wt" / rid / tid
             key, reply = _reply(name, len(steps), order, wt)
             steps.append(name)
@@ -111,7 +109,7 @@ def test_review_revision_measure_repeat_rollback_apply(tmp_path):
     else:
         raise AssertionError((steps, nxt, engine.get_status(rid)))
     status = engine.get_status(rid)
-    assert len(steps) == 11 and interrupted
+    assert len(steps) == 9 and interrupted
     panels = json.loads((engine.run_dir(rid) / "views.json").read_text(encoding="utf-8"))["panels"]
     assert {p["type"] for p in panels} == {"stats", "lineage", "table"}
     state = status["state"]
@@ -236,7 +234,7 @@ def test_completed_parent_survives_worktree_cleanup_while_sibling_remains_busy(t
                 else:
                     original = worktree
                     (worktree / "solver.py").write_text("def predict(x): return 2\n", encoding="utf-8")
-                    reply = {"action": "request_review"}
+                    reply = {"action": "request_review", "report": "measured offset"}
             elif task == "review":
                 reply = {
                     "commit": re.search(r"Commit: ([a-f0-9]{40})", order)[1],
@@ -244,12 +242,7 @@ def test_completed_parent_survives_worktree_cleanup_while_sibling_remains_busy(t
                     "findings": "valid",
                 }
             else:
-                assert task == "decide"
-                reply = (
-                    {"action": "complete_worker", "status": "completed", "report": "measured offset"}
-                    if '"status": "succeeded"' in order
-                    else {"action": "evaluate"}
-                )
+                raise AssertionError(f"Unexpected agent task {task}")
             _deliver(engine, rid, path, reply, "test handoff")
     else:
         raise AssertionError(engine.get_status(rid))

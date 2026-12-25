@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from grove.api import (
+    EXPERIMENT_RUNNER_ARGV,
     Action,
     ArtifactSource,
     Attention,
@@ -22,8 +23,11 @@ from grove.api import (
     Task,
     TaskDone,
     TaskFailed,
+    build_prepare_request,
     collect_records,
+    get_baseline,
     prepare_baseline,
+    resolve_metric,
     set_baseline,
     thaw_json_value,
 )
@@ -34,7 +38,7 @@ ROOT_ATTEMPTS = 10
 EVO_ATTEMPTS = 3
 BARE_EVAL_CIRCUIT_BREAKER = 5
 AUX = ((notes, "notes_writer"), (meta, "meta_writer"))
-_RUNNER_ARGV = ("$GROVE_PYTHON", "-m", "grove.runtime._experiment_runner")
+_RUNNER_ARGV = EXPERIMENT_RUNNER_ARGV
 # The name of what was measured of the starting code before the run, on every chart of the run
 _BASELINE_LABEL = "基线：起始代码"
 
@@ -105,14 +109,11 @@ class Evotrias(Method):
     """Lineage-aware evolutionary optimization state machine supporting Unified Research Contract."""
 
     def _make_prepare_task(self, ctx: ContextProtocol) -> Task:
-        req = {
-            k: thaw_json_value(ctx.inputs[k])
-            for k in ("research", "spec", "baseline_dir", "evaluator", "profiles", "fixed_paths")
-            if k in ctx.inputs
-        }
+        req = build_prepare_request(ctx.inputs)
         return Task(
             kind="script",
             name="prepare",
+            title="校验研究协议与基线证据",
             workdir={"from": "HEAD"},
             argv=[*_RUNNER_ARGV, "prepare"],
             env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
@@ -123,6 +124,7 @@ class Evotrias(Method):
         return Task(
             kind="script",
             name="archive",
+            title=f"归档演化个体 {cand['id']}",
             cwd=".",
             argv=[*_RUNNER_ARGV, "archive"],
             env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
@@ -186,6 +188,15 @@ class Evotrias(Method):
             best_raw_score=None,
             bare=0,
         )
+        if not rmode:
+            pre = get_baseline(ctx)
+            if pre is not None:
+                s["baseline"] = dict(pre["values"])
+                found = resolve_metric(pre["values"], effective_score_key(ctx))
+                if found is not None:
+                    v = float(found.value)
+                    s["best_raw_score"] = v
+                    s["best_fitness"] = -v if effective_direction(ctx) == "min" else v
         ctx.publish(lineage.panels(s))
         if rmode:
             return [self._make_prepare_task(ctx)]
@@ -620,10 +631,13 @@ class Evotrias(Method):
 
     def implement(self, ctx: ContextProtocol, cand: dict[str, Any], brief: str) -> Task:
         cand["stage"] = "implement"
+        dir_raw = str(cand.get("direction") or cand.get("lane") or "谱系演化").strip()
+        dir_short = dir_raw if len(dir_raw) <= 26 else f"{dir_raw[:25]}…"
         return Task(
             kind="agent",
             name="implement",
             role="executor",
+            title=f"实现演化个体 {cand['id']}（{dir_short}）",
             tag=str(cand["tag"]),
             brief=brief,
             deliverables=self._deliverables(ctx),
@@ -637,6 +651,7 @@ class Evotrias(Method):
             kind="agent",
             name="debug",
             role="executor",
+            title=f"修复演化个体 {cand['id']}（第 {int(cand['attempt'])} 次尝试）",
             tag=str(cand["tag"]),
             brief=selection.brief(ctx.state, ctx.inputs, cand, error=error, rng=ctx.rng),
             deliverables=self._deliverables(ctx),
@@ -646,6 +661,7 @@ class Evotrias(Method):
 
     def evaluate(self, ctx: ContextProtocol, cand: dict[str, Any]) -> Task:
         cand["stage"] = "evaluate"
+        eval_title = f"评测演化个体 {cand['id']}"
         raw_res = ctx.inputs.get("eval_resources")
         resources = dict(raw_res) if isinstance(raw_res, Mapping) and len(raw_res) > 0 else None
         if ctx.state.get("research_mode"):
@@ -671,6 +687,7 @@ class Evotrias(Method):
             return Task(
                 kind="script",
                 name="evaluate",
+                title=eval_title,
                 workdir={"from": f"task:{code_tid}", "parents": [code_tid]},
                 timeout=timeout_val,
                 resources=resources,
@@ -683,6 +700,7 @@ class Evotrias(Method):
         return Task(
             kind="script",
             name="evaluate",
+            title=eval_title,
             cwd=cwd,
             timeout=ctx.inputs["eval_timeout"],
             resources=resources,
@@ -691,4 +709,16 @@ class Evotrias(Method):
         )
 
     def agent(self, name: str, role: str, brief: str, deliverables: Sequence[str]) -> Task:
-        return Task(kind="agent", name=name, role=role, brief=brief, deliverables=deliverables)
+        aux_titles = {
+            "explore": "规划初始正交演化谱系方向",
+            "notes": "提炼近期实验经验笔记",
+            "meta": "更新全局演化元策略指导",
+        }
+        return Task(
+            kind="agent",
+            name=name,
+            role=role,
+            title=aux_titles.get(name, f"执行演化辅助任务 {name}"),
+            brief=brief,
+            deliverables=deliverables,
+        )

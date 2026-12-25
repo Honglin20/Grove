@@ -67,23 +67,52 @@ def with_unit(number: str, unit: Any) -> str:
 _NOT_READINGS: Final[frozenset[str]] = frozenset({"number", "index", "id", "attempt", "run", "seed", "pid", "port"})
 
 
+def _collect_numeric_pairs(source: Mapping[str, Any], out: list[tuple[str, float]], seen: set[str], limit: int) -> None:
+    for raw_key, raw in source.items():
+        if len(out) >= limit:
+            return
+        key = str(raw_key)
+        if not _is_number(raw) or key.strip().lower() in _NOT_READINGS or key in seen:
+            continue
+        seen.add(key)
+        out.append((key, float(raw)))
+
+
 def numeric_items(output: Any, *, limit: int = 16) -> list[dict[str, Any]]:
     """``[{id, label, value, unit}]`` of the plain numbers an evaluation wrote to its output JSON, in its order.
 
-    A key that ends in a unit (``latency_us``) gives the unit. Text, booleans, empty and nested values are not
-    results, nor is a number that only says which one this was (``_NOT_READINGS``).
+    Reads top-level numbers as well as structured ``metrics`` mappings (``{primary, auxiliary}`` or flat) and
+    JSON-encoded ``measurement`` payloads, ignoring index/identifier fields (``_NOT_READINGS``).
     """
-    items: list[dict[str, Any]] = []
     if not isinstance(output, Mapping):
-        return items
-    for raw_key, raw in output.items():
-        if not _is_number(raw) or str(raw_key).strip().lower() in _NOT_READINGS:
-            continue
-        key = str(raw_key)
-        items.append({"id": key, "label": key, "value": float(raw), "unit": split_metric_key(key)[1]})
-        if len(items) >= limit:
-            break
-    return items
+        return []
+    pairs: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    _collect_numeric_pairs(output, pairs, seen, limit)
+    nested = output.get("metrics")
+    if isinstance(nested, Mapping):
+        if isinstance(nested.get("primary"), Mapping) or isinstance(nested.get("auxiliary"), Mapping):
+            for group in ("primary", "auxiliary"):
+                sub = nested.get(group)
+                if isinstance(sub, Mapping):
+                    _collect_numeric_pairs(sub, pairs, seen, limit)
+        else:
+            _collect_numeric_pairs(nested, pairs, seen, limit)
+    meas = output.get("measurement")
+    if isinstance(meas, str) and len(meas) <= 65536 and meas.strip().startswith("{"):
+        try:
+            parsed = json.loads(meas)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            if isinstance(parsed.get("primary"), Mapping) or isinstance(parsed.get("auxiliary"), Mapping):
+                for group in ("primary", "auxiliary"):
+                    sub = parsed.get(group)
+                    if isinstance(sub, Mapping):
+                        _collect_numeric_pairs(sub, pairs, seen, limit)
+            else:
+                _collect_numeric_pairs(parsed, pairs, seen, limit)
+    return [{"id": k, "label": k, "value": v, "unit": split_metric_key(k)[1]} for k, v in pairs[:limit]]
 
 
 def _verdict(metric: Mapping[str, Any]) -> str:
@@ -100,15 +129,50 @@ def _verdict(metric: Mapping[str, Any]) -> str:
     return ""
 
 
+def _is_primary_reading(metric: Mapping[str, Any]) -> bool:
+    """Whether a reading carries a direction, baseline, or target rather than an unreferenced auxiliary count."""
+    return (
+        metric.get("direction") in ("min", "max")
+        or _is_number(metric.get("baseline"))
+        or _is_number(metric.get("target"))
+    )
+
+
+def _delta_against_baseline(entry: Mapping[str, Any], *, warned: bool = False) -> tuple[float | None, str, str]:
+    """``(delta_pct, delta_text, delta_tone)`` comparing ``value`` to ``baseline`` when both are finite."""
+    val, base = entry.get("value"), entry.get("baseline")
+    if warned or not (_is_number(val) and _is_number(base)):
+        return None, "", ""
+    diff = float(val) - float(base)
+    way = entry.get("direction")
+    tone = (
+        ("good" if diff < 0 else "bad")
+        if way == "min"
+        else (("good" if diff > 0 else "bad") if way == "max" else "")
+    )
+    denom = abs(float(base))
+    if denom <= 1e-12:
+        if abs(diff) <= 1e-12:
+            return 0.0, "持平", "neutral"
+        sign = "+" if diff > 0 else ""
+        return None, f"{sign}{fmt_metric(diff, entry.get('decimals'))}", tone
+    pct = (diff / denom) * 100.0
+    if abs(pct) < 0.005:
+        return 0.0, "持平", "neutral"
+    sign = "+" if pct > 0 else ""
+    return round(pct, 4), f"{sign}{pct:.2f}%", tone
+
+
 def read_against_baseline(
     metrics: Sequence[Mapping[str, Any]], baseline: Mapping[str, Any] | None
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """``(metrics, warnings)``: the metrics in the unit their name carries where they say none, with the run's
-    baseline and their verdicts added, and what looks like a unit mix-up between a value and its baseline."""
+    baseline, percentage delta and verdicts added, plus any suspected unit mix-up between a value and baseline."""
     out: list[dict[str, Any]] = []
     warnings: list[str] = []
     for metric in metrics:
         entry = dict(metric)
+        metric_warnings: list[str] = []
         if entry.get("unit") is None:
             entry["unit"] = split_metric_key(str(entry.get("id") or ""))[1]
         if baseline is not None and not _is_number(entry.get("baseline")) and _is_number(entry.get("value")):
@@ -116,16 +180,24 @@ def read_against_baseline(
             if read["baseline"] is not None:
                 entry["baseline"] = read["baseline"]
                 entry["baseline_reading"] = read["reading"]
-            warnings.extend(read["warnings"])
+            metric_warnings = list(read["warnings"])
+            warnings.extend(metric_warnings)
         entry["verdict"] = _verdict(entry)
+        delta_pct, delta_text, delta_tone = _delta_against_baseline(entry, warned=bool(metric_warnings))
+        entry["delta_pct"] = delta_pct
+        entry["delta_text"] = delta_text
+        entry["delta_tone"] = delta_tone
         out.append(entry)
+    if any(_is_primary_reading(m) for m in out) and not all(_is_primary_reading(m) for m in out):
+        out.sort(key=lambda m: 0 if _is_primary_reading(m) else 1)
     return out, warnings
 
 
 def result_sentence(metrics: Sequence[Mapping[str, Any]]) -> str:
     """``accuracy 98.99%（基线 99.14%）未达标 · latency 1.354 ms（目标 0.675 ms）达标``: what a node measured."""
+    chosen = [m for m in metrics if _is_primary_reading(m)] or list(metrics)
     parts: list[str] = []
-    for metric in metrics:
+    for metric in chosen:
         if not _is_number(metric.get("value")):
             continue
         unit, decimals = metric.get("unit"), metric.get("decimals")
@@ -229,6 +301,28 @@ def _written_dict(summary: Any) -> dict[str, Any] | None:
     return read if isinstance(read, dict) else None
 
 
+BRIEF_LIMIT: Final[int] = 240
+
+
+def _node_brief(node: Mapping[str, Any], of_node: Sequence[Mapping[str, Any]], said: str, result_txt: str) -> str:
+    """A concise semantic prose summary of what this node changed or set out to verify."""
+    explicit = one_line(node.get("brief"))
+    if explicit:
+        return clip(explicit, BRIEF_LIMIT)
+    if said and said != result_txt:
+        return clip(said, BRIEF_LIMIT)
+    agent_notes: list[str] = []
+    for task in of_node:
+        if task.get("kind") != "agent":
+            continue
+        text = one_line(task.get("summary"))
+        if text and text not in agent_notes:
+            agent_notes.append(text)
+    if agent_notes:
+        return clip(agent_notes[-1], BRIEF_LIMIT)
+    return ""
+
+
 def node_facts(
     node: Mapping[str, Any],
     tasks: Sequence[Mapping[str, Any]],
@@ -238,12 +332,13 @@ def node_facts(
     step: bool = False,
     lookup: TaskLookup | None = None,
 ) -> dict[str, Any]:
-    """``{metrics, summary, activity, progress, warnings, task_ids, evaluated_at}`` of one node (or one step).
+    """``{metrics, summary, brief, activity, progress, warnings, task_ids, evaluated_at}`` of one node (or one step).
 
     The method's own ``metrics`` are kept, with the baseline added where they carry none; its own ``summary``
     and ``activity`` too while it has measured nothing. What it measured is what it says once it has
-    (``summary``), and the rest is read from the node's tasks and what they printed. ``evaluated_at`` is
-    when its evaluation finished, where a task of the node is one: the order the results came out in.
+    (``summary``), while ``brief`` keeps the prose description of what the node changed, and the rest is read
+    from the node's tasks and what they printed. ``evaluated_at`` is when its evaluation finished, where a task
+    of the node is one: the order the results came out in.
     """
     of_node = tasks_of_node(node, tasks, step=step, lookup=lookup)
     evaluation = evaluation_of(of_node, baseline)
@@ -255,11 +350,14 @@ def node_facts(
     # What an older method wrote as a dict is not a sentence: its numbers are the readings, the rest is not shown
     own = node.get("summary")
     said = "" if _written_dict(own) is not None else one_line(own)
-    summary = result_sentence(metrics) if metrics else (said or activity)
+    measured_txt = result_sentence(metrics) if metrics else ""
+    summary = measured_txt or said or activity
+    brief = _node_brief(node, of_node, said, measured_txt)
     finished = evaluation.get("finished_at") if evaluation is not None else None
     return {
         "metrics": metrics,
         "summary": summary,
+        **({"brief": brief} if brief else {}),
         "activity": activity,
         "progress": progress,
         "warnings": warnings,
@@ -297,6 +395,7 @@ def _task_key(task: Mapping[str, Any]) -> tuple[Any, ...]:
         task.get("started_at"),
         task.get("finished_at"),
         task.get("display_title"),
+        task.get("summary"),
         repr(task.get("result")),
         repr(task.get("progress")),
     )
@@ -365,6 +464,7 @@ def _facts_of(
         repr(node.get("metrics")),
         node.get("activity"),
         node.get("summary"),
+        node.get("brief"),
     )
     kept = _kept_facts(_FACTS.get(key), now, by_id, tail_of, baseline_key)
     if kept is not None:
@@ -433,6 +533,8 @@ def enrich_nodes(
             by_id=by_id,
             baseline_key=baseline_key,
         )
+        if facts.get("brief") and not entry.get("brief"):
+            entry["brief"] = facts["brief"]
         for key in ("summary", "activity"):
             if facts[key]:
                 entry[key] = facts[key]
@@ -449,6 +551,7 @@ def enrich_nodes(
                 "title": named or str(entry.get("label") or entry.get("id") or ""),
                 "state": _state_of(entry, over),
                 "stage": dict(entry["stage"]) if isinstance(entry.get("stage"), Mapping) else None,
+                "brief": str(facts.get("brief") or entry.get("brief") or ""),
                 **facts,
                 "best": bool(best) and str(entry.get("id")) == best,
                 "outcome": str(entry.get("outcome") or ""),

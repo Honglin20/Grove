@@ -40,7 +40,8 @@ _SERVER_INSTRUCTIONS = (
     "for explicit user confirmation before writing grove.yml or calling grove_start. "
     "Resume an existing run with grove_start(run_id). Drive runs continuously via grove_next + grove_wait "
     "(do NOT go idle while a run is running or stalled: launch dispatched subagents in the background, "
-    f"block zero-token on grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) until terminal == true, then call grove_next). "
+    f"block zero-token on grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) until terminal == true, "
+    "then call grove_next). "
     "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
     "and MUST call grove_done before ending their turn. "
     "Whenever grove_watch or grove_wait returns terminal == false (must_continue == true), "
@@ -201,11 +202,12 @@ def create_mcp_server(
         name="grove_wait",
         description=(
             "Block zero-token on background script completion, running subagent progress, failure, or stall "
-            f"backoff wakeup for run_id (default {DEFAULT_WAIT_SECONDS}s, up to {MAX_WAIT_SECONDS}s per window). MANDATORY ANTI-DROP CONTINUATION "
-            "CONTRACT: Inspect the returned JSON payload. Whenever terminal == false (must_continue == true), "
-            "the run is still active and only the current polling window expired — you MUST NOT end your "
-            f"response turn or go idle; you MUST immediately call grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) again "
-            "until terminal == true, then immediately call grove_next(run_id=...)."
+            f"backoff wakeup for run_id (default {DEFAULT_WAIT_SECONDS}s, up to {MAX_WAIT_SECONDS}s per window). "
+            "MANDATORY ANTI-DROP & PROGRESS SUMMARY CONTRACT: Inspect the returned JSON payload. Whenever "
+            "terminal == false (must_continue == true), first print a concise 1-2 sentence semantic progress "
+            "summary to the user from active_summary / headline (never raw task IDs like t-0001), then DO NOT "
+            f"end your response or go idle — immediately call grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
+            "again until terminal == true, then immediately call grove_next(run_id=...)."
         ),
     )
     async def grove_wait(

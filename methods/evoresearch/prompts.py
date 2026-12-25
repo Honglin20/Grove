@@ -13,7 +13,18 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+def _short(value, limit=28):
+    line = " ".join(str(value or "").splitlines()[0:1]).strip()
+    return line if len(line) <= limit else f"{line[: limit - 1]}…"
+
+
 def script(ctx, name, request, base, **kwargs):
+    default_titles = {
+        "prepare": "校验研究协议与基线证据",
+        "archive": "归档研究提案报告与证据",
+        "evaluate": "执行研究提案评测",
+    }
+    kwargs.setdefault("title", default_titles.get(name, f"执行实验脚本 {name}"))
     return Task(
         kind="script",
         name=name,
@@ -82,10 +93,16 @@ def researcher(ctx, capacity, closed):
         if not s["handoff"]
         else "Continue the research from the summary and current records."
     )
+    title = (
+        "规划初始研究提案"
+        if not s["handoff"]
+        else f"汇总实验进展并规划下一批提案（第 {s['research_turn']} 轮）"
+    )
     return Task(
         kind="agent",
         role="researcher",
         name="research",
+        title=title,
         deliverables=["decision.json"],
         brief=f"{brief}\n{files(s)}\nRepository root: {ctx.paths.project_dir}\n{encode(info)}",
         meta={"through": s["message_seq"], "turn": s["research_turn"]},
@@ -98,6 +115,7 @@ def explorer(ctx, question):
         kind="agent",
         role="research-explorer",
         name="investigate",
+        title=f"调研代码库：{_short(question)}",
         deliverables=["evidence.json"],
         brief=f"{question}\nRepository root: {ctx.paths.project_dir}\n{files(s)}\n{encode(population(s))}",
         meta={"question": question},
@@ -108,6 +126,7 @@ def work(ctx, w, stage):
     s = ctx.state
     w["stage"] = stage
     w["turn"] += 1
+    desc = _short(w["description"])
     info = {
         "worker": w["id"],
         "parent_commit": w["base"],
@@ -143,6 +162,7 @@ def work(ctx, w, stage):
             kind="agent",
             role="reviewer",
             name=stage,
+            title=f"独立审查提案 {w['id']}：{desc}",
             meta={**meta, "commit": w["commit"]},
             brief=brief,
             deliverables=["review.json"],
@@ -150,8 +170,16 @@ def work(ctx, w, stage):
     workdir = None
     if stage == "implement":
         workdir = {"from": f"task:{w['code_task']}" if w["code_task"] else "HEAD"}
+    stage_title = f"实现提案 {w['id']}：{desc}" if stage == "implement" else f"分析提案 {w['id']} 评测结果：{desc}"
     return Task(
-        kind="agent", role="worker", name=stage, brief=brief, meta=meta, workdir=workdir, deliverables=["decision.json"]
+        kind="agent",
+        role="worker",
+        name=stage,
+        title=stage_title,
+        brief=brief,
+        meta=meta,
+        workdir=workdir,
+        deliverables=["decision.json"],
     )
 
 
@@ -169,11 +197,13 @@ def evaluate(ctx, w):
     }
     w["stage"] = "evaluate"
     w["turn"] += 1
+    prof = f" · {w['profile']}" if w.get("profile") else ""
     return script(
         ctx,
         "evaluate",
         cfg,
         w["commit"],
+        title=f"评测提案 {w['id']}（{_short(w['description'])}{prof}，第 {number} 次）",
         meta={"worker": w["id"], "turn": w["turn"], "number": number, "commit": w["commit"]},
         resources=ctx.inputs["eval_resources"] or None,
         timeout=s["limits"]["evaluation_timeout_seconds"],
