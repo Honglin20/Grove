@@ -163,10 +163,12 @@ CHECK_DOM_GEOMETRY_JS = r"""
     const cls = (el.className || "").toString().split(" ").filter(Boolean).slice(0, 2).join(".");
     return el.tagName.toLowerCase() + (cls ? "." + cls : "");
   };
+  const inDialog = (el) => Boolean(el.closest('[role="dialog"]'));
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
       const a = items[i], b = items[j];
       if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      if (inDialog(a.el) !== inDialog(b.el)) continue;
       const area = cross(a.r, b.r);
       if (area) out.overlap.push([a.t, b.t, area, sel(a.el), sel(b.el)]);
     }
@@ -787,12 +789,15 @@ class Showcase13(Method):
         if isinstance(event, Started):
             return [
                 Task(name="calibrate", kind="agent", role="worker", brief="Calibrate baseline", """
-        """deliverables=["cal.json"], meta={"cand": "c01"}),"""
+        """deliverables=["cal.json", "cal.png"], meta={"cand": "c01"}),"""
         """
                 Task(name="bad_probe", kind="script", argv=["python3", "-c", "import sys; """
         """print('singular matrix', flush=True); sys.exit(2)"], meta={"cand": "c02"}),"""
         """
             ]
+        if isinstance(event, TaskDone) and event.task.name == "calibrate":
+            ctx.state["cal_tid"] = event.task.task_id
+        cal_tid = str(ctx.state.get("cal_tid") or "t-0001")
         panels = [
             {
                 "id": "sc-stats",
@@ -953,6 +958,86 @@ class Showcase13(Method):
                 },
             },
             {
+                "id": "sc-graph",
+                "type": "graph",
+                "place": "charts",
+                "title": "组合图拓扑（Graph）",
+                "overline": "SHOWCASE · GRAPH",
+                "span": 2,
+                "data": {
+                    "groups": [
+                        {"id": "g1", "label": "标定阶段", "kind": "phase", "layout": "flow"},
+                        {"id": "g2", "label": "候选演化", "kind": "lane", "layout": "generations"},
+                    ],
+                    "nodes": [
+                        {"id": "c01", "group": "g1", "kind": "candidate", "name": "基线方案", "state": "done",
+                         "metrics": [{"id": "score", "value": 0.72, "direction": "max"}]},
+                        {"id": "c06", "group": "g2", "kind": "candidate", "name": "改进方案", "state": "done",
+                         "metrics": [{"id": "score", "value": 0.85, "direction": "max"}]},
+                        {"id": "c12", "group": "g2", "kind": "candidate", "name": "最优方案", "state": "done",
+                         "metrics": [{"id": "score", "value": 0.94, "direction": "max"}]},
+                    ],
+                    "edges": [
+                        {"from": "c01", "to": "c06", "kind": "parent"},
+                        {"from": "c06", "to": "c12", "kind": "parent"},
+                    ],
+                    "best": "c12",
+                },
+            },
+            {
+                "id": "sc-heatmap",
+                "type": "heatmap",
+                "title": "分轮指标热力图（Heatmap）",
+                "overline": "SHOWCASE · HEATMAP",
+                "span": 1,
+                "data": {
+                    "rows": ["组 A", "组 B"],
+                    "columns": ["轮 1", "轮 2", "轮 3"],
+                    "values": [[0.72, 0.81, 0.88], [0.69, 0.79, 0.93]],
+                    "direction": "max",
+                    "row_nodes": ["c01", "c12"],
+                },
+            },
+            {
+                "id": "sc-distribution",
+                "type": "distribution",
+                "title": "谱系得分分布（Distribution）",
+                "overline": "SHOWCASE · DISTRIBUTION",
+                "span": 1,
+                "data": {
+                    "mode": "box",
+                    "y": {"label": "得分", "direction": "max"},
+                    "groups": [
+                        {"label": "谱系 A", "values": [0.71, 0.78, 0.84, 0.91]},
+                        {"label": "谱系 B", "values": [0.65, 0.73, 0.79, 0.86]},
+                    ],
+                },
+            },
+            {
+                "id": "sc-image",
+                "type": "image",
+                "place": "charts",
+                "title": "标定快照（Image）",
+                "overline": "SHOWCASE · IMAGE",
+                "span": 1,
+                "data": {"src": {"task": cal_tid, "path": "cal.png"}, "alt": "标定图", "caption": "基线标定快照"},
+            },
+            {
+                "id": "sc-gallery",
+                "type": "gallery",
+                "place": "charts",
+                "title": "快照图集（Gallery）",
+                "overline": "SHOWCASE · GALLERY",
+                "span": 1,
+                "data": {
+                    "columns": 2,
+                    "items": [
+                        {"src": {"task": cal_tid, "path": "cal.png"}, "caption": "视图 1"},
+                        {"src": {"task": cal_tid, "path": "cal.png"}, "caption": "视图 2"},
+                    ],
+                },
+            },
+            {
                 "id": "sc-table",
                 "type": "table",
                 "title": "候选排行榜（前 10 默认展示 + 展开全部 + 负号规范）",
@@ -1088,17 +1173,24 @@ class Showcase13(Method):
         "    active_time: 45m\n"
         "    tasks: 20\n"
         "inputs:\n"
-        "  goal: 覆盖全部 13 种封闭面板类型、断轴、帕累托前沿、对照实验与非致命异常降级横幅的综合基准运行\n",
+        "  goal: 覆盖全部 18 种面板类型、断轴、帕累托前沿、对照实验、媒体与非致命异常降级横幅的综合基准运行\n",
         encoding="utf-8",
     )
 
     engine = RuntimeEngine(proj)
     run_id = engine.start_or_resume()["run_id"]
     rdir = proj / ".grove" / "runs" / run_id
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00"
+        b"\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
 
     s1 = engine.next_step(run_id)
     for d in s1["dispatch"]:
-        (rdir / "tasks" / d["task_id"] / "cal.json").write_text('{"ok":true}', encoding="utf-8")
+        tdir = rdir / "tasks" / d["task_id"]
+        (tdir / "cal.json").write_text('{"ok":true}', encoding="utf-8")
+        (tdir / "cal.png").write_bytes(tiny_png)
         engine.complete_task(run_id, d["task_id"], d["dispatch"], status="ok", summary="基线标定完成")
     engine.wait_for_change(run_id, seconds=4.0)
     s2 = engine.next_step(run_id)
@@ -1553,13 +1645,30 @@ def test_all_13_panel_types_covered_and_comparative_svgs_rendered(
                 assert "+2.5%" in dev_svg_txt
 
                 slope_card = page.locator('.gcard[data-panel-id="sc-slope"]')
-                assert slope_card.locator("svg circle").count() == 4
+                assert slope_card.locator("svg > circle").count() == 4
+                assert slope_card.locator("svg g.hits circle").count() == 4
                 assert slope_card.locator("svg path.head").count() == 2
                 assert "y = x" in (slope_card.locator("svg").text_content() or "")
 
                 # Unknown panel type MUST still gracefully render JSON fallback
                 unknown_card = page.locator('.gcard[data-panel-id="sc-unknown"]')
                 assert unknown_card.locator("pre.json").count() == 1
+
+                # New v1 panel types: graph, heatmap, distribution, image, gallery
+                for pid in ("sc-graph", "sc-heatmap", "sc-distribution"):
+                    pcard = page.locator(f'.gcard[data-panel-id="{pid}"]')
+                    assert pcard.count() == 1, f"Missing panel card {pid}"
+                    assert pcard.locator("svg").count() == 1, f"Expected native <svg> inside {pid}"
+                    pcard.scroll_into_view_if_needed()
+                    page.wait_for_timeout(60)
+                    _assert_zero_dom_defects(
+                        page.evaluate(CHECK_DOM_GEOMETRY_JS),
+                        f"showcase_13:{pid}:{theme}:{vw}x{vh}",
+                    )
+                for pid, expected_imgs in (("sc-image", 1), ("sc-gallery", 2)):
+                    mcard = page.locator(f'.gcard[data-panel-id="{pid}"]')
+                    assert mcard.count() == 1, f"Missing media card {pid}"
+                    assert mcard.locator("img[data-media-task]").count() == expected_imgs
             finally:
                 page.close()
 
@@ -1645,14 +1754,19 @@ def _assert_view_bar(page: Page, overlay: str, title: str, view: str) -> None:
     _assert_back_at_top_left(page, f"{overlay} .btn-back")
 
 
+def _open_node_via_drawer(page: Page, trigger: Any, node_id: str) -> None:
+    """Click a node-linked trigger, assert #node-drawer opens, then click through to /node/<node_id>."""
+    trigger.click()
+    page.wait_for_selector("#node-drawer.is-open")
+    page.locator(f'#node-drawer [data-open-node="{node_id}"]').first.click()
+    _wait_drawn(page, '[data-key="page:node"]')
+
+
 @pytest.mark.parametrize("viewport", [(1280, 800), (1600, 900)])
 def test_a_node_opens_a_page_of_its_own_and_back_returns_to_where_the_person_was(
     playwright_browser: Browser, audit_env: AuditEnvironment, viewport: tuple[int, int]
 ) -> None:
-    """WP6 A6.2-A6.5 and A6.11. A node of the lineage opens a page of its own: 返回 at the top left, the node's
-    title, status and result in the first screen, its steps under them, no tab strip and no side panel. 返回,
-    Esc and the browser's Back come back to the tab and the place the person left. The address carries the page
-    through a reload; opened by its address, a page's 返回 goes to the process tab."""
+    """WP6 A6.2-A6.5 and A6.11 with two-level drawer cadence and Option A tables/records split."""
     vw, vh = viewport
     evo = audit_env.runs["evotrias"]
     base = audit_env.base_url
@@ -1664,13 +1778,13 @@ def test_a_node_opens_a_page_of_its_own_and_back_returns_to_where_the_person_was
     page = ctx.new_page()
     page.set_default_timeout(60_000)
     try:
-        # 1. The task a row of the table names: its page, and back to the tables as they were left
-        _open_ready(page, f"{run_at}/tables{query}", "light")
+        # 1. Option A: tasks live on records tab; clicking a task returns to records at saved scroll
+        _open_ready(page, f"{run_at}/records{query}", "light")
         page.locator("main.main").evaluate("el => { el.scrollTop = 200; }")
         page.wait_for_timeout(120)
         left_at = page.locator("main.main").evaluate("el => el.scrollTop")
-        assert left_at > 0, "the tables tab has nothing to scroll at this viewport"
-        tables_at = _hash(page)
+        assert left_at > 0, "the records tab has nothing to scroll at this viewport"
+        records_at = _hash(page)
         page.locator("tr[data-open-task]").first.evaluate(
             "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true}))"
         )
@@ -1679,15 +1793,27 @@ def test_a_node_opens_a_page_of_its_own_and_back_returns_to_where_the_person_was
         assert task_at.startswith(f"#/run/{evo.run_id}/task/") and task_at.endswith(query), task_at
         _leave_page(page)
         _wait_drawn(page, "nav.tabs")
-        assert _hash(page) == tables_at, _hash(page)
+        assert _hash(page) == records_at, _hash(page)
         page.wait_for_timeout(300)
         assert page.locator("main.main").evaluate("el => el.scrollTop") == left_at
 
-        # 2. A node of the lineage: its page, drawn from what the page already has
+        # Tables tab holds candidate tables: clicking a row opens #node-drawer in place without losing tabs
+        _open_ready(page, f"{run_at}/tables{query}", "light")
+        t_row = page.locator("tr[data-inspect-node]").first
+        if t_row.count():
+            t_row.click()
+            page.wait_for_selector("#node-drawer.is-open")
+            assert "inspect=" in _hash(page)
+            assert page.locator("nav.tabs").count() == 1
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(120)
+            assert page.locator("#node-drawer.is-open").count() == 0
+
+        # 2. A node of the lineage: first click opens #node-drawer, CTA opens /node/c0002
         payload = _run_payload(page, base, evo)
         node = next(n for n in payload["nodes"] if n["id"] == "c0002")
         _open_ready(page, f"{run_at}/process{query}", "light")
-        page.locator('.lineage-node[data-node-id="c0002"]').click()
+        _open_node_via_drawer(page, page.locator('.lineage-node[data-node-id="c0002"]'), "c0002")
         _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
         assert _hash(page) == node_at, _hash(page)
         assert page.locator("#inspector, nav.tabs").count() == 0
@@ -1708,29 +1834,34 @@ def test_a_node_opens_a_page_of_its_own_and_back_returns_to_where_the_person_was
             )
         _assert_back_at_top_left(page, ".pagebar .btn-back")
 
-        # 3. 返回, Esc and the browser's Back: each comes back to the process tab
-        def back_by_esc() -> None:
-            page.keyboard.press("Escape")
+        # 3. Esc closes drawer on process; 返回, Esc and Back leave /node/c0002 back to process
+        _open_ready(page, f"{run_at}/process{query}", "light")
+        page.locator('.lineage-node[data-node-id="c0002"]').click()
+        page.wait_for_selector("#node-drawer.is-open")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(120)
+        assert page.locator("#node-drawer.is-open").count() == 0
+        assert _hash(page) == process, _hash(page)
 
-        def back_by_browser() -> None:
-            page.go_back()
-
-        for leave in (partial(_leave_page, page), back_by_esc, back_by_browser):
+        for leave in (
+            partial(_leave_page, page),
+            lambda: page.keyboard.press("Escape"),
+            page.go_back,
+        ):
             _open_ready(page, f"{run_at}/process{query}", "light")
-            page.locator('.lineage-node[data-node-id="c0002"]').click()
-            _wait_drawn(page, '[data-key="page:node"]')
+            _open_node_via_drawer(page, page.locator('.lineage-node[data-node-id="c0002"]'), "c0002")
             leave()
             _wait_drawn(page, ".cv-scale")
             assert _hash(page) == process, _hash(page)
             assert page.locator("nav.tabs .tab-link").count() == 5
 
-        # The process tab scrolled, then a node (a click that does not scroll the canvas to it), then 返回
+        # Process scrolled, then Ctrl+click opens /node/c0002 directly, then 返回 restores scroll
         _open_ready(page, f"{run_at}/process{query}", "light")
         page.locator("main.main").evaluate("el => { el.scrollTop = 400; }")
         page.wait_for_timeout(120)
         scrolled = page.locator("main.main").evaluate("el => el.scrollTop")
         page.locator('.lineage-node[data-node-id="c0002"]').evaluate(
-            "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true}))"
+            "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, ctrlKey: true}))"
         )
         _wait_drawn(page, '[data-key="page:node"]')
         _leave_page(page)
@@ -1816,14 +1947,29 @@ def test_a_node_opens_its_page_from_what_the_page_has_and_waits_for_nothing_from
             if by_id[task_id]["kind"] == "script" and by_id[task_id]["status"] == "done" and by_id[task_id]["result"]
         ]
         assert evaluated, "the node has an evaluation whose curves its page reads in the background"
-        page.route("**/api/task?*", held.append)  # the curves' answer is kept back until the page was looked at
+        def hold(route: Route) -> None:
+            held.append(route)
+
+        # Keep the curves' answer back until the page has been looked at
+        page.route("**/api/task?*", hold)
         page.evaluate(_NODE_PAGE_ASKS_JS)
+        page.evaluate(
+            """() => {
+              document
+                .querySelector('.lineage-node[data-node-id="c0002"]')
+                .dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+            }"""
+        )
+        page.wait_for_selector("#node-drawer.is-open")
+        assert page.evaluate("window.__nodeOpens.asks.length") == 0, "drawer opens with 0 fetches"
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(80)
         page.evaluate(
             """() => {
               window.__nodeOpens.clickedAt = performance.now();
               document
                 .querySelector('.lineage-node[data-node-id="c0002"]')
-                .dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                .dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, ctrlKey: true}));
             }"""
         )
         page.wait_for_function("() => window.__nodeOpens.first.seen")
@@ -1875,9 +2021,16 @@ def test_the_reading_views_and_the_goal_view_open_over_their_pages_and_keep_thei
     try:
         page.set_default_timeout(60_000)
         _open_ready(page, f"{run_at}/process{query}", "light")
-        page.locator('.lineage-node[data-node-id="c0002"]').click()
+        _open_node_via_drawer(page, page.locator('.lineage-node[data-node-id="c0002"]'), "c0002")
         _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
-        _code_step(page).click()
+        node_url = _hash(page)
+        code_step = _code_step(page)
+        for tab in ("order", "transcript", "diff"):
+            code_step.locator(f'[data-step-tab="{tab}"]').click()
+            page.wait_for_timeout(150)
+            assert _hash(page) == node_url, f"in-place tab {tab} must not leave node URL"
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "node:inplace-tabs")
+        code_step.locator("[data-open-task]").click()
         _wait_drawn(page, '[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
         task_at = _hash(page)
         task_title = page.locator(".page-title").inner_text().strip()
@@ -1927,7 +2080,7 @@ def test_the_reading_views_and_the_goal_view_open_over_their_pages_and_keep_thei
         page.goto("about:blank")
         page.goto(f"{base}/#/run/{evo.run_id}/node/c0002{query}")
         _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
-        page.locator('[data-key^="step:"]').filter(has_text="脚本").last.click()
+        page.locator('[data-key^="step:"]').filter(has_text="脚本").last.locator("[data-open-task]").click()
         page.wait_for_selector('[data-key="page:task"] [data-read-open="log"]')
         eval_title = page.locator(".page-title").inner_text().strip()
         log_at = _hash(page)
@@ -2106,8 +2259,11 @@ def test_full_matrix_live_server_views_and_interactions(
         evo = audit_env.runs["evotrias"]
         node_at = f"#/run/{evo.run_id}/node/c0002?project={evo.project_id}"
         _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/process?project={evo.project_id}", theme)
-        # Click repaired candidate c0002 in lineage -> its own page, drawn at once from what the page has
+        # Click repaired candidate c0002 in lineage -> opens #node-drawer, then CTA opens /node/c0002
         page.locator('.lineage-node[data-node-id="c0002"]').click()
+        page.wait_for_selector("#node-drawer.is-open")
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"drawer:evotrias:c0002:{tag}")
+        page.locator('#node-drawer [data-open-node="c0002"]').first.click()
         _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
         assert _hash(page) == node_at, _hash(page)
         assert page.locator("#inspector, nav.tabs").count() == 0
@@ -2116,8 +2272,8 @@ def test_full_matrix_live_server_views_and_interactions(
         # Geometry gate on the node's page (after the click, so a defect never hides the behavioural assertions)
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"node:evotrias:c0002:{tag}")
 
-        # Its code task, the way a person opens it: the step of the node's page
-        _code_step(page).click()
+        # Its code task, the way a person opens it: the standalone button inside the step card
+        _code_step(page).locator("[data-open-task]").click()
         _wait_drawn(page, '[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
         task_at = _hash(page)
         assert task_at.startswith(f"#/run/{evo.run_id}/task/") and task_at.endswith("&node=c0002"), task_at
@@ -2161,7 +2317,7 @@ def test_full_matrix_live_server_views_and_interactions(
         _leave_page(page)
         page.wait_for_selector('[data-key="node-steps"] [data-key^="step:"]')
         assert _hash(page) == node_at, _hash(page)
-        page.locator('[data-key^="step:"]').filter(has_text="脚本").last.click()
+        page.locator('[data-key^="step:"]').filter(has_text="脚本").last.locator("[data-open-task]").click()
         page.wait_for_function(
             "() => (document.querySelector('[data-key=\"page:task\"]')?.innerText || '').includes('[eval] step=')"
         )
@@ -2179,7 +2335,7 @@ def test_full_matrix_live_server_views_and_interactions(
         # Back to the node's page, then the code task's page: Unified & Side-by-Side Code Diff + Full File
         _leave_page(page)
         page.wait_for_selector('[data-key="node-steps"] [data-key^="step:"]')
-        _code_step(page).click()
+        _code_step(page).locator("[data-open-task]").click()
         page.wait_for_selector("[data-open-diff]")
         page.locator("[data-open-diff]").first.click()
         page.wait_for_selector("#diff-overlay:not([hidden])")
@@ -2212,11 +2368,11 @@ def test_full_matrix_live_server_views_and_interactions(
         # shows what the task delivered
         sf = audit_env.runs["steps_flow"]
         _open_ready(page, f"{audit_env.base_url}/#/run/{sf.run_id}/process?project={sf.project_id}", theme)
-        page.locator('.step-node[data-step-id="sf_propose"]').click()
+        _open_node_via_drawer(page, page.locator('.step-node[data-step-id="sf_propose"]'), "sf_propose")
         _wait_drawn(page, '[data-key="node-steps"]')
         assert _hash(page) == f"#/run/{sf.run_id}/node/sf_propose?project={sf.project_id}", _hash(page)
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"node:steps_flow:sf_propose:{tag}")
-        page.locator('[data-key^="step:"]').first.click()
+        page.locator('[data-key^="step:"]').first.locator("[data-open-task]").click()
         _wait_drawn(page, '[data-key="task-reading"]')
         assert "output.json" in page.locator('[data-key="page:task"]').inner_text()
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"task:steps_flow:sf_propose:{tag}")
@@ -2235,11 +2391,12 @@ def test_full_matrix_live_server_views_and_interactions(
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"tables:expanded:{tag}")
         # Unified float decimals in column 4 (24.3, 26.0, 27.7 -> trailing .0 preserved!)
         assert "26.0" in page.locator('.gcard[data-panel-id="sc-table"]').inner_text()
-        page.locator('[data-task-filter="failed"]').click()
-        page.wait_for_timeout(80)
-        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"tables:filtered:{tag}")
+        assert page.locator('[data-task-filter="failed"]').count() == 0
 
         _open_ready(page, f"{audit_env.base_url}/#/run/{sc.run_id}/records?project={sc.project_id}", theme)
+        page.locator('[data-task-filter="failed"]').click()
+        page.wait_for_timeout(80)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"records:filtered:{tag}")
         page.locator("details.cfg-card summary").click()
         page.wait_for_timeout(80)
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"records:cfg_open:{tag}")
@@ -2302,12 +2459,12 @@ def test_exported_offline_run_page_archives_matrix(
             if key == "evotrias":
                 # The node's page, the task's page, a reading view, the diff and the goal view, offline
                 _open_ready(page, f"{uri}#/run/{ar.run_id}/process", theme)
-                page.locator('.lineage-node[data-node-id="c0002"]').click()
+                _open_node_via_drawer(page, page.locator('.lineage-node[data-node-id="c0002"]'), "c0002")
                 _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
                 # An archive's own addresses name the page; the project the archive carries may follow
                 assert _hash(page).split("?")[0] == f"#/run/{ar.run_id}/node/c0002", _hash(page)
                 _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"{tag}:evotrias:node")
-                _code_step(page).click()
+                _code_step(page).locator("[data-open-task]").click()
                 _wait_drawn(page, '[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
                 # The archive carries the agent conversation too: its entry card sits next to the order's
                 assert page.locator('[data-key="page:task"] .doc-entry[data-read-open="order"]').count() >= 1
@@ -2421,21 +2578,35 @@ def test_the_overviews_two_cards_say_what_each_node_did(
             shown = {card: _card_rows(page, card) for card in ("ov-results", "ov-active")}
             assert len(shown["ov-results"]) == len(results), (key, len(shown["ov-results"]), len(results))
             assert len(shown["ov-active"]) == len(active), (key, len(shown["ov-active"]), len(active))
-            for node, row in zip(results, shown["ov-results"], strict=True):
+            result_ids = page.evaluate(
+                """() => [...document.querySelectorAll('[data-key="ov-results"] .ov-row')].map(
+                    (el) => el.getAttribute('data-inspect-node') || ''
+                )"""
+            )
+            by_id = {n["id"]: n for n in results}
+            for nid, row in zip(result_ids, shown["ov-results"], strict=True):
+                assert nid in by_id, (nid, row)
+                node = by_id[nid]
                 assert row[0]["text"] == (node.get("title") or node.get("label") or node["id"]), row
                 assert row[1]["text"] == (node["summary"] or "—"), row
                 first = node["metrics"][0]
                 assert first.get("label") or first["id"] in row[1]["text"], row
                 assert not first.get("verdict") or first["verdict"] in row[1]["text"], row
+            if page.locator('[data-ov-sort="latest"]').count():
+                page.locator('[data-ov-sort="latest"]').click()
+                page.wait_for_timeout(80)
+                assert "ovsort=latest" in _hash(page)
             for node, row in zip(active, shown["ov-active"], strict=True):
                 assert row[0]["text"] == (node.get("title") or node.get("label") or node["id"]), row
                 said = (node.get("stage") or {}).get("label") or node.get("activity") or ""
                 assert row[1]["text"].startswith(said) and "已用" in row[1]["text"], row
-            # A row opens the page of the node it names
-            card, node = ("ov-results", results[0]) if results else ("ov-active", active[0])
-            page.locator(f'[data-key="{card}"] .ov-row').first.click()
-            _wait_drawn(page, '[data-key="page:node"]')
-            assert _hash(page) == f"#/run/{run.run_id}/node/{node['id']}?project={run.project_id}", _hash(page)
+            # A row opens #node-drawer first, then its CTA opens the node's page
+            card = "ov-results" if results else "ov-active"
+            first_row = page.locator(f'[data-key="{card}"] .ov-row').first
+            nid = first_row.get_attribute("data-inspect-node") or ""
+            assert nid, "Overview node row must carry data-inspect-node"
+            _open_node_via_drawer(page, first_row, nid)
+            assert _hash(page) == f"#/run/{run.run_id}/node/{nid}?project={run.project_id}", _hash(page)
     finally:
         page.close()
 
@@ -3305,3 +3476,89 @@ def test_the_home_table_keeps_its_seven_columns_in_a_narrow_window(
     wide = facts[1600]
     assert wide["pathShown"] is True and wide["minWidth"] == "160px", wide
     assert wide["textDisplay"] == "inline" and wide["textMaxWidth"] == "none" and not wide["textClipped"], wide
+
+
+def _verify_1d_milestones_and_drawer(page: Page, base: str, evo: AuditedRun) -> None:
+    _open_ready(page, f"{base}/#/run/{evo.run_id}/charts?project={evo.project_id}", "light")
+    assert page.locator('.gcard[data-panel-type="progress"]').count() >= 1
+    assert page.locator('.gcard[data-panel-id="base-deltas"]').count() == 1
+    assert page.locator('.gcard[data-panel-id="base-ranking"]').count() == 1
+    assert page.locator('.gcard[data-panel-type="scatter"]').count() == 0
+
+    milestone = page.locator('[data-milestone="1"][data-inspect-node]').first
+    assert milestone.count() == 1, "Expected clickable milestone anchor on 1D progress chart"
+    first_id = milestone.get_attribute("data-inspect-node") or ""
+    milestone.click(force=True)
+    page.wait_for_selector("#node-drawer.is-open")
+    assert page.locator(".is-inspected").count() >= 1
+    _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "e2e:1d:milestone-drawer")
+
+    next_btn = page.locator('#node-drawer [data-drawer-step="1"]')
+    if next_btn.is_enabled():
+        next_btn.click()
+        page.wait_for_timeout(100)
+        assert f"inspect={first_id}" not in _hash(page) or page.locator(".dr-pos").inner_text().strip() == "1/1"
+
+    target_id = page.locator("#node-drawer [data-open-node]").first.get_attribute("data-open-node") or first_id
+    page.locator(f'#node-drawer [data-open-node="{target_id}"]').first.click()
+    _wait_drawn(page, '[data-key="page:node"]')
+    sjson_blocks = page.locator('[data-key^="step-sjson:"]')
+    if sjson_blocks.count():
+        assert "（暂无输出）" not in sjson_blocks.first.inner_text()
+    _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "e2e:1d:node-detail")
+
+
+def _verify_2d_adaptive_and_tables(page: Page, base: str, nas: AuditedRun) -> None:
+    _open_ready(page, f"{base}/#/run/{nas.run_id}/overview?project={nas.project_id}", "light")
+    assert page.locator('[data-key="ov-split"]').count() == 1
+    _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "e2e:2d:ov-split")
+
+    _open_ready(page, f"{base}/#/run/{nas.run_id}/charts?project={nas.project_id}", "light")
+    assert page.locator('.gcard[data-panel-type="scatter"]').count() >= 1
+    front = page.locator('.gcard[data-panel-id="base-front-compare"]')
+    if front.count():
+        assert "拐点" in (front.inner_text() or "")
+    _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "e2e:2d:charts")
+
+    _open_ready(page, f"{base}/#/run/{nas.run_id}/tables?project={nas.project_id}", "light")
+    sort_th = page.locator("th[data-sort-col]").first
+    if sort_th.count():
+        sort_th.click()
+        page.wait_for_timeout(80)
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "e2e:2d:tables-sorted")
+    row = page.locator("tr[data-inspect-node]").first
+    if row.count():
+        row.click()
+        page.wait_for_selector("#node-drawer.is-open")
+        _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "e2e:2d:tables-drawer")
+        page.keyboard.press("Escape")
+
+
+def test_universal_point_to_node_penetration_and_adaptive_suites(
+    playwright_browser: Browser, audit_env: AuditEnvironment
+) -> None:
+    """Verify 1D/2D adaptive suites, milestone drawer stepper, table sorting, and media loading E2E."""
+    ctx = playwright_browser.new_context(viewport={"width": 1600, "height": 1000})
+    page = ctx.new_page()
+    try:
+        _verify_1d_milestones_and_drawer(page, audit_env.base_url, audit_env.runs["evotrias"])
+        _verify_2d_adaptive_and_tables(page, audit_env.base_url, audit_env.runs["nas_agent"])
+
+        sc = audit_env.runs["showcase_13"]
+        _open_ready(page, f"{audit_env.base_url}/#/run/{sc.run_id}/charts?project={sc.project_id}", "light")
+        img_card = page.locator('.gcard[data-panel-id="sc-image"]')
+        img_card.scroll_into_view_if_needed()
+        page.wait_for_timeout(120)
+        thumb = img_card.locator("img[data-media-task]").first
+        loaded = thumb.evaluate("el => el.complete && el.naturalWidth > 0")
+        assert loaded is True, "Expected sc-image media image to load via /api/task-media"
+        lightbox_btn = img_card.locator("[data-lightbox-open]").first
+        if lightbox_btn.count():
+            lightbox_btn.click()
+            page.wait_for_selector("#lightbox:not([hidden])")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(100)
+            assert page.locator("#lightbox").is_hidden()
+    finally:
+        ctx.close()
+

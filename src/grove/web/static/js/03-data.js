@@ -79,14 +79,15 @@
   const CARD_PAD_X = 48; // a chart card's left and right padding together, in px
   const GRID_GAP = 16; // between two half-width cards, in px
 
-  const layout = { full: 1000, half: 492, page: 860, used: "", width: 1000 };
+  const CARD_CHROME_X = CARD_PAD_X + 2; // 48px horizontal padding + 2px border per .gcard
+  const layout = { full: 1000, half: 460, page: 860, used: "", width: 1000 };
   function measureLayout() {
     const main = document.querySelector("main.main");
     let width = main ? main.clientWidth - 48 : window.innerWidth - 300;
     if (!(width > 480)) width = 1000;
     width = Math.min(width, 1760); // the content column is not laid out wider than this
-    const half = Math.max(240, Math.floor((width - CARD_PAD_X - GRID_GAP) / 2 / G.TEXT_SCALE));
-    const full = Math.max(480, Math.floor((width - CARD_PAD_X) / G.TEXT_SCALE));
+    const half = Math.max(240, Math.floor(((width - GRID_GAP) / 2 - CARD_CHROME_X) / G.TEXT_SCALE));
+    const full = Math.max(480, Math.floor((width - CARD_CHROME_X) / G.TEXT_SCALE));
     layout.full = Math.min(full, 2600);
     layout.half = Math.min(half, 1300);
     // A node's or a task's page is laid out no wider than 1280 px (``.container.page``), its one chart a card
@@ -162,6 +163,33 @@
       }
       return getJSON(`/api/file?${runParams({ task_id: taskId, path })}`);
     },
+    nodePanels(nodeId) {
+      if (G.ARCHIVE) {
+        const hit = (G.ARCHIVE.node_panels || {})[nodeId];
+        return Promise.resolve(hit || { node_id: nodeId, found: false, panels: [], issues: [] });
+      }
+      const id = String(nodeId || "");
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id) || id.includes("..")) {
+        return Promise.resolve({ node_id: nodeId, found: false, panels: [], issues: [] });
+      }
+      return getJSON(`/api/node-panels?${runParams({ node_id: nodeId, w: layout.page, hw: layout.half })}`);
+    },
+    taskPreview(taskId, relPath) {
+      if (G.ARCHIVE) {
+        const byTask = (G.ARCHIVE.files || {})[taskId] || {};
+        if (!(relPath in byTask)) return Promise.resolve({ kind: "missing", path: relPath });
+        return Promise.resolve({ kind: "text", path: relPath, content: byTask[relPath] });
+      }
+      return getJSON(`/api/task-preview?${runParams({ task_id: taskId, path: relPath })}`);
+    },
+    mediaSrc(taskId, relPath) {
+      if (!taskId || !relPath) return "";
+      if (G.ARCHIVE) {
+        const entry = (G.ARCHIVE.media_data || {})[`${taskId}|${relPath}`];
+        return entry && entry.data_uri ? entry.data_uri : "";
+      }
+      return `/api/task-media?${runParams({ task_id: taskId, path: relPath })}`;
+    },
     compare(specs) {
       return getJSON(`/api/compare?${qs({ runs: specs.join(",") })}`);
     },
@@ -172,6 +200,37 @@
       return G.ARCHIVE ? "" : `/api/job-log?${runParams({ task_id: taskId, raw: 1 })}`;
     },
   };
+
+  // Resolve <img data-media-task data-media-path> sources in both live and offline archive modes
+  function resolveMediaImages(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    scope.querySelectorAll("img[data-media-task][data-media-path]").forEach((img) => {
+      const tid = img.getAttribute("data-media-task") || "";
+      const rel = img.getAttribute("data-media-path") || "";
+      const src = api.mediaSrc(tid, rel);
+      if (src) {
+        if (img.getAttribute("src") !== src) img.setAttribute("src", src);
+        img.removeAttribute("hidden");
+        return;
+      }
+      img.setAttribute("hidden", "");
+      const parent = img.parentElement;
+      if (!parent || parent.querySelector(".media-fallback")) return;
+      const entry = G.ARCHIVE && (G.ARCHIVE.media_data || {})[`${tid}|${rel}`];
+      const msg =
+        entry && entry.omitted === "file_too_large"
+          ? "图片体积过大，离线归档未内嵌"
+          : entry && entry.omitted === "budget_exceeded"
+            ? "超出归档媒体预算，未内嵌"
+            : "图片不可用";
+      const note = document.createElement("div");
+      note.className = "media-fallback dim";
+      note.textContent = msg;
+      parent.appendChild(note);
+    });
+  }
+  G.finishMarkup(resolveMediaImages);
+  G.afterDraw(() => resolveMediaImages(document));
 
   // ---------- polling ----------
 

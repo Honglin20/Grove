@@ -60,9 +60,13 @@
 
   // ---------- what the pointer does on the canvas ----------
 
-  const CANVAS_NODE = ".cv-scale .lineage-node, .cv-scale .step-node, .cv-scale .task-band-node";
+  const CANVAS_NODE =
+    ".cv-scale .lineage-node, .cv-scale .step-node, .cv-scale .task-band-node, .cv-scale .graph-node, .cv-scale .summary-node";
   const nodeIdOf = (node) =>
-    node.getAttribute("data-node-id") || node.getAttribute("data-step-id") || node.getAttribute("data-group-name");
+    node.getAttribute("data-node-id") ||
+    node.getAttribute("data-step-id") ||
+    node.getAttribute("data-group-id") ||
+    node.getAttribute("data-group-name");
   const litNode = () => document.querySelector(".cv-scale .is-hover");
 
   // Hovering lights a node and the edges that lead into it and out of it; the rest steps back

@@ -29,6 +29,47 @@
     </div>`;
   }
 
+  // Switch between static pre-rendered sub-views inside the same .gcard
+  function switchPanelView(el) {
+    const card = el.closest(".gcard");
+    if (!card) return;
+    const idx = el.getAttribute("data-panel-view");
+    card.querySelectorAll("[data-panel-view]").forEach((btn) => {
+      const on = btn.getAttribute("data-panel-view") === idx;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    card.querySelectorAll("[data-view-panel]").forEach((pane) => {
+      if (pane.getAttribute("data-view-panel") === idx) pane.removeAttribute("hidden");
+      else pane.setAttribute("hidden", "");
+    });
+  }
+
+  // Toggle collapsed group expansion hint in graph canvas and remember in URL
+  function toggleGraphGroup(el) {
+    const gid = el.getAttribute("data-toggle-group");
+    if (!gid) return;
+    const raw = (G.route.current && G.route.current.get("groups")) || "";
+    const set = new Set(raw.split(",").filter(Boolean));
+    const expanded = set.has(gid);
+    if (expanded) set.delete(gid);
+    else set.add(gid);
+    el.classList.toggle("is-expanded", !expanded);
+    const next = [...set].join(",");
+    G.route.go(G.route.with({ groups: next || null }), { replace: true });
+    if (G.toast) G.toast(expanded ? "已收起分组" : "已展开分组标记");
+  }
+
+  for (const [selector, action] of [
+    ["[data-panel-view]", switchPanelView],
+    ["[data-toggle-group]", toggleGraphGroup],
+  ]) {
+    G.onClick(selector, action);
+  }
+
+  // Exported helper for unit tests
+  G.switchPanelView = switchPanelView;
+
   // The tab of the run's column this part draws (``20-run.js`` looks the tab up by name)
   views.runTab.charts = chartsTab;
 })(window.Grove);

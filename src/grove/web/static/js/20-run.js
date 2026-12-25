@@ -93,14 +93,17 @@
     const tabs = bar
       ? ""
       : `<nav class="tabs" role="tablist" aria-label="这次运行的页面">${tabLinks(route.current, run, route.current.project || run.project_id || null)}${applyActionBtn(run)}</nav>`;
+    const hasDrawer = Boolean(G.drawer && route.current.view === "run" && route.current.get("inspect"));
     return `<div class="col" data-key="col">
       ${shell.topHTML(run)}
       ${tabs}
-      <div class="body-split${covered ? " is-read" : ""}">
+      <div class="body-split${covered ? " is-read" : ""}${hasDrawer ? " has-drawer" : ""}">
         ${bar ? `<div class="pagebar"${quiet}>${bar}</div>` : ""}
         <main class="main${full ? " main-flush" : ""}"${quiet}>${body}</main>
+        ${G.drawer ? G.drawer.html() : ""}
         ${views.readOverlay()}
         ${views.diffOverlay()}
+        ${G.drawer ? G.drawer.lightboxHTML() : ""}
       </div>
     </div>`;
   }

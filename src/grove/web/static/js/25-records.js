@@ -1,9 +1,9 @@
 /* Grove dashboard: the records tab of a run.
-   The run's records: the events as one table, filtered by their kind and searched, the summary of the run, the
-   notes the person left that the method has not been given, and the configuration the run started with. */
+   Run summary, undelivered human notes, the complete underlying Tasks table (moved from Tables tab under Plan A),
+   the Events table, and the configuration snapshot. */
 (function (G) {
   "use strict";
-  const { esc, route, icon, chip, fmtDateTimeSeconds, fmtDuration, fmtScore } = G;
+  const { esc, route, icon, chip, fmtDateTimeSeconds, fmtDuration, fmtScore, fmtShortDuration, STATUS_LABEL } = G;
   const views = G.views;
   const shell = G.shell;
   const kit = G.tableKit;
@@ -15,9 +15,99 @@
     started: "启动",
     resumed: "恢复",
   };
-  // Starting and resuming are shown as one group
   const SYSTEM_EVENTS = new Set(["started", "resumed"]);
   const eventGroup = (e) => (SYSTEM_EVENTS.has(e.kind) ? "system" : e.kind);
+
+  function taskMatches(status, tq) {
+    return (t) =>
+      (status === "all" || t.status === status) &&
+      (!tq ||
+        [t.task_id, t.display_title, t.name, t.role, t.summary, t.error_text, t.error_message].some((v) =>
+          String(v || "")
+            .toLowerCase()
+            .includes(tq),
+        ));
+  }
+
+  function taskColumns() {
+    const outcome = (t) =>
+      esc(t.status === "failed" ? t.error_text || t.error_message || t.summary || "失败" : t.summary || "—");
+    return [
+      {
+        k: "task",
+        label: "任务",
+        first: "asc",
+        sort: (t) => String(t.display_title || t.task_id || "").toLowerCase(),
+        render: views.taskName,
+      },
+      {
+        k: "status",
+        label: "状态",
+        sort: (t) => Object.keys(STATUS_LABEL).indexOf(t.status),
+        render: (t) => chip(t.status),
+      },
+      {
+        k: "dispatch",
+        label: "执行",
+        align: "r",
+        first: "desc",
+        sort: (t) => Number(t.dispatch_count || 0),
+        render: (t) => `第 ${fmtScore(Math.max(1, Number(t.dispatch_count || 0)))} 次`,
+      },
+      {
+        k: "duration",
+        label: "用时",
+        align: "r",
+        first: "desc",
+        sort: (t) => (t.duration === null || t.duration === undefined ? null : Number(t.duration)),
+        render: (t) => esc(fmtShortDuration(t.duration)),
+      },
+      {
+        k: "summary",
+        label: "结果",
+        render: (t) => `<span class="wrap-cell${t.status === "failed" ? " neg" : ""}">${outcome(t)}</span>`,
+      },
+    ];
+  }
+
+  function tasksCard(run, r) {
+    const tasks = run.all_tasks || [];
+    const status = r.get("status") || "all";
+    const tq = (r.get("tq") || "").trim().toLowerCase();
+    const count = (s) => tasks.filter((t) => t.status === s).length;
+    const nothing = tq ? "没有匹配的任务" : status === "all" ? "这次运行还没有任务" : "没有这个状态的任务";
+    const table = views.dataTable({
+      id: "tasks",
+      cols: views.withCsv("tasks", taskColumns()),
+      extraCsv: views.extraCsv.tasks,
+      rows: tasks.filter(taskMatches(status, tq)),
+      key: (t) => `t:${t.task_id}`,
+      rowAttrs: (t) => `data-open-task="${esc(t.task_id)}" tabindex="0"`,
+      empty: `<span class="empty">${nothing}</span>`,
+      csvName: "tasks.csv",
+    });
+    return `<section class="card" data-key="records-tasks">
+      <div class="card-h">
+        <h2 class="card-title">任务</h2>
+        <div class="toolbar">
+          ${kit.searchBox("data-task-q", r.get("tq") || "", "搜索任务名、编号或摘要", "搜索任务")}
+          ${kit.statusSeg(
+            [
+              ["all", "全部", tasks.length],
+              ["running", "运行中", count("running")],
+              ["ready", "排队中", count("ready")],
+              ["done", "完成", count("done")],
+              ["failed", "失败", count("failed")],
+              ["cancelled", "作废", count("cancelled")],
+            ],
+            status,
+            "data-task-filter",
+          )}
+        </div>
+      </div>
+      ${table}
+    </section>`;
+  }
 
   function eventMatches(filter, q) {
     return (e) => {
@@ -39,7 +129,6 @@
     const taskCell = (e) => {
       if (!e.task_id) return `<span class="dim">—</span>`;
       const task = taskOf(e.task_id);
-      // A task the run still lists is called by what it is for; otherwise only its number is known
       return task ? views.taskName(task) : `<span class="cell-sub mono">${esc(e.task_id)}</span>`;
     };
     return [
@@ -58,13 +147,7 @@
         render: (e) =>
           `<span class="ev-kind" data-kind="${esc(e.kind)}"><i class="dot"></i>${esc(EVENT_LABEL[e.kind] || e.kind)}</span>`,
       },
-      {
-        k: "task",
-        label: "任务",
-        first: "asc",
-        sort: taskName,
-        render: taskCell,
-      },
+      { k: "task", label: "任务", first: "asc", sort: taskName, render: taskCell },
       { k: "summary", label: "详情", render: (e) => `<span class="wrap-cell">${esc(e.summary || "")}</span>` },
       {
         k: "seq",
@@ -96,7 +179,6 @@
       </section>`;
   }
 
-  // Notes the person left for the method that the method has not been given yet
   function undeliveredNotes(notes) {
     if (!notes.length) return "";
     return `<section class="card"><div class="card-h"><h2 class="card-title">还没有送到方法的插话</h2></div><ul class="note-list">${notes.map((n) => `<li data-key="n:${esc(n.seq)}"><span class="mono dim">#${esc(n.seq)}</span>${esc(n.text)}</li>`).join("")}</ul></section>`;
@@ -108,7 +190,7 @@
     const filter = r.get("events") || "all";
     const q = (r.get("q") || "").trim().toLowerCase();
     const count = (k) => events.filter((e) => eventGroup(e) === k).length;
-    const table = views.dataTable({
+    const eventTable = views.dataTable({
       id: "events",
       pageSize: 50,
       cols: views.withCsv("events", eventColumns(run)),
@@ -117,10 +199,11 @@
       empty: `<span class="empty">没有这样的事件</span>`,
       csvName: "events.csv",
     });
-    return `<div class="container" data-key="tab:records">
+    return `<div class="container wide" data-key="tab:records">
       ${G.net.online ? "" : shell.netBanner()}
       ${runSummary(run)}
       ${undeliveredNotes(run.unused_notes || [])}
+      ${tasksCard(run, r)}
       <section class="card">
         <div class="card-h">
           <h2 class="card-title">事件</h2>
@@ -139,7 +222,7 @@
             )}
           </div>
         </div>
-        ${table}
+        ${eventTable}
       </section>
       <details class="card cfg-card" data-key="cfg">
         <summary>${icon("file", 16)}配置快照</summary>
@@ -148,10 +231,19 @@
     </div>`;
   }
 
-  // The tab of the run's column this part draws (``20-run.js`` looks the tab up by name)
   views.runTab.records = recordsTab;
 
-  // What the events table's columns write to a file
+  views.csv.tasks = (t) => [
+    t.display_title || t.task_id,
+    STATUS_LABEL[t.status] || t.status,
+    t.dispatch_count,
+    t.duration,
+    t.status === "failed" ? t.error_text || t.error_message : t.summary,
+  ];
+  (views.extraCsv = views.extraCsv || {}).tasks = [
+    { label: "编号", value: (t) => t.task_id },
+    { label: "角色", value: (t) => t.role || t.kind },
+  ];
   views.csv.events = (e) => [
     fmtDateTimeSeconds(e.created_at),
     EVENT_LABEL[e.kind] || e.kind,
@@ -160,23 +252,30 @@
     e.seq,
   ];
 
-  // A filter of the events starts its table again from the first page, unsorted
-  function setFilter(el) {
-    const key = el.getAttribute("data-event-filter");
-    route.go(route.with({ events: key === "all" ? null : key, page: null, sort: null, dir: null }), {
-      replace: true,
-    });
+  function setTaskFilter(el) {
+    const key = el.getAttribute("data-task-filter");
+    route.go(route.with({ status: key === "all" ? null : key, page: null, sort: null, dir: null }), { replace: true });
   }
 
-  for (const [selector, action] of [["[data-event-filter]", setFilter]]) {
+  function setEventFilter(el) {
+    const key = el.getAttribute("data-event-filter");
+    route.go(route.with({ events: key === "all" ? null : key, page: null, sort: null, dir: null }), { replace: true });
+  }
+
+  for (const [selector, action] of [
+    ["[data-task-filter]", setTaskFilter],
+    ["[data-event-filter]", setEventFilter],
+  ]) {
     G.onClick(selector, action);
   }
 
-  // The search box of the events writes what is typed into the address
   document.addEventListener("input", (ev) => {
     const t = ev.target;
     if (!(t instanceof HTMLInputElement)) return;
-    if (t.hasAttribute("data-events-q")) {
+    if (t.hasAttribute("data-task-q")) {
+      const tq = t.value.trim();
+      if (tq !== (route.current.get("tq") || "")) route.patch({ tq: tq || null, page: null });
+    } else if (t.hasAttribute("data-events-q")) {
       const q = t.value.trim();
       if (q !== (route.current.get("q") || "")) route.patch({ q: q || null, page: null });
     }

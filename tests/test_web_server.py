@@ -1143,18 +1143,21 @@ class TestWebExporterAndHeadlessUi:
                                 f"DOM defects at {vw}x{vh} {theme} {tab_hash}: {res}"
                             )
 
-                    # Clicking a step opens the step's own page (there is no side panel any more); the page of
-                    # the task it names carries the entry to the code diff
+                    # Clicking a step opens the slide-out overview drawer first, then entering the full node page;
+                    # the page of the task it names carries the entry to the code diff
                     page.evaluate("location.hash = '#/run/r-ui/process'")
                     page.wait_for_function("() => !document.documentElement.hasAttribute('data-loading')")
                     page.locator('[data-step-id="implement"]').click()
+                    page.wait_for_selector("#node-drawer:not([hidden])")
+                    assert "inspect=implement" in page.evaluate("() => location.hash")
+                    assert page.locator("#inspector").count() == 0
+                    page.locator('#node-drawer [data-open-node="implement"]').first.click()
                     page.wait_for_selector('[data-key="page:node"] [data-key^="step:"]')
                     assert "/node/implement" in page.evaluate("() => location.hash")
-                    assert page.locator("#inspector").count() == 0
                     assert "t-0001" in page.locator('[data-key="page:node"]').inner_text()
-                    page.locator('[data-key^="step:"]').first.click()
+                    page.evaluate("location.hash = '#/run/r-ui/task/t-0001'")
                     page.wait_for_selector('[data-key="page:task"] [data-open-diff]')
-                    assert "/task/t-000" in page.evaluate("() => location.hash")
+                    assert "/task/t-0001" in page.evaluate("() => location.hash")
                     assert "t-0001" in page.locator(".pagebar").inner_text()
 
                     # Clicking changed file opens Code Diff view with Unified & Side-by-Side toggle

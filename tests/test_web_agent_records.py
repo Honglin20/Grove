@@ -273,7 +273,15 @@ def test_task_detail_reports_where_each_dispatch_conversation_is(run: dict[str, 
     assert (disp["transcript"]["host"], disp["transcript"]["matched_by"]) == ("claude", "agent_id")
     assert disp["transcript"]["path"].endswith("agent-a1.jsonl")
     guess_file = run_dir / "tasks" / "t-0101" / "guess.py"
-    assert claude["deliverables"] == [{"path": "guess.py", "exists": True, "size_bytes": guess_file.stat().st_size}]
+    assert len(claude["deliverables"]) == 1
+    d0 = claude["deliverables"][0]
+    assert (d0["path"], d0["exists"], d0["size_bytes"], d0["kind"], d0["is_image"]) == (
+        "guess.py",
+        True,
+        guess_file.stat().st_size,
+        "code",
+        False,
+    )
     assert claude["changed_files"] == []
 
     cac = build_task_detail(run_dir, proj, RUN, "t-0102")

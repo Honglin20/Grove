@@ -144,18 +144,23 @@ def test_the_offline_page_cannot_be_closed_by_what_it_carries() -> None:
     )
 
 
-def test_no_side_panel_is_left_in_the_page() -> None:
-    """WP6 A6.1 of the 2026-12-23 node-page work order: the right-hand panel is gone from the page's scripts,
-    its styles, its start page and the offline page's script list."""
-    sources = {
-        **_page_sources(),
-        "styles.css": (STATIC_DIR / "styles.css").read_text(encoding="utf-8"),
-        "index.html": (STATIC_DIR / "index.html").read_text(encoding="utf-8"),
-        "archive.py": Path(archive_html.__code__.co_filename).read_text(encoding="utf-8"),
-    }
-    for word in ("inspector", "insp-", "is-insp", "is-covered", "inspWidth"):
-        found = [name for name, text in sources.items() if word in text]
-        assert not found, (word, found)
+def test_two_level_inspect_contract() -> None:
+    """Two-level inspection contract: slide-out #node-drawer lives in 32-drawer.js (no legacy inspector code),
+    and Plan A keeps the underlying tasks table in 25-records.js rather than 24-tables.js."""
+    sources = _page_sources()
+    index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    styles = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    assert "32-drawer.js" in sources
+    assert "/static/js/32-drawer.js" in index_html
+    assert "node-drawer" in sources["32-drawer.js"]
+    assert "node-drawer" in styles
+    combined = {**sources, "styles.css": styles, "index.html": index_html}
+    for legacy_word in ("inspector", "insp-", "is-covered", "inspWidth"):
+        found = [name for name, text in combined.items() if legacy_word in text]
+        assert not found, (legacy_word, found)
+    assert "data-task-filter" not in sources["24-tables.js"]
+    assert "data-task-filter" in sources["25-records.js"]
+    assert "data-node-table-q" in sources["24-tables.js"]
 
 
 @pytest.mark.skipif(NODE is None, reason="needs Node.js")
