@@ -167,7 +167,28 @@ def wait_for_change(
 
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                return WaitOutcome(changed=False, terminal=False).to_payload()
+                from grove.runtime._activity import build_active_tasks_and_summary
+
+                summary_lines: list[str] = []
+                cur_headline: str | None = None
+                with run_lock(rdir), engine._open_store(run_id) as store:
+                    cur_run = store.get_run(run_id)
+                    if cur_run is not None:
+                        cur_headline = cur_run.headline
+                        _, summary_lines = build_active_tasks_and_summary(
+                            store=store,
+                            project_dir=engine.project_dir,
+                            rdir=rdir,
+                            run=cur_run,
+                            tasks=store.list_tasks(run_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING)),
+                            now=time.time(),
+                        )
+                return WaitOutcome(
+                    changed=False,
+                    terminal=False,
+                    active_summary=tuple(summary_lines),
+                    headline=cur_headline,
+                ).to_payload()
             with cond:
                 cond.wait(timeout=min(WAITER_IDLE_RECONCILE_SECONDS, remaining))
     finally:

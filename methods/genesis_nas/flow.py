@@ -55,6 +55,7 @@ def _make_prepare_task(ctx):
     return Task(
         kind="script",
         name="prepare",
+        title="校验研究协议与基线证据",
         workdir={"from": "HEAD"},
         argv=list(_PREPARE_ARGV),
         env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},

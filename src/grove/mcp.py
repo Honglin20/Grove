@@ -203,11 +203,11 @@ def create_mcp_server(
         description=(
             "Block zero-token on background script completion, running subagent progress, failure, or stall "
             f"backoff wakeup for run_id (default {DEFAULT_WAIT_SECONDS}s, up to {MAX_WAIT_SECONDS}s per window). "
-            "MANDATORY ANTI-DROP CONTINUATION CONTRACT: Inspect the returned JSON payload. Whenever "
-            "terminal == false (must_continue == true), the run is still active and only the current polling "
-            "window expired — you MUST NOT end your response turn or go idle; you MUST immediately call "
-            f"grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) again until terminal == true, then "
-            "immediately call grove_next(run_id=...)."
+            "MANDATORY ANTI-DROP & PROGRESS SUMMARY CONTRACT: Inspect the returned JSON payload. Whenever "
+            "terminal == false (must_continue == true), first print a concise 1-2 sentence semantic progress "
+            "summary to the user from active_summary / headline (never raw task IDs like t-0001), then DO NOT "
+            f"end your response or go idle — immediately call grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
+            "again until terminal == true, then immediately call grove_next(run_id=...)."
         ),
     )
     async def grove_wait(

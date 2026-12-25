@@ -177,7 +177,16 @@ def _close(ctx, w, d, event):
         ],
         "result_digest": digest(result),
     }
-    return [prompts.script(ctx, "archive", cfg, "HEAD", meta={"worker": w["id"], "turn": w["turn"]})]
+    return [
+        prompts.script(
+            ctx,
+            "archive",
+            cfg,
+            "HEAD",
+            title=f"归档提案 {w['id']}（{prompts._short(w['description'])}）",
+            meta={"worker": w["id"], "turn": w["turn"]},
+        )
+    ]
 
 
 def _decide(ctx, w, event):

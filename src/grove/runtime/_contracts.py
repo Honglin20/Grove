@@ -488,6 +488,8 @@ class WaitOutcome:
 
     changed: bool
     terminal: bool
+    active_summary: tuple[str, ...] = ()
+    headline: str | None = None
     must_continue: bool = False
     instruction: str | None = None
 
@@ -496,14 +498,17 @@ class WaitOutcome:
             raise TypeError("WaitOutcome.changed must be a bool")
         if not isinstance(self.terminal, bool):
             raise TypeError("WaitOutcome.terminal must be a bool")
+        object.__setattr__(self, "active_summary", tuple(str(x) for x in (self.active_summary or ()) if str(x).strip()))
         if not self.terminal:
             object.__setattr__(self, "must_continue", True)
             if not self.instruction:
                 from grove.spec import DEFAULT_WAIT_SECONDS
 
                 default_instruction = (
-                    "RUN STILL ACTIVE (wait window expired without a state change). "
-                    "Do NOT end your response or go idle. Immediately call "
+                    "RUN STILL ACTIVE (wait window expired without a terminal state change). "
+                    "First output a concise 1-2 sentence human-readable progress summary to the user based on "
+                    "active_summary / headline (use semantic titles only; NEVER mention raw task IDs like t-0001). "
+                    "Then DO NOT end your response or go idle — immediately call "
                     f"grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
                     "again to continue monitoring until terminal == true."
                 )
@@ -517,8 +522,12 @@ class WaitOutcome:
         payload: dict[str, Any] = {
             "changed": self.changed,
             "terminal": self.terminal,
-            "must_continue": self.must_continue,
         }
+        if self.headline:
+            payload["headline"] = self.headline
+        if self.active_summary:
+            payload["active_summary"] = list(self.active_summary)
+        payload["must_continue"] = self.must_continue
         if self.instruction is not None:
             payload["instruction"] = self.instruction
         return payload

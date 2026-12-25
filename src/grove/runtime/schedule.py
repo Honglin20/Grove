@@ -235,18 +235,26 @@ def _dispatch_effective_activity(disp: DispatchRow) -> float:
     return activity
 
 
-def _recent_tree_mtime(directory: Path | None) -> float:
-    """Latest file modification timestamp inside ``directory`` (skipping ``.git``), or ``0.0``."""
+_GROVE_ORDER_NAMES: frozenset[str] = frozenset({"order.md", "orders"})
+
+
+def _recent_tree_mtime(directory: Path | None, *, after: float, skip_orders: bool = False) -> float:
+    """Latest subagent-written file mtime strictly after ``after`` inside ``directory``, or ``0.0``."""
     if directory is None or not directory.is_dir():
         return 0.0
     latest = 0.0
     try:
         for child in directory.rglob("*"):
-            if ".git" in child.parts:
+            rel_parts = child.relative_to(directory).parts
+            if not rel_parts or ".git" in rel_parts:
+                continue
+            if skip_orders and rel_parts[0] in _GROVE_ORDER_NAMES:
                 continue
             try:
                 if child.is_file():
-                    latest = max(latest, float(child.stat().st_mtime))
+                    mtime = float(child.stat().st_mtime)
+                    if mtime > after:
+                        latest = max(latest, mtime)
             except OSError:
                 continue
     except OSError:
@@ -263,12 +271,17 @@ def _refresh_live_dispatch_activity(
     run_dir: Path | None,
     project_dir: Path | None,
 ) -> float:
-    """Probe live transcript and worktree/task-dir writes, persisting fresh activity on the active dispatch."""
+    """Probe live transcript and post-dispatch worktree/task-dir writes, persisting fresh activity."""
     fallback_ts = float(task.started_at or task.created_at)
     best = max((_dispatch_effective_activity(d) for d in running_disps), default=fallback_ts)
+    disp_start = max((float(d.started_at or 0.0) for d in running_disps), default=0.0)
+    post_dispatch_floor = max(float(task.started_at or 0.0), disp_start) + 0.5
     wt_dir = Path(task.worktree_path) if getattr(task, "worktree_path", None) else None
     t_dir = (run_dir / "tasks" / task.task_id) if run_dir is not None else None
-    fs_mtime = max(_recent_tree_mtime(wt_dir), _recent_tree_mtime(t_dir))
+    fs_mtime = max(
+        _recent_tree_mtime(wt_dir, after=post_dispatch_floor),
+        _recent_tree_mtime(t_dir, after=post_dispatch_floor, skip_orders=True),
+    )
     best = max(best, fs_mtime)
 
     if not running_disps:

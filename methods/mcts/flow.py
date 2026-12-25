@@ -92,6 +92,7 @@ class MCTS(Method):
         return Task(
             kind="script",
             name="prepare",
+            title="校验研究协议与基线证据",
             workdir={"from": "HEAD"},
             argv=[*_RUNNER_ARGV, "prepare"],
             env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
@@ -102,6 +103,7 @@ class MCTS(Method):
         return Task(
             kind="script",
             name="archive",
+            title=f"归档搜索节点 {node['id']}",
             cwd=".",
             argv=[*_RUNNER_ARGV, "archive"],
             env={"GROVE_EXPERIMENT_REQUEST": json.dumps(req, ensure_ascii=False)},
@@ -614,10 +616,13 @@ class MCTS(Method):
 
     def _make_implement_task(self, ctx: ContextProtocol, node: dict[str, Any]) -> Task:
         node["stage"] = "implement"
+        focus_raw = str(node.get("focus") or "搜索扩展").strip()
+        focus_short = focus_raw if len(focus_raw) <= 26 else f"{focus_raw[:25]}…"
         return Task(
             kind="agent",
             name="implement",
             role="expander",
+            title=f"扩展搜索节点 {node['id']}（深度 {node['depth']} · {focus_short}）",
             tag=str(node.get("tag") or "planned"),
             brief=self._build_implement_brief(ctx, node),
             deliverables=self._deliverables_for_code_task(ctx),
@@ -641,6 +646,7 @@ class MCTS(Method):
             kind="agent",
             name="debug",
             role="expander",
+            title=f"修复搜索节点 {node['id']}（第 {max(1, int(node.get('attempt') or 1))} 次重试）",
             tag=str(node.get("tag") or "planned"),
             brief=self._build_debug_brief(ctx, node, error_msg),
             deliverables=self._deliverables_for_code_task(ctx),
@@ -655,6 +661,7 @@ class MCTS(Method):
 
     def _make_evaluate_task(self, ctx: ContextProtocol, node: dict[str, Any]) -> Task:
         node["stage"] = "evaluate"
+        eval_title = f"评测搜索节点 {node['id']}"
         inp = ctx.inputs
         raw_res = inp.get("eval_resources")
         resources = dict(raw_res) if (isinstance(raw_res, Mapping) and len(raw_res) > 0) else None
@@ -679,6 +686,7 @@ class MCTS(Method):
             return Task(
                 kind="script",
                 name="evaluate",
+                title=eval_title,
                 argv=[*_RUNNER_ARGV, "evaluate"],
                 workdir={"from": f"task:{code_tid}", "parents": [code_tid]},
                 resources=resources,
@@ -694,6 +702,7 @@ class MCTS(Method):
         return Task(
             kind="script",
             name="evaluate",
+            title=eval_title,
             argv=argv,
             cwd=cwd,
             resources=resources,

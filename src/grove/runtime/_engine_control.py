@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from grove.api import RunPaths
+from grove.runtime._activity import build_active_tasks_and_summary
 from grove.runtime._contracts import (
     PanelValidationIssue,
     ProcessSupervisorProtocol,
@@ -32,7 +33,6 @@ from grove.runtime.baseline import read_baseline
 from grove.runtime.driver import bump_driver_progress, mark_driver_yielded
 from grove.runtime.loader import parse_method_manifest, resolve_method_dir
 from grove.runtime.notes import enqueue_user_note
-from grove.runtime.plan import task_display_title
 from grove.runtime.schedule import (
     acquire_waiter_lease_if_needed,
     claim_agent_dispatches,
@@ -70,16 +70,17 @@ def _build_next_step_instruction(
         return f"Run {run_id!r} needs user attention. Report the attention message to the user and pause."
     if dispatches:
         return (
-            f"Launch all {len(dispatches)} dispatched task(s) in parallel in the background, then DO NOT end "
-            "your response or go idle — immediately call "
-            f"grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}) and "
-            f"re-call grove_next(run_id={run_id!r}) once terminal == true."
+            f"Briefly report the semantic progress update (headline / display_title, never raw t-xxxx IDs), launch "
+            f"all {len(dispatches)} dispatched task(s) in parallel in the background, then DO NOT end your response "
+            f"or go idle — immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}) and "
+            f"summarize progress whenever grove_wait returns before calling grove_wait / grove_next."
         )
     if wait_needed:
         return (
-            f"Run {run_id!r} is still active ({status}) with in-flight work. DO NOT end your response or go idle "
-            f"— immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}), keep calling "
-            f"grove_wait while terminal == false, and call grove_next(run_id={run_id!r}) once terminal == true."
+            f"Run {run_id!r} is active ({status}). Briefly report current progress from headline / active_summary "
+            f"(using semantic titles, never raw t-xxxx IDs), then DO NOT end your response or go idle — immediately "
+            f"call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}), summarize progress on each return, "
+            f"and call grove_next(run_id={run_id!r}) once terminal == true."
         )
     return f"Call grove_next(run_id={run_id!r}) again to check for newly ready work or terminal status."
 
@@ -136,6 +137,14 @@ def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ())
 
         active_tasks = store.list_tasks(target_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING))
         active_jobs = store.list_jobs(target_id, origin="script", active_only=True)
+        _, summary_lines = build_active_tasks_and_summary(
+            store=store,
+            project_dir=engine.project_dir,
+            rdir=rdir,
+            run=latest_run,
+            tasks=active_tasks,
+            now=time.time(),
+        )
         wait_needed = latest_run.status in (RunStatus.RUNNING, RunStatus.STALLED) and (
             bool(dispatches)
             or bool(active_tasks)
@@ -152,6 +161,8 @@ def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ())
         }
         if emitted_headline:
             result["headline"] = emitted_headline
+        if summary_lines:
+            result["active_summary"] = summary_lines
         if latest_run.status is RunStatus.ATTENTION and latest_run.attention_message:
             result["attention"] = latest_run.attention_message
         if latest_run.status in TERMINAL_RUN_STATUSES:
@@ -291,23 +302,16 @@ def get_status_locked(engine: Any, target_id: str) -> dict[str, Any]:
         all_tasks = store.list_tasks(target_id)
         counts: dict[str, int] = {s.value: 0 for s in TaskStatus}
         counts["total"] = len(all_tasks)
-        active_tasks_payload: list[dict[str, Any]] = []
         for t in all_tasks:
             counts[str(t.status)] = counts.get(str(t.status), 0) + 1
-            if t.status in (TaskStatus.READY, TaskStatus.RUNNING):
-                active_tasks_payload.append(
-                    {
-                        "task_id": t.task_id,
-                        "name": t.name,
-                        "title": t.title,
-                        # What the agent narrating the run should call it (``runtime/plan.py``)
-                        "display_title": task_display_title(rdir, t.task_id, t.name, t.title),
-                        "kind": str(t.kind),
-                        "status": str(t.status),
-                        "role": t.role,
-                        "dispatch": t.dispatch_count,
-                    }
-                )
+        active_tasks_payload, active_summary = build_active_tasks_and_summary(
+            store=store,
+            project_dir=engine.project_dir,
+            rdir=rdir,
+            run=run,
+            tasks=all_tasks,
+            now=eval_now,
+        )
 
         return {
             "run_id": run.run_id,
@@ -325,6 +329,7 @@ def get_status_locked(engine: Any, target_id: str) -> dict[str, Any]:
             "metrics": metrics.to_dict(),
             "task_counts": counts,
             "active_tasks": active_tasks_payload,
+            "active_summary": active_summary,
             "state": json.loads(run.state_json or "{}"),
         }
 
