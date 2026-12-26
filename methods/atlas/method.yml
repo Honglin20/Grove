@@ -1,0 +1,153 @@
+name: atlas
+spec: "3.2"
+description: >-
+  结构 × 数据视图交叉探索（Atlas）：全自动完成工程适配校验、证据驱动数据视图构建、
+  低保真标定冻结、多谱系正交并行搜索（支持单目标与双目标弹性模式）、
+  以及最终 Y 个候选的原数据完整训练与报告生成。
+
+when_to_use:
+  - "希望在多个分布各异且零泄漏的数据视图上交叉评估网络结构，积累结构 × 数据 benchmark"
+  - "需要多谱系并行探索根本性结构改动（单目标追主指标上限，或双目标同时追精度与时延 Pareto 前沿）"
+
+constraints:
+  - "只在 prepare 阶段确认输入；阶段 A–E 全自动运行，仅在适配层连续 R 次校验失败时挂起请求人工介入"
+  - "架构改动严格受限于 model_paths；评估管线与视图在阶段 C 末按哈希锁定"
+
+recommended_max_parallel: "建议 run.max_parallel 设为 max_inflight + 1（默认 5，为 notes/meta 预留 1 个槽位）"
+
+notes: accept
+
+entry: flow.py:AtlasMethod
+
+inputs:
+  model_paths:
+    type: array
+    default: ["model.py"]
+    description: 允许 architect 修改的模型目录或文件列表
+  full_train_cmd:
+    type: array
+    default: []
+    description: 阶段 E 原数据完整训练与评测命令（支持 {out_dir} / {cand_dir} 占位符）
+  latency_cmd:
+    type: array
+    default: []
+    description: 可选时延测量命令；留空且 enable_latency=false 时切换单目标模式
+  enable_latency:
+    type: boolean
+    default: true
+    description: 是否启用时延双目标；设为 false 或未配置 latency_cmd 时自动切为单目标模式
+  primary_metric:
+    type: string
+    default: val_loss
+    description: 主指标键名
+  primary_direction:
+    type: string
+    enum: ["min", "max"]
+    default: min
+    description: 主指标优化方向
+  rounds:
+    type: integer
+    default: 2
+    description: 等效探索轮数 X（候选预算 = X × lineages）
+  final_top:
+    type: integer
+    default: 2
+    description: 阶段 E 送去原数据完整训练的结构数量 Y
+  lineages:
+    type: integer
+    default: 4
+    description: 同时存活的谱系数量 M
+  max_inflight:
+    type: integer
+    default: 0
+    description: 最大在飞候选数；0 表示自动取 lineages
+  accuracy_tolerance:
+    type: number
+    default: 1.0
+    description: 时延方向允许的精度损失容差（单位 σ）
+  latency_cap_ratio:
+    type: number
+    default: 3.0
+    description: 精度与激进方向的时延上限（相对基线倍率）
+  latency_step_ratio:
+    type: number
+    default: 0.9
+    description: 时延方向子结构相对父结构的时延步长上限
+  views_cap:
+    type: integer
+    default: 0
+    description: 最终视图数量上限；0 表示自动
+  probe_candidates:
+    type: integer
+    default: 12
+    description: 预选进入阶段 C 探针评估的候选视图上限（不含 R0）
+  view_min_train:
+    type: integer
+    default: 0
+    description: 每个视图最小训练样本数；0 表示自动
+  seeds:
+    type: integer
+    default: 2
+    description: 每个 (结构, 视图) 的评估 seed 数量
+  full_matrix_ratio:
+    type: number
+    default: 0.3
+    description: 未通过初筛的候选仍补齐全部视图的概率
+  job_time_target:
+    type: string
+    default: "20m"
+    description: 单个低保真作业目标时长
+  gpu_hours_budget:
+    type: number
+    default: 0.0
+    description: 总算力小时预算上限；0 表示不限
+  lr_grid:
+    type: array
+    default: []
+    description: 可选学习率倍率网格
+  save_final_weights:
+    type: string
+    enum: ["none", "front", "all"]
+    default: front
+    description: 最终权重保存策略
+  ckpt_fractions:
+    type: array
+    default: [0.0, 0.02, 0.1, 1.0]
+    description: 低保真评估 checkpoint 保存位置比例
+  selection_ratios:
+    type: object
+    default: {"front": 0.5, "diverse": 0.25, "anchor": 0.25}
+    description: 阶段 E 中 Y 个名额的三类分配比例
+  final_priority:
+    type: string
+    enum: ["accuracy", "latency", "balanced"]
+    default: balanced
+    description: Y 较小时的优先策略
+  notes_every:
+    type: integer
+    default: 6
+    description: 每评估多少个候选蒸馏一次经验 notes
+  plateau_patience:
+    type: integer
+    default: 4
+    description: 停滞检测耐心值
+  max_repair:
+    type: integer
+    default: 3
+    description: 各类校验/修复最大重试次数 R
+  max_steps:
+    type: integer
+    default: 0
+    description: 可选覆盖低保真步数 B（0 表示由阶段 C 自动标定）
+  thresholds:
+    type: object
+    default: {}
+    description: 覆盖默认自动判定阈值
+
+output:
+  progress:
+    - "step {done}/{total}"
+    - "Epoch {done-1}/{total}"
+  metrics:
+    - "val_{name}={value}"
+    - "train_loss={value}"

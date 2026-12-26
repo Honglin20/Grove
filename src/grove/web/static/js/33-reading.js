@@ -336,6 +336,7 @@
 
   // A document set out for reading, and the pieces the diff's overlay shares: for the tests, and for the parts
   detail.markdownDocument = markdownDocument;
+  detail.transcriptDoc = transcriptDoc;
   detail.choice = choice;
   detail.copyLinkBtn = copyLinkBtn;
   detail.readPad = readPad;

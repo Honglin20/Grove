@@ -13,6 +13,7 @@ from grove.plot.charts._numbers import decimals, fmt_axis_number, fmt_sig, nice_
 from grove.plot.charts._svg import (
     axis_title_with_direction,
     baseline_name,
+    esc,
     hit_group,
     line_d,
     step_d,
@@ -25,7 +26,30 @@ from grove.plot.charts._svg import (
     text_role,
 )
 from grove.plot.charts._targets import progress_targets
+from grove.plot.charts._text import fit_text
 from grove.spec import COMPARISON_SERIES_PALETTE
+
+
+def _clean_node(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        text = raw.strip()
+        return text or None
+    return None
+
+
+@dataclass(frozen=True)
+class _Milestone:
+    """Resolved milestone marker in scaled coordinates."""
+
+    x: float
+    y: float
+    gain: float
+    node: str | None
+    label: str
+    delta_text: str
+    role: str
+    series_key: tuple[int, int] | None
+    is_latest: bool = False
 
 
 @dataclass(frozen=True)
@@ -34,6 +58,8 @@ class _ProgressData:
 
     series: list[dict[str, Any]]
     attempts: list[list[Any]]
+    attempt_nodes: list[str | None]
+    milestones: list[dict[str, Any]]
     xconf: dict[str, Any]
     yconf: dict[str, Any]
     bands: list[dict[str, Any]]
@@ -59,6 +85,8 @@ class _ProgressDrawing:
     stalls: list[dict[str, Any]]
     refs: list[dict[str, Any]]
     scaled_attempts: list[tuple[float, float | None]]
+    attempt_nodes: list[str | None]
+    milestones: list[_Milestone]
     dec: int
     tail: tuple[float, float] | None
     is_time: bool
@@ -121,9 +149,25 @@ def _ref_legend_item(r_idx: int, ref: Mapping[str, Any]) -> tuple[str, str, str,
 
 def _panel_arrays(data: Mapping[str, Any]) -> _ProgressData:
     """Everything the panel carries as arrays and axis configurations, each entry its own dict."""
+    raw_att_nodes = data.get("attempt_nodes")
+    explicit_att_nodes = (
+        [_clean_node(n) for n in raw_att_nodes]
+        if isinstance(raw_att_nodes, Sequence) and not isinstance(raw_att_nodes, (str, bytes))
+        else []
+    )
+    attempts = [list(a) for a in (data.get("attempts") or ())]
+    att_nodes: list[str | None] = []
+    for idx, att in enumerate(attempts):
+        nid = explicit_att_nodes[idx] if idx < len(explicit_att_nodes) else None
+        if nid is None and len(att) >= 3:
+            nid = _clean_node(att[2])
+        att_nodes.append(nid)
+
     return _ProgressData(
         series=[dict(s) for s in (data.get("series") or ())],
-        attempts=[list(a) for a in (data.get("attempts") or ())],
+        attempts=attempts,
+        attempt_nodes=att_nodes,
+        milestones=[dict(m) for m in (data.get("milestones") or ()) if isinstance(m, Mapping)],
         xconf={"label": data["x"]} if isinstance(data.get("x"), str) else dict(data.get("x") or {}),
         yconf={"label": data["y"]} if isinstance(data.get("y"), str) else dict(data.get("y") or {}),
         bands=[dict(b) for b in (data.get("bands") or ())],
@@ -142,33 +186,125 @@ def _raw_points(pd: _ProgressData) -> tuple[list[tuple[float, float]], list[floa
         if len(pt) >= 2 and pt[1] is not None
     ]
     raw_pts += [(float(a[0]), float(a[1])) for a in pd.attempts if len(a) >= 2 and a[1] is not None]
+    raw_pts += [
+        (float(m["x"]), float(m["y"]))
+        for m in pd.milestones
+        if isinstance(m.get("x"), (int, float)) and isinstance(m.get("y"), (int, float))
+    ]
     failed_xs = [float(a[0]) for a in pd.attempts if len(a) >= 2 and a[1] is None]
     return raw_pts, failed_xs
 
 
-def _apply_time_scale(pd: _ProgressData, *, raw_pts: list[tuple[float, float]],
-                      failed_xs: list[float]) -> tuple[bool, float, list[tuple[float, float | None]],
-                                                       list[tuple[float, float]]]:
-    """Scale every x to seconds when the axis is a time long enough to read in minutes, in place where the
-    entry is a dict.
-
-    Whether it scaled, the divisor, the scaled attempts and the scaled points come back.
-    """
+def _apply_time_scale(
+    pd: _ProgressData,
+    *,
+    raw_pts: list[tuple[float, float]],
+    failed_xs: list[float],
+) -> tuple[bool, float, list[tuple[float, float | None]], list[tuple[float, float]]]:
+    """Scale every x to minutes when the axis is a long time span, preserving per-point node ids."""
     is_time = pd.xconf.get("kind") == "time" or pd.xconf.get("unit") == "s"
     max_raw_x = max([p[0] for p in raw_pts] + failed_xs) if (raw_pts or failed_xs) else 1.0
     xdiv = 60.0 if (is_time and max_raw_x >= 120.0) else 1.0
 
     for s in pd.series:
-        s["points"] = [(float(pt[0]) / xdiv, float(pt[1])) for pt in (s.get("points") or ())]
+        raw_nodes = s.get("nodes")
+        explicit_nodes = (
+            [_clean_node(n) for n in raw_nodes]
+            if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes))
+            else []
+        )
+        new_pts: list[tuple[float, float]] = []
+        new_nodes: list[str | None] = []
+        for idx, pt in enumerate(s.get("points") or ()):
+            new_pts.append((float(pt[0]) / xdiv, float(pt[1])))
+            nid = explicit_nodes[idx] if idx < len(explicit_nodes) else None
+            if nid is None and len(pt) >= 3:
+                nid = _clean_node(pt[2])
+            new_nodes.append(nid)
+        s["points"] = new_pts
+        s["nodes"] = new_nodes
+
     scaled_attempts = [(float(a[0]) / xdiv, None if a[1] is None else float(a[1])) for a in pd.attempts if len(a) >= 2]
     pts = [(x / xdiv, y) for x, y in raw_pts]
     for b in pd.bands:
         b["from"], b["to"] = float(b["from"]) / xdiv, float(b["to"]) / xdiv
     for m in pd.marks:
         m["x"], m["y"] = float(m["x"]) / xdiv, float(m["y"])
+    for ms in pd.milestones:
+        ms["x"], ms["y"] = float(ms["x"]) / xdiv, float(ms["y"])
     for st in pd.stalls:
         st["from"], st["to"], st["at"] = float(st["from"]) / xdiv, float(st["to"]) / xdiv, float(st["at"])
     return is_time, xdiv, scaled_attempts, pts
+
+
+def _resolve_milestones(
+    pd: _ProgressData,
+    series_roles: Sequence[str],
+) -> list[_Milestone]:
+    """Build milestone markers from explicit ``data.milestones`` or primary step-series jumps."""
+    out: list[_Milestone] = []
+    if pd.milestones:
+        for m_idx, m in enumerate(pd.milestones):
+            mx, my = float(m["x"]), float(m["y"])
+            nid = _clean_node(m.get("node"))
+            matched_key: tuple[int, int] | None = None
+            for s_idx, s in enumerate(pd.series):
+                if series_roles[s_idx] != "primary":
+                    continue
+                for p_idx, (px, py) in enumerate(s["points"]):
+                    if abs(px - mx) <= 1e-9 and abs(py - my) <= max(1e-9, abs(my) * 1e-6):
+                        matched_key = (s_idx, p_idx)
+                        if nid is None:
+                            nid = s["nodes"][p_idx]
+                        break
+                if matched_key is not None:
+                    break
+            gain = abs(float(m["gain"])) if isinstance(m.get("gain"), (int, float)) else 0.0
+            out.append(
+                _Milestone(
+                    x=mx,
+                    y=my,
+                    gain=gain,
+                    node=nid,
+                    label=str(m.get("label") or ""),
+                    delta_text=str(m.get("delta_text") or ""),
+                    role=str(m.get("role") or "primary"),
+                    series_key=matched_key,
+                    is_latest=(m_idx == len(pd.milestones) - 1),
+                )
+            )
+        return out
+
+    direction = pd.yconf.get("direction")
+    for s_idx, s in enumerate(pd.series):
+        if series_roles[s_idx] != "primary" or s.get("draw") == "line":
+            continue
+        pts_s = s["points"]
+        nodes_s = s["nodes"]
+        if len(pts_s) < 2:
+            continue
+        prev_y = pts_s[0][1]
+        for p_idx in range(1, len(pts_s)):
+            px, py = pts_s[p_idx]
+            improved = (
+                (py < prev_y) if direction == "min" else ((py > prev_y) if direction == "max" else (py != prev_y))
+            )
+            if improved:
+                out.append(
+                    _Milestone(
+                        x=px,
+                        y=py,
+                        gain=abs(py - prev_y),
+                        node=nodes_s[p_idx],
+                        label="",
+                        delta_text="",
+                        role="primary",
+                        series_key=(s_idx, p_idx),
+                        is_latest=(p_idx == len(pts_s) - 1),
+                    )
+                )
+            prev_y = py
+    return out
 
 
 def _x_axis_label(xconf: dict[str, Any], *, is_time: bool, xdiv: float) -> str:
@@ -179,8 +315,12 @@ def _x_axis_label(xconf: dict[str, Any], *, is_time: bool, xdiv: float) -> str:
     return xlabel
 
 
-def _x_range(xconf: dict[str, Any], *, pts: list[tuple[float, float]],
-             scaled_attempts: list[tuple[float, float | None]]) -> tuple[float, float]:
+def _x_range(
+    xconf: dict[str, Any],
+    *,
+    pts: list[tuple[float, float]],
+    scaled_attempts: list[tuple[float, float | None]],
+) -> tuple[float, float]:
     """The ends of the x axis: the configured range, else the drawn x values with a step of room."""
     all_xs = [p[0] for p in pts] + [ax for ax, _ in scaled_attempts]
     if xconf.get("range") and len(xconf["range"]) == 2:
@@ -190,8 +330,12 @@ def _x_range(xconf: dict[str, Any], *, pts: list[tuple[float, float]],
     return (x_lo, x_hi if x_hi > x_lo else x_lo + 1.0)
 
 
-def _y_range(yconf: dict[str, Any], *, pts: list[tuple[float, float]],
-             refs: list[dict[str, Any]]) -> tuple[tuple[float, float] | None, tuple[float, float]]:
+def _y_range(
+    yconf: dict[str, Any],
+    *,
+    pts: list[tuple[float, float]],
+    refs: list[dict[str, Any]],
+) -> tuple[tuple[float, float] | None, tuple[float, float]]:
     """The ends of the y axis and where a broken-axis tail begins, from the config or the drawn values."""
     raw_tail = yconf.get("tail")
     tail = (float(raw_tail[0]), float(raw_tail[1])) if (raw_tail and len(raw_tail) == 2) else None
@@ -213,8 +357,14 @@ def _y_range(yconf: dict[str, Any], *, pts: list[tuple[float, float]],
     return tail, yr
 
 
+def _in_y_domain(drw: _ProgressDrawing, y_val: float) -> bool:
+    in_main = drw.frame.yr[0] <= y_val <= drw.frame.yr[1]
+    in_tail = drw.tail is not None and drw.tail[0] < y_val <= drw.tail[1]
+    return in_main or in_tail
+
+
 def _register_markers(drw: _ProgressDrawing) -> None:
-    """Reserve all series endpoints, attempt rings, and mark dots before any label is placed."""
+    """Reserve all series endpoints, attempt rings, milestones, and mark dots before any label is placed."""
     frame, cmap = drw.frame, drw.cmap
     for ax, ay in drw.scaled_attempts:
         if ay is not None:
@@ -223,10 +373,11 @@ def _register_markers(drw: _ProgressDrawing) -> None:
         if s.get("role") == "primary" and s["points"]:
             ep = s["points"][-1]
             cmap.add_marker_circle(frame.x(ep[0]), frame.y(ep[1]), 5.2)
+    for ms in drw.milestones:
+        if _in_y_domain(drw, ms.y):
+            cmap.add_marker_circle(frame.x(ms.x), frame.y(ms.y), 5.2)
     for m in drw.marks:
-        in_main = frame.yr[0] <= m["y"] <= frame.yr[1]
-        in_tail = drw.tail is not None and drw.tail[0] < m["y"] <= drw.tail[1]
-        if in_main or in_tail:
+        if _in_y_domain(drw, m["y"]):
             cmap.add_marker_circle(frame.x(m["x"]), frame.y(m["y"]), 4.8)
 
 
@@ -254,6 +405,7 @@ def _draw_bands(drw: _ProgressDrawing) -> None:
 def _draw_tail_ticks(drw: _ProgressDrawing) -> None:
     """The ticks of the broken-axis tail, each named after the reference line it repeats, then the break marks."""
     frame, cmap, parts, yconf, tail, refs, dec = drw.frame, drw.cmap, drw.parts, drw.yconf, drw.tail, drw.refs, drw.dec
+    assert tail is not None
     raw_tail_ticks = yconf.get("tail_ticks") or [tail[1]]
     last_ty = -1e9
     for tv in raw_tail_ticks:
@@ -303,10 +455,7 @@ def _draw_axes(drw: _ProgressDrawing) -> None:
 
 
 def _primary_endpoint(drw: _ProgressDrawing) -> tuple[tuple[float, float] | None, str]:
-    """The primary series' last value written large at the right edge, its spot reserved before other labels.
-
-    The value and its markup come back; the markup rides inside the primary series' own layer.
-    """
+    """The primary series' last value written large at the right edge, its spot reserved before other labels."""
     frame, cmap, series, dec = drw.frame, drw.cmap, drw.series, drw.dec
     primary_end: tuple[float, float] | None = None
     for s in series:
@@ -316,13 +465,10 @@ def _primary_endpoint(drw: _ProgressDrawing) -> tuple[tuple[float, float] | None
     if primary_end is None:
         return primary_end, ""
     ex, ey = frame.x(primary_end[0]), frame.y(primary_end[1])
-    # Written the way the axis writes its ticks, so the two read against each other
     end_txt = fmt_axis_number(primary_end[1], dec)
     end_box = cmap.text_box(frame.x1 + 12.0, ey + 5.0, end_txt, anchor="start", font_px=16.0, mono=False)
     cmap.add_reserved_box(*end_box, as_label=True)
     cmap.add_marker_circle(ex, ey, 5.0)
-    # The last value stands in the accent's ink colour, which keeps 4.5:1 on the surface (the accent itself
-    # does not)
     endpoint_svg = svg_circle(ex, ey, 5.0, "dot glow", role="primary") + svg_text(
         frame.x1 + 12.0, ey + 5.0, end_txt, "big", "start", role=text_role("primary")
     )
@@ -330,10 +476,7 @@ def _primary_endpoint(drw: _ProgressDrawing) -> tuple[tuple[float, float] | None
 
 
 def _draw_refs(drw: _ProgressDrawing) -> None:
-    """Each reference line across the frame, its label at the first of three offsets that covers nothing.
-
-    The baseline of the run (``role: "baseline"``) is dashed in its own colour and says so.
-    """
+    """Each reference line across the frame, its label at the first of three offsets that covers nothing."""
     frame, cmap, parts, refs, tail = drw.frame, drw.cmap, drw.parts, drw.refs, drw.tail
     for r_idx, r in enumerate(refs):
         rv = float(r["value"])
@@ -416,16 +559,79 @@ def _draw_series(drw: _ProgressDrawing, *, primary_end: tuple[float, float] | No
         parts.append(f'<g data-layer="series-{s_idx}">{curve}{dots}{ep}</g>')
 
 
+def _try_place_pill(
+    cmap: CollisionMap,
+    frame: PlotFrame,
+    mx: float,
+    my: float,
+    pw: float,
+    ph: float = 22.0,
+    *,
+    prefer_up: bool = True,
+) -> tuple[float, float] | None:
+    """Attempt ``cmap.place_pill``; keep the reservation only when collision-free and inside plot bounds."""
+    bounds = (frame.x0 + 2.0, frame.x1 - 2.0, 14.0, frame.y0 - 12.0)
+    saved_len = len(cmap.labels)
+    px, py = cmap.place_pill(mx, my, pw, ph, prefer_up=prefer_up, bounds=bounds)
+    added = cmap.labels.pop() if len(cmap.labels) > saved_len else None
+    box = (px - pw / 2.0 - 2.0, py - ph / 2.0 - 2.0, px + pw / 2.0 + 2.0, py + ph / 2.0 + 2.0)
+    in_bounds = (
+        px - pw / 2.0 >= bounds[0] - 0.5
+        and px + pw / 2.0 <= bounds[1] + 0.5
+        and py - ph / 2.0 >= bounds[2] - 0.5
+        and py + ph / 2.0 <= bounds[3] + 0.5
+    )
+    if added is not None and in_bounds and cmap.collision_cost(box) < 1.0:
+        cmap.labels.append(added)
+        return (px, py)
+    del cmap.labels[saved_len:]
+    return None
+
+
+def _draw_milestones(drw: _ProgressDrawing) -> None:
+    """Draw solid anchor circles for milestones and up to top-5 + latest collision-free summary pills."""
+    if not drw.milestones:
+        return
+    frame, cmap, parts = drw.frame, drw.cmap, drw.parts
+    visible = [ms for ms in drw.milestones if _in_y_domain(drw, ms.y)]
+    if not visible:
+        return
+    ranked = sorted(enumerate(visible), key=lambda pair: (-pair[1].gain, pair[0]))
+    pill_indices = {idx for idx, _ in ranked[:5]}
+    for idx, ms in enumerate(visible):
+        if ms.is_latest:
+            pill_indices.add(idx)
+
+    ms_parts: list[str] = ['<g data-layer="milestones">']
+    for idx, ms in enumerate(visible):
+        mx, my = frame.x(ms.x), frame.y(ms.y)
+        extra = ' data-milestone="1"' + (f' data-inspect-node="{esc(ms.node)}"' if ms.node else "")
+        ms_parts.append(svg_circle(mx, my, 4.4, "dot milestone", role=ms.role, stroke="surface", sw=1.4, extra=extra))
+        if idx not in pill_indices or not ms.label:
+            continue
+        raw_lbl = f"{ms.label} {ms.delta_text}".strip() if ms.delta_text else ms.label
+        lbl = fit_text(raw_lbl, max_px=130.0, font_px=11.0)
+        pw = max(32.0, text_px_width(lbl, font_px=11.0) + 18.0)
+        placed = _try_place_pill(cmap, frame, mx, my, pw, 22.0, prefer_up=(idx % 2 == 0))
+        if placed is None:
+            continue
+        px, py = placed
+        y_start = my - 6.0 if py < my else my + 6.0
+        y_end = py + 11.0 if py < my else py - 11.0
+        ms_parts.append(svg_line(mx, y_start, px, y_end, "ref", role=ms.role, sw=1.0, op=0.55))
+        ms_parts.append(svg_pill(px, py, lbl, ms.role, width=pw))
+    ms_parts.append("</g>")
+    parts.append("".join(ms_parts))
+
+
 def _draw_marks(drw: _ProgressDrawing) -> None:
     """Each event mark as a dot, its label in a pill on the side it prefers, tied on with a hairline."""
     if not drw.marks:
         return
-    frame, cmap, parts, marks, tail = drw.frame, drw.cmap, drw.parts, drw.marks, drw.tail
+    frame, cmap, parts, marks = drw.frame, drw.cmap, drw.parts, drw.marks
     mk_parts: list[str] = ['<g data-layer="marks">']
     for m in marks:
-        in_main = frame.yr[0] <= m["y"] <= frame.yr[1]
-        in_tail = tail is not None and tail[0] < m["y"] <= tail[1]
-        if not (in_main or in_tail):
+        if not _in_y_domain(drw, m["y"]):
             continue
         mx, my = frame.x(m["x"]), frame.y(m["y"])
         role = str(m.get("role") or "amber")
@@ -463,13 +669,21 @@ def _draw_stalls(drw: _ProgressDrawing) -> None:
         if st.get("label"):
             lbl = str(st["label"])
             tx = (xa + xb) / 2.0
-            ty = sy - 10.0 if up else sy + 18.0
-            box = cmap.text_box(tx, ty, lbl, anchor="middle", font_px=11.5)
-            if cmap.collision_cost(box) > 1.0:
-                ty = sy + 18.0 if up else sy - 10.0
-                box = cmap.text_box(tx, ty, lbl, anchor="middle", font_px=11.5)
-            cmap.add_reserved_box(*box, as_label=True)
-            parts.append(svg_text(tx, ty, lbl, "note", "middle", role="dim"))
+            candidates = (
+                (sy - 10.0, sy + 18.0, sy - 28.0, sy + 34.0) if up else (sy + 18.0, sy - 10.0, sy + 34.0, sy - 28.0)
+            )
+            chosen: tuple[float, tuple[float, float, float, float]] | None = None
+            for cand_y in candidates:
+                if cand_y < 14.0 or cand_y > drw.frame.y0 - 4.0:
+                    continue
+                box = cmap.text_box(tx, cand_y, lbl, anchor="middle", font_px=11.5)
+                if cmap.collision_cost(box) <= 1.0:
+                    chosen = (cand_y, box)
+                    break
+            if chosen is not None:
+                ty, box = chosen
+                cmap.add_reserved_box(*box, as_label=True)
+                parts.append(svg_text(tx, ty, lbl, "note", "middle", role="dim"))
 
 
 def render_progress(data: Mapping[str, Any], width: int = 860, height: int = 320) -> tuple[str, str]:
@@ -480,6 +694,8 @@ def render_progress(data: Mapping[str, Any], width: int = 860, height: int = 320
         return '<div class="empty">暂无可绘制的评分数据</div>', ""
 
     is_time, xdiv, scaled_attempts, pts = _apply_time_scale(pd, raw_pts=raw_pts, failed_xs=failed_xs)
+    series_roles = _series_roles(pd.series)
+    milestones = _resolve_milestones(pd, series_roles)
     xlabel = _x_axis_label(pd.xconf, is_time=is_time, xdiv=xdiv)
     xr = _x_range(pd.xconf, pts=pts, scaled_attempts=scaled_attempts)
     tail, yr = _y_range(pd.yconf, pts=pts, refs=pd.refs)
@@ -489,10 +705,24 @@ def render_progress(data: Mapping[str, Any], width: int = 860, height: int = 320
     cmap = CollisionMap(width, height)
     out: list[str] = [frame.open_svg()]
     drw = _ProgressDrawing(
-        parts=out, cmap=cmap, frame=frame, series=pd.series, series_roles=_series_roles(pd.series),
-        xconf=pd.xconf, yconf=pd.yconf, bands=pd.bands, marks=pd.marks, stalls=pd.stalls, refs=pd.refs,
-        scaled_attempts=scaled_attempts, dec=decimals(frame.yr[0], frame.yr[1]), tail=tail,
-        is_time=is_time, xlabel=xlabel,
+        parts=out,
+        cmap=cmap,
+        frame=frame,
+        series=pd.series,
+        series_roles=series_roles,
+        xconf=pd.xconf,
+        yconf=pd.yconf,
+        bands=pd.bands,
+        marks=pd.marks,
+        stalls=pd.stalls,
+        refs=pd.refs,
+        scaled_attempts=scaled_attempts,
+        attempt_nodes=pd.attempt_nodes,
+        milestones=milestones,
+        dec=decimals(frame.yr[0], frame.yr[1]),
+        tail=tail,
+        is_time=is_time,
+        xlabel=xlabel,
     )
 
     _register_markers(drw)
@@ -504,14 +734,29 @@ def render_progress(data: Mapping[str, Any], width: int = 860, height: int = 320
     _draw_attempts(drw)
     _draw_series(drw, primary_end=primary_end, endpoint_svg=endpoint_svg)
     _draw_marks(drw)
+    _draw_milestones(drw)
     _draw_stalls(drw)
 
-    # Pointer targets for the tooltip of the page: every attempt and every point of every series
-    out.append(hit_group(progress_targets(
-        frame, scaled_attempts, pd.series,
-        axes=(drw.xlabel or "x", str(pd.yconf.get("label") or "y")),
-        attempts_label=str(data.get("attempts_label") or "每次尝试"),
-    )))
+    milestone_keys = {ms.series_key for ms in milestones if ms.series_key is not None}
+    extra_milestones = [
+        {"x": ms.x, "y": ms.y, "node": ms.node, "label": ms.label, "delta_text": ms.delta_text}
+        for ms in milestones
+        if ms.series_key is None and _in_y_domain(drw, ms.y)
+    ]
+    out.append(
+        hit_group(
+            progress_targets(
+                frame,
+                scaled_attempts,
+                pd.series,
+                axes=(drw.xlabel or "x", str(pd.yconf.get("label") or "y")),
+                attempts_label=str(data.get("attempts_label") or "每次尝试"),
+                attempt_nodes=pd.attempt_nodes,
+                milestone_keys=milestone_keys,
+                extra_milestones=extra_milestones,
+            )
+        )
+    )
 
     out.append("</svg>")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import subprocess
 import threading
 from collections.abc import Iterable, Mapping, Sequence
@@ -71,6 +72,20 @@ WAITER_IDLE_RECONCILE_SECONDS: Final[float] = 1.0
 _WAIT_COND_GUARD = threading.Lock()
 _WAIT_CONDITIONS: dict[str, threading.Condition] = {}
 _REGISTRY_CACHE: dict[str, tuple[Any, ...]] = {}
+
+
+_SAFE_NODE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def validate_node_id(node_id: str) -> str:
+    """Validate a safe single-segment node identifier for node-scoped panel files."""
+    if not isinstance(node_id, str) or not node_id:
+        raise ValueError("node_id must be a non-empty string")
+    if "\x00" in node_id or "/" in node_id or "\\" in node_id or ".." in node_id:
+        raise ValueError(f"Unsafe node_id: {node_id!r}")
+    if _SAFE_NODE_ID_RE.fullmatch(node_id) is None:
+        raise ValueError(f"node_id contains unsupported characters: {node_id!r}")
+    return node_id
 
 
 def _run_condition(run_dir: Path) -> threading.Condition:
@@ -247,6 +262,7 @@ class _DeliveryContext(ContextProtocol):
         self._panel_validator = panel_validator
         self._initial_baseline: dict[str, Any] | None = dict(baseline) if isinstance(baseline, Mapping) else None
         self._published_payload: tuple[list[dict[str, Any]], list[PanelValidationIssue]] | None = None
+        self._pending_node_panels: dict[str, tuple[list[dict[str, Any]], list[PanelValidationIssue]]] = {}
         self._pending_collections: list[Any] = []
         # The baseline the method set during this event, written to the run directory once it has committed
         self._pending_baseline: dict[str, Any] | None = None
@@ -272,6 +288,17 @@ class _DeliveryContext(ContextProtocol):
         for issue in issues:
             self._logs.append(
                 f"[panel_dropped] index={issue.panel_index} id={issue.panel_id!r} "
+                f"type={issue.panel_type!r} field={issue.field}: {issue.reason}"
+            )
+        return list(issues)
+
+    def publish_node(self, node_id: str, panels: Sequence[Mapping[str, Any]]) -> list[PanelValidationIssue]:
+        safe_id = validate_node_id(node_id)
+        valid, issues = self._panel_validator.validate_panels(panels)
+        self._pending_node_panels[safe_id] = (valid, issues)
+        for issue in issues:
+            self._logs.append(
+                f"[node_panel_dropped] node_id={safe_id!r} index={issue.panel_index} id={issue.panel_id!r} "
                 f"type={issue.panel_type!r} field={issue.field}: {issue.reason}"
             )
         return list(issues)

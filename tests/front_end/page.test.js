@@ -340,7 +340,7 @@ describe("the page and its data", () => {
       ],
     };
     const { page, drawings } = drawnPage([LIST, run]);
-    page.location.hash = "#/run/r-1/tables?project=p-1";
+    page.location.hash = "#/run/r-1/records?project=p-1";
     await page.Grove.renderRoute();
     const cell = (id) => drawings.at(-1).match(new RegExp(`<tr class="clickable" data-key="t:${id}"[^>]*>(.*?)</tr>`))[1].match(/<td>(.*?)<\/td>/)[1];
     assert.equal(
@@ -565,11 +565,11 @@ describe("the page and its data", () => {
     const card = (key) => html.match(new RegExp(`<section class="card ov-card" data-key="${key}">([\\s\\S]*?)</section>`))[1];
     assert.match(
       card("ov-results"),
-      /<a class="ov-row" href="#\/run\/r-1\/node\/c1\?project=p-1" data-open-node="c1"><span class="ov-row-t">把通道数减半，并保持精度<\/span><span class="ov-row-s">accuracy 98\.99%（基线 99\.14%）未达标<\/span><\/a>/,
+      /<a class="ov-row" href="#\/run\/r-1\/node\/c1\?project=p-1" data-inspect-node="c1"><span class="ov-row-t">把通道数减半，并保持精度<\/span><span class="ov-row-s">accuracy 98\.99%（基线 99\.14%）未达标<\/span><\/a>/,
     );
     assert.match(
       card("ov-active"),
-      /<a class="ov-row" href="#\/run\/r-1\/node\/c2\?project=p-1" data-open-node="c2"><span class="ov-row-t">加深第一层<\/span><span class="ov-row-s">训练 · 已用 <span data-elapsed="[\d.]+">[^<]*<\/span><\/span><\/a>/,
+      /<a class="ov-row" href="#\/run\/r-1\/node\/c2\?project=p-1" data-inspect-node="c2"><span class="ov-row-t">加深第一层<\/span><span class="ov-row-s">训练 · 已用 <span data-elapsed="[\d.]+">[^<]*<\/span><\/span><\/a>/,
     );
     // What a task wrote of itself is not what the overview says
     assert.ok(!html.includes("Y".repeat(400)) && !html.includes("S".repeat(400)));
@@ -938,5 +938,166 @@ describe("code and documents", () => {
     assert.ok(doc.includes("<code>GUESS</code>") && doc.includes("<strong>对半收窄</strong>") && doc.includes("<em>一次到位</em>"));
     assert.equal(G.detail.markdownDocument(""), '<div class="doc"></div>');
     assert.equal(G.detail.markdownDocument(undefined), '<div class="doc"></div>');
+  });
+});
+
+describe("Wave 2B node UX, tables, views, and silent scripts", () => {
+  test("slide-out #node-drawer renders with drawer: data-key prefixes, steps forward/back, and closes cleanly", () => {
+    const { G, page } = loadPage({ hash: "#/run/r-1/overview?project=p-1&inspect=n1" });
+    G.route.current = G.route.parse();
+    G.store.runKey = "r-1@p-1";
+    G.store.run = {
+      run_id: "r-1",
+      project_id: "p-1",
+      status: "running",
+      nodes: [
+        {
+          id: "n1",
+          label: "n1",
+          title: "基线方案",
+          brief: "初始基线",
+          state: "done",
+          metrics: [{ id: "acc", label: "acc", value: 90, unit: "pct", baseline: 90, verdict: "达标", direction: "max" }],
+          task_ids: [],
+          apply_command: "grove apply r-1 n1",
+        },
+        {
+          id: "n2",
+          label: "n2",
+          title: "改进方案",
+          brief: "加入残差连接",
+          state: "done",
+          best: true,
+          parent: "n1",
+          metrics: [{ id: "acc", label: "acc", value: 95, unit: "pct", baseline: 90, delta_text: "+5.56%", delta_tone: "good", verdict: "达标", direction: "max" }],
+          task_ids: [],
+        },
+      ],
+      all_tasks: [],
+    };
+    const html = G.drawer.html();
+    assert.match(html, /id="node-drawer"/);
+    assert.match(html, /1\/2/);
+    assert.match(html, /data-drawer-copy="grove apply r-1 n1"/);
+    const keys = [...html.matchAll(/data-key="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(keys.length > 0 && keys.every((k) => k.startsWith("drawer:")), keys.join(", "));
+    G.drawer.step(1);
+    assert.match(page.location.hash, /inspect=n2/);
+    G.route.current = G.route.parse(page.location.hash);
+    const html2 = G.drawer.html();
+    assert.match(html2, /2\/2/);
+    assert.match(html2, /来自/);
+    assert.match(html2, /data-drawer-node="n1"/);
+    G.drawer.close();
+    assert.ok(!page.location.hash.includes("inspect="));
+  });
+
+  test("24-tables client-side sort prefers numeric data-num order and falls back to string order", () => {
+    const { G } = loadPage({ hash: "#/run/r-1/tables?project=p-1" });
+    const makeRow = (name, numText, numAttr) => ({
+      children: [
+        { hasAttribute: () => false, textContent: name },
+        { hasAttribute: (a) => a === "data-num", getAttribute: () => String(numAttr), textContent: numText },
+      ],
+    });
+    const rows = [makeRow("b", "10", 10), makeRow("a", "2", 2), makeRow("c", "100", 100)];
+    const tbody = {
+      querySelectorAll: () => rows,
+      appendChild(tr) {
+        const idx = rows.indexOf(tr);
+        if (idx >= 0) rows.splice(idx, 1);
+        rows.push(tr);
+      },
+    };
+    const tbl = {
+      querySelector: (sel) => (sel === "tbody" ? tbody : null),
+      querySelectorAll: () => [],
+    };
+    G.tableSort.sortInteractiveTable(tbl, 1, 1);
+    assert.deepEqual(rows.map((r) => r.children[0].textContent), ["a", "b", "c"]);
+    G.tableSort.sortInteractiveTable(tbl, 1, -1);
+    assert.deepEqual(rows.map((r) => r.children[0].textContent), ["c", "b", "a"]);
+  });
+
+  test("23-charts static multi-view switcher toggles hidden and aria-pressed within one .gcard", () => {
+    const { G } = loadPage({ hash: "#/run/r-1/charts?project=p-1" });
+    const makeBtn = (idx) => {
+      const cls = new Set(idx === "0" ? ["on"] : []);
+      const attrs = { "data-panel-view": idx, "aria-pressed": idx === "0" ? "true" : "false" };
+      return {
+        getAttribute: (k) => attrs[k] ?? null,
+        setAttribute: (k, v) => (attrs[k] = String(v)),
+        classList: { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), contains: (c) => cls.has(c) },
+      };
+    };
+    const makePane = (idx) => {
+      const attrs = idx === "0" ? { "data-view-panel": idx } : { "data-view-panel": idx, hidden: "" };
+      return {
+        getAttribute: (k) => attrs[k] ?? null,
+        setAttribute: (k, v) => (attrs[k] = String(v)),
+        removeAttribute: (k) => delete attrs[k],
+        hasAttribute: (k) => Object.hasOwn(attrs, k),
+      };
+    };
+    const btns = [makeBtn("0"), makeBtn("1")];
+    const panes = [makePane("0"), makePane("1")];
+    const card = {
+      querySelectorAll: (sel) => (sel === "[data-panel-view]" ? btns : sel === "[data-view-panel]" ? panes : []),
+    };
+    btns[1].closest = (sel) => (sel === ".gcard" ? card : null);
+    G.switchPanelView(btns[1]);
+    assert.equal(btns[0].classList.contains("on"), false);
+    assert.equal(btns[1].classList.contains("on"), true);
+    assert.equal(btns[1].getAttribute("aria-pressed"), "true");
+    assert.equal(panes[0].hasAttribute("hidden"), true);
+    assert.equal(panes[1].hasAttribute("hidden"), false);
+  });
+
+  test("0-stdout silent JSON script renders command summary and KV table instead of empty log box", () => {
+    const { G } = loadPage({ hash: "#/run/r-1/node/c1?project=p-1" });
+    const html = G.detail.silentJsonBlock(
+      { task_id: "t-9", duration: 12 },
+      {
+        is_silent_json: true,
+        command_text: "python eval.py --fast",
+        exit_code: 0,
+        output_kv: [
+          { key: "accuracy", value: 0.985 },
+          { key: "latency_ms", value: 1.2 },
+        ],
+      },
+    );
+    assert.match(html, /python eval\.py --fast/);
+    assert.match(html, /退出码 0/);
+    assert.match(html, /accuracy/);
+    assert.match(html, /0\.985/);
+    assert.match(html, /latency_ms/);
+  });
+
+  test("00-core tipShow enriches [data-inspect-node] tooltips without duplicating the title line", () => {
+    const { G, document } = loadPage({ hash: "#/run/r-1/overview?project=p-1" });
+    G.store.run = {
+      run_id: "r-1",
+      nodes: [
+        {
+          id: "c1",
+          title: "剪枝方案 A",
+          brief: "移除冗余通道",
+          best: true,
+          metrics: [{ label: "acc", value: 98.1, unit: "pct", delta_text: "+1.20%" }],
+        },
+      ],
+    };
+    const tipEl = document.createElement("div");
+    const origCreate = document.createElement;
+    document.createElement = (tag) => (tag === "div" ? tipEl : origCreate(tag));
+    const el = document.createElement("circle");
+    el.setAttribute("data-inspect-node", "c1");
+    el.setAttribute("data-tip", "剪枝方案 A");
+    G.tipShow(el, 10, 20);
+    assert.equal((tipEl.innerHTML.match(/剪枝方案 A/g) || []).length, 1);
+    assert.match(tipEl.innerHTML, /★ 剪枝方案 A/);
+    assert.match(tipEl.innerHTML, /移除冗余通道/);
+    assert.match(tipEl.innerHTML, /\+1\.20%/);
   });
 });

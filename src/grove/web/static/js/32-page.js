@@ -230,7 +230,10 @@
   function nodeBar(node) {
     if (!node) return pageBar("节点", "", "");
     const stage = node.stage && node.stage.label ? `<span class="stage">${esc(node.stage.label)}</span>` : "";
-    return pageBar(node.title || node.id, idTag(node.id), `${chip(node.state)}${stage}`);
+    const apply = node.apply_command
+      ? `<button type="button" class="btn-ctl" data-copy="${esc(node.apply_command)}" title="${esc(node.apply_command)}">${icon("copy", 13)}复制 apply</button>`
+      : "";
+    return pageBar(node.title || node.id, idTag(node.id), `${apply}${chip(node.state)}${stage}`);
   }
 
   function nodeBody(node) {
@@ -245,13 +248,16 @@
     const activeStage = detail.activeCurveTaskOf
       ? detail.activeCurveTaskOf(node, route.current.get("stage"))
       : detail.evaluationOf(node);
+    const nodePanels = detail.nodePanelsSection ? detail.nodePanelsSection(node) : "";
     const artifacts = detail.nodeArtifactsCard ? detail.nodeArtifactsCard(node, tasks) : "";
+    const steps = detail.expandedStepsCard ? detail.expandedStepsCard(node, tasks) : stepsCard(tasks);
     return `<div class="container page" data-key="page:node">
       ${result}
       ${liveCompanion}
+      ${nodePanels}
       ${chartsCard((activeStage || {}).task_id, stages)}
       ${artifacts}
-      ${stepsCard(tasks)}
+      ${steps}
     </div>`;
   }
 
@@ -375,8 +381,11 @@
     return `<div class="sec-empty">${single ? "单文件模式没有 Git 差异：这一步的改动就是上面的交付文件。" : "没有记录到代码改动。"}</div>${hint}`;
   }
 
-  // The last lines of a script's log; the entry above opens the whole of it
+  // The last lines of a script's log; 0-stdout pure JSON scripts show command + output.json KV table
   function logBox(d) {
+    if (d.is_silent_json && detail.silentJsonBlock) {
+      return `<div class="page-sec"><div class="page-sec-t">脚本输出（纯 JSON）</div>${detail.silentJsonBlock(d, d)}</div>`;
+    }
     const total = d.log_total_lines;
     const said = total ? `最后 ${Math.min(40, total)} 行，共 ${fmtNum(total)} 行` : "";
     return `<div class="page-sec"><div class="page-sec-t">日志输出<span class="sec-n">${said}</span></div><pre class="code-box">${esc(d.log_tail || "（暂无输出）")}</pre></div>`;
@@ -450,11 +459,14 @@
     );
   }
 
-  // A node of the canvas opens its page where the run has the facts of it; what is not such a node (a band, a
-  // group of tasks) opens the tasks it points at
-  function openCanvasItem(el) {
+  // A node of the canvas opens the drawer on run tabs (Ctrl/Cmd+click jumps straight to the node page)
+  function openCanvasItem(el, _t, ev) {
     const nodeId = el.getAttribute("data-node-id") || el.getAttribute("data-step-id") || "";
     if (nodeId && detail.nodeData(nodeId)) {
+      if (route.current.view === "run" && G.drawer && G.drawer.inspect && !(ev && (ev.ctrlKey || ev.metaKey))) {
+        G.drawer.inspect(nodeId, el);
+        return;
+      }
       detail.openNode(nodeId);
       return;
     }

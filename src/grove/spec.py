@@ -212,16 +212,42 @@ class PanelType(StrEnum):
     SLOPE = "slope"
     # Sequential process canvas (1)
     STEPS = "steps"
+    # Atomic composable canvas & extended panels
+    GRAPH = "graph"
+    HEATMAP = "heatmap"
+    DISTRIBUTION = "distribution"
+    IMAGE = "image"
+    GALLERY = "gallery"
 
 
 PANEL_TYPES: Final[tuple[str, ...]] = tuple(member.value for member in PanelType)
 
 PANEL_ENVELOPE_KEYS: Final[frozenset[str]] = frozenset(
-    {"id", "type", "data", "title", "overline", "span", "height", "caption", "tools"}
+    {"id", "type", "data", "title", "overline", "span", "height", "caption", "tools", "place", "order", "views"}
 )
+VALID_PANEL_PLACES: Final[tuple[str, ...]] = ("overview", "charts", "tables", "attachments")
 MAX_PANEL_POINTS: Final[int] = 2000
 VALID_AXIS_DIRECTIONS: Final[tuple[str, ...]] = ("min", "max")
 VALID_STEP_EDGE_KINDS: Final[tuple[str, ...]] = ("exit", "loop", "on_error")
+VALID_GRAPH_GROUP_KINDS: Final[tuple[str, ...]] = ("phase", "lane", "cluster")
+VALID_GRAPH_LAYOUTS: Final[tuple[str, ...]] = ("flow", "generations", "lanes", "grid")
+VALID_GRAPH_NODE_KINDS: Final[tuple[str, ...]] = ("step", "candidate", "gate", "start", "end", "summary")
+VALID_GRAPH_EDGE_KINDS: Final[tuple[str, ...]] = ("flow", "parent", "ref", "loop", "on_error", "spawn", "merge")
+
+DELIVERABLE_KINDS: Final[tuple[str, ...]] = ("code", "doc", "image", "data", "table", "json", "markdown")
+MEDIA_IMAGE_EXTENSIONS: Final[tuple[str, ...]] = (".png", ".jpg", ".jpeg", ".webp", ".svg")
+MAX_MEDIA_FILE_BYTES: Final[int] = 5 * 1024 * 1024
+MAX_ARCHIVE_MEDIA_BYTES: Final[int] = 20 * 1024 * 1024
+
+
+def deliverable_rel_path(entry: Any) -> str:
+    """Extract the relative path string from a deliverable entry (plain string or typed mapping)."""
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, Mapping):
+        raw = entry.get("path")
+        return str(raw) if raw is not None else ""
+    return ""
 
 
 class ColorRole(StrEnum):
@@ -521,14 +547,18 @@ __all__ = [
     "DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS",
     "DEFAULT_WAIT_SECONDS",
     "DEFAULT_WATCH_TIMEOUT_SECONDS",
+    "DELIVERABLE_KINDS",
     "FORBIDDEN_DELIVERABLE_PREFIXES",
     "GROVE_HOME_ENV",
     "GUARD_SENTINEL_NAME",
     "INSTALL_SCOPE_PROJECT",
     "INSTALL_SCOPE_USER",
+    "MAX_ARCHIVE_MEDIA_BYTES",
+    "MAX_MEDIA_FILE_BYTES",
     "MAX_PANEL_POINTS",
     "MAX_WAIT_SECONDS",
     "MCP_TOOL_NAMES",
+    "MEDIA_IMAGE_EXTENSIONS",
     "PACKAGE_VERSION",
     "PANEL_ENVELOPE_KEYS",
     "PANEL_TYPES",
@@ -539,7 +569,12 @@ __all__ = [
     "SPEC_VERSION",
     "TERMINAL_RUN_STATUSES",
     "VALID_AXIS_DIRECTIONS",
+    "VALID_GRAPH_EDGE_KINDS",
+    "VALID_GRAPH_GROUP_KINDS",
+    "VALID_GRAPH_LAYOUTS",
+    "VALID_GRAPH_NODE_KINDS",
     "VALID_NODE_STATES",
+    "VALID_PANEL_PLACES",
     "VALID_STEP_EDGE_KINDS",
     "ArtifactKind",
     "CodeCaptureMode",
@@ -558,6 +593,7 @@ __all__ = [
     "TaskKind",
     "TaskStatus",
     "WatchEventKind",
+    "deliverable_rel_path",
     "guard_is_on",
     "is_compatible_spec_version",
     "parse_duration_seconds",

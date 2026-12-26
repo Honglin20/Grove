@@ -81,12 +81,27 @@ def render_controls(tools: Sequence[Mapping[str, Any]] | None) -> str:
     return "".join(out)
 
 
+def render_view_tabs(views: Sequence[Mapping[str, Any]], *, active: int = 0) -> str:
+    """Segmented tab switcher buttons controlling pre-rendered ``.gview`` panels."""
+    btns: list[str] = []
+    for idx, view in enumerate(views):
+        is_on = idx == active
+        cls = "seg-btn on" if is_on else "seg-btn"
+        pressed = "true" if is_on else "false"
+        lbl = str(view.get("label") or f"视图 {idx + 1}")
+        btns.append(
+            f'<button type="button" class="{cls}" data-panel-view="{idx}" aria-pressed="{pressed}">{esc(lbl)}</button>'
+        )
+    return f'<div class="seg seg-views" role="tablist">{"".join(btns)}</div>'
+
+
 def wrap_card(
     panel: Mapping[str, Any],
     body_html: str,
     *,
     legend_html: str = "",
     tools_html: str = "",
+    badge: str = "",
 ) -> str:
     """A panel card: a title, controls, the drawing and its legend.
 
@@ -100,10 +115,11 @@ def wrap_card(
     data = panel.get("data") if isinstance(panel.get("data"), Mapping) else {}
 
     header_inner = ""
-    if title or tools_html:
+    if title or tools_html or badge:
         t_html = f"<h3>{esc(title)}</h3>" if title else ""
+        b_html = f'<span class="gbadge gbadge-media">{esc(badge)}</span>' if badge else ""
         tl_html = f'<div class="gtools">{tools_html}</div>' if tools_html else ""
-        header_inner = f'<header class="gh"><div class="ght">{t_html}</div>{tl_html}</header>'
+        header_inner = f'<header class="gh"><div class="ght">{t_html}{b_html}</div>{tl_html}</header>'
 
     if data.get("sampled"):
         item = '<span class="lg sampled"><i class="sampled"></i><span>已抽样</span></span>'
@@ -122,5 +138,6 @@ __all__ = [
     "column_label",
     "render_controls",
     "render_legend",
+    "render_view_tabs",
     "wrap_card",
 ]

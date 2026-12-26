@@ -11,8 +11,8 @@ from typing import Any
 from grove.plot.charts._card import render_legend
 from grove.plot.charts._conf import axis_conf, conf_range, finite
 from grove.plot.charts._frame import CollisionMap, PlotFrame
-from grove.plot.charts._numbers import decimals, nice_ticks, text_px_width
-from grove.plot.charts._svg import LANE_PALETTE, svg_circle, svg_path, svg_text
+from grove.plot.charts._numbers import decimals, fmt_sig, nice_ticks, text_px_width
+from grove.plot.charts._svg import LANE_PALETTE, hit_circle, hit_group, svg_circle, svg_path, svg_text
 from grove.plot.charts._text import place_text, reserve_polyline
 from grove.plot.tokens import token_color
 
@@ -218,11 +218,24 @@ def render_slope(data: Mapping[str, Any], width: int = 560, height: int = 340) -
     _draw_shafts(drw, geo=geo)
     _draw_row_labels(drw, geo=geo)
 
+    hits: list[str] = []
+    from_lbl = str(data.get("from_label") or "前")
+    to_lbl = str(data.get("to_label") or "后")
+    for (r, (ax_, ay_), (bx_, by_)), (_r2, px, py, ex, ey, _role) in zip(rows, geo, strict=True):
+        nid_raw = r.get("node") or r.get("id")
+        nid = nid_raw.strip() if isinstance(nid_raw, str) and nid_raw.strip() else None
+        lbl = str(r.get("label") or "")
+        tip = (
+            f"{lbl}\n{from_lbl} ({fmt_sig(ax_, 4)}, {fmt_sig(ay_, 4)})\n{to_lbl} ({fmt_sig(bx_, 4)}, {fmt_sig(by_, 4)})"
+        )
+        hits.append(hit_circle(px, py, tip, node=nid))
+        hits.append(hit_circle(ex, ey, tip, node=nid))
+    out.append(hit_group(hits))
     out.append("</svg>")
     return "".join(out), render_legend(
         [
-            ("ring", "ink", str(data.get("from_label") or "前"), None),
-            ("dot", "ink3", str(data.get("to_label") or "后"), None),
+            ("ring", "ink", from_lbl, None),
+            ("dot", "ink3", to_lbl, None),
         ]
     )
 

@@ -16,7 +16,7 @@ from grove.runtime._atomic import replace_file
 from grove.runtime._contracts import RunRow, TaskRow
 from grove.runtime._proc import NO_WINDOW
 from grove.runtime.store import SQLiteStore, write_text_atomic
-from grove.spec import TaskKind, TaskStatus
+from grove.spec import TaskKind, TaskStatus, deliverable_rel_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +93,12 @@ def _collect_deliverable_pairs(
     task_row: TaskRow,
 ) -> list[tuple[str, Path, Path]]:
     """Collect validated ``(rel_path, src_path, dst_path)`` pairs for a deliverable-backed task."""
-    declared = [str(x) for x in json.loads(task_row.deliverables_json or "[]") if str(x).strip()]
+    raw_declared = json.loads(task_row.deliverables_json or "[]")
+    declared = (
+        [rel for rel in (deliverable_rel_path(x).strip() for x in raw_declared) if rel]
+        if isinstance(raw_declared, list)
+        else []
+    )
     rel_files: list[str] = []
     for rel in declared:
         src_cand = (task_dir / rel).resolve()

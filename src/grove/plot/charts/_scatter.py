@@ -25,6 +25,7 @@ from grove.plot.charts._svg import (
     text_role,
 )
 from grove.plot.charts._targets import scatter_targets
+from grove.spec import COMPARISON_SERIES_PALETTE
 
 
 @dataclass(frozen=True)
@@ -38,26 +39,76 @@ class _ScatterDrawing:
     pts: list[dict[str, Any]]
     base: Mapping[str, Any] | None
     cons: Mapping[str, Any] | None
+    refs: list[dict[str, Any]]
     at_most: bool
     xconf: dict[str, Any]
     yconf: dict[str, Any]
+    radii: list[float]
+    group_map: dict[str, tuple[int, str]]
+
+
+def _is_finite_num(raw: Any) -> bool:
+    return not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(float(raw))
+
+
+def _resolve_groups(pts: list[dict[str, Any]]) -> dict[str, tuple[int, str]]:
+    """Assign each distinct point group name a stable layer index and palette color role."""
+    groups: dict[str, tuple[int, str]] = {}
+    for q in pts:
+        if q.get("feasible") is False:
+            continue
+        raw_g = q.get("group")
+        if isinstance(raw_g, str) and raw_g.strip():
+            gname = raw_g.strip()
+            if gname not in groups:
+                idx = len(groups)
+                groups[gname] = (idx, COMPARISON_SERIES_PALETTE[idx % len(COMPARISON_SERIES_PALETTE)])
+    return groups
+
+
+def _resolve_radii(pts: list[dict[str, Any]]) -> list[float]:
+    """Normalize optional ``size`` values into circle radii in ``[3.6, 8.2]``."""
+    sizes = [float(q["size"]) for q in pts if _is_finite_num(q.get("size"))]
+    if not sizes:
+        return [4.6 if q.get("front") else (4.0 if q.get("feasible") is False else 4.2) for q in pts]
+    s_lo, s_hi = min(sizes), max(sizes)
+    out: list[float] = []
+    for q in pts:
+        if _is_finite_num(q.get("size")):
+            if s_hi <= s_lo:
+                out.append(5.2)
+            else:
+                norm = (float(q["size"]) - s_lo) / (s_hi - s_lo)
+                out.append(3.6 + norm * (8.2 - 3.6))
+        else:
+            out.append(4.4)
+    return out
 
 
 def _scatter_legend(
     has_recorded_front: bool,
     has_multi_dimensional_front: bool,
+    has_out_pts: bool,
+    group_map: dict[str, tuple[int, str]],
     baseline_label: str | None,
     constraint_drawn: bool,
 ) -> list[tuple[str, str, str, str | None]]:
     """What the dots and rings of a scatter chart mean: an entry for each thing drawn."""
     items: list[tuple[str, str, str, str | None]] = []
-    if has_recorded_front:
+    if group_map:
+        for gname, (g_idx, role) in group_map.items():
+            items.append(("dot", role, gname, f"group-{g_idx}"))
+        if has_recorded_front:
+            items.append(("dot", "primary", "非支配前沿", "front-pts"))
+    elif has_recorded_front:
         items.append(("dot", "primary", "非支配前沿", "front-pts"))
         if has_multi_dimensional_front:
             items.append(("ring", "primary", "多维前沿成员", "front-pts"))
         items.append(("ring", "dim", "其他候选", "other-pts"))
     else:
         items.append(("ring", "dim", "候选点", "other-pts"))
+    if has_out_pts:
+        items.append(("ring", "faint", "超出约束候选", "out-pts"))
     if baseline_label is not None:
         items.append(("diam", "baseline", baseline_label, "baseline"))
     if constraint_drawn:
@@ -67,20 +118,18 @@ def _scatter_legend(
 
 def _take_in(rng: list[float], value: Any, near: tuple[float, float], pad: float) -> None:
     """Widen one end of a range, in place, to take in ``value`` when it lies not far beyond the points."""
-    if isinstance(value, (int, float)) and near[0] <= float(value) <= near[1]:
+    if _is_finite_num(value) and near[0] <= float(value) <= near[1]:
         v = float(value)
         rng[0], rng[1] = min(rng[0], v - pad * 0.6), max(rng[1], v + pad * 0.6)
 
 
 def _plot_ranges(
-    pts: list[dict[str, Any]], cons: Mapping[str, Any] | None, base: Mapping[str, Any] | None = None
+    pts: list[dict[str, Any]],
+    cons: Mapping[str, Any] | None,
+    base: Mapping[str, Any] | None = None,
+    refs: list[dict[str, Any]] | None = None,
 ) -> tuple[list[float], list[float], bool]:
-    """The ends of both axes with air around the points, widened to take in a nearby constraint line and a
-    nearby baseline.
-
-    ``at_most`` says which side of the constraint line lies out of bounds. Something nearby lies within 2.5
-    air-widths of the points; a baseline farther out is called out from the edge of the frame instead.
-    """
+    """Axis ranges with air around all points, widened for nearby constraint, baseline, and ref lines."""
     xs = [float(q["x"]) for q in pts]
     ys = [float(q["y"]) for q in pts]
     px_pad = (max(xs) - min(xs)) * 0.18 or abs(min(xs)) * 0.08 or 1.0
@@ -95,16 +144,16 @@ def _plot_ranges(
     if base is not None:
         _take_in(xr, base.get("x"), near_x, px_pad)
         _take_in(yr, base.get("y"), near_y, py_pad)
+    for ref in refs or ():
+        _take_in(xr, ref.get("x"), near_x, px_pad)
+        _take_in(yr, ref.get("y"), near_y, py_pad)
     return xr, yr, at_most
 
 
 def _draw_constraint(drw: _ScatterDrawing, *, at_most: bool) -> tuple[bool, float | None]:
-    """The constraint line with the out-of-bounds side tinted, and its label placed inside the frame.
-
-    Whether the line was drawn, and where it sits, come back so the callout and the legend can mind them.
-    """
+    """The constraint line with the out-of-bounds side tinted, and its label placed inside the frame."""
     frame, cmap, parts, cons = drw.frame, drw.cmap, drw.parts, drw.cons
-    if not (cons and isinstance(cons.get("value"), (int, float))):
+    if not (cons and _is_finite_num(cons.get("value"))):
         return False, None
     cv = float(cons["value"])
     if not (frame.xr[0] <= cv <= frame.xr[1]):
@@ -123,6 +172,73 @@ def _draw_constraint(drw: _ScatterDrawing, *, at_most: bool) -> tuple[bool, floa
     return True, bx
 
 
+def _clip_linear_segment(
+    frame: PlotFrame, slope: float, intercept: float
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Clip ``y = slope * x + intercept`` to the plot frame's data rectangle."""
+    x_lo, x_hi = frame.xr
+    y_lo, y_hi = frame.yr
+    pts: list[tuple[float, float]] = []
+    for xv in (x_lo, x_hi):
+        yv = slope * xv + intercept
+        if y_lo - 1e-9 <= yv <= y_hi + 1e-9:
+            pts.append((xv, max(y_lo, min(y_hi, yv))))
+    if abs(slope) > 1e-12:
+        for yv in (y_lo, y_hi):
+            xv = (yv - intercept) / slope
+            if x_lo - 1e-9 <= xv <= x_hi + 1e-9:
+                pts.append((max(x_lo, min(x_hi, xv)), yv))
+    uniq: list[tuple[float, float]] = []
+    for p in pts:
+        if all(math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-9 for q in uniq):
+            uniq.append(p)
+    if len(uniq) < 2:
+        return None
+    uniq.sort()
+    return uniq[0], uniq[-1]
+
+
+def _draw_ref_label(drw: _ScatterDrawing, lx: float, ly: float, label: str, anchor: str, role: str) -> None:
+    if not label:
+        return
+    box = drw.cmap.text_box(lx, ly, label, anchor=anchor)
+    if drw.cmap.collision_cost(box) < 1.5:
+        drw.cmap.add_reserved_box(*box, as_label=True)
+        drw.parts.append(svg_text(lx, ly, label, "ann", anchor, role=role))
+
+
+def _draw_refs(drw: _ScatterDrawing) -> None:
+    """Draw horizontal, vertical, and linear reference lines from ``data.refs``."""
+    if not drw.refs:
+        return
+    frame, parts = drw.frame, drw.parts
+    parts.append('<g data-layer="refs">')
+    for ref in drw.refs:
+        role = str(ref.get("role") or "dim")
+        dash = str(ref.get("dash") or "5 4")
+        label = str(ref.get("label") or "")
+        if _is_finite_num(ref.get("y")):
+            rv = float(ref["y"])
+            if frame.yr[0] <= rv <= frame.yr[1]:
+                ry = frame.y(rv)
+                parts.append(svg_line(frame.x0, ry, frame.x1, ry, "ref", role=role, dash=dash, sw=1.2, op=0.72))
+                _draw_ref_label(drw, frame.x1 - 4.0, ry - 6.0, label, "end", role)
+        elif _is_finite_num(ref.get("x")):
+            rv = float(ref["x"])
+            if frame.xr[0] <= rv <= frame.xr[1]:
+                rx = frame.x(rv)
+                parts.append(svg_line(rx, frame.y1, rx, frame.y0, "ref", role=role, dash=dash, sw=1.2, op=0.72))
+                _draw_ref_label(drw, rx + 5.0, frame.y1 + 14.0, label, "start", role)
+        elif _is_finite_num(ref.get("slope")) and _is_finite_num(ref.get("intercept")):
+            seg = _clip_linear_segment(frame, float(ref["slope"]), float(ref["intercept"]))
+            if seg is not None:
+                (x1, y1), (x2, y2) = seg
+                px1, py1, px2, py2 = frame.x(x1), frame.y(y1), frame.x(x2), frame.y(y2)
+                parts.append(svg_line(px1, py1, px2, py2, "ref", role=role, dash=dash, sw=1.2, op=0.68))
+                _draw_ref_label(drw, px2 - 6.0, py2 + 14.0, label, "end", role)
+    parts.append("</g>")
+
+
 def _dominates(sx: float, sy: float, b: Mapping[str, Any], a: Mapping[str, Any]) -> bool:
     """Whether ``b`` is at least as good as ``a`` on both axes and better on one, better being the direction
     each axis names."""
@@ -134,18 +250,16 @@ def _dominates(sx: float, sy: float, b: Mapping[str, Any], a: Mapping[str, Any])
 def _frontier(
     pts: list[dict[str, Any]], frame: PlotFrame, *, xconf: Mapping[str, Any], yconf: Mapping[str, Any]
 ) -> tuple[set[int], list[tuple[float, float]], list[tuple[float, float, float, float]], bool]:
-    """The non-dominated frontier of the points as an ordered staircase, and the boxes its steps cover.
-
-    Also whether any point is a recorded front member, which decides how the points are drawn.
-    """
+    """The non-dominated frontier across feasible points as an ordered staircase."""
     sx = -1.0 if xconf.get("direction", "min") == "min" else 1.0
     sy = -1.0 if yconf.get("direction", "max") == "min" else 1.0
-    has_recorded_front = any(bool(q.get("front")) for q in pts)
+    feasible_idxs = [idx for idx, q in enumerate(pts) if q.get("feasible") is not False]
+    has_recorded_front = any(bool(pts[idx].get("front")) for idx in feasible_idxs)
 
     nd_indices = {
         idx
-        for idx, q in enumerate(pts)
-        if not any(j != idx and _dominates(sx, sy, other, q) for j, other in enumerate(pts))
+        for idx in feasible_idxs
+        if not any(j != idx and _dominates(sx, sy, pts[j], pts[idx]) for j in feasible_idxs)
     }
     ordered_nd = sorted(nd_indices, key=lambda idx: (-sx * float(pts[idx]["x"]), -sy * float(pts[idx]["y"])))
     edge_pts: list[tuple[float, float]] = []
@@ -191,8 +305,15 @@ def _callout_box_candidates(frame: PlotFrame, *, tw: float, box_h: float) -> lis
     ]
 
 
-def _outside_callout(drw: _ScatterDrawing, btxt: str, *, dx_dir: int, dy_dir: int,
-                     stair_segs: list[tuple[float, float, float, float]], cons_x: float | None) -> None:
+def _outside_callout(
+    drw: _ScatterDrawing,
+    btxt: str,
+    *,
+    dx_dir: int,
+    dy_dir: int,
+    stair_segs: list[tuple[float, float, float, float]],
+    cons_x: float | None,
+) -> None:
     """A pill naming a baseline that lies outside the frame, in the corner it points in from."""
     frame, cmap, parts = drw.frame, drw.cmap, drw.parts
     box_h = 26.0
@@ -231,8 +352,6 @@ def _outside_callout(drw: _ScatterDrawing, btxt: str, *, dx_dir: int, dy_dir: in
     )
 
 
-# Half the diagonal of the baseline's diamond: above the 14 px up to which the page counts a mark as something
-# a label must keep clear of, and unlike every candidate's circle
 _BASELINE_MARK_UNITS: float = 7.0
 
 
@@ -241,15 +360,15 @@ def _diamond_d(cx: float, cy: float, r: float) -> str:
     return f"M{cx:.1f},{cy - r:.1f} L{cx + r:.1f},{cy:.1f} L{cx:.1f},{cy + r:.1f} L{cx - r:.1f},{cy:.1f} Z"
 
 
-def _draw_baseline(drw: _ScatterDrawing, *, stair_segs: list[tuple[float, float, float, float]],
-                   cons_x: float | None) -> bool:
-    """The baseline marked inside the frame, or called out from the edge when it lies outside.
-
-    Inside, it is a hollow diamond with dashed guides to both axes: no candidate is drawn that way. Whether it
-    was inside comes back: the legend then says `（在图外）`.
-    """
+def _draw_baseline(
+    drw: _ScatterDrawing,
+    *,
+    stair_segs: list[tuple[float, float, float, float]],
+    cons_x: float | None,
+) -> bool:
+    """The baseline marked inside the frame, or called out from the edge when it lies outside."""
     frame, cmap, parts, base = drw.frame, drw.cmap, drw.parts, drw.base
-    if not (base and isinstance(base.get("x"), (int, float)) and isinstance(base.get("y"), (int, float))):
+    if not (base and _is_finite_num(base.get("x")) and _is_finite_num(base.get("y"))):
         return True
     bx_v, by_v = float(base["x"]), float(base["y"])
     b_name = baseline_name(base.get("label"))
@@ -284,31 +403,68 @@ def _draw_baseline(drw: _ScatterDrawing, *, stair_segs: list[tuple[float, float,
     return base_inside
 
 
-def _draw_points(drw: _ScatterDrawing, *, nd_indices: set[int],
-                 has_recorded_front: bool) -> tuple[list[dict[str, Any]], str, str]:
-    """Every point drawn into its layer, and their labels gathered into clusters of near-coincident candidates.
+def _render_one_point(
+    q: Mapping[str, Any],
+    *,
+    cx: float,
+    cy: float,
+    r: float,
+    idx: int,
+    nd_indices: set[int],
+    has_recorded_front: bool,
+    group_map: Mapping[str, tuple[int, str]],
+) -> tuple[str, str, bool]:
+    """Return ``(layer_key, circle_svg, is_front)`` for one scatter point."""
+    if q.get("feasible") is False:
+        return "out-pts", svg_circle(cx, cy, r, "ringdot out-pt", stroke="faint", sw=1.4, op=0.65), False
+    is_front = bool(q.get("front"))
+    raw_g = q.get("group")
+    g_info = group_map.get(raw_g.strip()) if (isinstance(raw_g, str) and raw_g.strip()) else None
+    if g_info is not None:
+        g_idx, g_role = g_info
+        stroke = "primary" if is_front else "surface"
+        sw = 2.0 if is_front else 1.0
+        return f"group-{g_idx}", svg_circle(cx, cy, r, "dot", role=g_role, stroke=stroke, sw=sw, op=0.88), is_front
+    if is_front and idx in nd_indices:
+        return "front-pts", svg_circle(cx, cy, r, "dot", role="primary", stroke="surface", sw=1.3), True
+    if is_front:
+        return "front-pts", svg_circle(cx, cy, r, "ringdot", stroke="primary", sw=2.0), True
+    stroke = str(q.get("role") or "dim") if not has_recorded_front else "dim"
+    sw = 1.8 if not has_recorded_front else 1.6
+    return "other-pts", svg_circle(cx, cy, r, "ringdot", stroke=stroke, sw=sw), False
 
-    The two finished layers come back to be appended with the other points under the front points.
-    """
-    frame, pts = drw.frame, drw.pts
+
+def _draw_points(
+    drw: _ScatterDrawing,
+    *,
+    nd_indices: set[int],
+    has_recorded_front: bool,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Draw points into their layers (out-pts, group-N / other-pts, front-pts) and cluster labels."""
+    frame, pts, radii, group_map = drw.frame, drw.pts, drw.radii, drw.group_map
     clusters: list[dict[str, Any]] = []
-    front_svg: list[str] = ['<g data-layer="front-pts">']
-    other_svg: list[str] = ['<g data-layer="other-pts">']
+    buckets: dict[str, list[str]] = {"out-pts": [], "other-pts": [], "front-pts": []}
+    for g_idx, _ in group_map.values():
+        buckets[f"group-{g_idx}"] = []
+    point_layers: list[str] = []
 
     for idx, q in enumerate(pts):
         cx, cy = frame.x(float(q["x"])), frame.y(float(q["y"]))
-        is_front = bool(q.get("front"))
-        if not has_recorded_front:
-            other_svg.append(svg_circle(cx, cy, 4.4, "ringdot", stroke=str(q.get("role") or "dim"), sw=1.8))
-        elif is_front and idx in nd_indices:
-            front_svg.append(svg_circle(cx, cy, 4.6, "dot", role="primary", stroke="surface", sw=1.3))
-        elif is_front:
-            front_svg.append(svg_circle(cx, cy, 4.6, "ringdot", stroke="primary", sw=2.0))
-        else:
-            other_svg.append(svg_circle(cx, cy, 4.0, "ringdot", stroke="dim", sw=1.6))
+        layer, markup, is_front = _render_one_point(
+            q,
+            cx=cx,
+            cy=cy,
+            r=radii[idx],
+            idx=idx,
+            nd_indices=nd_indices,
+            has_recorded_front=has_recorded_front,
+            group_map=group_map,
+        )
+        buckets[layer].append(markup)
+        point_layers.append(layer)
 
         lbl_str = str(q.get("label") or q.get("id") or "")
-        if not lbl_str:
+        if not lbl_str or layer == "out-pts":
             continue
         merged = False
         if not is_front:
@@ -320,9 +476,9 @@ def _draw_points(drw: _ScatterDrawing, *, nd_indices: set[int],
         if not merged:
             clusters.append({"cx": cx, "cy": cy, "ids": [lbl_str], "key": is_front})
 
-    front_svg.append("</g>")
-    other_svg.append("</g>")
-    return clusters, "".join(other_svg), "".join(front_svg)
+    order = ["out-pts", "other-pts", *(f"group-{g_idx}" for g_idx, _ in group_map.values()), "front-pts"]
+    layers_html = [f'<g data-layer="{key}">{"".join(buckets[key])}</g>' for key in order if buckets[key]]
+    return clusters, layers_html, point_layers
 
 
 def _place_point_labels(drw: _ScatterDrawing, *, clusters: list[dict[str, Any]]) -> None:
@@ -343,10 +499,11 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
 
     base = data.get("baseline") if isinstance(data.get("baseline"), Mapping) else None
     cons = data.get("constraint") if isinstance(data.get("constraint"), Mapping) else None
+    refs = [dict(r) for r in (data.get("refs") or ()) if isinstance(r, Mapping)]
     xconf = {"label": data["x"]} if isinstance(data.get("x"), str) else dict(data.get("x") or {})
     yconf = {"label": data["y"]} if isinstance(data.get("y"), str) else dict(data.get("y") or {})
 
-    xr, yr, at_most = _plot_ranges(pts, cons, base)
+    xr, yr, at_most = _plot_ranges(pts, cons, base, refs)
     xt = nice_ticks(xr[0], xr[1], 5)
     yt = nice_ticks(yr[0], yr[1], 5)
     frame = PlotFrame(
@@ -359,6 +516,8 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
     cmap = CollisionMap(width, height)
     dx_dec = decimals(frame.xr[0], frame.xr[1])
     dy_dec = decimals(frame.yr[0], frame.yr[1])
+    radii = _resolve_radii(pts)
+    group_map = _resolve_groups(pts)
 
     out: list[str] = [
         frame.open_svg(),
@@ -372,18 +531,27 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
         ),
     ]
     drw = _ScatterDrawing(
-        parts=out, cmap=cmap, frame=frame, pts=pts, base=base, cons=cons, at_most=at_most, xconf=xconf, yconf=yconf,
+        parts=out,
+        cmap=cmap,
+        frame=frame,
+        pts=pts,
+        base=base,
+        cons=cons,
+        refs=refs,
+        at_most=at_most,
+        xconf=xconf,
+        yconf=yconf,
+        radii=radii,
+        group_map=group_map,
     )
 
-    # Register all point markers first
-    for q in pts:
-        cmap.add_marker_circle(frame.x(float(q["x"])), frame.y(float(q["y"])), 5.0)
+    for idx, q in enumerate(pts):
+        cmap.add_marker_circle(frame.x(float(q["x"])), frame.y(float(q["y"])), radii[idx] + 1.0)
 
     cons_drawn, cons_x = _draw_constraint(drw, at_most=at_most)
+    _draw_refs(drw)
 
-    # Frontier staircase (computed before the baseline callout so the callout avoids the staircase)
     nd_indices, edge_pts, stair_segs, has_recorded_front = _frontier(pts, frame, xconf=xconf, yconf=yconf)
-
     base_inside = _draw_baseline(drw, stair_segs=stair_segs, cons_x=cons_x)
 
     if len(edge_pts) >= 2:
@@ -393,22 +561,45 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
             + "</g>"
         )
 
-    # Points, then their clustered non-overlapping labels
-    clusters, other_html, front_html = _draw_points(drw, nd_indices=nd_indices, has_recorded_front=has_recorded_front)
-    out.append(other_html)
-    out.append(front_html)
+    clusters, layers_html, point_layers = _draw_points(
+        drw, nd_indices=nd_indices, has_recorded_front=has_recorded_front
+    )
+    out.extend(layers_html)
     _place_point_labels(drw, clusters=clusters)
 
-    # Pointer targets for the tooltip of the page: one per point, named by the two axes
-    out.append(hit_group(scatter_targets(
-        frame, pts, x_name=str(xconf.get("label") or "x"), y_name=str(yconf.get("label") or "y")
-    )))
-
+    out.append(
+        hit_group(
+            scatter_targets(
+                frame,
+                pts,
+                x_name=str(xconf.get("label") or "x"),
+                y_name=str(yconf.get("label") or "y"),
+                point_layers=point_layers,
+            )
+        )
+    )
     out.append("</svg>")
 
-    on_front_only = any(bool(q.get("front")) and idx not in nd_indices for idx, q in enumerate(pts))
+    has_ungrouped_front = any(
+        q.get("feasible") is not False
+        and bool(q.get("front"))
+        and not (isinstance(q.get("group"), str) and q["group"].strip())
+        for q in pts
+    )
+    has_out_pts = any(q.get("feasible") is False for q in pts)
+    on_front_only = any(
+        q.get("feasible") is not False and bool(q.get("front")) and idx not in nd_indices for idx, q in enumerate(pts)
+    )
     baseline_label = None if not base else baseline_name(base.get("label")) + ("" if base_inside else "（在图外）")
-    return "".join(out), render_legend(_scatter_legend(has_recorded_front, on_front_only, baseline_label, cons_drawn))
+    legend = _scatter_legend(
+        has_recorded_front and (has_ungrouped_front or not group_map),
+        on_front_only,
+        has_out_pts,
+        group_map,
+        baseline_label,
+        cons_drawn,
+    )
+    return "".join(out), render_legend(legend)
 
 
 __all__ = [

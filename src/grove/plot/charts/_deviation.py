@@ -9,7 +9,7 @@ from grove.plot.charts._card import render_legend
 from grove.plot.charts._conf import finite
 from grove.plot.charts._frame import CollisionMap, PlotFrame
 from grove.plot.charts._numbers import decimals, fmt_sig, nice_ticks, text_px_width
-from grove.plot.charts._svg import svg_circle, svg_line, svg_text
+from grove.plot.charts._svg import hit_group, hit_rect, svg_circle, svg_line, svg_text
 from grove.plot.charts._text import fit_text
 
 
@@ -43,6 +43,7 @@ def render_deviation(data: Mapping[str, Any], width: int = 560, height: int = 22
     eps = 0.002 if ref else 1e-6 * max(1.0, *(abs(x["value"]) for x in rows))
     seps = {int(s) for s in (data.get("separators") or ()) if isinstance(s, int) and not isinstance(s, bool)}
     bh = (frame.y0 - frame.y1) / len(rows)
+    hits: list[str] = []
     for i, r in enumerate(rows):
         cy = frame.y1 + (i + 0.5) * bh
         is_ref = i == ref_i
@@ -93,7 +94,12 @@ def render_deviation(data: Mapping[str, Any], width: int = 560, height: int = 22
         out.append(svg_text(frame.x1 + 10.0, cy + 4.0, shown, "val", "start", role=role, size=12.0))
         if i in seps and i:
             out.append(svg_line(8.0, frame.y1 + i * bh, w - 8.0, frame.y1 + i * bh, "gl"))
+        nid_raw = r.get("node") or r.get("id")
+        nid = nid_raw.strip() if isinstance(nid_raw, str) and nid_raw.strip() else None
+        tip = f"{r.get('label') or f'#{i + 1}'}\n{fmt_sig(r['value'], 4)} ({shown})"
+        hits.append(hit_rect(8.0, frame.y1 + i * bh, w - 16.0, bh, tip, node=nid))
 
+    out.append(hit_group(hits))
     out.append("</svg>")
     return "".join(out), render_legend(
         [

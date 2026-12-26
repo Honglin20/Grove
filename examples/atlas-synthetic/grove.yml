@@ -1,0 +1,15 @@
+method: atlas
+run:
+  max_parallel: 4
+inputs:
+  model_paths: ["model.py"]
+  full_train_cmd: ["python3", "eval.py", "--out-dir", "{out_dir}", "--cand-id", "{cand_id}"]
+  latency_cmd: ["python3", "-c", "print(0.25)"]
+  enable_latency: true
+  primary_metric: val_loss
+  primary_direction: min
+  rounds: 2
+  final_top: 2
+  lineages: 3
+  seeds: 2
+  view_min_train: 16

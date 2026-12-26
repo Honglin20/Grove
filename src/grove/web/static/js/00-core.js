@@ -237,9 +237,61 @@ window.Grove = window.Grove || {};
   // ---------- what is under the pointer ----------
 
   const tip = { el: null, current: null };
+  function nodeForInspect(target) {
+    const holder = target.hasAttribute("data-inspect-node")
+      ? target
+      : target.closest && target.closest("[data-inspect-node]");
+    const id = holder ? holder.getAttribute("data-inspect-node") : "";
+    const nodes = (G.store && G.store.run && G.store.run.nodes) || [];
+    if (!id || !nodes.length) return { node: null, holder: null };
+    return { node: nodes.find((n) => n.id === id) || null, holder };
+  }
+  function metricUnitOf(unit) {
+    if (unit === "pct" || unit === "percent") return "%";
+    return unit ? ` ${unit}` : "";
+  }
+  function metricPctText(m) {
+    if (m.delta_text) return m.delta_text;
+    if (!isCount(m.value) || !isCount(m.baseline) || Math.abs(Number(m.baseline)) <= 1e-12) return "";
+    const pct = ((Number(m.value) - Number(m.baseline)) / Math.abs(Number(m.baseline))) * 100;
+    return Math.abs(pct) < 0.005 ? "持平" : `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+  }
+  function metricDeltaLine(m) {
+    if (!m) return "";
+    const val = m.value == null || m.value === "" ? "" : `${fmtScore(m.value)}${metricUnitOf(m.unit)}`;
+    const base = [m.label || m.id || "", val].filter(Boolean).join(" ");
+    const delta = metricPctText(m);
+    if (!delta) return base;
+    return base ? `${base} (${delta})` : delta;
+  }
+  function appendUniqueLine(out, text) {
+    if (text && !out.some((ln) => ln.includes(text))) out.push(text);
+  }
+  function mergeTipTitle(baseLines, title, isStar) {
+    const prefix = isStar ? `★ ${title}` : title;
+    const hasTitle = baseLines.some((ln) => ln.trim() === title || ln.trim() === `★ ${title}`);
+    const out = title && !hasTitle ? [prefix] : [];
+    baseLines.forEach((ln) => out.push(isStar && ln.trim() === title && !out.length ? prefix : ln));
+    return out;
+  }
+  function enrichedTipLines(target, rawText) {
+    const baseLines = rawText ? String(rawText).split("\n").filter(Boolean) : [];
+    const { node, holder } = nodeForInspect(target);
+    if (!node) return baseLines;
+    const isStar = Boolean(
+      node.best || target.hasAttribute("data-milestone") || holder?.hasAttribute("data-milestone"),
+    );
+    const title = String(node.title || node.label || node.id || "").trim();
+    const out = mergeTipTitle(baseLines, title, isStar);
+    const brief = String(node.brief || "").trim();
+    if (brief && brief !== title) appendUniqueLine(out, brief);
+    const deltas = (node.metrics || []).slice(0, 2).map(metricDeltaLine).filter(Boolean);
+    if (deltas.length) appendUniqueLine(out, deltas.join(" · "));
+    return out;
+  }
   function tipShow(target, x, y) {
-    const text = target.getAttribute("data-tip");
-    if (!text) return;
+    const lines = enrichedTipLines(target, target.getAttribute("data-tip") || "");
+    if (!lines.length) return;
     if (!tip.el) {
       tip.el = document.createElement("div");
       tip.el.className = "tip";
@@ -247,10 +299,7 @@ window.Grove = window.Grove || {};
       document.body.appendChild(tip.el);
     }
     if (tip.current !== target) {
-      tip.el.innerHTML = text
-        .split("\n")
-        .map((line) => `<div>${esc(line)}</div>`)
-        .join("");
+      tip.el.innerHTML = lines.map((line) => `<div>${esc(line)}</div>`).join("");
       tip.current = target;
     }
     tip.el.hidden = false;
@@ -273,7 +322,7 @@ window.Grove = window.Grove || {};
   document.addEventListener("pointerover", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element)) return;
-    const target = t.closest("[data-tip]");
+    const target = t.closest("[data-tip], [data-inspect-node]");
     if (target) tipShow(target, ev.clientX, ev.clientY);
     else if (tip.current && !tip.current.contains(t)) tipHide();
   });

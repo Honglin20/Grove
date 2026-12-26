@@ -4,6 +4,8 @@ the conversation of each of its agent dispatches."""
 
 from __future__ import annotations
 
+import json
+import shlex
 import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -26,6 +28,7 @@ from grove.web.files import (
 )
 from grove.web.jobcharts import metrics_charts
 from grove.web.joblog import execution_log_fallback, log_path_of, metrics_regex_of, patterns_of_run, read_job_output
+from grove.web.media import merge_task_deliverables
 from grove.web.nodes import activity_sentence, numeric_items, read_against_baseline
 from grove.web.status import friendly_task_error, task_is_over, task_status
 
@@ -315,25 +318,78 @@ _INTERNAL_TASK_FILES: frozenset[str] = frozenset(
 
 
 def deliverables_of_task(task_dir: Path, names: Any) -> list[dict[str, Any]]:
-    """The files a task promised, plus any non-internal top-level deliverable written in ``task_dir``."""
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    if isinstance(names, list):
-        for rel in names:
-            if not isinstance(rel, str) or not rel.strip():
-                continue
-            seen.add(rel)
-            path = task_dir / rel
-            exists = not path.is_symlink() and path.is_file()
-            out.append({"path": rel, "exists": exists, "size_bytes": path.stat().st_size if exists else 0})
-    if task_dir.is_dir():
-        for entry in sorted(task_dir.iterdir(), key=lambda p: p.name):
-            name = entry.name
-            if name.startswith(".") or name in _INTERNAL_TASK_FILES or name in seen:
-                continue
-            if not entry.is_symlink() and entry.is_file():
-                seen.add(name)
-                out.append({"path": name, "exists": True, "size_bytes": entry.stat().st_size})
+    """The files a task promised, plus ``media.json`` entries and non-internal top-level deliverables."""
+    return merge_task_deliverables(task_dir, names, internal_files=_INTERNAL_TASK_FILES | {"media.json"})
+
+
+_OUTPUT_KV_LIMIT: int = 64
+
+
+def _script_command_text(task_dir: Path, td: Mapping[str, Any]) -> str:
+    """Safely format a read-only command summary from ``command.json`` or task metadata."""
+    cmd_path = task_dir / "command.json"
+    raw: Any = None
+    if cmd_path.is_file() and not cmd_path.is_symlink():
+        try:
+            raw = json.loads(cmd_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            raw = None
+    if raw is None:
+        raw = td.get("command") or td.get("argv")
+    if isinstance(raw, Mapping):
+        for key in ("argv", "command", "cmd"):
+            if raw.get(key):
+                raw = raw[key]
+                break
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        parts = [str(part) for part in raw if part is not None]
+        return shlex.join(parts) if parts else ""
+    if isinstance(raw, str):
+        return raw.strip()
+    return ""
+
+
+def _fmt_kv_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    if isinstance(value, (int, str)):
+        return str(value)
+    if value is None:
+        return "null"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _flatten_output_kv(obj: Any, prefix: str = "", *, depth: int = 0, out: list[dict[str, str]]) -> None:
+    if len(out) >= _OUTPUT_KV_LIMIT or not isinstance(obj, Mapping):
+        return
+    for raw_k, val in obj.items():
+        if len(out) >= _OUTPUT_KV_LIMIT:
+            return
+        key = f"{prefix}.{raw_k}" if prefix else str(raw_k)
+        if isinstance(val, Mapping) and depth < 3 and val:
+            _flatten_output_kv(val, key, depth=depth + 1, out=out)
+        else:
+            out.append({"key": key, "value": _fmt_kv_value(val)})
+
+
+def _script_output_kv(task_dir: Path, td: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Return up to 64 flattened key-value entries from ``output.json`` (fallback to ``td['output_json']``)."""
+    payload: Any = None
+    out_path = task_dir / "output.json"
+    if out_path.is_file() and not out_path.is_symlink():
+        try:
+            payload = json.loads(out_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            payload = None
+    if not isinstance(payload, Mapping):
+        parsed = safe_json_loads(td.get("output_json"), None)
+        payload = parsed if isinstance(parsed, Mapping) else None
+    if payload is None:
+        return []
+    out: list[dict[str, str]] = []
+    _flatten_output_kv(payload, out=out)
     return out
 
 
@@ -452,6 +508,14 @@ def build_task_detail(
     started_at, finished_at = td.get("started_at"), td.get("finished_at")
     plan = read_task_plan(run_dir, task_id)
     title = display_title(str(td["name"]), td.get("title"), plan)
+    script_fields: dict[str, Any] = {}
+    if str(td.get("kind")) == "script":
+        output_kv = _script_output_kv(task_dir, td)
+        script_fields = {
+            "command_text": _script_command_text(task_dir, td),
+            "output_kv": output_kv,
+            "is_silent_json": (log_tail.strip() == "" and bool(output_kv)),
+        }
     return {
         "task_id": td["task_id"],
         "name": td["name"],
@@ -483,6 +547,7 @@ def build_task_detail(
         "log_tail": log_tail,
         "log_total_lines": log_total,
         "has_more_log": log_total > _LOG_TAIL_LINES,
+        **script_fields,
     }
 
 

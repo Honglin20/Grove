@@ -27,16 +27,21 @@
     return `<div class="banner banner-bad" role="alert">${icon("alert", 16)}<div class="banner-body"><b>最近一次事件是任务失败</b><span>${esc(said)}</span></div><button type="button" class="btn" data-open-task="${esc(error.task_id)}">查看任务${icon("arrow-right", 14)}</button></div>`;
   }
 
-  // Where the run is in its procedure: its latest steps, each a button to the process tab
-  function processStrip(strip) {
+  // Where the run is in its procedure: its latest steps, each jumping to process tab (and highlighting its node)
+  function processStrip(strip, run, project) {
     const shown = strip.slice(0, 6);
     const more = Math.max(0, strip.length - shown.length);
     if (!shown.length) return `<span class="empty">流程页上还没有节点</span>`;
     const pills = shown
-      .map(
-        (st) =>
-          `<button type="button" class="pstep-pill" data-tone="${TONE[st.status] || "neutral"}" data-switch-tab="process" title="${esc(st.title || st.label)}"><i class="dot"></i><span class="pill-text">${esc(st.label)}</span></button>`,
-      )
+      .map((st) => {
+        const nid = st.node_id || st.id || "";
+        const inner = `<i class="dot"></i><span class="pill-text">${esc(st.label)}</span>`;
+        if (run && nid && detail.nodeData(nid)) {
+          const href = shell.runHref(run.run_id, "process", { project, inspect: nid });
+          return `<a class="pstep-pill" data-tone="${TONE[st.status] || "neutral"}" href="${esc(href)}" title="${esc(st.title || st.label)}">${inner}</a>`;
+        }
+        return `<button type="button" class="pstep-pill" data-tone="${TONE[st.status] || "neutral"}" data-switch-tab="process" title="${esc(st.title || st.label)}">${inner}</button>`;
+      })
       .join("");
     return (
       pills +
@@ -141,16 +146,23 @@
       </section>`;
   }
 
-  // The run's progress chart, across the whole width
+  // Main chart area: side-by-side progress + scatter when overview_split exists on wide screens
   function progressCard(run) {
+    const split = run.overview_split;
+    if (split && split.progress_html && split.scatter_html && G.layout.width >= 960) {
+      return region(
+        `<div class="ov-split"><div class="ov-split-pane">${String(split.progress_html)}</div><div class="ov-split-pane">${String(split.scatter_html)}</div></div>`,
+        'class="full-span" data-key="ov-split"',
+      );
+    }
     const idx = (run.chart_meta || []).findIndex((c) => c.type === "progress");
     return idx >= 0 ? region(String(run.chart_panels[idx]), 'class="full-span"') : "";
   }
 
-  function processStripCard(run) {
+  function processStripCard(run, project) {
     const strip = run.process_strip || [];
     if (!strip.length) return "";
-    return `<section class="card pstrip-card" data-key="ov-strip">${region(processStrip(strip), 'class="pstrip"')}</section>`;
+    return `<section class="card pstrip-card" data-key="ov-strip">${region(processStrip(strip, run, project), 'class="pstrip"')}</section>`;
   }
 
   // ---------- the two cards: what came out, and what is going on ----------
@@ -172,13 +184,14 @@
     return `<span data-elapsed="${from}">${esc(fmtDuration(Date.now() / 1000 - from))}</span>`;
   }
 
-  // A line of one of the two cards: what it is called on top, one thing more under it
   function nodeBadges(node) {
     const out = [];
     if (node.best) out.push(`<span class="ov-badge" data-tone="good">当前最佳</span>`);
     const lead = (node.metrics || []).find((m) => m && m.delta_text);
     if (lead)
-      out.push(`<span class="ov-badge mono" data-tone="${lead.tone || "neutral"}">${esc(lead.delta_text)}</span>`);
+      out.push(
+        `<span class="ov-badge mono" data-tone="${esc(lead.delta_tone || lead.tone || "neutral")}">${esc(lead.delta_text)}</span>`,
+      );
     return out.join("");
   }
 
@@ -186,26 +199,60 @@
     const head = badges
       ? `<span class="ov-row-head"><span class="ov-row-t">${esc(nodeTitle(node))}</span>${badges}</span>`
       : `<span class="ov-row-t">${esc(nodeTitle(node))}</span>`;
-    return `<a class="ov-row" href="${esc(detail.nodeHref(node.id))}" data-open-node="${esc(node.id)}">${head}<span class="ov-row-s">${said}</span></a>`;
+    return `<a class="ov-row" href="${esc(detail.nodeHref(node.id))}" data-inspect-node="${esc(node.id)}">${head}<span class="ov-row-s">${said}</span></a>`;
   }
 
-  // A node that has a result says what it measured, with best/baseline-% badges beside its title
   const resultLine = (node) => nodeLine(node, esc(node.summary || "—"), nodeBadges(node));
 
-  // A node at work says where it is in the procedure, or what it is doing, and for how long
   function activeLine(node) {
     const stage = (node.stage && node.stage.label) || node.activity || "";
     return nodeLine(node, `${esc(stage)}${stage ? " · " : ""}已用 ${nodeElapsed(node)}`);
   }
 
-  // A node the method left running where the run is over
   const unfinishedLine = (node) =>
     nodeLine(node, `没有做完 · 已用 ${nodeElapsed(node, (store.run && store.run.finished_at) || 0)}`);
 
-  // One of the two symmetric cards: identical header and scrollable list geometry
-  function twoCard({ key, title, link, to, lines = "", empty }) {
+  function rankOfNode(node) {
+    if (node.best) return 0;
+    const outcome = String(node.outcome || "").toLowerCase();
+    const badges = (node.badges || []).join(" ").toLowerCase();
+    if (
+      outcome === "accepted" ||
+      node.front === true ||
+      badges.includes("pf") ||
+      badges.includes("前沿") ||
+      badges.includes("最佳")
+    )
+      return 1;
+    return 2;
+  }
+
+  function primaryMetricKey(node) {
+    const m = (node.metrics || [])[0];
+    if (!m || m.value === null || m.value === undefined || !Number.isFinite(Number(m.value))) return null;
+    const val = Number(m.value);
+    return m.direction === "min" ? val : m.direction === "max" ? -val : null;
+  }
+
+  function sortResultNodes(nodes, mode) {
+    const copy = [...nodes];
+    if (mode === "latest") {
+      return copy.sort((a, b) => Number(b.evaluated_at || 0) - Number(a.evaluated_at || 0));
+    }
+    return copy.sort((a, b) => {
+      const ra = rankOfNode(a);
+      const rb = rankOfNode(b);
+      if (ra !== rb) return ra - rb;
+      const ma = primaryMetricKey(a);
+      const mb = primaryMetricKey(b);
+      if (ma !== null && mb !== null && ma !== mb) return ma - mb;
+      return Number(b.evaluated_at || 0) - Number(a.evaluated_at || 0);
+    });
+  }
+
+  function twoCard({ key, title, link, to, lines = "", empty, controls = "" }) {
     return `<section class="card ov-card" data-key="${key}">
-          <div class="card-h"><h2 class="card-title">${title}</h2><a class="link" href="${esc(to)}">${link}${icon("arrow-right", 13)}</a></div>
+          <div class="card-h"><h2 class="card-title">${title}</h2><div class="card-h-right">${controls}<a class="link" href="${esc(to)}">${link}${icon("arrow-right", 13)}</a></div></div>
           <div class="card-scroll">${lines || `<div class="sec-empty">${empty}</div>`}</div>
         </section>`;
   }
@@ -214,24 +261,32 @@
     return twoCard({ key: "ov-active", title, link: "打开流程", to, lines, empty });
   }
 
-  // The nodes that have a result, and the nodes at work now
+  function ovSortToggleHTML(sortMode) {
+    const btn = (mode, label) =>
+      `<button type="button" class="segc-btn${sortMode === mode ? " on" : ""}" data-ov-sort="${mode}" aria-pressed="${sortMode === mode}">${label}</button>`;
+    return `<div class="segc seg-views" role="group" aria-label="结果排序">${btn("best", "最优优先")}${btn("latest", "最新")}</div>`;
+  }
+
   function cardsOfNodes(run, project) {
     const has = (n) => (n.metrics || []).length > 0;
-    const results = (run.nodes || []).filter(has);
+    const sortMode = route.current.get("ovsort") === "latest" ? "latest" : "best";
+    const results = sortResultNodes((run.nodes || []).filter(has), sortMode);
     const active = (run.nodes || []).filter((n) => n.state === "running" && !has(n));
     const unfinished = active.length ? [] : (run.nodes || []).filter((n) => n.state === "unfinished");
     const over = G.TERMINAL_STATUSES.has(run.status);
     const to = shell.runHref(run.run_id, "process", { project });
-    const lines = (unfinished.length ? unfinished : active).map(unfinished.length ? unfinishedLine : activeLine);
-    const rightTitle = unfinished.length || (over && !active.length) ? "未完成" : "进行中";
-    const rightEmpty =
-      over && !active.length && !unfinished.length ? "运行已结束，全部节点均已完成" : "现在没有进行中的节点";
+    const list = unfinished.length ? unfinished : active;
+    const lines = list.map(unfinished.length ? unfinishedLine : activeLine);
+    const isOverQuiet = over && !active.length;
+    const rightTitle = unfinished.length || isOverQuiet ? "未完成" : "进行中";
+    const rightEmpty = isOverQuiet && !unfinished.length ? "运行已结束，全部节点均已完成" : "现在没有进行中的节点";
     return `<div class="ov-two-col">
         ${twoCard({
           key: "ov-results",
           title: "已出结果",
           link: "全部结果",
           to,
+          controls: ovSortToggleHTML(sortMode),
           lines: results.map(resultLine).join(""),
           empty: "还没有出结果的节点",
         })}
@@ -239,13 +294,11 @@
       </div>`;
   }
 
-  // How long a task has been at it, counting while it runs
   function soFar(t) {
     if (!(Number(t.started_at) > 0)) return "—";
     return `<span data-elapsed="${Number(t.started_at)}">${esc(fmtDuration(Date.now() / 1000 - t.started_at))}</span>`;
   }
 
-  // A line of one of the two cards of a run without nodes
   function taskLine(t, said) {
     return `<a class="ov-row" href="${esc(detail.taskHref(t.task_id))}" data-open-task="${esc(t.task_id)}"><span class="ov-row-t">${esc(views.taskLabel(t))}</span><span class="ov-row-s">${said}</span></a>`;
   }
@@ -263,7 +316,7 @@
           key: "ov-results",
           title: "已出结果",
           link: "全部任务",
-          to: shell.runHref(run.run_id, "tables", { project, status: "done" }),
+          to: shell.runHref(run.run_id, "records", { project, status: "done" }),
           lines: doneLines,
           empty: "还没有完成的任务",
         })}
@@ -277,12 +330,20 @@
       ${latestErrorBanner(run.latest_error)}
       ${baseKpis(run)}
       ${progressCard(run)}
-      ${processStripCard(run)}
+      ${processStripCard(run, project)}
       ${(run.nodes || []).length ? cardsOfNodes(run, project) : cardsOfTasks(run, project)}
       ${(run.overview_markdown || []).join("")}
     </div>`;
   }
 
-  // The tab of the run's column this part draws (``20-run.js`` looks the tab up by name)
+  function setOvSort(el) {
+    const mode = el.getAttribute("data-ov-sort");
+    route.go(route.with({ ovsort: mode === "latest" ? "latest" : null }), { replace: true });
+  }
+
+  for (const [selector, action] of [["[data-ov-sort]", setOvSort]]) {
+    G.onClick(selector, action);
+  }
+
   views.runTab.overview = overviewTab;
 })(window.Grove);

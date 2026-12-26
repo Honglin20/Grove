@@ -58,7 +58,9 @@ _SHOWN = "<img src=x onerror="
 # Values the page compares with a word of its own (a panel's type, an event's kind, a task's status…)
 _PAGE_WORDS = frozenset({"type", "kind", "status", "state", "role", "view", "mode", "tone"})
 # Markup the server drew itself, escaped there (``tests/test_plot_panels.py``, ``tests/test_web_server.py``)
-_SERVER_MARKUP = frozenset({"svg_html", "chart_panels", "legend_html", "overview_markdown", "table_panels"})
+_SERVER_MARKUP = frozenset(
+    {"svg_html", "chart_panels", "legend_html", "overview_markdown", "table_panels", "progress_html", "scatter_html"}
+)
 
 # Nothing of this is ever drawn by the page; a hostile string that got past it would put one on screen
 _INJECTED = (
@@ -325,9 +327,10 @@ def _walk_the_run(page: Page, tour: _Tour, env: _Env) -> None:
             if _SHOWN not in tip.inner_text():
                 tour.problems.append("[run:process:tooltip] the tooltip does not show the node's text")
 
-    # A node's page: the node named by its id as the page has it
+    # A node's drawer and page: the node named by its id as the page has it
     nodes = page.evaluate("() => Grove.store.run.nodes.map((n) => n.id)")
     if nodes:
+        tour.open("run:drawer", env.run_url("overview", inspect=nodes[0]))
         tour.open("node", env.page_url(f"node/{nodes[0]}"))
 
     # The pages of tasks of different kinds and states, one for each pair, six at the most

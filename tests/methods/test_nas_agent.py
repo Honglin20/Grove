@@ -761,7 +761,9 @@ class TestNasAgentStateMachine:
 
         # Now nas-pareto MUST be published with 1 front point!
         pareto_panel = next(p for p in drv.latest_panels if p["id"] == "nas-pareto")
-        assert pareto_panel["data"]["points"] == [{"id": "a0001", "x": 840.0, "y": 0.91, "front": True}]
+        assert pareto_panel["data"]["points"] == [
+            {"id": "a0001", "node": "a0001", "x": 840.0, "y": 0.91, "group": "root", "feasible": True, "front": True}
+        ]
 
         # 7. Reflector completes -> Finish("completed")
         out8 = drv.complete_agent(

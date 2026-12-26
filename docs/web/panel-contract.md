@@ -1,6 +1,6 @@
 # 面板接口
 
-2026-12-24 ｜ 状态：已实现（`grove.plot`），13 种图型都有渲染器；2026-12-19 按发起人当天的两条裁定修订；2026-12-24 按[节点页工单](../status/2026-12-23-node-page-work-order.md)第四节的契约补了节点的指标、阶段和活动、`stats` 的四个键、轴点名的指标和基线 ｜ 配套 [chart-style.md](chart-style.md)（长什么样）、[pages.md](pages.md)（进哪个页面）
+2026-12-25 ｜ 状态：已实现（`grove.plot`），18 种图型都有渲染器；2026-12-19 按发起人当天的两条裁定修订；2026-12-24 按[节点页工单](../status/2026-12-23-node-page-work-order.md)第四节的契约补了节点的指标、阶段和活动、`stats` 的四个键、轴点名的指标和基线；2026-12-25 新增 `graph`/`heatmap`/`distribution`/`image`/`gallery` 五种图型、全图型节点穿透锚点、目标自适应组套与 `ctx.publish_node` ｜ 配套 [chart-style.md](chart-style.md)（长什么样）、[pages.md](pages.md)（进哪个页面）
 
 标〔已定〕的是发起人定过的，标〔拟议〕的是设计，标〔事实〕的有出处。
 
@@ -213,10 +213,26 @@ prof_opt 推出来的样子（节选。提案节点自报失败，所以是 `fai
 | 节点的 `metrics` | 数组；每项有非空的 `id` 和有限数 `value`；`direction` 写了要是 `min` 或 `max`；`baseline`、`target` 是有限数或空；`decimals` 是不负的整数；`unit` 是非空字符串 |
 | 节点的 `stage` | `{label, index, total}`：`label` 是非空字符串，`index`、`total` 是整数，`1 ≤ index ≤ total` |
 | 节点的 `activity` | 字符串 |
-| `grouped`、`tradeoff`、`deviation`、`slope` | 还没有渲染器，现在只查信封。实现渲染器时再按第四节的形状查行数组 |
+| `grouped`、`tradeoff`、`deviation`、`slope` | 形状校验已补齐（`_validate_comparative.py`），均支持可选 `node`/`id` 穿透锚点 |
+| `heatmap` | `rows`、`columns` 非空字符串数组；`values` 二维数值或空值矩阵与行列对齐；可选 `row_nodes`、`annotate`、`direction`、`vrange`、`color_label` |
+| `distribution` | `groups` 非空数组（每项含 `label` 及 `values` 或 `stats`）；`mode` 取 `box` / `hist` / `ecdf` / `strip` |
+| `graph` | 可选 `groups`（`kind ∈ {phase, lane, cluster}`，`layout ∈ {flow, generations, lanes, grid}`，`parent` 无环，`collapsed`）；`nodes`（`id` 不重复、`kind`、`state`、`quality`、`metrics`/`stage`/`activity`）；可选 `edges`（`from`/`to` 合法、`kind ∈ {flow, parent, ref, loop, on_error, spawn, merge}`） |
+| `image`、`gallery` | 仅允许 `{src: {task, path}}` 运行内受控引用（禁止任何外部 URL / `data:` / `javascript:` / `..` / 非白名单扩展名）；统一经 `<img src="/api/task-media?...">` 加载，SVG 强制 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'` 与 `X-Content-Type-Options: nosniff`，单图 `<= 5 MB`、离线归档总量 `<= 20 MB`，卡片头部显式标示「附图」 |
+| 信封扩展键 | `place ∈ {overview, charts, tables, attachments}`、`order`（整数）、`views`（2~6 个 `{label, data, type?, title?}` 子视图，递归校验） |
 | 其余 | 不认识的类型只查信封 |
 
-`table` 的格子不能塞对象：分组标题用 `sections`，前两名的徽标由渲染器加。
+### 七点五、通用节点穿透与自适应可视化协议（2026-12-25）
+
+- **全图型 `data-inspect-node`**：`progress`（支持 `series.nodes`、`attempt_nodes`、`milestones` 或三元组 `[x, y, node]`）、`scatter`（`node`/`id`，支持 `group`、`feasible: false` 独立 `out-pts` 层、`refs`、`size`）、`bars`、`stems`、`tradeoff`、`grouped`、`deviation`、`slope`、`heatmap`、`distribution` 均在命中区透出 `data-inspect-node="<node_id>"`；`table` 支持并行数组 `row_nodes`（单元格仍严禁塞对象），基座亦对未声明 `row_nodes` 的旧表自动按第 0~1 列匹配已知 `node.id`。
+- **演进曲线里程碑与断轴**：主阶梯线跃升拐点绘制实心高亮锚点；增益最大的 Top-5 + 最新最优点通过 `CollisionMap.place_pill` 无碰撞放置摘要胶囊；早期极值偏离主体 `> 8×IQR` 且点数 `>= 4` 时自动启用 `y.tail` 断轴；连续 `>= 6` 次未刷新最优时自动标示 `stalls` 平台期。
+- **目标维度自适应组套（`grove.web.adaptive`）**：基于纯通用数学特征自动派生（已评节点 `<= 2` 不额外打扰，方法自推同类型面板自动去重让位）：
+  - `D == 1`（单目标）：仅绘制 `历史最优` 曲线，自动配套 `较前序节点变化`（`stems`）、`排名前列`（`bars`）、`各分组分布`（`distribution`），不画无意义 Pareto 散点；
+  - `D >= 2`（双/多目标，含同向与反向冲突）：绘制 `取舍`（`scatter`，`D >= 3` 时附多指标对 `views` 切换）、`前沿权衡与拐点`（`tradeoff` 几何归一化自动标出 `knee`）及 `较前序节点变化`（`stems`）；
+  - 无方法表格时自动生成 `节点结果总表`（`base-nodes-table`）。
+- **节点作用域面板 `ctx.publish_node(node_id, panels)`**：独立原子写入 `<run_dir>/views/nodes/<node_id>.json`，通过 `GET /api/node-panels` 按需加载（离线归档打包进 `node_panels`），避免膨胀 `/api/run`。
+- **带类型交付件与 `media.json`**：`Task.deliverables` 兼容纯字符串与 `{path, kind, label?, caption?}`（`kind ∈ {code, doc, image, data, table, json, markdown}`），自动合并任务目录可选 `media.json` 清单。
+
+`table` 的格子不能塞对象：分组标题用 `sections`，行关联节点用 `row_nodes`，前两名的徽标由渲染器加。
 
 ## 八、两个示例方法推什么
 

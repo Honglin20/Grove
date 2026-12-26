@@ -193,6 +193,8 @@ svg text.ann{font-family:var(--font-mono);font-size:11px;fill:var(--ink-2);paint
   stroke-width:3px;stroke-linejoin:round}
 svg text.mini{font-family:var(--font-mono);font-size:11px;fill:var(--dim);paint-order:stroke;stroke:var(--surface);
   stroke-width:2.5px;stroke-linejoin:round}
+svg text.hm-val{font-family:var(--font-mono);font-size:11px;font-weight:600;stroke:none;
+  font-variant-numeric:tabular-nums}
 svg text.val{font-family:var(--font-mono);font-size:13px;font-weight:700;fill:var(--ink);
   font-variant-numeric:tabular-nums}
 svg text.big{font-family:var(--font-disp);font-size:16px;font-weight:700;letter-spacing:-.01em;fill:var(--ink);
@@ -265,6 +267,12 @@ table.gt{width:100%;border-collapse:separate;border-spacing:0;font-size:var(--fs
   background:var(--surface);color:var(--ink-2);font:600 var(--fs-13) var(--font-sans);cursor:pointer}
 .tbl-more:hover{background:var(--surface-2)}
 .gtools .tbl-more{margin-top:0}
+.gimg-wrap{max-width:100%;overflow:hidden}
+.gimg-fig{margin:0;display:flex;flex-direction:column;gap:6px;min-width:0}
+.gimg-fig img{display:block;width:100%;max-width:100%;height:auto;border-radius:8px;border:1px solid var(--line);
+  cursor:zoom-in}
+.gimg-fig figcaption{font-size:var(--fs-12);color:var(--dim);line-height:1.4;overflow-wrap:anywhere}
+.gimg-gallery{display:grid;grid-template-columns:repeat(var(--cols,2),minmax(0,1fr));gap:12px;max-width:100%}
 .empty{padding:40px 12px;text-align:center;font-size:var(--fs-14);color:var(--dim)}
 .json{margin:0;padding:12px 14px;border-radius:var(--r-inner);background:var(--track);
   font:var(--fs-12)/1.55 var(--font-mono);color:var(--ink-3);white-space:pre-wrap;max-height:340px;overflow:auto}

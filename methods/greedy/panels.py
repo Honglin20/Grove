@@ -260,25 +260,49 @@ def panel_progress(ctx: ContextProtocol) -> dict[str, Any]:
         history, sampled = _sampled_history(history)
 
     attempts: list[list[float | int | None]] = [[int(item["idx"]), item["score"]] for item in history]
+    attempt_nodes: list[str | None] = [str(item.get("cand") or "") or None for item in history]
     best_points: list[list[float | int]] = []
+    best_nodes: list[str | None] = []
+    milestones: list[dict[str, Any]] = []
     running_best: float | None = None
     for item in s["eval_history"]:
         sc = item["score"]
+        cid = str(item.get("cand") or "") or None
         if sc is not None and _is_strict_improvement(float(sc), running_best, direction):
+            prev_best = running_best
             running_best = float(sc)
             best_points.append([int(item["idx"]), running_best])
+            best_nodes.append(cid)
+            if cid:
+                c_obj = s["candidates"].get(cid) or {}
+                lbl = focus_label(c_obj) if c_obj else cid
+                milestones.append(
+                    {
+                        "x": int(item["idx"]),
+                        "y": running_best,
+                        "node": cid,
+                        "gain": round(abs(running_best - prev_best), 6) if prev_best is not None else 0.0,
+                        "label": _clip(lbl, 24),
+                        "delta_text": _format_delta(running_best - prev_best) if prev_best is not None else "起点",
+                        "role": "primary",
+                    }
+                )
     if best_points and s["eval_history"]:
         last_idx = int(s["eval_history"][-1]["idx"])
         if best_points[-1][0] < last_idx and running_best is not None:
             best_points.append([last_idx, running_best])
+            best_nodes.append(best_nodes[-1])
 
     if len(best_points) > _PANEL_SAMPLE_CAP:
         sampled = True
         b_stride = max(1, math.ceil(len(best_points) / _PANEL_SAMPLE_CAP))
-        trimmed = best_points[::b_stride]
-        if trimmed[-1] != best_points[-1]:
-            trimmed.append(best_points[-1])
-        best_points = trimmed
+        trimmed_p = best_points[::b_stride]
+        trimmed_n = best_nodes[::b_stride]
+        if trimmed_p[-1] != best_points[-1]:
+            trimmed_p.append(best_points[-1])
+            trimmed_n.append(best_nodes[-1])
+        best_points = trimmed_p
+        best_nodes = trimmed_n
 
     x_axis: dict[str, Any] = {"label": "评测次数", "kind": "index"}
     if not best_points and attempts:
@@ -294,10 +318,14 @@ def panel_progress(ctx: ContextProtocol) -> dict[str, Any]:
                 "role": "primary",
                 "draw": "step",
                 "points": best_points,
+                "nodes": best_nodes,
             }
         ],
         "attempts": attempts,
+        "attempt_nodes": attempt_nodes,
     }
+    if milestones:
+        data["milestones"] = milestones[-12:]
     if s["first_score"] is not None:
         data["refs"] = [{"value": float(s["first_score"]), "label": "首轮基线", "role": "dim"}]
 
@@ -475,6 +503,7 @@ def panel_table(ctx: ContextProtocol) -> dict[str, Any]:
         ordered = ordered[:_NODE_SAMPLE_CAP]
 
     rows: list[list[str | int | float | None]] = []
+    row_nodes: list[str] = []
     parent_of_start = _start_label(ctx.inputs)
     for c in ordered:
         parent_label = str(c["parent"]) if c["parent"] is not None else parent_of_start
@@ -489,6 +518,7 @@ def panel_table(ctx: ContextProtocol) -> dict[str, Any]:
         else:
             outcome_cell = stage_text(ctx, c)
             note_cell = c.get("last_summary") or ""
+        row_nodes.append(str(c["id"]))
         rows.append(
             [
                 int(c["round"]) if c.get("round") is not None else "人工",
@@ -510,6 +540,7 @@ def panel_table(ctx: ContextProtocol) -> dict[str, Any]:
     table_data: dict[str, Any] = {
         "columns": ["轮次", "候选", "目的", "锚点父代", score_key, "相对锚点 Δ", "尝试", "结果", "摘要"],
         "rows": rows,
+        "row_nodes": row_nodes,
         "highlight": 4,
         "direction_col": 4,
         "direction": direction,

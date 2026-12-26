@@ -10,6 +10,7 @@ from typing import Any
 
 from grove.runtime._contracts import JobRow, RunRow, TaskRow
 from grove.runtime.store import write_text_atomic
+from grove.spec import deliverable_rel_path
 
 _HEADER_LINE_RE = re.compile(
     r"^run_id:\s*(?P<run_id>[^|\s]+)\s*\|\s*"
@@ -71,9 +72,28 @@ def _format_inputs_env_lines(inputs: Mapping[str, Any], env: Mapping[str, str]) 
 
 
 def _format_deliverables_lines(task: TaskRow, td_disp: str, project_dir: Path) -> list[str]:
-    deliverables: list[str] = json.loads(task.deliverables_json or "[]")
-    if deliverables:
-        return [f"- {rel}（必须存在于 {td_disp}{rel} 且非空）" for rel in deliverables]
+    raw_deliverables = json.loads(task.deliverables_json or "[]")
+    lines: list[str] = []
+    if isinstance(raw_deliverables, list):
+        for entry in raw_deliverables:
+            rel = deliverable_rel_path(entry).strip()
+            if not rel:
+                continue
+            note_parts: list[str] = []
+            if isinstance(entry, Mapping):
+                label = str(entry.get("label") or "").strip()
+                caption = str(entry.get("caption") or "").strip()
+                if label:
+                    note_parts.append(label)
+                if caption:
+                    note_parts.append(caption)
+            if note_parts:
+                detail = "：".join(note_parts)
+                lines.append(f"- {rel}（{detail}；必须存在于 {td_disp}{rel} 且非空）")
+            else:
+                lines.append(f"- {rel}（必须存在于 {td_disp}{rel} 且非空）")
+    if lines:
+        return lines
     if task.worktree_path:
         wt_disp = _rel_display(Path(task.worktree_path), project_dir)
         return [f"- 在代码工作树 `{wt_disp}` 内直接完成文件修改（基座将在完工打卡时自动生成 Git 快照与差异补丁）"]

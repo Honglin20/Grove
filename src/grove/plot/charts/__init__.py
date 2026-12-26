@@ -8,10 +8,15 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from grove.plot.charts._bars import render_bars
-from grove.plot.charts._card import add_legend_item, render_controls, render_legend, wrap_card
+from grove.plot.charts._card import add_legend_item, render_controls, render_legend, render_view_tabs, wrap_card
 from grove.plot.charts._deviation import render_deviation
+from grove.plot.charts._distribution import render_distribution
 from grove.plot.charts._frame import CollisionMap, PlotFrame
+from grove.plot.charts._graph import render_graph
+from grove.plot.charts._graph_layout import collapse_groups, lineage_to_graph, steps_to_graph
 from grove.plot.charts._grouped import render_grouped
+from grove.plot.charts._heatmap import render_heatmap
+from grove.plot.charts._image import render_gallery, render_image
 from grove.plot.charts._lineage import render_lineage
 from grove.plot.charts._numbers import decimals, fmt_axis_number, fmt_sig, nice_ticks, text_px_width
 from grove.plot.charts._progress import render_progress
@@ -32,10 +37,13 @@ DEFAULT_HEIGHTS: dict[str, int] = {
     "bars": 310,
     "stems": 320,
     "lineage": 420,
+    "graph": 420,
     "grouped": 300,
     "tradeoff": 300,
     "deviation": 220,
     "slope": 340,
+    "heatmap": 320,
+    "distribution": 300,
 }
 
 
@@ -45,6 +53,8 @@ _SVG_RENDERERS: dict[str, Callable[[Mapping[str, Any], int, int], tuple[str, str
     PanelType.BARS: render_bars,
     PanelType.STEMS: render_stems,
     PanelType.LINEAGE: render_lineage,
+    PanelType.HEATMAP: render_heatmap,
+    PanelType.DISTRIBUTION: render_distribution,
 }
 
 
@@ -71,6 +81,8 @@ def render_panel_svg(
 
     if ptype == PanelType.STEPS:
         result = render_steps(data, width=width, height=resolved_h)
+    elif ptype == PanelType.GRAPH:
+        result = render_graph(data, width=width, height=resolved_h)
     else:
         renderer = _SVG_RENDERERS.get(ptype)
         if renderer is not None:
@@ -83,43 +95,30 @@ def render_panel_svg(
             if result is None:
                 raise ValueError(f"Panel type {ptype!r} carries no plottable data")
     svg, legend = result
-    # A method that thinned its points says so once (``data.sampled``): the legend says it in place of a caption
     if data.get("sampled"):
         legend = add_legend_item(legend, ("sampled", "dim", "抽样显示", None))
     return svg, legend
 
 
-def render_panel(panel: Mapping[str, Any], width: int | None = None) -> str:
-    """Render any validated panel envelope into a complete self-contained HTML card."""
+def _render_panel_body(panel: Mapping[str, Any], plot_w: int) -> tuple[str, str, str, str]:
+    """Return ``(body_html, legend_html, extra_tools_html, badge)`` for a single panel or view."""
     ptype = str(panel.get("type") or "")
     data = panel.get("data") if isinstance(panel.get("data"), Mapping) else {}
-    span = int(panel.get("span") or 1)
-    plot_w = width if width is not None else (1000 if span >= 2 else 488)
-    tools_html = render_controls(panel.get("tools"))
-
-    if ptype == PanelType.STATS:
-        return render_stats(data, span=span, panel_id=str(panel.get("id") or ""))
     if ptype == PanelType.MARKDOWN:
-        return wrap_card(panel, render_markdown(data), tools_html=tools_html)
+        return render_markdown(data), "", "", ""
+    if ptype == PanelType.IMAGE:
+        return render_image(data), "", "", "附图"
+    if ptype == PanelType.GALLERY:
+        return render_gallery(data), "", "", "附图"
     if ptype == PanelType.TABLE:
-        raw_rows = data.get("rows")
-        row_cnt = len(raw_rows) if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)) else 0
-        tbl_tools = tools_html
-        if row_cnt > 10:
-            tbl_tools += (
-                f'<button type="button" class="tbl-more" data-toggle-rows="1"'
-                f' data-total="{row_cnt}">看全部（共 {row_cnt} 行）</button>'
-            )
-        return wrap_card(panel, render_table(data), tools_html=tbl_tools)
-    if ptype == PanelType.STEPS or ptype in _SVG_RENDERERS:
-        svg_markup, legend_html = render_panel_svg(panel, width=plot_w)
-        return wrap_card(
-            panel,
-            f'<div class="gplot">{svg_markup}</div>',
-            legend_html=legend_html,
-            tools_html=tools_html,
+        pid = str(panel.get("id") or "")
+        extra = (
+            f'<button type="button" class="btn-ctl" data-export-gt-csv="{esc(pid)}">导出 CSV</button>' if pid else ""
         )
-
+        return render_table(data), "", extra, ""
+    if ptype in (PanelType.STEPS, PanelType.GRAPH) or ptype in _SVG_RENDERERS:
+        svg_markup, legend_html = render_panel_svg(panel, width=plot_w)
+        return f'<div class="gplot">{svg_markup}</div>', legend_html, "", ""
     comp = _COMPARATIVE_RENDERERS.get(ptype)
     if comp is not None:
         raw_h = panel.get("height")
@@ -131,13 +130,53 @@ def render_panel(panel: Mapping[str, Any], width: int | None = None) -> str:
         result = comp(data, plot_w, comp_h)
         if result is not None:
             svg_markup, legend_html = result
-            return wrap_card(
-                panel, f'<div class="gplot">{svg_markup}</div>', legend_html=legend_html, tools_html=tools_html
-            )
-
-    # Comparative payloads without plottable arrays or unknown types -> clean JSON fallback (§4 & §7)
+            return f'<div class="gplot">{svg_markup}</div>', legend_html, "", ""
     pretty_json = json.dumps(data, ensure_ascii=False, indent=2)
-    return wrap_card(panel, f'<pre class="json">{esc(pretty_json)}</pre>', tools_html=tools_html)
+    return f'<pre class="json">{esc(pretty_json)}</pre>', "", "", ""
+
+
+def render_panel(panel: Mapping[str, Any], width: int | None = None) -> str:
+    """Render any validated panel envelope into a complete self-contained HTML card."""
+    ptype = str(panel.get("type") or "")
+    data = panel.get("data") if isinstance(panel.get("data"), Mapping) else {}
+    span = int(panel.get("span") or 1)
+    plot_w = width if width is not None else (1000 if span >= 2 else 488)
+    tools_html = render_controls(panel.get("tools"))
+
+    if ptype == PanelType.STATS and not panel.get("views"):
+        return render_stats(data, span=span, panel_id=str(panel.get("id") or ""))
+
+    raw_views = panel.get("views")
+    if (
+        isinstance(raw_views, Sequence)
+        and not isinstance(raw_views, (str, bytes))
+        and 2 <= len(raw_views) <= 6
+        and all(isinstance(v, Mapping) and isinstance(v.get("data"), Mapping) for v in raw_views)
+    ):
+        active = 0
+        view_blocks: list[str] = []
+        badge = ""
+        for idx, view in enumerate(raw_views):
+            v_panel = {
+                **panel,
+                "type": str(view.get("type") or ptype),
+                "data": view["data"],
+                "views": None,
+            }
+            if view.get("height") is not None:
+                v_panel["height"] = view["height"]
+            body_html, legend_html, _extra_tools, v_badge = _render_panel_body(v_panel, plot_w)
+            if not badge and v_badge:
+                badge = v_badge
+            hidden_attr = "" if idx == active else " hidden"
+            view_blocks.append(
+                f'<div class="gview" data-view-panel="{idx}"{hidden_attr}>{body_html}{legend_html}</div>'
+            )
+        tabs_html = render_view_tabs(raw_views, active=active)
+        return wrap_card(panel, "".join(view_blocks), tools_html=tabs_html + tools_html, badge=badge)
+
+    body_html, legend_html, extra_tools, badge = _render_panel_body(panel, plot_w)
+    return wrap_card(panel, body_html, legend_html=legend_html, tools_html=tools_html + extra_tools, badge=badge)
 
 
 __all__ = [
@@ -145,16 +184,23 @@ __all__ = [
     "TEXT_SCALE",
     "CollisionMap",
     "PlotFrame",
+    "collapse_groups",
     "decimals",
     "esc",
     "extract_pinned_stats",
     "fmt_axis_number",
     "fmt_sig",
+    "lineage_to_graph",
     "nice_ticks",
     "render_bars",
     "render_controls",
     "render_deviation",
+    "render_distribution",
+    "render_gallery",
+    "render_graph",
     "render_grouped",
+    "render_heatmap",
+    "render_image",
     "render_legend",
     "render_lineage",
     "render_panel",
@@ -167,6 +213,8 @@ __all__ = [
     "render_steps",
     "render_table",
     "render_task_strip",
+    "render_tradeoff",
+    "steps_to_graph",
     "svg_open",
     "svg_px",
     "text_px_width",

@@ -17,6 +17,8 @@
     transcripts: new Map(),
     logs: new Map(),
     docs: new Map(),
+    nodePanels: new Map(),
+    previews: new Map(),
     error: null,
     loading: false,
   };

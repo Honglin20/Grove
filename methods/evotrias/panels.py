@@ -239,31 +239,54 @@ def _stats_panel(run: _Run) -> dict[str, Any]:
     }
 
 
-def _best_points(run: _Run) -> list[list[float | int]]:
+def _best_points_with_nodes(run: _Run) -> tuple[list[list[float | int]], list[str | None], list[dict[str, Any]]]:
     best_pts: list[list[float | int]] = []
+    best_nodes: list[str | None] = []
+    milestones: list[dict[str, Any]] = []
     running_best: float | None = None
     last_valid_idx: int | None = None
     for h in run.history:
         h_idx = int(h["idx"])
         h_fit = h.get("fitness")
+        cid = str(h.get("cand") or "") or None
         if _is_number(h_fit):
             fv = float(h_fit)
             last_valid_idx = h_idx
             if running_best is None or fv > running_best:
+                prev_rep = _reported(run, running_best) if running_best is not None else None
                 running_best = fv
-                best_pts.append([h_idx, round(_reported(run, running_best), 6)])
+                cur_rep = round(_reported(run, running_best), 6)
+                best_pts.append([h_idx, cur_rep])
+                best_nodes.append(cid)
+                if cid and cid in run.cands:
+                    gain = (cur_rep - prev_rep) if prev_rep is not None else 0.0
+                    lbl = _clip_text(_node_name(run.cands[cid], run.cands), 24)
+                    milestones.append(
+                        {
+                            "x": h_idx,
+                            "y": cur_rep,
+                            "node": cid,
+                            "gain": round(abs(gain), 6),
+                            "label": lbl,
+                            "delta_text": f"{gain:+.4g}" if prev_rep is not None else "起点",
+                            "role": "primary",
+                        }
+                    )
     if running_best is not None and last_valid_idx is not None and best_pts and best_pts[-1][0] < last_valid_idx:
         best_pts.append([last_valid_idx, round(_reported(run, running_best), 6)])
-    return best_pts
+        best_nodes.append(best_nodes[-1])
+    return best_pts, best_nodes, milestones
 
 
-def _attempt_points(run: _Run) -> list[list[float | int | None]]:
+def _attempt_points_with_nodes(run: _Run) -> tuple[list[list[float | int | None]], list[str | None]]:
     points: list[list[float | int | None]] = []
+    nodes: list[str | None] = []
     for h in run.history:
         h_fit = h.get("fitness")
         read = round(_reported(run, float(h_fit)), 6) if _is_number(h_fit) else None
         points.append([int(h["idx"]), read])
-    return points
+        nodes.append(str(h.get("cand") or "") or None)
+    return points, nodes
 
 
 def _root_band(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -288,8 +311,15 @@ def _guidance_marks(run: _Run) -> list[dict[str, Any]]:
 
 
 def _progress_panel(run: _Run) -> dict[str, Any]:
-    sampled_best, best_cut = _stride_sample(_best_points(run), 800)
-    sampled_att, attempts_cut = _stride_sample(_attempt_points(run), 1000)
+    raw_best, raw_best_nodes, milestones = _best_points_with_nodes(run)
+    raw_att, raw_att_nodes = _attempt_points_with_nodes(run)
+    best_pairs, best_cut = _stride_sample(list(zip(raw_best, raw_best_nodes, strict=True)), 800)
+    att_pairs, attempts_cut = _stride_sample(list(zip(raw_att, raw_att_nodes, strict=True)), 1000)
+    sampled_best = [p[0] for p in best_pairs]
+    sampled_best_nodes = [p[1] for p in best_pairs]
+    sampled_att = [p[0] for p in att_pairs]
+    sampled_att_nodes = [p[1] for p in att_pairs]
+
     prog_caption = "空心圆为每次有效评分，底部 × 为失败尝试，主阶梯线为迄今历史最优。"
     if best_cut or attempts_cut:
         prog_caption += "（已抽样）"
@@ -303,9 +333,21 @@ def _progress_panel(run: _Run) -> dict[str, Any]:
     progress_data: dict[str, Any] = {
         "x": x_axis_cfg,
         "y": {"label": run.score_key, "direction": run.direction},
-        "series": [{"id": "best", "name": "历史最优", "role": "primary", "draw": "step", "points": sampled_best}],
+        "series": [
+            {
+                "id": "best",
+                "name": "历史最优",
+                "role": "primary",
+                "draw": "step",
+                "points": sampled_best,
+                "nodes": sampled_best_nodes,
+            }
+        ],
         "attempts": sampled_att,
+        "attempt_nodes": sampled_att_nodes,
     }
+    if milestones:
+        progress_data["milestones"] = milestones[-12:]
     if bands:
         progress_data["bands"] = bands
     if marks:
@@ -512,6 +554,7 @@ def _attempts_panel(run: _Run) -> dict[str, Any]:
     ranked_cands, att_sampled = _stride_sample(scored_cands + unscored_cands, MAX_PLOT_ITEMS)
 
     attempt_rows: list[list[Any]] = []
+    attempt_row_nodes: list[str] = []
     for c in ranked_cands:
         cf = c.get("fitness")
         pf = c.get("parent_fitness")
@@ -520,6 +563,7 @@ def _attempts_panel(run: _Run) -> dict[str, Any]:
         status_label = str(c.get("outcome") or c.get("stage") or "running")
         if c.get("tag") == "user":
             status_label = f"{status_label} (user)"
+        attempt_row_nodes.append(str(c["id"]))
         attempt_rows.append(
             [
                 str(c["id"]),
@@ -546,6 +590,7 @@ def _attempts_panel(run: _Run) -> dict[str, Any]:
         "data": {
             "columns": ["候选", "谱系", "父代", "代数", "尝试", "评分", "较父代增量", "状态"],
             "rows": attempt_rows,
+            "row_nodes": attempt_row_nodes,
             "highlight": 5,
             "delta": 6,
             "direction_col": 5,

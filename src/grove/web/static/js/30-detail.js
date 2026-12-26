@@ -132,6 +132,32 @@
     if (doc) store.docs.set(k(docId), doc);
     return doc;
   }
+  async function ensureNodePanels(nodeId, seq) {
+    const key = k(nodeId);
+    if (store.nodePanels.has(key)) return store.nodePanels.get(key);
+    let data = null;
+    try {
+      data = await api.nodePanels(nodeId);
+    } catch {
+      data = null;
+    }
+    if (store.loadSeq !== seq) return null;
+    store.nodePanels.set(key, data || { node_id: nodeId, found: false, panels: [], issues: [] });
+    return data;
+  }
+  async function ensurePreview(taskId, relPath, seq) {
+    const key = k(`${taskId}|${relPath}`);
+    if (store.previews.has(key)) return store.previews.get(key);
+    let data = null;
+    try {
+      data = await api.taskPreview(taskId, relPath);
+    } catch {
+      data = null;
+    }
+    if (store.loadSeq !== seq) return null;
+    store.previews.set(key, data || { kind: "missing", path: relPath });
+    return data;
+  }
 
   const VIEWS = ["order", "transcript", "log", "diff"];
 
@@ -153,7 +179,13 @@
 
   // How many readings the page holds. Compared before and after a load, it says whether anything was read.
   const readings = () =>
-    store.tasks.size + store.transcripts.size + store.logs.size + store.docs.size + detail.filesRead();
+    store.tasks.size +
+    store.transcripts.size +
+    store.logs.size +
+    store.docs.size +
+    store.nodePanels.size +
+    store.previews.size +
+    detail.filesRead();
 
   // Reads what the open page reads besides the run. Whether anything was read, for the page to be drawn then.
   // A node's page is drawn from the run's data the page already has; the curves of its evaluation are read
@@ -166,7 +198,7 @@
       if (doc) await ensureDoc(doc.id, seq);
     } else if (r.view === "node") {
       const curvesOf = taskRead(r);
-      if (curvesOf) readAfterPaint(seq, curvesOf, r);
+      readAfterPaint(seq, curvesOf, r);
       return false;
     } else {
       const taskId = taskRead(r);
@@ -182,7 +214,17 @@
       setTimeout(async () => {
         if (store.loadSeq !== seq) return;
         const before = readings();
-        await loadTask(taskId, r, seq);
+        const jobs = [];
+        if (taskId) jobs.push(loadTask(taskId, r, seq));
+        const nd = r.view === "node" && r.nodeId ? nodeData(r.nodeId) : null;
+        if (nd) {
+          if (nd.has_node_panels && api.nodePanels) jobs.push(ensureNodePanels(r.nodeId, seq));
+          tasksOfNode(nd)
+            .filter((t) => t.kind === "script" && t.status === "done" && t.task_id !== taskId)
+            .slice(0, 8)
+            .forEach((t) => jobs.push(ensureTask(t.task_id, seq)));
+        }
+        await Promise.all(jobs);
         if (store.loadSeq === seq && readings() > before) G.redraw();
       }, 0),
     );
@@ -266,7 +308,11 @@
   // A node's page
   function openNode(nodeId) {
     const r = route.current;
-    if (G.isRunPage(r)) route.go(detail.nodeHref(nodeId));
+    if (!G.isRunPage(r)) return;
+    if (r.view === "run" && r.get("inspect")) {
+      history.replaceState(history.state, "", route.with({ inspect: null }));
+    }
+    route.go(detail.nodeHref(nodeId));
   }
 
   // A task's page
@@ -345,8 +391,16 @@
 
   // ---------- the keyboard ----------
 
-  // Esc does what 「← 返回」 does
+  // Esc closes lightbox first, then drawer, then calls back()
   function onEscape() {
+    if (G.drawer && G.drawer.isLightboxOpen && G.drawer.isLightboxOpen()) {
+      G.drawer.closeLightbox();
+      return;
+    }
+    if (route.current && route.current.view === "run" && route.current.get("inspect") && G.drawer) {
+      G.drawer.close();
+      return;
+    }
     back();
   }
 
@@ -379,6 +433,12 @@
   detail.transcriptOf = (taskId, dispatch) => store.transcripts.get(k(`${taskId}#${dispatch}`));
   detail.logOf = (taskId) => store.logs.get(k(`${taskId}#log`));
   detail.docOf = (docId) => store.docs.get(k(docId));
+  detail.nodePanelsOf = (nodeId) => store.nodePanels.get(k(nodeId));
+  detail.previewOf = (taskId, relPath) => store.previews.get(k(`${taskId}|${relPath}`));
+  detail.ensureTask = ensureTask;
+  detail.ensureTranscript = ensureTranscript;
+  detail.ensureNodePanels = ensureNodePanels;
+  detail.ensurePreview = ensurePreview;
   detail.docShown = docShown;
   detail.skeleton = skeleton;
   detail.matchTasksByRef = matchTasksByRef;

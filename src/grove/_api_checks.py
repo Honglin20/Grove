@@ -10,10 +10,12 @@ from types import MappingProxyType
 from typing import Any
 
 from grove.spec import (
+    DELIVERABLE_KINDS,
     FORBIDDEN_DELIVERABLE_PREFIXES,
     parse_duration_seconds,
 )
 
+DELIVERABLE_ALLOWED_KEYS: frozenset[str] = frozenset({"path", "kind", "label", "caption"})
 WORKDIR_ALLOWED_KEYS: frozenset[str] = frozenset({"from", "parents"})
 
 
@@ -49,6 +51,42 @@ def validate_deliverable_path(raw: str) -> str:
                 f"deliverables must not start with {FORBIDDEN_DELIVERABLE_PREFIXES} (case-insensitive)"
             )
     return norm
+
+
+def validate_deliverable_entry(raw: Any) -> str | Mapping[str, str]:
+    """Validate a deliverable entry: plain relative path string or typed mapping."""
+    if isinstance(raw, str):
+        return validate_deliverable_path(raw)
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Deliverable entry must be str or mapping, got {type(raw).__name__}")
+
+    unknown = set(raw.keys()) - DELIVERABLE_ALLOWED_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown keys in deliverable entry: {sorted(unknown)}; allowed: {sorted(DELIVERABLE_ALLOWED_KEYS)}"
+        )
+    if "path" not in raw:
+        raise ValueError("Deliverable entry mapping requires 'path'")
+
+    entry: dict[str, str] = {"path": validate_deliverable_path(raw["path"])}
+    raw_kind = raw.get("kind")
+    if raw_kind is not None:
+        if not isinstance(raw_kind, str):
+            raise TypeError(f"Deliverable 'kind' must be str, got {type(raw_kind).__name__}")
+        cleaned_kind = raw_kind.strip()
+        if cleaned_kind not in DELIVERABLE_KINDS:
+            raise ValueError(f"Deliverable 'kind' must be one of {DELIVERABLE_KINDS}, got {raw_kind!r}")
+        entry["kind"] = cleaned_kind
+
+    for opt_key in ("label", "caption"):
+        raw_val = raw.get(opt_key)
+        if raw_val is not None:
+            if not isinstance(raw_val, str):
+                raise TypeError(f"Deliverable {opt_key!r} must be str, got {type(raw_val).__name__}")
+            cleaned = raw_val.strip()
+            if cleaned:
+                entry[opt_key] = cleaned
+    return MappingProxyType(entry)
 
 
 def validate_workdir_mapping(workdir: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -213,10 +251,12 @@ def validate_artifact_subpath(raw: str, *, field_name: str = "artifact path") ->
 
 __all__ = [
     "ARTIFACT_ORIGINS",
+    "DELIVERABLE_ALLOWED_KEYS",
     "WATCH_ALLOWED_KEYS",
     "WORKDIR_ALLOWED_KEYS",
     "compile_regex_list",
     "validate_artifact_subpath",
+    "validate_deliverable_entry",
     "validate_deliverable_path",
     "validate_env_mapping",
     "validate_resources_mapping",

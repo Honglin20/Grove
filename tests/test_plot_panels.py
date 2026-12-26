@@ -341,11 +341,31 @@ class TestPanelValidator:
                     ]
                 },
             },
-            # 10. Comparative & unknown types validate envelope only
-            {"id": "p-grouped", "type": "grouped", "data": {"custom": True}},
-            {"id": "p-tradeoff", "type": "tradeoff", "data": {}},
-            {"id": "p-deviation", "type": "deviation", "data": {}},
-            {"id": "p-slope", "type": "slope", "data": {}},
+            # 10. Comparative types now validate shape; unknown types validate envelope only
+            {
+                "id": "p-grouped",
+                "type": "grouped",
+                "data": {"groups": [{"label": "A", "values": [1.0, 2.0]}]},
+            },
+            {
+                "id": "p-tradeoff",
+                "type": "tradeoff",
+                "data": {"bars": {"label": "cost", "values": [1.0, 2.0]}},
+            },
+            {
+                "id": "p-deviation",
+                "type": "deviation",
+                "data": {"rows": [{"label": "base", "value": 0.5, "ref": True}]},
+            },
+            {
+                "id": "p-slope",
+                "type": "slope",
+                "data": {"rows": [{"label": "r1", "from": [0.1, 0.2], "to": [0.3, 0.4]}]},
+            },
+            {"id": "p-grouped-bad", "type": "grouped", "data": {"custom": True}},
+            {"id": "p-tradeoff-bad", "type": "tradeoff", "data": {}},
+            {"id": "p-deviation-bad", "type": "deviation", "data": {}},
+            {"id": "p-slope-bad", "type": "slope", "data": {}},
             {"id": "p-unknown", "type": "radar_3d_future", "data": {"foo": [1, 2, 3]}},
         ]
 
@@ -381,8 +401,12 @@ class TestPanelValidator:
             "p-lin-bad-qual",
             "p-steps-bad-target",
             "p-steps-bad-kind",
+            "p-grouped-bad",
+            "p-tradeoff-bad",
+            "p-deviation-bad",
+            "p-slope-bad",
         }
-        assert len(PANEL_TYPES) == 13
+        assert len(PANEL_TYPES) == 18
 
     def test_validator_never_raises_on_garbage_inputs(self) -> None:
         validator = PanelValidator()
@@ -900,7 +924,8 @@ class TestComparativeRenderersAndPolish:
                 "data": {"columns": ["名", "值"], "rows": [[f"r{i}", i] for i in range(12)]},
             }
         )
-        assert len(re.findall(r'data-toggle-rows="1"', long_html)) == 2
+        assert len(re.findall(r'data-toggle-rows="1"', long_html)) == 1
+        assert 'data-export-gt-csv="tl"' in long_html
 
     def test_steps_shared_error_target_merges_into_single_bus_arrow(self) -> None:
         steps = [{"id": "repair", "title": "修复", "status": "done", "next": []}]
@@ -989,3 +1014,462 @@ class TestComparativeRenderersAndPolish:
         assert thin_progress.endswith("抽样显示</span></span></div>")
         assert thin_progress.count('class="glegend"') == 1
         assert thin_progress.count("抽样显示") == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 1B: node anchors, milestones, enhanced scatter/bars/stems/table,
+#    heatmap, distribution, image/gallery, envelope place/order/views
+# ---------------------------------------------------------------------------
+
+
+class TestWave1BPanelCapabilities:
+    def test_progress_milestones_anchors_and_tail(self) -> None:
+        panel = {
+            "id": "p-ms",
+            "type": "progress",
+            "data": {
+                "x": {"label": "step", "kind": "index"},
+                "y": {"label": "score", "direction": "min", "tail": [1.0, 20.0], "tail_ticks": [12.0]},
+                "series": [
+                    {
+                        "id": "best",
+                        "name": "best",
+                        "role": "primary",
+                        "draw": "step",
+                        "points": [
+                            [0, 12.0],
+                            [1, 0.90],
+                            [2, 0.70],
+                            [3, 0.65],
+                            [4, 0.40],
+                            [5, 0.38],
+                            [6, 0.25],
+                            [7, 0.20],
+                        ],
+                        "nodes": ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7"],
+                    }
+                ],
+                "attempts": [[0, 12.0], [1, 0.90, "att1"], [2, 1.50]],
+                "attempt_nodes": ["a0", None, "a2"],
+                "milestones": [
+                    {"x": 0, "y": 12.0, "node": "n0", "label": "M0"},
+                    {"x": 1, "y": 0.90, "node": "n1", "label": "M1", "gain": 11.1, "delta_text": "-92%"},
+                    {"x": 2, "y": 0.70, "node": "n2", "label": "M2", "gain": 0.2},
+                    {"x": 3, "y": 0.65, "node": "n3", "label": "M3", "gain": 0.05},
+                    {"x": 4, "y": 0.40, "node": "n4", "label": "M4", "gain": 0.25},
+                    {"x": 5, "y": 0.38, "node": "n5", "label": "M5", "gain": 0.02},
+                    {"x": 6, "y": 0.25, "node": "n6", "label": "M6", "gain": 0.13},
+                    {"x": 7, "y": 0.20, "node": "n7", "label": "Latest", "gain": 0.05},
+                ],
+            },
+        }
+        valid, issues = PanelValidator().validate_panels([panel])
+        assert issues == [] and len(valid) == 1
+        svg, _ = render_panel_svg(valid[0], width=960, height=380)
+        root = _assert_well_formed_svg(svg)
+        assert "dot milestone" in svg
+        assert 'data-milestone="1"' in svg
+        assert 'data-inspect-node="n1"' in svg
+        assert 'data-inspect-node="att1"' in svg
+        assert 'data-inspect-node="a0"' in svg
+        # All hit circles must stay > 12.5 so DOM checker never treats them as markers
+        for el in root.iter():
+            if el.tag.endswith("circle") and "hit" in el.attrib.get("class", "").split():
+                assert float(el.attrib["r"]) > 12.5
+
+        # Auto-detected jumps (no explicit milestones) and 3-tuple series points
+        auto_panel = {
+            "id": "p-ms-auto",
+            "type": "progress",
+            "data": {
+                "x": {"label": "step"},
+                "y": {"label": "loss", "direction": "min"},
+                "series": [
+                    {
+                        "id": "best",
+                        "name": "best",
+                        "role": "primary",
+                        "draw": "step",
+                        "points": [[0, 5.0, "k0"], [1, 3.0, "k1"], [2, 3.0, "k2"], [3, 1.0, "k3"]],
+                    }
+                ],
+            },
+        }
+        valid_auto, issues_auto = PanelValidator().validate_panels([auto_panel])
+        assert issues_auto == []
+        svg_auto, _ = render_panel_svg(valid_auto[0], width=760, height=300)
+        _assert_well_formed_svg(svg_auto)
+        assert 'data-milestone="1"' in svg_auto
+        assert 'data-inspect-node="k1"' in svg_auto
+        assert 'data-inspect-node="k3"' in svg_auto
+
+    def test_scatter_groups_infeasible_refs_size_and_anchors(self) -> None:
+        panel = {
+            "id": "sc-rich",
+            "type": "scatter",
+            "data": {
+                "x": {"label": "cost", "direction": "min"},
+                "y": {"label": "score", "direction": "max"},
+                "baseline": {"x": 2.0, "y": 2.0, "label": "ref"},
+                "refs": [
+                    {"y": 3.0, "label": "target"},
+                    {"x": 4.0, "label": "cap"},
+                    {"slope": 1.0, "intercept": 0.0, "label": "y=x"},
+                ],
+                "points": [
+                    {"id": "c1", "node": "node-1", "x": 1.0, "y": 2.5, "group": "G1", "size": 10.0, "front": True},
+                    {"id": "c2", "node": "node-2", "x": 3.0, "y": 3.5, "group": "G2", "size": 40.0, "front": True},
+                    {"id": "c3", "x": 2.5, "y": 2.8, "group": "G1", "size": 25.0},
+                    {"id": "c-bad", "node": "node-out", "x": 0.5, "y": 9.0, "feasible": False, "size": 20.0},
+                ],
+            },
+        }
+        svg, legend = render_panel_svg(panel, width=820, height=360)
+        root = _assert_well_formed_svg(svg)
+        assert 'data-layer="out-pts"' in svg
+        assert 'data-layer="group-0"' in svg and 'data-layer="group-1"' in svg
+        assert 'data-layer="refs"' in svg
+        assert "超出约束候选" in legend
+        assert "G1" in legend and "G2" in legend
+        assert 'data-inspect-node="node-1"' in svg
+        assert 'data-inspect-node="node-out"' in svg
+        # Verify size encoding spans [3.6, 8.2]
+        dot_rs = [
+            float(el.attrib["r"])
+            for el in root.iter()
+            if el.tag.endswith("circle") and "hit" not in el.attrib.get("class", "").split()
+        ]
+        assert min(dot_rs) == pytest.approx(3.6, abs=0.01)
+        assert max(dot_rs) == pytest.approx(8.2, abs=0.01)
+        # Infeasible point (0.5, 9.0) must NOT be in front-pts
+        out_group = re.search(r'<g data-layer="out-pts">(.*?)</g>', svg, re.S)
+        assert out_group is not None and "out-pt" in out_group.group(1)
+
+    def test_bars_refs_bands_stems_and_comparative_anchors(self) -> None:
+        bars_svg, _ = render_panel_svg(
+            {
+                "id": "b-enh",
+                "type": "bars",
+                "data": {
+                    "direction": "max",
+                    "refs": [{"value": 50.0, "label": "线"}],
+                    "bands": [{"from": 20.0, "to": 60.0, "label": "带"}],
+                    "rows": [
+                        {"label": "A", "value": 80.0, "node": "bn1"},
+                        {"label": "B", "value": 40.0, "id": "bn2"},
+                    ],
+                },
+            },
+            width=760,
+        )
+        _assert_well_formed_svg(bars_svg)
+        assert 'data-inspect-node="bn1"' in bars_svg
+        assert 'data-inspect-node="bn2"' in bars_svg
+        assert 'data-layer="ref-0"' in bars_svg
+
+        stems_svg, _ = render_panel_svg(
+            {
+                "id": "st-enh",
+                "type": "stems",
+                "data": {
+                    "y": {"label": "val", "direction": "max"},
+                    "rows": [{"x": 1, "from": 1.0, "to": 2.0, "kind": "good", "node": "sn1"}],
+                },
+            },
+            width=720,
+        )
+        _assert_well_formed_svg(stems_svg)
+        assert 'data-inspect-node="sn1"' in stems_svg
+
+        comp_panels = [
+            {
+                "id": "g-anc",
+                "type": "grouped",
+                "data": {"groups": [{"label": "G1", "values": [1.0, 2.0], "node": "gn1"}]},
+            },
+            {
+                "id": "t-anc",
+                "type": "tradeoff",
+                "data": {
+                    "x": ["a", "b"],
+                    "bars": {"label": "c", "values": [10, 20]},
+                    "nodes": ["tn1", "tn2"],
+                },
+            },
+            {
+                "id": "d-anc",
+                "type": "deviation",
+                "data": {"rows": [{"label": "r", "value": 1.0, "ref": True, "node": "dn1"}]},
+            },
+            {
+                "id": "s-anc",
+                "type": "slope",
+                "data": {"rows": [{"label": "r", "from": [0.1, 0.2], "to": [0.3, 0.4], "node": "sln1"}]},
+            },
+        ]
+        for expected, p in zip(("gn1", "tn1", "dn1", "sln1"), comp_panels, strict=True):
+            svg, _ = render_panel_svg(p, width=560)
+            _assert_well_formed_svg(svg)
+            assert f'data-inspect-node="{expected}"' in svg
+
+    def test_table_interactive_row_nodes_and_shade_cols(self) -> None:
+        html_out = render_panel(
+            {
+                "id": "tb-int",
+                "type": "table",
+                "title": "交互表",
+                "data": {
+                    "columns": ["名", "值", "比"],
+                    "rows": [["a", 10.0, 0.2], ["b", 20.0, 0.9]],
+                    "row_nodes": ["n-a", None],
+                    "shade_cols": [2],
+                },
+            }
+        )
+        assert 'data-interactive-table="1"' in html_out
+        assert 'data-sort-col="0"' in html_out and 'data-sort-col="2"' in html_out
+        assert 'data-num="10"' in html_out and 'data-num="0.9"' in html_out
+        assert 'class="clickable" data-inspect-node="n-a" tabindex="0"' in html_out
+        assert "color-mix(in srgb,var(--accent)" in html_out
+
+    def test_heatmap_and_distribution_all_modes_and_validation(self) -> None:
+        hm_panel = {
+            "id": "hm-1",
+            "type": "heatmap",
+            "title": "矩阵",
+            "data": {
+                "rows": ["r1", "r2"],
+                "columns": ["c1", "c2", "c3"],
+                "values": [[0.1, 0.5, 0.9], [0.2, None, 0.8]],
+                "row_nodes": ["hn1", "hn2"],
+                "annotate": True,
+                "direction": "max",
+                "vrange": [0.0, 1.0],
+                "color_label": "score",
+            },
+        }
+        valid, issues = PanelValidator().validate_panels([hm_panel])
+        assert issues == [] and len(valid) == 1
+        hm_svg, _ = render_panel_svg(valid[0], width=680, height=260)
+        _assert_well_formed_svg(hm_svg)
+        assert 'data-inspect-node="hn1"' in hm_svg
+        assert "score" in hm_svg
+
+        for mode in ("box", "hist", "ecdf", "strip"):
+            dp = {
+                "id": f"dist-{mode}",
+                "type": "distribution",
+                "data": {
+                    "mode": mode,
+                    "groups": [
+                        {"label": "G1", "values": [1.0, 2.0, 2.5, 3.0, 4.0], "node": "dn1"},
+                        {"label": "G2", "values": [1.5, 2.2, 3.1, 3.8, 4.5], "node": "dn2"},
+                    ],
+                },
+            }
+            v_dp, i_dp = PanelValidator().validate_panels([dp])
+            assert i_dp == [], mode
+            svg, lg = render_panel_svg(v_dp[0], width=640, height=280)
+            _assert_well_formed_svg(svg)
+            assert 'data-inspect-node="dn1"' in svg, mode
+            assert "data-target" in lg, mode
+
+        # Stats-only box mode
+        box_stats = {
+            "id": "dist-stats",
+            "type": "distribution",
+            "data": {
+                "mode": "box",
+                "groups": [
+                    {"label": "S1", "stats": {"min": 0.1, "q1": 0.2, "median": 0.5, "q3": 0.8, "max": 0.9}},
+                ],
+            },
+        }
+        v_bs, i_bs = PanelValidator().validate_panels([box_stats])
+        assert i_bs == []
+        _assert_well_formed_svg(render_panel_svg(v_bs[0])[0])
+
+        # Malformed heatmap / distribution rejected
+        _, bad_issues = PanelValidator().validate_panels(
+            [
+                {
+                    "id": "hm-bad-dim",
+                    "type": "heatmap",
+                    "data": {"rows": ["r1"], "columns": ["c1", "c2"], "values": [[1.0]]},
+                },
+                {
+                    "id": "hm-bad-rn",
+                    "type": "heatmap",
+                    "data": {"rows": ["r1"], "columns": ["c1"], "values": [[1.0]], "row_nodes": ["a", "b"]},
+                },
+                {
+                    "id": "d-bad-mode",
+                    "type": "distribution",
+                    "data": {"mode": "pie", "groups": [{"label": "a", "values": [1]}]},
+                },
+                {
+                    "id": "d-bad-stat",
+                    "type": "distribution",
+                    "data": {"groups": [{"label": "a", "stats": {"min": 5, "q1": 2, "median": 3, "q3": 4, "max": 6}}]},
+                },
+            ]
+        )
+        assert len(bad_issues) == 4
+
+    def test_image_and_gallery_security_and_rendering(self) -> None:
+        img_panel = {
+            "id": "img-1",
+            "type": "image",
+            "title": "散点附图",
+            "data": {"src": {"task": "t-001", "path": "plots/fig.png"}, "alt": "图1", "caption": "说明"},
+        }
+        gal_panel = {
+            "id": "gal-1",
+            "type": "gallery",
+            "title": "图集",
+            "data": {
+                "items": [
+                    {"src": {"task": "t-001", "path": "plots/a.svg"}, "alt": "A"},
+                    {"src": {"task": "t-002", "path": "plots/b.webp"}, "caption": "B"},
+                ]
+            },
+        }
+        valid, issues = PanelValidator().validate_panels([img_panel, gal_panel])
+        assert issues == [] and len(valid) == 2
+
+        img_html = render_panel(valid[0])
+        assert "附图" in img_html
+        assert 'data-media-task="t-001"' in img_html
+        assert 'data-media-path="plots/fig.png"' in img_html
+        assert ' src="' not in img_html
+        assert 'loading="lazy"' in img_html
+
+        gal_html = render_panel(valid[1])
+        assert "gimg-gallery" in gal_html and 'style="--cols:2"' in gal_html and "附图" in gal_html
+        assert 'data-media-task="t-002"' in gal_html
+
+        # Reject external URLs, data URIs, traversal, absolute paths, and bad extensions
+        bad_srcs = [
+            "https://evil.example/x.png",
+            "http://evil.example/x.png",
+            "data:image/png;base64,AAAA",
+            "javascript:alert(1)",
+            {"task": "t-001", "path": "../secret.png"},
+            {"task": "t-001", "path": "/etc/passwd.png"},
+            {"task": "t-001", "path": "plots/evil.html"},
+            {"task": "../t", "path": "a.png"},
+        ]
+        bad_panels = [{"id": f"bad-{i}", "type": "image", "data": {"src": s}} for i, s in enumerate(bad_srcs)]
+        v_bad, i_bad = PanelValidator().validate_panels(bad_panels)
+        assert v_bad == [] and len(i_bad) == len(bad_srcs)
+
+    def test_envelope_place_order_views_and_prerendered_tabs(self) -> None:
+        mv_panel = {
+            "id": "mv-1",
+            "type": "bars",
+            "title": "多视图",
+            "place": "charts",
+            "order": 3,
+            "data": {"direction": "max", "rows": [{"label": "A", "value": 1.0}]},
+            "views": [
+                {"label": "视图一", "data": {"direction": "max", "rows": [{"label": "A", "value": 10.0}]}},
+                {
+                    "label": "视图二",
+                    "type": "table",
+                    "data": {"columns": ["名", "值"], "rows": [["A", 10.0]]},
+                },
+            ],
+        }
+        valid, issues = PanelValidator().validate_panels([mv_panel])
+        assert issues == [] and len(valid) == 1
+
+        html_out = render_panel(valid[0])
+        assert 'class="seg seg-views"' in html_out
+        assert 'data-panel-view="0"' in html_out and 'data-panel-view="1"' in html_out
+        assert 'data-view-panel="0"' in html_out and 'data-view-panel="1" hidden' in html_out
+        assert "<svg" in html_out and 'data-interactive-table="1"' in html_out
+
+        # Invalid place, order, views count, and invalid sub-view data rejected
+        bad_envelopes = [
+            {**mv_panel, "id": "b-place", "place": "sidebar"},
+            {**mv_panel, "id": "b-order", "order": True},
+            {**mv_panel, "id": "b-views-1", "views": [mv_panel["views"][0]]},
+            {**mv_panel, "id": "b-views-7", "views": [mv_panel["views"][0]] * 7},
+            {
+                **mv_panel,
+                "id": "b-views-bad-sub",
+                "views": [
+                    mv_panel["views"][0],
+                    {"label": "坏表", "type": "table", "data": {"columns": ["名"], "rows": [["a", "b"]]}},
+                ],
+            },
+        ]
+        vb, ib = PanelValidator().validate_panels(bad_envelopes)
+        assert vb == [] and len(ib) == len(bad_envelopes)
+
+    def test_visual_audit_round1_plot_regressions(self) -> None:
+        # B-2 + I-7: heatmap uses stroke-free hm-val and allows 320-unit narrow width
+        hm_svg, _ = render_panel_svg(
+            {
+                "id": "hm-narrow",
+                "type": "heatmap",
+                "data": {"rows": ["r1", "r2"], "columns": ["c1", "c2"], "values": [[0.1, 0.9], [0.4, 0.7]]},
+            },
+            width=360,
+        )
+        _assert_well_formed_svg(hm_svg)
+        assert 'class="hm-val"' in hm_svg
+        assert 'viewBox="0 0 360 ' in hm_svg
+
+        # B-3: table direction-aware ranking highlights true best row for min metric
+        tbl_html = render_panel(
+            {
+                "id": "tb-min",
+                "type": "table",
+                "data": {
+                    "columns": ["节点", "损失"],
+                    "rows": [["bad", 18.4], ["mid", 2.45], ["best", 0.94]],
+                    "highlight": 1,
+                    "direction_col": 1,
+                    "direction": "min",
+                },
+            }
+        )
+        assert '<span class="v first">0.94</span>' in tbl_html
+        assert '<span class="v second">2.45</span>' in tbl_html
+        assert '<span class="v first">18.40</span>' not in tbl_html
+
+        # I-3: bars preserves decimals for small non-integer values under an outlier
+        bars_svg, _ = render_panel_svg(
+            {
+                "id": "bars-outlier",
+                "type": "bars",
+                "data": {
+                    "direction": "min",
+                    "rows": [
+                        {"label": "best", "value": 0.94},
+                        {"label": "mid", "value": 1.37},
+                        {"label": "outlier", "value": 18.4},
+                    ],
+                },
+            },
+            width=760,
+        )
+        _assert_well_formed_svg(bars_svg)
+        assert "0.94" in bars_svg and "1.37" in bars_svg
+
+        # I-2: tradeoff fits long x-axis labels to slot width with full-name <title>
+        to_svg, _ = render_panel_svg(
+            {
+                "id": "to-fit",
+                "type": "tradeoff",
+                "data": {
+                    "x": {"labels": ["BalancedVeryLongName-16", "ApexHybridLongName-20", "TinyFastModel-04"]},
+                    "bars": {"label": "cost", "values": [10, 20, 30]},
+                    "line": {"label": "gain", "values": [0.7, 0.85, 0.9]},
+                },
+            },
+            width=420,
+        )
+        _assert_well_formed_svg(to_svg)
+        assert "<title>BalancedVeryLongName-16</title>" in to_svg

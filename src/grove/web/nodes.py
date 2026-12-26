@@ -496,6 +496,64 @@ def _state_of(entry: dict[str, Any], over: bool) -> str:
     return state
 
 
+_NODE_DELIVERABLES_CAP: Final[int] = 12
+
+
+def _node_apply_command(task_ids: Sequence[str], by_id: Mapping[str, Mapping[str, Any]], run_id: str) -> str | None:
+    """Return ``grove apply`` for the newest completed agent task of a node that produced changes/deliverables."""
+    if not run_id:
+        return None
+    for tid in reversed(task_ids):
+        task = by_id.get(tid)
+        if not task or task.get("kind") != "agent" or task.get("status") != "done":
+            continue
+        has_commit = bool(task.get("head_commit"))
+        has_non_json = any(
+            isinstance(d, Mapping) and d.get("exists", True) and not str(d.get("path") or "").lower().endswith(".json")
+            for d in (task.get("deliverables") or ())
+        )
+        if has_commit or has_non_json:
+            return f"grove apply {run_id} {tid} --in-place"
+    return None
+
+
+def _node_deliverables(task_ids: Sequence[str], by_id: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate up to 12 concise deliverable entries across a node's tasks (images & existing files first)."""
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for tid in task_ids:
+        task = by_id.get(tid)
+        if not task:
+            continue
+        for raw in task.get("deliverables") or ():
+            if not isinstance(raw, Mapping):
+                continue
+            path = str(raw.get("path") or "").strip()
+            if not path or (tid, path) in seen:
+                continue
+            seen.add((tid, path))
+            kind = str(raw.get("kind") or "")
+            items.append(
+                {
+                    "task_id": tid,
+                    "path": path,
+                    "kind": kind,
+                    "label": str(raw.get("label") or ""),
+                    "caption": str(raw.get("caption") or ""),
+                    "is_image": bool(raw.get("is_image")),
+                    "too_large": bool(raw.get("too_large")),
+                    "size_bytes": int(raw.get("size_bytes") or 0),
+                    "is_code_change": kind == "code" or path.lower().endswith((".diff", ".patch")),
+                    "_exists": bool(raw.get("exists", True)),
+                }
+            )
+    items.sort(key=lambda it: (0 if it["_exists"] else 1, 0 if it["is_image"] else 1))
+    trimmed = items[:_NODE_DELIVERABLES_CAP]
+    for it in trimmed:
+        it.pop("_exists", None)
+    return trimmed
+
+
 def enrich_nodes(
     panel: Mapping[str, Any],
     tasks: Sequence[Mapping[str, Any]],
@@ -504,15 +562,16 @@ def enrich_nodes(
     tail_of: Callable[[Mapping[str, Any]], JobOutput] | None = None,
     lookup: TaskLookup | None = None,
     over: bool = False,
+    run_id: str = "",
 ) -> list[dict[str, Any]]:
-    """Give every node of a lineage, or every step of a procedure, its facts (in place, for the drawing) and
-    come back as the plain data the pages list (``/api/run`` ``nodes``). ``lookup`` has ``tasks`` indexed by
+    """Give every node of a lineage, graph, or every step of a procedure its facts (in place, for the drawing)
+    and come back as the plain data the pages list (``/api/run`` ``nodes``). ``lookup`` has ``tasks`` indexed by
     what a node's ``ref`` names; one is made where none is given. ``over`` says the run is over, so that
     nothing in it is at work (``_state_of``). What was read of a node before is used again while nothing it
     was read from changed (the module's note above)."""
     data = panel.get("data") if isinstance(panel.get("data"), dict) else {}
-    is_lineage = panel.get("type") == PanelType.LINEAGE
-    entries = data.get("nodes") if is_lineage else data.get("steps")
+    is_step = panel.get("type") == PanelType.STEPS
+    entries = data.get("steps") if is_step else data.get("nodes")
     best = str(data.get("best") or "")
     index = lookup if lookup is not None else TaskLookup(tasks)
     now = {str(t.get("task_id") or ""): _task_key(t) for t in tasks}
@@ -522,12 +581,15 @@ def enrich_nodes(
     for entry in entries or ():
         if not isinstance(entry, dict):
             continue
+        if entry.get("kind") == "summary":
+            continue
+        entry_is_step = is_step or entry.get("kind") in ("step", "gate", "start", "end")
         facts = _facts_of(
             entry,
             tasks,
             baseline,
             tail_of=tail_of,
-            step=not is_lineage,
+            step=entry_is_step,
             lookup=index,
             now=now,
             by_id=by_id,
@@ -542,6 +604,7 @@ def enrich_nodes(
             entry["metrics"] = facts["metrics"]
         title = str(entry.get("title") or "")
         named = one_line(entry.get("name")) or title
+        tids = facts["task_ids"]
         out.append(
             {
                 "id": str(entry.get("id") or ""),
@@ -549,10 +612,14 @@ def enrich_nodes(
                 "name": named,
                 # What the node did, as its page's heading: what its agent set out to do, else what it is called
                 "title": named or str(entry.get("label") or entry.get("id") or ""),
+                "parent": str(entry.get("parent") or ""),
+                "lane": str(entry.get("lane") or entry.get("group") or ""),
                 "state": _state_of(entry, over),
                 "stage": dict(entry["stage"]) if isinstance(entry.get("stage"), Mapping) else None,
                 "brief": str(facts.get("brief") or entry.get("brief") or ""),
                 **facts,
+                "apply_command": _node_apply_command(tids, by_id, run_id),
+                "deliverables": _node_deliverables(tids, by_id),
                 "best": bool(best) and str(entry.get("id")) == best,
                 "outcome": str(entry.get("outcome") or ""),
                 "badges": [str(b) for b in (entry.get("badges") or ()) if str(b).strip()],

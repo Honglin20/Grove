@@ -17,6 +17,8 @@ from grove.web.canvas import DEFAULT_CHART_UNITS, half_chart_width
 from grove.web.detail import build_task_detail, enrich_transcript, read_full_task_log
 from grove.web.diffs import read_task_file
 from grove.web.documents import read_run_document
+from grove.web.media import collect_archive_media
+from grove.web.node_panels import load_all_node_panels
 from grove.web.payload import build_run_payload, run_config
 
 # The page's scripts, one file per part; they share one global object and load in name order
@@ -189,6 +191,14 @@ def build_archive_bundle(
     config = run_config(run_dir)
     run_docs = {str(doc["id"]): read_run_document(config, project_dir, str(doc["id"])) for doc in run_payload["docs"]}
 
+    media_data = collect_archive_media(run_dir, run_payload["all_tasks"])
+    node_panels = load_all_node_panels(
+        run_dir,
+        baseline=run_payload.get("baseline"),
+        full_units=chart_width,
+        half_units=chart_half_width,
+    )
+
     bundle = {
         "generated_at": time.time(),
         "home_row": {key: run_payload[key] for key in _HOME_ROW_KEYS},
@@ -197,6 +207,8 @@ def build_archive_bundle(
         "files": files_by_task,
         "transcripts": transcripts_by_task,
         "run_docs": {doc_id: doc for doc_id, doc in run_docs.items() if doc is not None},
+        "media_data": media_data,
+        "node_panels": node_panels,
     }
     return run_payload, bundle
 

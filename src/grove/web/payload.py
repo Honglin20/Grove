@@ -19,12 +19,14 @@ from grove.runtime.engine_mark import engine_of
 from grove.runtime.patterns import OutputPatterns
 from grove.runtime.plan import display_title, read_task_plan
 from grove.spec import MAX_PANEL_POINTS, PanelType
+from grove.web.adaptive import adaptive_panels, base_nodes_table, enrich_table_panel
 from grove.web.baseline import enrich_panels_with_baseline, read_baseline
 from grove.web.canvas import (
     CANVAS_MIN_UNITS,
     CANVAS_SIDE_UNITS,
     DEFAULT_CHART_UNITS,
     canvas_of_run,
+    chart_card,
     half_chart_width,
     place_panels,
 )
@@ -32,6 +34,7 @@ from grove.web.detail import deliverables_of_task
 from grove.web.documents import goal_short, research_goal_text, run_documents
 from grove.web.files import is_number, mapping, open_db_readonly, safe_json_loads, seconds_between
 from grove.web.joblog import JobOutput, log_path_of, metrics_regex_of, patterns_of_run, read_job_output, task_output
+from grove.web.node_panels import safe_node_panel_file
 from grove.web.nodes import enrich_nodes, numeric_items
 from grove.web.status import (
     TERMINAL_RUN_STATUSES,
@@ -42,7 +45,7 @@ from grove.web.status import (
     interrupted_sentence,
     task_status,
 )
-from grove.web.tradeoff import build_tradeoff, tradeoff_panel
+from grove.web.tradeoff import build_tradeoff, build_tradeoff_views, tradeoff_panel
 from grove.web.trend import build_trend, measured_of, readings_of, trend_panel
 from grove.web.views import (
     NO_PROGRESS,
@@ -129,11 +132,19 @@ def _nodes_of_panels(panels: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     home row is read without them), in their panels' order."""
     out: list[dict[str, Any]] = []
     for panel in panels:
-        if not isinstance(panel, Mapping) or panel.get("type") not in (PanelType.LINEAGE, PanelType.STEPS):
+        if not isinstance(panel, Mapping) or panel.get("type") not in (
+            PanelType.LINEAGE,
+            PanelType.STEPS,
+            PanelType.GRAPH,
+        ):
             continue
         data = mapping(panel.get("data"))
         for key in ("nodes", "steps"):
-            out.extend(dict(node) for node in data.get(key) or () if isinstance(node, Mapping))
+            out.extend(
+                dict(node)
+                for node in data.get(key) or ()
+                if isinstance(node, Mapping) and node.get("kind") != "summary"
+            )
     return out
 
 
@@ -162,22 +173,82 @@ def base_chart_panels(
     §4.9): ``(trend, panels)``.
 
     The trend of the best so far is drawn wherever a node reads something with a direction and the method did not
-    already publish its own progress chart. A 2D Pareto trade-off scatter is drawn wherever two directed metrics
-    exist and the method pushed no scatter of its own.
+    already publish its own progress chart. A 2D trade-off scatter is drawn wherever two directed metrics
+    exist and the method pushed no scatter of its own (with switchable ``views`` when ``D >= 3``). Adaptive
+    secondary panels (deltas, ranking, distribution, or non-dominated front knee comparison) are added when enough
+    evaluated nodes exist.
     """
-    measured = measured_of(nodes)  # each node's metrics, read once for both drawings
+    measured = measured_of(nodes)  # each node's metrics, read once for all drawings
     trend = build_trend(nodes, best_metric=best_metric, baseline=baseline, measured=measured)
+    primary = trend["metric"] if trend is not None else None
+    tradeoff = build_tradeoff(nodes, primary=primary, baseline=baseline, measured=measured)
     made: list[dict[str, Any]] = []
     if trend is not None and not _has_progress_panel(method_panels):
         made.append(trend_panel(trend, readings=readings_of(nodes, trend, measured=measured), budget=budget))
-    if not any(isinstance(panel, Mapping) and panel.get("type") == PanelType.SCATTER for panel in method_panels):
-        tradeoff = build_tradeoff(
-            nodes, primary=trend["metric"] if trend is not None else None, baseline=baseline, measured=measured
+    if tradeoff is not None and not any(
+        isinstance(panel, Mapping) and panel.get("type") == PanelType.SCATTER for panel in method_panels
+    ):
+        views = build_tradeoff_views(nodes, primary=primary, baseline=baseline, measured=measured)
+        made.append(tradeoff_panel(tradeoff, views=views))
+    made.extend(
+        adaptive_panels(
+            nodes,
+            trend=trend,
+            tradeoff=tradeoff,
+            baseline=baseline,
+            method_panels=method_panels,
+            measured=measured,
         )
-        if tradeoff is not None:
-            made.append(tradeoff_panel(tradeoff))
+    )
     valid, _issues = PanelValidator().validate_panels(made)
     return trend, valid
+
+
+def _finalize_panels_and_place(
+    nodes: Sequence[Mapping[str, Any]],
+    panels: list[dict[str, Any]],
+    *,
+    best_metric: str | None,
+    baseline: Mapping[str, Any] | None,
+    full_units: int,
+    half_units: int,
+) -> tuple[dict[str, Any] | None, Any, list[dict[str, Any]]]:
+    """Attach base-layer charts and fallback nodes table, then place all panels."""
+    trend, drawn = base_chart_panels(
+        nodes,
+        best_metric=best_metric,
+        baseline=baseline,
+        method_panels=panels,
+        budget=max(2, min(MAX_PANEL_POINTS, full_units)),
+    )
+    has_table = any(isinstance(p, Mapping) and p.get("type") == PanelType.TABLE for p in panels)
+    extra_tables: list[dict[str, Any]] = []
+    if nodes and not has_table:
+        fallback_tbl = base_nodes_table(nodes, baseline)
+        if fallback_tbl is not None:
+            valid_tbl, _tbl_issues = PanelValidator().validate_panels([fallback_tbl])
+            extra_tables.extend(valid_tbl)
+    merged = panels
+    if drawn or extra_tables:
+        merged = [*enrich_panels_with_baseline(drawn, baseline), *panels, *extra_tables]
+        placed = place_panels(merged, full_units, half_units)
+    else:
+        placed = place_panels(merged, full_units, half_units)
+    return trend, placed, merged
+
+
+def _build_overview_split(panels: Sequence[Mapping[str, Any]], half_units: int) -> dict[str, Any] | None:
+    """Build half-width paired progress + scatter HTML cards when both exist."""
+    prog_panel = next((p for p in panels if isinstance(p, Mapping) and p.get("type") == PanelType.PROGRESS), None)
+    scat_panel = next((p for p in panels if isinstance(p, Mapping) and p.get("type") == PanelType.SCATTER), None)
+    if prog_panel is None or scat_panel is None:
+        return None
+    return {
+        "progress_html": chart_card(prog_panel, half_units),
+        "scatter_html": chart_card(scat_panel, half_units),
+        "progress_id": str(prog_panel.get("id") or ""),
+        "scatter_id": str(scat_panel.get("id") or ""),
+    }
 
 
 def _read_run_row(conn: sqlite3.Connection, db_path: Path) -> dict[str, Any]:
@@ -350,12 +421,16 @@ def _nodes_with_result(panels: Sequence[Mapping[str, Any]]) -> int:
     count of how far a run is, for a method that pinned no progress."""
     seen: set[str] = set()
     for panel in panels:
-        if not isinstance(panel, Mapping) or panel.get("type") not in (PanelType.LINEAGE, PanelType.STEPS):
+        if not isinstance(panel, Mapping) or panel.get("type") not in (
+            PanelType.LINEAGE,
+            PanelType.STEPS,
+            PanelType.GRAPH,
+        ):
             continue
         data = mapping(panel.get("data"))
         for key in ("nodes", "steps"):
             for node in data.get(key) or ():
-                if isinstance(node, Mapping) and node.get("metrics"):
+                if isinstance(node, Mapping) and node.get("kind") != "summary" and node.get("metrics"):
                     seen.add(f"{panel.get('id')}:{node.get('id')}")
     return len(seen)
 
@@ -710,20 +785,36 @@ def build_run_payload(
         lookup = TaskLookup(all_tasks)
         name_nodes_after_their_plans(placed.process, run_dir, all_tasks, lookup=lookup)
         # What each node did, is doing and measured, read from its tasks and what they printed
-        nodes = enrich_nodes(placed.process, all_tasks, baseline, tail_of=output_of, lookup=lookup, over=run_is_over)
+        nodes = enrich_nodes(
+            placed.process,
+            all_tasks,
+            baseline,
+            tail_of=output_of,
+            lookup=lookup,
+            over=run_is_over,
+            run_id=run_id,
+        )
+        for node in nodes:
+            np_file = safe_node_panel_file(run_dir, str(node.get("id") or ""))
+            node["has_node_panels"] = bool(np_file is not None and np_file.is_file())
+
+    if nodes:
+        panels = [
+            enrich_table_panel(p, nodes) if isinstance(p, Mapping) and p.get("type") == PanelType.TABLE else p
+            for p in panels
+        ]
 
     # What the base layer draws from what the nodes measured comes before the method's own charts (§4.9)
     best = home_best(pinned, baseline)
-    trend, drawn = base_chart_panels(
+    trend, placed, panels = _finalize_panels_and_place(
         nodes,
+        panels,
         best_metric=(best or {}).get("metric"),
         baseline=baseline,
-        method_panels=panels,
-        budget=max(2, min(MAX_PANEL_POINTS, full_units)),
+        full_units=full_units,
+        half_units=half_units,
     )
-    if drawn:
-        panels = [*enrich_panels_with_baseline(drawn, baseline), *panels]
-        placed = place_panels(panels, full_units, half_units)
+    overview_split = _build_overview_split(panels, half_units)
     process_canvas, process_strip = canvas_of_run(
         placed,
         all_tasks,
@@ -778,6 +869,7 @@ def build_run_payload(
         "pinned_stats": pinned,
         "pinned_stats_html": render_stats({"items": pinned}, span=2) if pinned else "",
         "overview_markdown": placed.prose,
+        "overview_split": overview_split,
         "process_canvas": process_canvas,
         "process_strip": process_strip,
         "chart_panels": placed.charts,

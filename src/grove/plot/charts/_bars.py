@@ -27,6 +27,7 @@ class _BarChart:
     hi: float
     dec: int
     baseline: float | None
+    explicit_dec: bool = False
     gaps: list[tuple[float, float]] = field(default_factory=list)
 
     @property
@@ -172,7 +173,12 @@ def _draw_row(
         out.append(svg_line(rx_pos, y - 3.5, rx_pos, y + bar_h + 3.5, "ref", role="faint", sw=1.4, op=0.85))
 
     cy_txt = y + bar_h / 2.0 + 4.5
-    shown = ("› " if beyond else "") + str(r.get("display") or fmt_axis_number(val, chart.dec))
+    default_txt = (
+        fmt_sig(val, 4)
+        if (not chart.explicit_dec and chart.dec == 0 and not float(val).is_integer())
+        else fmt_axis_number(val, chart.dec)
+    )
+    shown = ("› " if beyond else "") + str(r.get("display") or default_txt)
     _keep_clear(chart, r, y=cy_txt, shown=shown, end_x=end_x + 10.0)
     out.append(
         svg_text(
@@ -189,6 +195,56 @@ def _draw_row(
     out.extend(_bar_end_texts(r, x=end_x + 10.0, y=cy_txt, shown=shown, is_primary=is_primary))
 
 
+def _draw_bands(out: list[str], chart: _BarChart, bands: Sequence[Mapping[str, Any]]) -> None:
+    """Vertical interval bands behind the bars."""
+    frame, cmap = chart.frame, chart.cmap
+    for band in bands:
+        lo_raw, hi_raw = band.get("from"), band.get("to")
+        if not (isinstance(lo_raw, (int, float)) and isinstance(hi_raw, (int, float))):
+            continue
+        x0 = max(frame.x0, min(frame.x1, frame.x(float(lo_raw))))
+        x1 = max(frame.x0, min(frame.x1, frame.x(float(hi_raw))))
+        if x1 <= x0:
+            continue
+        role = str(band.get("role") or "primary")
+        out.append(svg_rect(x0, frame.y1, x1 - x0, frame.y0 - frame.y1, role=role, op=0.07))
+        lbl = str(band.get("label") or "")
+        if lbl:
+            cx = (x0 + x1) / 2.0
+            ly = max(12.2, frame.y1 - 3.0)
+            box = cmap.text_box(cx, ly, lbl, anchor="middle")
+            if cmap.collision_cost(box) < 1.0:
+                cmap.add_reserved_box(*box, as_label=True)
+                out.append(svg_text(cx, ly, lbl, "ann", "middle", role=role))
+
+
+def _draw_refs(out: list[str], chart: _BarChart, refs: Sequence[Mapping[str, Any]]) -> None:
+    """Additional vertical reference lines across the bars."""
+    frame, cmap = chart.frame, chart.cmap
+    for r_idx, ref in enumerate(refs):
+        rv = ref.get("value")
+        if isinstance(rv, bool) or not isinstance(rv, (int, float)) or not math.isfinite(float(rv)):
+            continue
+        val = float(rv)
+        if val < 0.0 or val > chart.hi:
+            continue
+        rx = frame.x(val)
+        role = str(ref.get("role") or "dim")
+        dash = str(ref.get("dash") or "4 4")
+        out.append(f'<g data-layer="ref-{r_idx}">')
+        out.append(svg_line(rx, frame.y1, rx, frame.y0, "ref", role=role, dash=dash, sw=1.2, op=0.75))
+        lbl = str(ref.get("label") or "")
+        if lbl:
+            txt = f"{lbl} {fmt_sig(val, 4)}"
+            for x, anc, y in ((rx + 6.0, "start", frame.y1 + 12.0), (rx - 6.0, "end", frame.y1 + 12.0)):
+                box = cmap.text_box(x, y, txt, anchor=anc)
+                if cmap.collision_cost(box) < 1.0:
+                    cmap.add_reserved_box(*box, as_label=True)
+                    out.append(svg_text(x, y, txt, "ann", anc, role=role))
+                    break
+        out.append("</g>")
+
+
 def _chart_foot(
     out: list[str], data: Mapping[str, Any], chart: _BarChart, rows: list[dict[str, Any]], bh: float, left_m: int
 ) -> None:
@@ -200,7 +256,6 @@ def _chart_foot(
     if data.get("key"):
         out.append(svg_text(frame.x1, frame.y0 + 36.0, str(data["key"]), "lab", "end"))
 
-    # Pointer targets for the tooltip of the page: the whole row of each bar
     value_name = str(data["y"].get("label") or "") if isinstance(data.get("y"), Mapping) else ""
     out.append(hit_group(bar_targets(frame, rows, bh, left_m, value_name=value_name or "值")))
     out.append("</svg>")
@@ -232,13 +287,17 @@ def render_bars(data: Mapping[str, Any], width: int = 760, height: int = 320) ->
     if data.get("sort", True):
         rows.sort(key=lambda r: float(r["value"]) if direction == "min" else -float(r["value"]))
 
+    refs = [dict(r) for r in (data.get("refs") or ()) if isinstance(r, Mapping)]
+    bands = [dict(b) for b in (data.get("bands") or ()) if isinstance(b, Mapping)]
+
     top_val = max(float(r["value"]) for r in rows)
     dom = data.get("domain")
     dom_hi = float(dom[1]) if (isinstance(dom, Sequence) and len(dom) == 2 and dom[1] is not None) else None
     hi = dom_hi if (dom_hi is not None and dom_hi > 0) else (top_val * 1.12 if top_val > 0 else 1.0)
     ticks = nice_ticks(0.0, hi, 5)
     hi = max(hi, ticks[-1])
-    dec = int(data["dec"]) if isinstance(data.get("dec"), int) else decimals(0.0, hi)
+    explicit_dec = isinstance(data.get("dec"), int) and not isinstance(data.get("dec"), bool)
+    dec = int(data["dec"]) if explicit_dec else decimals(0.0, hi)
     compact = bool(data.get("compact", False))
     baseline = _baseline_number(data.get("baseline"))
 
@@ -246,11 +305,12 @@ def render_bars(data: Mapping[str, Any], width: int = 760, height: int = 320) ->
     left_m = int(min(220.0, max(110.0, max_lbl_px + 24.0)))
     right_m = 135 if any(r.get("delta") for r in rows) else 92
     computed_h = max(height, int(len(rows) * (28 if compact else 38) + 64))
-    margins = (14, right_m, 44, left_m) if not compact else (10, right_m, 34, left_m)
+    top_m = 24 if (bands and compact) else (22 if bands else (10 if compact else 14))
+    margins = (top_m, right_m, 44, left_m) if not compact else (top_m, right_m, 34, left_m)
 
     frame = PlotFrame(width, computed_h, margins, (0.0, hi), (0.0, 1.0))
     cmap = CollisionMap(width, computed_h)
-    chart = _BarChart(frame, cmap, hi, dec, baseline)
+    chart = _BarChart(frame, cmap, hi, dec, baseline, explicit_dec=explicit_dec)
     uid = next_uid()
     out: list[str] = [
         frame.open_svg(),
@@ -261,11 +321,16 @@ def render_bars(data: Mapping[str, Any], width: int = 760, height: int = 320) ->
         frame.render_xticks(ticks, dec, cmap, grid=True),
     ]
 
+    if bands:
+        _draw_bands(out, chart, bands)
+
     bh = (frame.y0 - frame.y1) / len(rows)
     none_marked = not any(r.get("role") == "primary" or r.get("primary") for r in rows)
     for idx, r in enumerate(rows):
         _draw_row(out, chart, r, idx=idx, bh=bh, compact=compact, none_marked=none_marked, uid=uid)
 
+    if refs:
+        _draw_refs(out, chart, refs)
     if baseline is not None:
         out.extend(_baseline_group(chart, str(data.get("baseline_label") or "")))
     _chart_foot(out, data, chart, rows, bh, left_m)

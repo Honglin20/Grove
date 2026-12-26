@@ -318,7 +318,7 @@ def name_nodes_after_their_plans(
     put only so that there is one (``pending_…``, the node's own id) is not a name: the first task that wrote a
     purpose names the node, auxiliary or not. ``lookup`` has the tasks of ``tasks`` already indexed by ``ref``.
     """
-    if process_panel.get("type") != PanelType.LINEAGE:
+    if process_panel.get("type") not in (PanelType.LINEAGE, PanelType.GRAPH):
         return 0
     data = process_panel.get("data")
     if not isinstance(data, dict):
@@ -411,7 +411,10 @@ class TaskLookup:
             listed = [self._by_meta.get((str(key), str(value))) or () for key, value in meta.items()]
             if not all(listed):
                 return []
-            indexes = min([*listed, named] if named is not None else listed, key=len)
+            candidates = [*listed, named] if named is not None else listed
+            if not candidates:
+                return []
+            indexes = min(candidates, key=len)
         return match_tasks_by_ref([self._tasks[at] for at in indexes], ref_obj)
 
 

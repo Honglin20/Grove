@@ -207,9 +207,11 @@ def _research_panels(ctx):
     s = ctx.state
     cfg = effective_cfg(ctx)
     nodes, rows, work = [], [], []
+    row_nodes, work_nodes = [], []
     columns = {}
     for n in s["nodes"].values():
         if n["parent"] or n["role"] == "coordinator":
+            work_nodes.append(n["id"])
             work.append(
                 [
                     n["round"],
@@ -226,6 +228,7 @@ def _research_panels(ctx):
         gen = columns.setdefault((n["round"], bool(n.get("sources"))), len(columns))
         deltas = _comparison(s, n)
         nodes.append(_research_node(cfg, s, n, gen, len(nodes), deltas))
+        row_nodes.append(n["id"])
         rows.append(
             [
                 n["round"],
@@ -297,15 +300,25 @@ def _research_panels(ctx):
                 "依据",
             ],
             rows,
+            row_nodes=row_nodes,
         ),
-        _table("work", "研究调度与模块分工", ["轮次", "实验", "节点", "上级", "角色", "目录", "状态", "说明"], work),
+        _table(
+            "work",
+            "研究调度与模块分工",
+            ["轮次", "实验", "节点", "上级", "角色", "目录", "状态", "说明"],
+            work,
+            row_nodes=work_nodes,
+        ),
     ]
 
 
-def _table(key, title, columns, rows):
+def _table(key, title, columns, rows, row_nodes=None):
     if len(rows) > 1500:
         title += "（最近 1500 条）"
-    return {"type": "table", "id": key, "title": title, "span": 2, "data": {"columns": columns, "rows": rows[-1500:]}}
+    data = {"columns": columns, "rows": rows[-1500:]}
+    if row_nodes is not None:
+        data["row_nodes"] = list(row_nodes[-1500:])
+    return {"type": "table", "id": key, "title": title, "span": 2, "data": data}
 
 
 def publish(ctx):
@@ -348,6 +361,7 @@ def publish(ctx):
     rows = [
         [h["round"], h["id"], h["stage"], *(h.get("scores") or [None, None]), h["outcome"][:90]] for h in s["history"]
     ]
+    row_nodes = [h["id"] for h in s["history"]]
     ctx.publish(
         [
             {
@@ -389,6 +403,7 @@ def publish(ctx):
                         "依据",
                     ],
                     "rows": rows,
+                    "row_nodes": row_nodes,
                 },
             },
         ]
