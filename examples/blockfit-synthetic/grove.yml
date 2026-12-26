@@ -1,0 +1,16 @@
+method: blockfit
+
+run:
+  max_parallel: 5
+  resources:
+    gpu:
+      tokens: ["0", "1"]
+
+inputs:
+  block_target: "model.py::ChannelTransformerBlock"
+  acc_gain: 1.0
+  latency_reduction: 0.25
+  research_doc: research.md
+  latency_cmd: ["python3", "measure_block.py", "--item-dir", "{item_dir}", "--onnx", "{onnx}", "--out-dir", "{out_dir}"]
+  lineages: 2
+  gpu_slots: 2

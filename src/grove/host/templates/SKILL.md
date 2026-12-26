@@ -54,6 +54,8 @@ before the first `grove_next`. Otherwise enter Section 2.
 
 ## 2. Continuous No-Idle Event Loop (`grove_next` + `grove_wait`) & Semantic Progress Reporting
 
+**Run-to-completion rule (all methods).** While `status` is `running` or `stalled`, the run is NOT finished. Never ask the user whether to continue, never pause to "check in", never propose stopping, lowering targets, or switching methods — no matter how long it has run, how many candidates failed, or whether a round or campaign ended without meeting the goal. Only `finished` (the method emitted Finish) or `attention` (the method explicitly requested a human) ends this loop. Progress reports are 1–2 sentences, immediately followed by the next `grove_next` / `grove_wait` call in the same turn.
+
 While a run is `running` or `stalled`, the foreground session **MUST NOT go idle or end its turn** (enforced by Grove's `Stop` hook). At the same time, **NEVER loop silently on `grove_wait` and NEVER speak raw internal IDs (`t-0001`, `t-0005`, `j-0001`) as subjects to the user** — always narrate using semantic titles (`display_title`, `active_summary`, proposal/candidate names):
 
 1. Call `grove_next(run_id="<run_id>", exited=[...])` (passing any business `task_id`s from `<task-notification>` messages that just completed, if any).

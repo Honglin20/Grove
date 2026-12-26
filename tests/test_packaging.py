@@ -82,7 +82,7 @@ class TestWheelCarriesTheMethods:
         on_disk = sorted(
             p.name for p in (REPO_ROOT / "methods").iterdir() if p.is_dir() and (p / "method.yml").is_file()
         )
-        assert on_disk == ["atlas", "evoresearch", "evotrias", "genesis_nas", "greedy", "mcts", "nas_agent"]
+        assert on_disk == ["atlas", "blockfit", "evoresearch", "evotrias", "genesis_nas", "greedy", "mcts", "nas_agent"]
         # find_packages() only picks up directories with __init__.py, so each method must be a package.
         for name in on_disk:
             assert (REPO_ROOT / "methods" / name / "__init__.py").is_file(), name
