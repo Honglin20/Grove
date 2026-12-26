@@ -1,27 +1,21 @@
 # Hardware-Friendly Block Design Rules (FP32, Static Graph)
 
-BlockFit measures **only the exported target block's latency** in FP32 with static shapes. Follow these rules together with the empirical `hw_rules.json` produced by `hw_analyst`:
+BlockFit exports and measures **only the target block's latency** in FP32 with static shapes on the target hardware/tool. Combine these general compiler/accelerator principles with the empirical `bottleneck_map.json` and `hw_rules.json` produced by `hw_analyst` from real profiling traces:
 
-1. **Attack the Measured Bottleneck, Not FLOPs**
-   - Small wireless blocks are frequently **memory-bandwidth or layout bound** (Softmax, LayerNorm per-token reductions, multi-head QKV `Transpose`/`Reshape`, fragmented small elementwise ops) rather than MAC-bound.
-   - Always check `latency.json` / `bottleneck_map.json` before choosing an edit.
+1. **Attack the Measured On-Chip Bottleneck (NPU / GPU / DSP / ASIC), Not Paper FLOPs**
+   - Blocks in communication/signal-processing models are often **Vector-engine, memory-bandwidth, reduction, or DMA layout-reformat bound** (e.g., on NPUs where Cube matrix units sit idle while Vector/DMA pipelines execute `Softmax`, `LayerNorm`, fragmented elementwise chains, or multi-axis `Transpose`/`Reshape` format conversions) rather than MAC bound.
+   - Always inspect `latency.json` and `bottleneck_map.json` so your novel business-grounded mechanism simultaneously removes the operators that dominate real hardware latency.
 
-2. **Constant Matrix Transforms Instead of Dynamic FFT Ops**
-   - Do **not** call `torch.fft.*` inside the block if ONNX export or hardware compilers struggle with `DFT` ops.
-   - Instead, precompute constant FP32 cosine/sine projection matrices in `__init__` and register them via `self.register_buffer("idft_mat", mat)`. At runtime it is a single static `torch.matmul`, fully supported by every ONNX / TensorRT / NPU / DSP backend.
+2. **Static, Compiler-Friendly Operator Realizations**
+   - When implementing a mathematical transform derived from the codebase's communication principles, express it using static, hardware-native primitives (for example, precomputed constant FP32 projection buffers via `self.register_buffer(...)` + static `MatMul`/linear/conv ops that run directly on NPU Cube / Tensor engines rather than unsupported dynamic graph or unaccelerated ops).
+   - Never use data-dependent dynamic shapes (`torch.nonzero`, boolean masking, variable-length Python loops).
 
-3. **Channel & Head Dimension Alignment**
-   - Keep internal linear, convolution, and head dimensions aligned to hardware vector multiples (typically **16** or **32**). Unaligned hidden widths (e.g., 50 or 36) waste vector lanes and trigger padding kernels.
+3. **Cube / Tensor / Vector Lane Alignment**
+   - Keep internal channel, projection, and group dimensions aligned to the target chip's native tile/lane multiples (typically **16** or **32** — e.g., 16×16 fractal Cube tiles on NPUs or Tensor/SIMD vector lanes — or as specified in `hw_rules.json`). Unaligned internal widths trigger implicit padding/reformat kernels.
 
-4. **Reduce Softmax & Layout Thrashing**
-   - Either compress the token count $N \to K$ inside the block before attention, replace global Softmax with ReLU/squared-ReLU linear attention or depthwise/grouped 1D convolutions, or reduce head count when per-head dimension is tiny.
-   - Minimize back-and-forth `.transpose(1, 2).contiguous()` calls; fuse projections where possible.
+4. **Eliminate Layout Thrashing & Redundant Reductions**
+   - Minimize back-and-forth `.permute(...)` / `.transpose(...).contiguous()` memory copies inside the block (which often trigger costly format-conversion DMA ops on NPUs/DSPs); design the internal operator sequence in a layout that maps cleanly onto the chip's execution pipeline.
+   - Avoid repeated per-position reductions when the signal statistics established by the codebase's preprocessing allow lighter hardware-friendly scaling/gating.
 
-5. **Normalization & Activation Efficiency**
-   - Per-token `LayerNorm` executes two reductions per token. Consider `BatchNorm1d` (stationary after wireless AGC, foldable into adjacent linear/conv at inference), `RMSNorm`, or lightweight dynamic tanh (`DyT`), and `ReLU` / `SiLU` where `GELU` is expensive on the target hardware.
-
-6. **Static Shapes Only**
-   - Never use data-dependent indexing (`torch.nonzero`, boolean masking, variable top-$k$ Python loops). Use fixed tap counts $K$ chosen from `domain_probe.py` energy concentration measurements.
-
-7. **Inference-Time Structural Reparameterization (Optional)**
-   - Multi-branch parallel depthwise convolutions (`k=1`, `k=3`, `k=5` + identity BN) during training can provide multi-scale frequency receptivity, or keep a clean single fused conv branch if `export_block.py` exports directly from `model.eval()` (if using reparameterization, fuse automatically when `not self.training` or via an eval hook so exported ONNX runs the single fused branch!).
+5. **Inference-Time Structural Fusion (When Applicable)**
+   - If a training-time multi-branch or reparameterized structure helps optimization, ensure `eval()` mode fuses or executes the streamlined inference path so the exported static ONNX graph reflects the true minimal on-chip execution graph.

@@ -15,6 +15,11 @@ import torch.nn as nn
 # Optional: full-protocol epoch count used to bound low-fidelity calibration grid
 EPOCHS_FULL: int = 30
 
+# Optional: override device selection (e.g. `return torch.device("npu:0")`). If omitted, BlockFit
+# auto-detects `BLOCKFIT_DEVICE` / CUDA / Ascend NPU (`torch_npu`) / MLU / MUSA / XPU / MPS / CPU.
+# def get_device() -> torch.device:
+#     return torch.device("npu")
+
 
 def build_model() -> nn.Module:
     """Construct and return a fresh FP32 model instance using the project's exact configuration."""
@@ -65,14 +70,18 @@ def make_optimizer(
 
 # ---------------------------------------------------------------------------
 # Companion file template: `blockfit_harness/ablations.py`
+# Purely diagnostic sub-component isolation/slimming probes of the EXISTING
+# baseline block (used ONLY to calibrate multi-fidelity rank correlation and
+# isolate on-chip sub-component latency; NEVER put substitute architectures
+# like ConvMixer or BatchNorm swaps here).
 # ---------------------------------------------------------------------------
 #
 # ABLATIONS = {
 #     "no_mixer": {"category": "token_mixer", "fn": _ablate_no_mixer},
 #     "no_ffn": {"category": "channel_mixer", "fn": _ablate_no_ffn},
 #     "single_head": {"category": "token_mixer", "fn": _ablate_single_head},
-#     "conv_mixer": {"category": "token_mixer", "fn": _ablate_conv_mixer},
-#     "bn_norm": {"category": "normalization", "fn": _ablate_bn_norm},
+#     "half_ffn_width": {"category": "channel_mixer", "fn": _ablate_half_ffn_width},
+#     "no_norm": {"category": "normalization", "fn": _ablate_no_norm},
 # }
 #
 # def list_ablations() -> list[dict[str, str]]:

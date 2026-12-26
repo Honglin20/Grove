@@ -212,8 +212,26 @@ def full_priority(
 
 
 # ---------------------------------------------------------------------------
-# Acceptance
+# Pre-training review gate & final acceptance
 # ---------------------------------------------------------------------------
+
+
+def review_passes_gate(review: Mapping[str, Any] | None, min_novelty: int = 3) -> tuple[bool, str]:
+    """Verify pre-training design review passes physics fidelity, business-context fit, and minimum novelty."""
+    if not isinstance(review, Mapping):
+        return True, ""
+    comment = str(review.get("comment") or "").strip()
+    suffix = f" ({comment})" if comment else ""
+    if str(review.get("verdict") or "pass").lower() == "reject":
+        return False, f"rejected by pre-training review{suffix}"
+    if review.get("physics_ok") is False:
+        return False, f"code diff does not implement claimed mechanism{suffix}"
+    if review.get("business_fit") is False:
+        return False, f"design is not grounded in excavated business context{suffix}"
+    nov = review.get("novelty")
+    if is_num(nov) and int(float(nov)) < int(min_novelty):
+        return False, f"business-grounded novelty {int(float(nov))} < required {int(min_novelty)}{suffix}"
+    return True, ""
 
 
 def best_baseline_full(full: Mapping[str, Mapping[str, Any]], direction: str) -> tuple[float | None, str | None]:
@@ -235,8 +253,9 @@ def acceptance(
     need_full: float,
     l_target: float | None,
     direction: str,
+    min_novelty: int = 3,
 ) -> dict[str, Any]:
-    """Hard quantitative acceptance: full-data 2-seed metric gain >= need_full + block latency <= l_target."""
+    """Hard acceptance: business-grounded novelty + full-data 2-seed metric gain >= need_full + latency <= l_target."""
     seeds = [float(v) for v in (cand.get("full") or {}).values() if is_num(v)]
     reasons: list[str] = []
     out: dict[str, Any] = {"accepted": False, "reasons": reasons}
@@ -252,6 +271,10 @@ def acceptance(
         {"mean": m, "gain": g_mean, "base_mean": base_mean, "need": need_full, "mech_status": cand.get("mech_status")}
     )
     ok = True
+    rv_ok, rv_reason = review_passes_gate(cand.get("review"), min_novelty=min_novelty)
+    if not rv_ok:
+        ok = False
+        reasons.append(rv_reason)
     if g_mean < need_full:
         ok = False
         reasons.append(f"mean gain {g_mean:.4g} < required {need_full:.4g}")

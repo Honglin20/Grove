@@ -163,16 +163,24 @@ def _gain_txt(c: Mapping[str, Any], k: float) -> str:
 def candidate_table_text(ctx: ContextProtocol, n: int = 30) -> str:
     s = ctx.state
     k = _kappa(s)
-    header = "id | lineage | parent | category | title | latency_ms | tier | gain | rung | step | outcome | mech | pred"
+    header = (
+        "id | lineage | parent | category | nov | biz | title | latency_ms | "
+        "tier | gain | rung | step | outcome | mech | pred"
+    )
     rows = [header]
     for cid in list(s.get("cand_order") or [])[-n:]:
         c = s["cands"][cid]
+        rv = c.get("review") or {}
+        nov = rv.get("novelty") if rv.get("novelty") is not None else "-"
+        biz = "ok" if rv.get("business_fit", True) else "no"
         pred = (c.get("hyp") or {}).get("predicted_effect")
         cols = (
             cid,
             c.get("lineage"),
             c.get("parent"),
             c.get("category"),
+            nov,
+            biz if c.get("review") else "-",
             _clip(c.get("title"), 40),
             _num(c.get("latency")),
             c.get("tier"),
@@ -252,7 +260,9 @@ def _cand_summary_row(
         "macs": c.get("macs"),
         "d": c.get("d"),
         "novelty": (c.get("review") or {}).get("novelty"),
+        "business_fit": (c.get("review") or {}).get("business_fit"),
         "derivation_ids": (c.get("hyp") or {}).get("derivation_ids"),
+        "business_rationale": _clip((c.get("hyp") or {}).get("business_rationale"), 300),
         "mechanism": _clip((c.get("hyp") or {}).get("mechanism"), 300),
         "bneck_diff": c.get("bneck_diff"),
         "accept": c.get("accept_result"),
@@ -413,20 +423,40 @@ def _prep_step_state(done: bool, started: bool, degraded: bool = False) -> str:
 def _build_prep_graph(s: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     phase = str(s.get("phase") or "survey")
     past_survey = phase != "survey"
+    surv = s.get("survey") or {}
     dom = s.get("domain") or {}
     hw = s.get("hw") or {}
     cal = s.get("calib") or {}
     diag = s.get("diagnosis") or {}
-    lb = (s.get("baseline") or {}).get("latency_ms")
+    b_state = s.get("baseline") or {}
+    lb = b_state.get("latency_ms")
     lt = latency_target(s["cfg"], lb)
-    base_full, _ = scoring.best_baseline_full((s.get("baseline") or {}).get("full") or {}, s["cfg"]["direction"])
+    base_full, _ = scoring.best_baseline_full(b_state.get("full") or {}, s["cfg"]["direction"])
 
+    surv_attempts = int(surv.get("attempts") or 0)
+    surv_rep = surv.get("report") or {}
+    t_est = (cal.get("auto_plan") or {}).get("t_full_est_s") or surv_rep.get("t_full_est_s")
+    surv_sum = f"预估终训 {t_est}s" if t_est else (f"尝试 {surv_attempts + 1} 次" if surv_attempts else "构建适配契约")
+
+    chk = dom.get("check") or {}
+    conf_n = len(chk.get("confirmed") or ())
+    dom_sum = f"已验证 {conf_n} 条物理探针" if conf_n else ("挖掘数据处理与业务背景" if past_survey else "待启动")
+
+    hw_sum = (
+        f"基线 {round(float(lb), 4)} ms"
+        if scoring.is_num(lb)
+        else ("导出单 Block 实测瓶颈" if past_survey else "待启动")
+    )
     hw_node: dict[str, Any] = {
         "id": "prep_hw",
         "group": "prep",
         "kind": "step",
-        "label": "单Block测时与瓶颈",
+        "label": "B2 芯片测时",
+        "name": "单 Block 测时与瓶颈图谱",
+        "summary": hw_sum,
+        "parent": "prep_survey",
         "state": _prep_step_state(bool(hw.get("done")), past_survey),
+        "ref": {"meta": {"node": "prep_hw"}},
     }
     if scoring.is_num(lb):
         m_hw: dict[str, Any] = {"id": "latency_ms", "value": round(float(lb), 4), "unit": "ms", "direction": "min"}
@@ -434,47 +464,96 @@ def _build_prep_graph(s: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[s
             m_hw["target"] = round(float(lt), 4)
         hw_node["metrics"] = [m_hw]
 
+    proto = cal.get("protocol") or {}
+    r1_p = proto.get("rung1") or {}
+    cal_sum = (
+        f"R1={r1_p.get('fraction')}×{r1_p.get('epochs')}ep · κ={_kappa(s):.2f}"
+        if r1_p
+        else (f"标定网格 {len(cal.get('grid') or ())} 组" if past_survey else "待启动")
+    )
+
+    bf_sum = (
+        f"均值 {round(float(base_full), 4)}"
+        if base_full is not None
+        else ("双 Seed 全量基准" if past_survey else "待启动")
+    )
+    bf_node: dict[str, Any] = {
+        "id": "prep_base_full",
+        "group": "prep",
+        "kind": "step",
+        "label": "B4 基线终训",
+        "name": "基线全量双 Seed 训练",
+        "summary": bf_sum,
+        "parent": "prep_survey",
+        "state": _prep_step_state(base_full is not None, past_survey),
+        "ref": {"meta": {"node": "prep_base_full"}},
+    }
+    if base_full is not None:
+        bf_node["metrics"] = [
+            {
+                "id": str(s["cfg"]["metric"]),
+                "value": round(float(base_full), 4),
+                "direction": str(s["cfg"]["direction"]),
+            }
+        ]
+
+    n_lins = len(s.get("lineage_order") or ())
+    diag_done = bool(diag.get("done")) and phase not in ("survey", "understand", "plan")
+    diag_started = bool(dom.get("done") and hw.get("done") and cal.get("done"))
+    diag_sum = (
+        f"已立项 {n_lins} 条原创谱系"
+        if n_lins
+        else ("汇总业务背景与芯片瓶颈" if diag_started else "等待三路理解汇聚")
+    )
+
     nodes: list[dict[str, Any]] = [
         {
             "id": "prep_survey",
             "group": "prep",
             "kind": "step",
-            "label": "工程契约与耗时预估",
+            "label": "A 工程适配",
+            "name": "工程契约与耗时预估",
+            "summary": surv_sum,
             "state": _prep_step_state(past_survey, True),
+            "ref": {"meta": {"node": "prep_survey"}},
         },
         {
             "id": "prep_domain",
             "group": "prep",
             "kind": "step",
-            "label": "6维物理/特征逆向",
+            "label": "B1 业务挖掘",
+            "name": "代码逆向业务与物理探针",
+            "summary": dom_sum,
+            "parent": "prep_survey",
             "state": _prep_step_state(bool(dom.get("done")), past_survey),
+            "ref": {"meta": {"node": "prep_domain"}},
         },
         hw_node,
         {
             "id": "prep_calib",
             "group": "prep",
             "kind": "step",
-            "label": "自适应多保真标定",
+            "label": "B3 保真标定",
+            "name": "自适应多保真阶梯标定",
+            "summary": cal_sum,
+            "parent": "prep_survey",
             "state": _prep_step_state(bool(cal.get("done")), past_survey),
+            "ref": {"meta": {"node": "prep_calib"}},
         },
-        {
-            "id": "prep_base_full",
-            "group": "prep",
-            "kind": "step",
-            "label": "基线全量双seed",
-            "state": _prep_step_state(base_full is not None, past_survey),
-        },
+        bf_node,
         {
             "id": "prep_diag",
             "group": "prep",
             "kind": "step",
-            "label": "联合诊断与立项",
-            "state": _prep_step_state(
-                bool(diag.get("done")), bool(dom.get("done") and hw.get("done") and cal.get("done"))
-            ),
+            "label": "C 联合诊断",
+            "name": "联合诊断与多谱系立项",
+            "summary": diag_sum,
+            "parent": "prep_calib",
+            "state": _prep_step_state(diag_done, diag_started),
+            "ref": {"meta": {"node": "prep_diag"}},
         },
     ]
-    edges = [
+    edges: list[dict[str, Any]] = [
         {"from": "prep_survey", "to": "prep_domain", "kind": "flow"},
         {"from": "prep_survey", "to": "prep_hw", "kind": "flow"},
         {"from": "prep_survey", "to": "prep_calib", "kind": "flow"},
@@ -483,6 +562,8 @@ def _build_prep_graph(s: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[s
         {"from": "prep_hw", "to": "prep_diag", "kind": "flow"},
         {"from": "prep_calib", "to": "prep_diag", "kind": "flow"},
     ]
+    if surv_attempts > 0 and not past_survey:
+        edges.append({"from": "prep_survey", "to": "prep_survey", "kind": "loop", "label": "契约修复"})
     return {"id": "prep", "label": "阶段 0 · 并行自发现与标定", "kind": "phase", "layout": "flow"}, nodes, edges
 
 
@@ -557,7 +638,6 @@ def _build_cand_graph(
     span_d = max(1e-6, hi_d - lo_d)
 
     gens: dict[str, int] = {}
-    lane_roots: set[str] = set()
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
 
@@ -567,6 +647,8 @@ def _build_cand_graph(
             continue
         lid = str(c.get("lineage") or "L1")
         parent = str(c.get("parent") or "base")
+        has_cand_parent = parent != "base" and parent in cands
+        parent_node_id = parent if has_cand_parent else "prep_diag"
         gen = (gens[parent] + 1) if parent in gens else 0
         gens[cid] = gen
         outcome = c.get("outcome")
@@ -584,6 +666,8 @@ def _build_cand_graph(
             "label": str(cid),
             "name": _clip(c.get("title") or cid, 42),
             "summary": _clip(c.get("bneck_diff") or outcome or stg_lbl, 76),
+            "parent": parent_node_id,
+            "outcome": str(outcome or ""),
             "gen": gen,
             "order": idx,
             "state": n_state,
@@ -597,10 +681,9 @@ def _build_cand_graph(
             node["metrics"] = metrics
         nodes.append(node)
 
-        if parent != "base" and parent in cands:
+        if has_cand_parent:
             edges.append({"from": parent, "to": str(cid), "kind": "parent"})
-        elif lid not in lane_roots:
-            lane_roots.add(lid)
+        else:
             edges.append({"from": "prep_diag", "to": str(cid), "kind": "flow"})
         ref_id = c.get("ref")
         if ref_id and str(ref_id) in cands and str(ref_id) != parent:
@@ -638,18 +721,43 @@ def _graph_panel(ctx: ContextProtocol) -> dict[str, Any]:
     c_nodes, c_edges = _build_cand_graph(s, set(front_ids(ctx)))
     nodes.extend(c_nodes)
     edges.extend(c_edges)
+
+    accepted_ids = [str(x) for x in (s.get("accepted") or []) if str(x) in (s.get("cands") or {})]
+    phase = str(s.get("phase") or "survey")
+    if accepted_ids or phase in ("drain", "done"):
+        fin_done = bool((s.get("final") or {}).get("report_path")) or phase == "done"
+        groups.append({"id": "final", "label": "验收通过 · 终训收尾", "kind": "phase", "layout": "flow"})
+        nodes.append(
+            {
+                "id": "final_report",
+                "group": "final",
+                "kind": "end",
+                "label": "终训验收报告",
+                "name": "帕累托前沿与验收报告",
+                "summary": f"达标候选 {', '.join(accepted_ids)}" if accepted_ids else "生成最终验收报告",
+                "parent": accepted_ids[0] if accepted_ids else "prep_base_full",
+                "state": "done" if fin_done else "running",
+                "ref": {"meta": {"node": "final_report"}},
+            }
+        )
+        edges.append({"from": "prep_base_full", "to": "final_report", "kind": "flow"})
+        edges.extend({"from": acc_id, "to": "final_report", "kind": "flow"} for acc_id in accepted_ids)
+
     valid_ep = {str(g["id"]) for g in groups} | {str(n["id"]) for n in nodes}
     clean_edges = [e for e in edges if e["from"] in valid_ep and e["to"] in valid_ep]
+    graph_data: dict[str, Any] = {"groups": groups, "nodes": nodes, "edges": clean_edges}
+    best = best_candidate(ctx)
+    if best and str(best.get("id") or "") in {str(n["id"]) for n in nodes}:
+        graph_data["best"] = str(best["id"])
     return {
         "id": "blockfit-graph",
         "type": "graph",
         "title": "BlockFit 全流程与多谱系异步拓扑",
-        "overline": "blockfit · 拓扑",
-        "place": "overview",
+        "overline": "blockfit · 拓扑画布",
         "order": 2,
         "span": 2,
-        "height": 400,
-        "data": {"groups": groups, "nodes": nodes, "edges": clean_edges},
+        "height": 420,
+        "data": graph_data,
     }
 
 
@@ -763,9 +871,9 @@ def _latency_progress_panel(ctx: ContextProtocol) -> dict[str, Any]:
         "type": "progress",
         "title": "单 Block 时延追赶轨迹",
         "overline": "blockfit · 时延进程",
-        "place": "overview",
+        "place": "charts",
         "order": 3,
-        "span": 1,
+        "span": 2,
         "height": 280,
         "data": data,
     }
@@ -821,9 +929,9 @@ def _progress_panel(ctx: ContextProtocol) -> dict[str, Any]:
         "type": "progress",
         "title": "离验收框的距离 d 收敛曲线",
         "overline": "blockfit · 验收进程",
-        "place": "overview",
+        "place": "charts",
         "order": 4,
-        "span": 1,
+        "span": 2,
         "height": 280,
         "data": data,
     }
@@ -907,7 +1015,7 @@ def _pareto_panels_by_rung(ctx: ContextProtocol) -> list[dict[str, Any]]:
             "type": "scatter",
             "title": title,
             "overline": overline,
-            "place": "overview" if is_top else "charts",
+            "place": "charts",
             "order": 5 if is_top else (10 + idx),
             "span": 2,
             "data": data,
@@ -1251,6 +1359,8 @@ def _cand_table(ctx: ContextProtocol) -> dict[str, Any] | None:
     row_nodes: list[str | None] = []
     for cid in order[-80:][::-1]:
         c = s["cands"][cid]
+        rv = c.get("review") or {}
+        nov_txt = f"{rv['novelty']}/5" if scoring.is_num(rv.get("novelty")) else "-"
         row_nodes.append(str(cid))
         rows.append(
             [
@@ -1258,7 +1368,8 @@ def _cand_table(ctx: ContextProtocol) -> dict[str, Any] | None:
                 c.get("lineage"),
                 c.get("parent"),
                 c.get("category"),
-                _clip(c.get("title"), 40),
+                nov_txt,
+                _clip(c.get("title"), 38),
                 _num(c.get("latency")),
                 c.get("tier"),
                 _num(c.get("gain1")),
@@ -1269,11 +1380,26 @@ def _cand_table(ctx: ContextProtocol) -> dict[str, Any] | None:
                 c.get("outcome") or "",
             ]
         )
-    cols = ["候选", "谱系", "父代", "类别", "标题", "时延 ms", "档", "ΔR1", "ΔR2", "Δ终训", "d", "阶段", "结果"]
+    cols = [
+        "候选",
+        "谱系",
+        "父代",
+        "类别",
+        "创新度",
+        "标题",
+        "时延 ms",
+        "档",
+        "ΔR1",
+        "ΔR2",
+        "Δ终训",
+        "d",
+        "阶段",
+        "结果",
+    ]
     return {
         "id": "blockfit-candidates",
         "type": "table",
-        "title": "候选结构（三级指标与单 Block 时延明细）",
+        "title": "候选结构（业务创新度、三级指标与单 Block 时延明细）",
         "overline": "blockfit · 候选",
         "place": "tables",
         "order": 20,
@@ -1339,7 +1465,10 @@ def _markdown_panel(ctx: ContextProtocol) -> dict[str, Any]:
     auto_p = (s.get("calib") or {}).get("auto_plan") or {}
     lt_txt = f"{lt:.4g}" if scoring.is_num(lt) else "待定"
     lines = [
-        f"- **block**: `{ctx.inputs.get('block_target')}`（只测该单 block 时延，外部固定）",
+        (
+            f"- **block**: `{ctx.inputs.get('block_target')}`（只测该单 block 时延，外部固定；"
+            f"业务创新硬门槛 `novelty >= {cfg['min_novelty']}/5`）"
+        ),
         (
             f"- **主指标**: `{cfg['metric']}`（{cfg['direction']}），终训验收需好于基线 "
             f"{cfg['acc_gain']:g}（{cfg['acc_gain_mode']}），2 seeds"
@@ -1353,9 +1482,15 @@ def _markdown_panel(ctx: ContextProtocol) -> dict[str, Any]:
         r1_txt = f"{r1.get('fraction')} 数据 × {r1.get('epochs')} ep（σ={_num(r1.get('sigma'), 4)}）"
         r2_txt = f"{r2.get('fraction')} × {r2.get('epochs')} ep（σ={_num(r2.get('sigma'), 4)}）"
         lines.append(f"- **多保真阶梯**: Rung1 = {r1_txt}；Rung2 = {r2_txt}；κ={_kappa(s):.2f}")
-    ta = ((s.get("domain") or {}).get("model") or {}).get("task_anatomy")
-    if isinstance(ta, Mapping) and ta.get("problem"):
-        lines.append(f"- **自动识别任务**: {_clip(ta['problem'], 100)}")
+    dm = (s.get("domain") or {}).get("model") or {}
+    bc = dm.get("business_context") if isinstance(dm, Mapping) else None
+    ta = dm.get("task_anatomy") if isinstance(dm, Mapping) else None
+    if isinstance(bc, Mapping) and bc.get("domain_and_scenario"):
+        lines.append(f"- **代码挖掘业务场景**: {_clip(bc['domain_and_scenario'], 120)}")
+    if isinstance(bc, Mapping) and bc.get("business_problem"):
+        lines.append(f"- **代码挖掘核心问题**: {_clip(bc['business_problem'], 120)}")
+    elif isinstance(ta, Mapping) and ta.get("problem"):
+        lines.append(f"- **代码挖掘核心问题**: {_clip(ta['problem'], 100)}")
     chk = (s.get("domain") or {}).get("check") or {}
     if chk:
         lines.append(f"- **数据探针**: confirmed {chk.get('confirmed') or []}，refuted {chk.get('refuted') or []}")
@@ -1367,8 +1502,8 @@ def _markdown_panel(ctx: ContextProtocol) -> dict[str, Any]:
     return {
         "id": "blockfit-brief",
         "type": "markdown",
-        "title": "目标与自动领域认识",
-        "overline": "blockfit · 认识",
+        "title": "目标与代码逆向业务认识",
+        "overline": "blockfit · 业务认识",
         "place": "overview",
         "order": 6,
         "span": 2,
@@ -1407,10 +1542,14 @@ def _publish_candidate_nodes(ctx: ContextProtocol) -> None:
                     "data": {"direction": "min", "rows": op_rows},
                 }
             )
+        rv = c.get("review") or {}
+        nov_val = f"{rv.get('novelty')}/5 (business_fit={rv.get('business_fit', True)})" if rv else "-"
         rows = [
             ["标题", _clip(c.get("title"), 60)],
             ["谱系 / 父代 / 参考", f"{c.get('lineage')} / {c.get('parent')} / {c.get('ref') or '-'}"],
             ["类别", c.get("category")],
+            ["业务贴合与创新度", nov_val],
+            ["业务依据", _clip((c.get("hyp") or {}).get("business_rationale") or rv.get("comment"), 80)],
             ["单 Block 时延 (ms)", _num(c.get("latency"))],
             ["时延分档", c.get("tier")],
             ["ΔR1 / ΔR2 / Δ终训", f"{_num(c.get('gain1'))} / {_num(c.get('gain2'))} / {_num(c.get('gain_full'))}"],

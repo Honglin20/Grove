@@ -1,15 +1,28 @@
-"""Assemble Stage-0 autonomous task/feature anatomy, derivations, hardware map, and fidelity into diagnosis.md."""
+"""Assemble Stage-0 code-excavated business context, derivations, chip map, and fidelity into diagnosis.md."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common
+
+def _load_common() -> Any:
+    name = "_blockfit_common"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "_bf_common.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+common = _load_common()
 
 
 def _read_json(path_or_json: str) -> dict[str, Any]:
@@ -55,21 +68,33 @@ def _section_scope(block_target: str, contract: dict[str, Any], l_base: str, l_t
 
 
 def _section_anatomy(dm: dict[str, Any]) -> list[str]:
-    lines = ["", "## 2. Reverse-Engineered Task Background & Feature Anatomy"]
+    lines = ["", "## 2. Code-Excavated Business Context, Data-Pipeline Clues & Feature Anatomy"]
+    bc = dm.get("business_context") or {}
+    if isinstance(bc, dict) and bc:
+        if bc.get("domain_and_scenario"):
+            lines.append(f"- **Wireless domain & system scenario**: {bc['domain_and_scenario']}")
+        if bc.get("business_problem"):
+            lines.append(f"- **Excavated business problem & objective**: {bc['business_problem']}")
+        clues = bc.get("data_processing_clues") or []
+        if isinstance(clues, list) and clues:
+            lines.append("- **Communication principles excavated from data processing & pipeline code**:")
+            lines.extend(f"  - {c}" for c in clues if c)
+        if bc.get("baseline_block_mismatch"):
+            lines.append(f"- **Baseline block business/chip mismatch**: {bc['baseline_block_mismatch']}")
     ta = dm.get("task_anatomy") or {}
     if isinstance(ta, dict) and ta:
-        if ta.get("problem"):
+        if ta.get("problem") and not (isinstance(bc, dict) and bc.get("business_problem")):
             lines.append(f"- **Problem solved by this model**: {ta['problem']}")
         if ta.get("observables_and_target"):
             lines.append(f"- **Physical observables -> target**: {ta['observables_and_target']}")
         if ta.get("why_baseline_pipeline"):
             lines.append(
-                "- **Why baseline pipeline is structured this way & where it falls short**: "
+                "- **Why outer pipeline is structured this way & where baseline block falls short**: "
                 f"{ta['why_baseline_pipeline']}"
             )
     fa = dm.get("feature_anatomy") or []
     if isinstance(fa, list) and fa:
-        lines.append("- **Per-axis & per-feature physical anatomy**:")
+        lines.append("- **Per-axis & per-feature physical lineage (raw data -> preprocessing -> stem -> block)**:")
         lines.extend(
             f"  - `{item.get('name', '?')}` (`{item.get('axis_or_slice', '')}`): "
             f"{item.get('physical_meaning', '')} | *Why*: {item.get('why_used', '')} | "
@@ -81,16 +106,16 @@ def _section_anatomy(dm: dict[str, Any]) -> list[str]:
 
 
 def _section_derivations(dm: dict[str, Any], dc: dict[str, Any]) -> list[str]:
-    lines = ["", "## 3. First-Principles Equations & Data-Verified Derivations"]
+    lines = ["", "## 3. Excavated Communication Principles & Data-Verified Derivations"]
     sys_mod = dm.get("system_model") or {}
     if sys_mod.get("equations"):
-        lines.append("- **Derived system equations**: " + "; ".join(f"`{e}`" for e in sys_mod["equations"]))
+        lines.append("- **Governing signal/system equations**: " + "; ".join(f"`{e}`" for e in sys_mod["equations"]))
     if sys_mod.get("assumptions"):
-        lines.append("- **Physical assumptions**: " + "; ".join(str(a) for a in sys_mod["assumptions"]))
+        lines.append("- **System/physical constraints**: " + "; ".join(str(a) for a in sys_mod["assumptions"]))
     if dc.get("classical_metric") is not None:
-        lines.append(f"- **Classical reference metric on validation**: `{dc['classical_metric']}`")
+        lines.append(f"- **Analytical/classical reference metric on validation**: `{dc['classical_metric']}`")
     if dc.get("condition_binner"):
-        lines.append(f"- **Autonomous operating-condition binner**: `{dc['condition_binner']}`")
+        lines.append(f"- **Autonomous operating-regime binner**: `{dc['condition_binner']}`")
 
     confirmed = set(dc.get("confirmed") or [])
     refuted = set(dc.get("refuted") or [])
@@ -107,16 +132,18 @@ def _section_derivations(dm: dict[str, Any], dc: dict[str, Any]) -> list[str]:
             f"- **{did}{dim} [{status}]** (measured={tinfo.get('value')}, expect={tinfo.get('expect')}): {chain}"
         )
         if d.get("design_implications"):
-            lines.append("  - *Block implication*: " + "; ".join(str(x) for x in d["design_implications"]))
+            lines.append("  - *Bespoke block implication*: " + "; ".join(str(x) for x in d["design_implications"]))
         if d.get("predicted_effect"):
-            lines.append(f"  - *Predicted regime*: {d['predicted_effect']}")
+            lines.append(f"  - *Predicted business regime*: {d['predicted_effect']}")
     return lines
 
 
 def _section_hardware(bmap: dict[str, Any], lat: dict[str, Any], hwr: dict[str, Any]) -> list[str]:
-    lines = ["", "## 4. Block Hardware Bottleneck Map & Ablation Timing"]
+    lines = ["", "## 4. Target-Chip Bottleneck Map & Diagnostic Sub-Component Timings"]
     if bmap.get("summary"):
         lines.append(f"- **Summary**: {bmap['summary']}")
+    if bmap.get("chip_affinity_notes"):
+        lines.append(f"- **Target-chip execution affinity**: {bmap['chip_affinity_notes']}")
     for comp in bmap.get("components") or []:
         if isinstance(comp, dict):
             share = comp.get("share")
@@ -127,7 +154,7 @@ def _section_hardware(bmap: dict[str, Any], lat: dict[str, Any], hwr: dict[str, 
 
     items_lat = (lat.get("items") or {}) if isinstance(lat, dict) else {}
     if len(items_lat) > 1:
-        lines.append("- **Ablation block latencies**:")
+        lines.append("- **Diagnostic sub-component isolation latencies (NOT design templates)**:")
         lines.extend(
             f"  - `{k}`: `{v['latency_ms']}` ms"
             for k, v in sorted(items_lat.items())
@@ -135,7 +162,7 @@ def _section_hardware(bmap: dict[str, Any], lat: dict[str, Any], hwr: dict[str, 
         )
 
     if hwr.get("rules"):
-        lines.append("- **Hardware rules**:")
+        lines.append("- **Chip hardware rules**:")
         lines.extend(
             f"  - [{'HARD' if r.get('hard') else 'SOFT'}] `{r.get('id')}`: "
             f"{r.get('statement')} ({r.get('evidence', '')})"
@@ -146,7 +173,7 @@ def _section_hardware(bmap: dict[str, Any], lat: dict[str, Any], hwr: dict[str, 
 
 
 def _section_fidelity(auto_plan: dict[str, Any], proto: dict[str, Any]) -> list[str]:
-    lines = ["", "## 5. Autonomous Multi-Fidelity Engineering Protocol & Sensitivity"]
+    lines = ["", "## 5. Autonomous Multi-Fidelity Protocol & Diagnostic Sub-Component Sensitivity"]
     if auto_plan:
         lines.append(
             f"- **Estimated full-training duration**: `{auto_plan.get('t_full_est_s')}s` "
@@ -169,12 +196,14 @@ def _section_fidelity(auto_plan: dict[str, Any], proto: dict[str, Any]) -> list[
         f"- **Gain retention kappa**: `{proto.get('kappa', 1.0)}` | "
         f"**Slow-start categories**: `{proto.get('slow_start') or []}`"
     )
-    lines.extend(
-        f"  - Ablation `{ab.get('name')}` [{ab.get('category')}]: "
-        f"gain_r1={ab.get('gain_r1')}, gain_ref={ab.get('gain_ref')}"
-        for ab in (proto.get("ablations_summary") or [])
-        if isinstance(ab, dict)
-    )
+    if proto.get("ablations_summary"):
+        lines.append("- **Diagnostic baseline sub-component sensitivity (for redundancy/cost insight only)**:")
+        lines.extend(
+            f"  - Diagnostic `{ab.get('name')}` [{ab.get('category')}]: "
+            f"gain_r1={ab.get('gain_r1')}, gain_ref={ab.get('gain_ref')}"
+            for ab in (proto.get("ablations_summary") or [])
+            if isinstance(ab, dict)
+        )
     return lines
 
 

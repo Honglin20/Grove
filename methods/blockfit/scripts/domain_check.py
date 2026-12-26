@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import random
@@ -12,8 +13,20 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common
+
+def _load_common() -> Any:
+    name = "_blockfit_common"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "_bf_common.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+common = _load_common()
 
 _STR_EXPECT_RE = re.compile(r"^\s*(>=|<=|==|>|<)\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$")
 
@@ -196,8 +209,6 @@ def _eval_classical_and_binner(
 
 
 def main() -> None:
-    import torch
-
     ap = argparse.ArgumentParser()
     ap.add_argument("--domain-dir", required=True)
     ap.add_argument("--block-target", required=True)
@@ -208,9 +219,9 @@ def main() -> None:
     domain_dir = Path(args.domain_dir).resolve()
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     adapter = common.load_adapter()
+    device = common.resolve_device(adapter)
     api = DomainAPI(adapter, args.block_target, args.fraction, device)
     dm_path = domain_dir / "domain_model.json"
     dm = json.loads(dm_path.read_text(encoding="utf-8")) if dm_path.is_file() else {}

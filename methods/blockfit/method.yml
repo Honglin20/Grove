@@ -1,26 +1,26 @@
 name: blockfit
 spec: "3.2"
 description: >-
-  BlockFit：只优化模型中的一个 block（以 Transformer block 为主），让它贴合无线通信任务的
-  第一性原理并且硬件亲和。block 外部（层数、数据管线、损失、评测、训练配方）全部固定，
-  时延只测被改动的 block。无需用户手写系统公式、特征含义、工况分档或实验保真度阶梯：
-  Agent 与脚本会自动从代码与数据张量中逆向分析任务背景、逐轴/逐特征物理意义、相关性/稀疏性原理与工况切片，
-  并根据实测吞吐自动预估全量训练耗时、划分多保真度实验标准（数据量 × epochs × seeds），
-  直至在原始完整数据上精度高于基线且 block 时延达标才验收；验收之前永不停止。
+  BlockFit：只优化模型中的一个 block，不预设任何固定通信模板（零先验），完全从仓库的数据处理、
+  特征构造、模型前后链路、损失评测代码与真实张量中挖掘背后的通信原理与业务背景，并结合目标芯片的
+  单 block 实测瓶颈，创造出贴合业务逻辑且具原创性（business_fit + min_novelty 硬门控）的专属 block。
+  block 外部全部固定，时延只测被改动的单 block，并根据实测吞吐自动划分多保真度实验阶梯，
+  直至在原始完整数据（2 seeds）上精度与单 block 时延同时达标才验收；验收之前永不停止。
 
 when_to_use:
-  - "想为无线通信等非 CV/NLP 任务找一个符合业务物理原理、硬件亲和的 block，层数与训练配方保持不变"
-  - "希望只给代码仓库与目标 block，让方法自己逆向分析任务原理、特征物理意义、工况分档与多保真度实验方案"
-  - "验收标准是：原始完整数据上主指标优于基线指定幅度，且 block 时延低于基线指定比例"
+  - "无线/通信任务形态多样，希望不给死板先验，让方法自己从数据处理与模型代码中挖掘通信原理、总结业务背景，并创造贴合业务逻辑与目标芯片的原创 block"
+  - "保持层数、外部网络、数据管线与训练配方不变，只针对单个目标 block 做高精度 × 低芯片时延的原创结构演化"
+  - "验收标准是：兼具业务贴合创新性，且在原始完整数据（2 seeds）上主指标优于基线指定幅度、单 block 时延低于目标阈值"
 
 constraints:
   - "只改 block_target 指定的类（以及同文件新增的辅助定义、blockfit_blocks/ 目录）；block 的输入输出张量形状不变"
-  - "时延只测这个 block（导出为独立静态 ONNX），block 外部全部固定"
-  - "精度按 FP32 评估，不做量化"
+  - "零预设通信模板：阶段 0 消融仅限纯诊断型子模块剥离探针；通用 CV/NLP 套路微调或不贴合挖掘业务背景的设计在进训练算力前即被拦截"
+  - "训练算力与目标芯片均不绑定 GPU：支持 GPU / NPU / XPU / MLU / CPU 等任意加速卡与自定义资源池（train_resources / latency_resources）"
+  - "时延只测这个 block（导出为独立静态图与真实输入张量），block 外部全部固定；精度按 FP32 评估，不做量化"
   - "验收之前不会 Finish；只有基线在 max_repair 次修复后仍跑不起来时才会请求人工（Attention）"
   - "grove.yml 不要设置 run.budget，否则基座会替方法停机"
 
-recommended_max_parallel: "建议 run.max_parallel = lineages + 3（reviewer、notes_writer、campaign_lead 各留 1 个）；gpu_slots 设为 gpu 资源令牌数"
+recommended_max_parallel: "建议 run.max_parallel = lineages + 3（reviewer、notes_writer、campaign_lead 各留 1 个）；train_slots（或 gpu_slots）设为训练加速卡资源令牌数"
 
 notes: accept
 
@@ -39,12 +39,18 @@ inputs:
     type: number
     default: 0.2
     ask: 时延引导目标：block 时延至少降低的比例（0.2 表示目标 = 基线 × 0.8）
+  min_novelty:
+    type: integer
+    default: 3
+    description: >-
+      贴合业务背景的架构创新度最低硬门槛（1..5；1-2 为通用 CV/NLP 套路替换或参数微调，
+      >=3 必须源自代码挖掘出的通信业务机理与芯片瓶颈协同设计；可设为 4 强制更高原创度）
   research_doc:
     type: string
     default: research.md
     ask: >-
-      可选说明文件路径（默认 research.md，只需写时延/profiling 测量 skill 的 SKILL.md 路径与调用方式；
-      系统公式、特征含义、指标与工况分档无需手写，由方法自动从代码和数据中分析）
+      可选说明文件路径（默认 research.md，只需写时延/profiling 测量 skill 的 SKILL.md 路径与目标芯片/NPU/GPU说明；
+      通信原理、业务背景、特征含义与工况分档由方法自动从数据处理和模型代码中挖掘）
   full_train_cmd:
     type: array
     default: []
@@ -55,7 +61,7 @@ inputs:
     type: array
     default: []
     description: >-
-      可选：测单个导出 block 时延的命令行（占位符 {onnx} {item_dir} {export_dir} {out_dir} {worktree} {name} {ablation}）。
+      可选：测单个导出 block 时延的命令行（占位符 {onnx} {input_pt} {item_dir} {export_dir} {out_dir} {worktree} {name} {ablation}）。
       留空则由 profiler 角色按 research_doc 中的测量 skill 执行
   primary_metric:
     type: string
@@ -79,14 +85,27 @@ inputs:
     type: integer
     default: 4
     description: 同时存活的搜索谱系数
+  train_slots:
+    type: integer
+    default: 0
+    description: 方法同时保持在飞的加速卡（NPU/GPU/XPU 等）训练作业数；0 = 沿用 gpu_slots（建议 = 训练资源令牌数）
   gpu_slots:
     type: integer
     default: 4
-    description: 方法同时保持在飞的 GPU 训练作业数（建议 = gpu 资源令牌数；同卡多作业可重复令牌）
+    description: 兼容别名：同 train_slots（train_slots > 0 时以 train_slots 为准）
+  train_resources:
+    type: object
+    default:
+      gpu: 1
+    description: '每个训练作业向 Grove 申请的设备资源令牌（如 NPU 填 {"npu": 1}，GPU 填 {"gpu": 1}，无资源池填 {}）'
+  latency_resources:
+    type: object
+    default: {}
+    description: '可选：latency_cmd 测时脚本向 Grove 申请的硬件测时设备令牌（如 {"npu_board": 1} 或 {"npu": 1}；默认 {}）'
   full_train_slots:
     type: integer
     default: 0
-    description: 全量训练最多同时占用的槽位；0 = 自动（max(2, gpu_slots/2)，且不超过 gpu_slots）
+    description: 全量训练最多同时占用的槽位；0 = 自动（max(2, train_slots/2)，且不超过 train_slots）
   campaign_hours:
     type: number
     default: 24

@@ -38,12 +38,30 @@ def missing_inputs(inputs: Mapping[str, Any]) -> list[str]:
     return missing
 
 
+def _clean_resources(raw: Any, default: Mapping[str, int]) -> dict[str, int]:
+    src = default if raw is None else raw
+    if not isinstance(src, Mapping):
+        return dict(default)
+    out: dict[str, int] = {}
+    for k, v in src.items():
+        name = str(k).strip()
+        if not name or isinstance(v, bool):
+            continue
+        cnt = int(v)
+        if cnt > 0:
+            out[name] = cnt
+    return out
+
+
 def derive_config(inputs: Mapping[str, Any]) -> dict[str, Any]:
-    gpu_slots = max(1, int(inputs.get("gpu_slots") or 1))
+    raw_ts = int(inputs.get("train_slots") or 0)
+    train_slots = max(1, raw_ts if raw_ts > 0 else int(inputs.get("gpu_slots") or 1))
     full_slots = int(inputs.get("full_train_slots") or 0)
     if full_slots <= 0:
-        full_slots = max(2, gpu_slots // 2)
-    full_slots = max(1, min(full_slots, gpu_slots))
+        full_slots = max(2, train_slots // 2)
+    full_slots = max(1, min(full_slots, train_slots))
+    train_resources = _clean_resources(inputs.get("train_resources"), {"gpu": 1})
+    latency_resources = _clean_resources(inputs.get("latency_resources"), {})
     lineages = max(1, int(inputs.get("lineages") or 4))
     camp_c = int(inputs.get("campaign_candidates") or 0) or 12 * lineages
     raw_fracs = list(inputs.get("calib_fractions") or [])
@@ -55,8 +73,13 @@ def derive_config(inputs: Mapping[str, Any]) -> dict[str, Any]:
         lr_scales.append(1.0)
     raw_metric = str(inputs.get("primary_metric") or "").strip()
     ft_raw = str(inputs.get("full_train_timeout") or "auto").strip()
+    raw_nov = inputs.get("min_novelty")
+    min_novelty = 3 if raw_nov is None else max(1, min(5, int(raw_nov)))
     return {
-        "gpu_slots": gpu_slots,
+        "train_slots": train_slots,
+        "gpu_slots": train_slots,
+        "train_resources": train_resources,
+        "latency_resources": latency_resources,
         "full_slots": full_slots,
         "lineages": lineages,
         "campaign_candidates": camp_c,
@@ -69,6 +92,7 @@ def derive_config(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "stone_ratio": max(0.0, min(1.0, float(inputs.get("stepping_stone_ratio") or 0.15))),
         "max_repair": max(1, int(inputs.get("max_repair") or 3)),
         "max_profilers": max(1, int(inputs.get("max_profilers") or 1)),
+        "min_novelty": min_novelty,
         "direction": str(inputs.get("primary_direction") or "min"),
         "metric": raw_metric or "val_loss",
         "metric_explicit": bool(raw_metric),
@@ -221,6 +245,8 @@ def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "proto_ver": 1,
         "final": {"report_path": None, "emitted": False},
         "fail_log": [],
+        "user_notes": [],
+        "survey_note_seen": 0,
     }
 
 

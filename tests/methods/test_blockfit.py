@@ -24,6 +24,8 @@ from grove.api import (
     ContextProtocol,
     Event,
     Finish,
+    Note,
+    Resumed,
     RunPaths,
     Started,
     Task,
@@ -1135,3 +1137,491 @@ def test_visualization_suite_renders_all_latency_and_progress_charts(tmp_path: P
     assert {"node-ops", "node-summary"}.issubset(node_ids)
     for np in drv.node_panels["c0001"]:
         assert len(render_panel(np)) > 20
+
+
+# ---------------------------------------------------------------------------
+# 5. Zero Canned Priors, Business-Grounded Novelty Gate, Hot-Resume & sys.path Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_zero_priors_and_business_grounded_novelty_gate(tmp_path: Path) -> None:
+    assert not (BLOCKFIT_DIR / "references" / "wireless_priors.md").exists()
+
+    scoring = _load_sub("scoring")
+    c_generic = {
+        "full": {"0": -12.8, "1": -12.9},
+        "latency": 0.60,
+        "mech_status": "pass",
+        "review": {"verdict": "pass", "physics_ok": True, "business_fit": False, "novelty": 2, "comment": "plain conv"},
+    }
+    res_gen = scoring.acceptance(
+        c_generic, base_mean=-12.0, need_full=0.5, l_target=0.75, direction="min", min_novelty=3
+    )
+    assert res_gen["accepted"] is False
+
+    drv = _Driver(tmp_path, overrides={"min_novelty": 3, "lineages": 1})
+    [s_task] = drv.send(Started())
+    assert isinstance(s_task, Task) and s_task.role == "surveyor"
+    assert "contract_check.py" in s_task.brief
+    assert "wireless_priors.md" not in s_task.brief
+
+    in_flight: dict[str, Task] = {t.name: t for t in _bootstrap_to_search(drv)}
+    for t in in_flight.values():
+        if t.kind.value == "agent":
+            assert "wireless_priors.md" not in t.brief
+            assert "Delay-domain tokens, Local frequency mixer" not in t.brief
+
+    # Generic candidate c0001 (novelty=2, business_fit=False) must be rejected at _gate BEFORE any r1 GPU job!
+    p1 = next(t for t in in_flight.values() if t.meta.get("step") == "propose" and t.meta.get("cand") == "c0001")
+    in_flight.pop(p1.name)
+    for a in drv.done(
+        p1,
+        tid="t-gen-c1",
+        files={
+            "plan.md": "# Generic conv swap",
+            "hypothesis.json": {"title": "Generic Conv1d swap", "category": "token_mixer"},
+        },
+    ):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    chk1 = next(t for t in in_flight.values() if t.meta.get("step") == "check" and t.meta.get("cand") == "c0001")
+    rev1 = next(t for t in in_flight.values() if t.meta.get("step") == "review" and t.meta.get("cand") == "c0001")
+    in_flight.pop(chk1.name)
+    in_flight.pop(rev1.name)
+    for a in drv.done(chk1, output_json={"ok": True, "export_dir": "/tmp/g1", "graph_hash": "gh_gen1"}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+    for a in drv.done(
+        rev1,
+        files={
+            "review.json": {
+                "verdict": "pass",
+                "physics_ok": True,
+                "business_fit": False,
+                "novelty": 2,
+                "comment": "Generic Conv1d swap ignores codebase preprocessing physics",
+            }
+        },
+    ):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    lat1 = next(t for t in in_flight.values() if t.meta.get("step") == "lat" and t.meta.get("cand") == "c0001")
+    in_flight.pop(lat1.name)
+    next_acts = drv.done(lat1, output_json={"items": {"cand": {"latency_ms": 0.55, "ops": []}}})
+    for a in next_acts:
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    assert drv.state["cands"]["c0001"]["outcome"] == "rejected"
+    assert not any(t.meta.get("step") == "r1" and t.meta.get("cand") == "c0001" for t in in_flight.values())
+
+    # Newly minted candidate in that lineage receives the rejection critique in CURRENT SITUATION
+    newest_prop = max(
+        (t for t in in_flight.values() if t.meta.get("step") == "propose"),
+        key=lambda t: str(t.meta.get("cand")),
+    )
+    assert "Recent pre-training review rejections in this lineage" in newest_prop.brief
+    assert "Generic Conv1d swap ignores codebase preprocessing physics" in newest_prop.brief
+
+
+def test_hot_resume_and_live_operator_notes_without_run_restart(tmp_path: Path) -> None:
+    drv = _Driver(tmp_path, overrides={"max_repair": 2})
+    [s1] = drv.send(Started())
+    assert isinstance(s1, Task)
+    full_cmd = ["python3", "train.py", "--out-dir", "{out_dir}", "--seed", "{seed}", "--lr-scale", "{lr_scale}"]
+    [c1] = drv.done(
+        s1,
+        tid="t-surv-1",
+        commit=CommitInfo(base_commit="aaaa", head_commit="bbbb"),
+        files={
+            "contract.json": {
+                "block_target": "model.py::ChannelTransformerBlock",
+                "primary_metric": "nmse_db",
+                "direction": "min",
+                "full_train_cmd": full_cmd,
+            }
+        },
+    )
+    [s2] = drv.done(c1, output_json={"passed": False, "failures": ["transient env error"]})
+    [c2] = drv.done(s2, tid="t-surv-2", files={"contract.json": {}})
+    [att] = drv.done(c2, output_json={"passed": False, "failures": ["still failing before env fix"]})
+    assert isinstance(att, Attention)
+
+    # 1. Hot-resume directly re-runs contract_check on existing survey worktree without restarting the run!
+    [c_resumed] = drv.send(Resumed(after=5.0))
+    assert isinstance(c_resumed, Task) and c_resumed.meta.get("step") == "contract"
+    assert drv.state["survey"]["attempts"] == 0
+
+    # 2. If operator sends a live Note before resuming again, surveyor receives the live guidance!
+    [s_after_fail] = drv.done(c_resumed, output_json={"passed": False, "failures": ["need operator hint"]})
+    assert isinstance(s_after_fail, Task) and s_after_fail.role == "surveyor"
+    assert drv.send(Note(text="Use split_v2 loader and exploit PA memory nonlinearity in data_prep.py")) == []
+
+    [c3] = drv.done(s_after_fail, tid="t-surv-3", files={"contract.json": {}})
+    understand_acts = drv.done(
+        c3,
+        output_json={
+            "passed": True,
+            "fingerprint": "fp-ok",
+            "block_count": 2,
+            "sec_epoch_full": 1.0,
+            "sec_val": 0.1,
+            "steps_per_epoch_full": 10,
+            "epochs_full": 6,
+            "ablations": [{"name": "no_mixer", "category": "token_mixer"}],
+        },
+    )
+    dom_t = next(a for a in understand_acts if isinstance(a, Task) and a.role == "domain_analyst")
+    assert "=== LIVE OPERATOR GUIDANCE NOTES" in dom_t.brief
+    assert "exploit PA memory nonlinearity in data_prep.py" in dom_t.brief
+
+    # 3. Baseline full seed-1 failure pauses on Attention, and Resumed() re-dispatches ONLY missing seed 1!
+    bf_tasks = [a for a in understand_acts if isinstance(a, Task) and a.meta.get("step") == "base_full"]
+    assert len(bf_tasks) == 2
+    s0_t = next(t for t in bf_tasks if str(t.meta.get("seed")) == "0")
+    s1_t = next(t for t in bf_tasks if str(t.meta.get("seed")) == "1")
+    drv.done(s0_t, output_json={"metric": -10.2})
+    [bf_att] = drv.fail(s1_t, msg="GPU transient reboot")
+    assert isinstance(bf_att, Attention)
+
+    resumed_acts = drv.send(Resumed(after=5.0))
+    re_bf = [a for a in resumed_acts if isinstance(a, Task) and a.meta.get("step") == "base_full"]
+    assert len(re_bf) == 1 and str(re_bf[0].meta.get("seed")) == "1"
+
+
+def test_scripts_never_shadow_user_train_namespace_package_or_common_module(tmp_path: Path) -> None:
+    """Regression test: user repo has `train/losses.py` WITHOUT `train/__init__.py` (PEP 420 namespace package)
+    AND a top-level `common.py`. Launching `scripts/contract_check.py` and `scripts/bf_train.py` must NOT shadow either!
+    """
+    proj = shutil.copytree(EXAMPLE_DIR, tmp_path / "ns_repo", ignore=shutil.ignore_patterns("__pycache__"))
+    (proj / "train.py").unlink()  # remove flat train.py so `train/` is a pure PEP 420 namespace package!
+    ns_train = proj / "train"
+    ns_train.mkdir()
+    # Intentionally NO __init__.py inside `train/`!
+    (ns_train / "losses.py").write_text(
+        "import torch\n"
+        "def custom_mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:\n"
+        "    return torch.mean((pred - target) ** 2)\n",
+        encoding="utf-8",
+    )
+    (proj / "common.py").write_text("USER_COMMON_MAGIC = 1.0\n", encoding="utf-8")
+    (proj / "full_entry.py").write_text(
+        "print('nmse_db=-10.0')\n",
+        encoding="utf-8",
+    )
+
+    adapter_path = proj / "blockfit_harness" / "adapter.py"
+    orig_adapter = adapter_path.read_text(encoding="utf-8")
+    injected = (
+        "\nfrom common import USER_COMMON_MAGIC\n"
+        "from train.losses import custom_mse\n"
+        "assert USER_COMMON_MAGIC == 1.0 and callable(custom_mse)\n"
+    )
+    adapter_path.write_text(orig_adapter + injected, encoding="utf-8")
+
+    scripts = BLOCKFIT_DIR / "scripts"
+    assert not (scripts / "train.py").exists()
+    assert not (scripts / "common.py").exists()
+
+    ns_full_cmd = ["python", "full_entry.py", "--out-dir", "{out_dir}", "--seed", "{seed}", "--lr-scale", "{lr_scale}"]
+    cc = subprocess.run(
+        [
+            sys.executable,
+            str(scripts / "contract_check.py"),
+            "--block-target",
+            "model.py::ChannelTransformerBlock",
+            "--metric",
+            "nmse_db",
+            "--full-train-cmd",
+            json.dumps(ns_full_cmd),
+            "--fractions",
+            "[0.25]",
+            "--out",
+            str(tmp_path / "cc_out"),
+        ],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cc_rep = json.loads(cc.stdout.strip().splitlines()[-1])
+    assert cc_rep["passed"] is True, cc_rep
+
+    tr = subprocess.run(
+        [
+            sys.executable,
+            str(scripts / "bf_train.py"),
+            "--out",
+            str(tmp_path / "tr_out"),
+            "--fraction",
+            "0.25",
+            "--epochs",
+            "1",
+            "--seed",
+            "0",
+            "--lr-scale",
+            "1",
+            "--metric",
+            "nmse_db",
+        ],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tr_rep = json.loads(tr.stdout.strip().splitlines()[-1])
+    assert isinstance(tr_rep["nmse_db"], float)
+    assert tr_rep["device"] == "cpu"
+
+
+def test_npu_and_multi_accelerator_resources_and_device_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify BlockFit never hardcodes GPU: supports NPU/custom resource pools, poolless mode, and torch.npu/xpu."""
+    import re
+    import types
+
+    import torch
+
+    # 1. NPU resource pool (`train_resources: {"npu": 1}`, `latency_resources: {"npu_board": 1}`, `train_slots: 3`)
+    drv = _Driver(
+        tmp_path / "npu_run",
+        overrides={
+            "train_slots": 3,
+            "train_resources": {"npu": 1},
+            "latency_resources": {"npu_board": 1},
+            "latency_cmd": ["python3", "measure_npu.py", "--onnx", "{onnx}"],
+        },
+    )
+    [s1] = drv.send(Started())
+    full_cmd = ["python3", "train.py", "--out-dir", "{out_dir}", "--seed", "{seed}", "--lr-scale", "{lr_scale}"]
+    [c1] = drv.done(
+        s1,
+        tid="t-surv-npu",
+        commit=CommitInfo(base_commit="aaaa", head_commit="bbbb"),
+        files={
+            "contract.json": {
+                "block_target": "model.py::ChannelTransformerBlock",
+                "primary_metric": "nmse_db",
+                "direction": "min",
+                "full_train_cmd": full_cmd,
+            }
+        },
+    )
+    acts = drv.done(
+        c1,
+        output_json={
+            "passed": True,
+            "fingerprint": "fp-npu",
+            "block_count": 2,
+            "sec_epoch_full": 1.0,
+            "sec_val": 0.1,
+            "steps_per_epoch_full": 10,
+            "epochs_full": 6,
+            "ablations": [{"name": "no_mixer", "category": "token_mixer"}],
+        },
+    )
+    accel_jobs = [a for a in acts if isinstance(a, Task) and a.kind.value == "script" and a.resources is not None]
+    assert len(accel_jobs) == 3  # respects train_slots=3 (overrides default gpu_slots=4)
+    for job in accel_jobs:
+        assert dict(job.resources) == {"npu": 1}
+        assert "gpu" not in job.resources
+        abort_pats = list((job.watch or {}).get("abort_regex") or ())
+        assert any(re.search(p, "NPU out of memory") for p in abort_pats)
+        assert any(re.search(p, "HBM out of memory: alloc device memory failed") for p in abort_pats)
+
+    exp_t = next(a for a in acts if isinstance(a, Task) and a.meta.get("step") == "base_export")
+    lat_acts = drv.done(exp_t, output_json={"export_dir": "/tmp/npu_exp", "items": ["baseline"], "graph_hash": "g0"})
+    lat_t = next(a for a in lat_acts if isinstance(a, Task) and a.meta.get("step") == "base_lat")
+    assert dict(lat_t.resources or {}) == {"npu_board": 1}
+
+    # 2. Poolless mode (`train_resources: {}`) requests NO resource tokens at all (never crashes without a 'gpu' pool)
+    drv_no_pool = _Driver(tmp_path / "poolless_run", overrides={"train_slots": 2, "train_resources": {}})
+    [sp1] = drv_no_pool.send(Started())
+    [cp1] = drv_no_pool.done(sp1, tid="t-surv-np", files={"contract.json": {"full_train_cmd": full_cmd}})
+    acts_np = drv_no_pool.done(
+        cp1,
+        output_json={
+            "passed": True,
+            "fingerprint": "fp-np",
+            "sec_epoch_full": 1.0,
+            "sec_val": 0.1,
+            "steps_per_epoch_full": 10,
+            "epochs_full": 6,
+            "ablations": [],
+        },
+    )
+    bf_np = [a for a in acts_np if isinstance(a, Task) and a.meta.get("step") == "base_full"]
+    assert len(bf_np) == 2
+    assert all(a.resources is None for a in bf_np)
+
+    # 3. Runtime device discovery, seeding, and sync across XPU / simulated NPU / adapter hook / env override
+    spec = importlib.util.spec_from_file_location("_bf_common_test", BLOCKFIT_DIR / "scripts" / "_bf_common.py")
+    assert spec and spec.loader
+    bf_common = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bf_common)
+
+    seeded: list[tuple[str, int]] = []
+    synced: list[str] = []
+    fake_hpu = types.SimpleNamespace(
+        is_available=lambda: True,
+        manual_seed_all=lambda s: seeded.append(("hpu", s)),
+        synchronize=lambda: synced.append("hpu"),
+    )
+    monkeypatch.setattr(torch, "hpu", fake_hpu, raising=False)
+    monkeypatch.delenv("BLOCKFIT_DEVICE", raising=False)
+    monkeypatch.delenv("GROVE_DEVICE", raising=False)
+
+    dev = bf_common.resolve_device()
+    assert dev.type == "hpu"
+    bf_common.seed_everything(123)
+    assert ("hpu", 123) in seeded
+    bf_common.sync_device(dev)
+    assert synced == ["hpu"]
+
+    fake_adapter = types.SimpleNamespace(get_device=lambda: "mps")
+    assert bf_common.resolve_device(fake_adapter).type == "mps"
+
+    monkeypatch.setenv("BLOCKFIT_DEVICE", "cpu")
+    assert bf_common.resolve_device(fake_adapter).type == "cpu"
+
+
+def test_web_canvas_renders_connected_graph_and_groups_all_scripts_into_nodes(tmp_path: Path) -> None:
+    """Verify Grove web renders BlockFit's DAG flowchart (never task_strip boxes) and binds all scripts to nodes."""
+    from grove.web.canvas import canvas_of_run, place_panels
+    from grove.web.nodes import enrich_nodes
+
+    drv = _Driver(tmp_path / "canvas_run", overrides={"lineages": 1, "train_slots": 4, "max_repair": 1})
+    recorded_tasks: list[dict[str, Any]] = []
+
+    orig_done = drv.done
+
+    def _track_and_done(task: Task, **kwargs: Any) -> list[Any]:
+        recorded_tasks.append(
+            {
+                "task_id": kwargs.get("tid") or f"tid-{len(recorded_tasks) + 1}",
+                "name": task.name,
+                "title": task.title,
+                "display_title": task.title or task.name,
+                "kind": task.kind.value,
+                "role": task.role,
+                "status": "done",
+                "meta": dict(task.meta),
+                "result": [],
+                "deliverables": [],
+            }
+        )
+        return orig_done(task, **kwargs)
+
+    drv.done = _track_and_done  # type: ignore[method-assign]
+    in_flight: dict[str, Task] = {t.name: t for t in _bootstrap_to_search(drv)}
+
+    # Also complete one candidate proposal + check + review + latency + r1 so child candidate spawns with parent edge
+    c1_prop = next(t for t in in_flight.values() if t.meta.get("step") == "propose" and t.meta.get("cand") == "c0001")
+    in_flight.pop(c1_prop.name)
+    for a in drv.done(
+        c1_prop,
+        tid="t-c1-prop",
+        files={
+            "plan.md": "# Subspace mixer",
+            "hypothesis.json": {"title": "Subspace mixer", "category": "token_mixer"},
+        },
+    ):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    c1_chk = next(t for t in in_flight.values() if t.meta.get("step") == "check" and t.meta.get("cand") == "c0001")
+    c1_rev = next(t for t in in_flight.values() if t.meta.get("step") == "review" and t.meta.get("cand") == "c0001")
+    in_flight.pop(c1_chk.name)
+    in_flight.pop(c1_rev.name)
+    for a in drv.done(c1_chk, output_json={"ok": True, "export_dir": "/tmp/e1", "graph_hash": "gh_c1"}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+    for a in drv.done(
+        c1_rev,
+        files={"review.json": {"verdict": "pass", "physics_ok": True, "business_fit": True, "novelty": 4}},
+    ):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    c1_lat = next(t for t in in_flight.values() if t.meta.get("step") == "lat" and t.meta.get("cand") == "c0001")
+    in_flight.pop(c1_lat.name)
+    for a in drv.done(c1_lat, output_json={"items": {"cand": {"latency_ms": 0.45, "ops": []}}}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    c1_r1 = next(t for t in in_flight.values() if t.meta.get("step") == "r1" and t.meta.get("cand") == "c0001")
+    in_flight.pop(c1_r1.name)
+    for a in drv.done(c1_r1, output_json={"metric": -16.0}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    # Close pre-minted c0002 via review rejection so c0004 spawns from c0001 (`parent` edge)
+    c2_prop = next(t for t in in_flight.values() if t.meta.get("step") == "propose" and t.meta.get("cand") == "c0002")
+    in_flight.pop(c2_prop.name)
+    for a in drv.done(c2_prop, tid="t-c2-prop", files={"plan.md": "# Gen", "hypothesis.json": {"title": "Gen"}}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+    c2_chk = next(t for t in in_flight.values() if t.meta.get("step") == "check" and t.meta.get("cand") == "c0002")
+    c2_rev = next(t for t in in_flight.values() if t.meta.get("step") == "review" and t.meta.get("cand") == "c0002")
+    in_flight.pop(c2_chk.name)
+    in_flight.pop(c2_rev.name)
+    for a in drv.done(c2_chk, output_json={"ok": True, "export_dir": "/tmp/e2", "graph_hash": "gh_c2"}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+    for a in drv.done(c2_rev, files={"review.json": {"verdict": "reject", "novelty": 1}}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+    c2_lat = next(t for t in in_flight.values() if t.meta.get("step") == "lat" and t.meta.get("cand") == "c0002")
+    in_flight.pop(c2_lat.name)
+    for a in drv.done(c2_lat, output_json={"items": {"cand": {"latency_ms": 0.60, "ops": []}}}):
+        if isinstance(a, Task):
+            in_flight[a.name] = a
+
+    recorded_tasks.extend(
+        {
+            "task_id": f"tid-live-{live_t.name}",
+            "name": live_t.name,
+            "title": live_t.title,
+            "display_title": live_t.title or live_t.name,
+            "kind": live_t.kind.value,
+            "role": live_t.role,
+            "status": "running",
+            "meta": dict(live_t.meta),
+            "result": [],
+            "deliverables": [],
+        }
+        for live_t in in_flight.values()
+    )
+
+    # 1. Grove web placement routes `blockfit-graph` to `placed.process` (NEVER `None` / `task_strip`!)
+    placed = place_panels(drv.latest_panels, 1000, 470)
+    assert placed.process is not None
+    assert placed.process["id"] == "blockfit-graph"
+
+    nodes = enrich_nodes(placed.process, recorded_tasks, baseline=None, run_id="r-test")
+    assert len(nodes) >= 9
+
+    canvas, strip = canvas_of_run(placed, recorded_tasks, width=930, status="running", status_sentence="运行中")
+    assert canvas["kind"] == "graph"
+    assert 'class="graph-canvas"' in canvas["svg_html"]
+    assert 'data-edge-kind="flow"' in canvas["svg_html"]
+    assert 'data-edge-kind="parent"' in canvas["svg_html"]
+    assert len(strip) >= 6
+
+    # 2. Every single recorded task (both agent AND script!) belongs to a semantic node — zero scattered scripts!
+    claimed_tids = {tid for n in nodes for tid in n["task_ids"]}
+    all_tids = {t["task_id"] for t in recorded_tasks}
+    assert all_tids == claimed_tids, f"Orphaned tasks not bound to any graph node: {all_tids - claimed_tids}"
+
+    # 3. Every candidate node has an incoming edge (no floating root siblings) and valid parent navigation
+    graph_edges = placed.process["data"]["edges"]
+    targets_with_edge = {e["to"] for e in graph_edges}
+    node_ids = {n["id"] for n in nodes}
+    for n in nodes:
+        if n["id"] != "prep_survey":
+            assert n["id"] in targets_with_edge, f"Node {n['id']} has no incoming edge on the flowchart!"
+            assert n["parent"] in node_ids, f"Node {n['id']} has missing parent {n['parent']!r}"
+
