@@ -175,7 +175,7 @@ def render_heatmap(data: Mapping[str, Any], width: int = 760, height: int = 320)
             cmap.add_reserved_box(*rbox, as_label=True)
             r_el = svg_text(grid_x0 - 10.0, cy + 4.0, rlbl, "tk", "end", role="ink2")
             if rlbl != rname:
-                r_el = f'<g><title>{esc(rname)}</title>{r_el}</g>'
+                r_el = f"<g><title>{esc(rname)}</title>{r_el}</g>"
             parts.append(r_el)
 
         nid = row_nodes[r_idx] if r_idx < len(row_nodes) else None

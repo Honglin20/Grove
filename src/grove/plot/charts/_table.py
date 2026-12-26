@@ -341,8 +341,8 @@ def render_table(data: Mapping[str, Any], *, max_default_rows: int = 10) -> str:
 
     return (
         f'<div class="twrap"><table class="gt" data-interactive-table="1">'
-        f'<thead><tr>{"".join(head_cells)}</tr></thead>'
-        f'<tbody>{"".join(body_rows)}</tbody></table>{toggle_btn}</div>'
+        f"<thead><tr>{''.join(head_cells)}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody></table>{toggle_btn}</div>"
     )
 
 

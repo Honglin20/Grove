@@ -88,7 +88,7 @@ class TestWheelCarriesTheMethods:
             assert (REPO_ROOT / "methods" / name / "__init__.py").is_file(), name
 
     def test_every_non_python_file_of_a_method_matches_a_shipped_pattern(self) -> None:
-        """A data file that matches nothing in METHOD_DATA would silently be missing from the wheel."""
+        """A data file or helper script in a non-package subdir not in METHOD_DATA would be missing from the wheel."""
         methods_dir = REPO_ROOT / "methods"
         method_dirs = [p for p in methods_dir.iterdir() if p.is_dir() and (p / "method.yml").is_file()]
         # setuptools matches package-data patterns inside each package, i.e. inside each method directory.
@@ -96,13 +96,19 @@ class TestWheelCarriesTheMethods:
         for method_dir in method_dirs:
             for pattern in _setup_constant("METHOD_DATA"):
                 shipped.update(method_dir.glob(pattern))
-        for path in sorted(methods_dir.rglob("*")):
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".py":
-                continue
-            assert path in shipped, f"{path.relative_to(REPO_ROOT)} is not covered by METHOD_DATA in setup.py"
+        for method_dir in method_dirs:
+            for path in sorted(method_dir.rglob("*")):
+                if not path.is_file() or "__pycache__" in path.parts:
+                    continue
+                if path.suffix == ".py":
+                    rel = path.relative_to(method_dir)
+                    # Only skip Python modules directly inside the registered package root (or a sub-package).
+                    if len(rel.parts) == 1 or (path.parent / "__init__.py").is_file():
+                        continue
+                assert path in shipped, f"{path.relative_to(REPO_ROOT)} is not covered by METHOD_DATA in setup.py"
 
     def test_manifest_lists_the_method_data_and_the_other_package_data(self) -> None:
         manifest = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
-        assert "recursive-include methods *.yml *.md *.sh *.json" in manifest
+        assert "recursive-include methods *.yml *.md *.sh *.json *.py" in manifest
         assert "recursive-include src/grove/host/templates *" in manifest
         assert "recursive-include src/grove/web/static *" in manifest

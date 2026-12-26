@@ -161,7 +161,5 @@ def propose_brief(
     picked_notes = notes.select_for_brief(s)
     if picked_notes:
         lines.extend(["", "近期蒸馏经验："])
-        lines.extend(
-            f"- [{n.get('category')}] {n.get('title')}: {n.get('actionable_guidance')}" for n in picked_notes
-        )
+        lines.extend(f"- [{n.get('category')}] {n.get('title')}: {n.get('actionable_guidance')}" for n in picked_notes)
     return "\n".join(lines)

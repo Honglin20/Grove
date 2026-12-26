@@ -14,7 +14,7 @@ from setuptools import find_packages, setup
 
 METHODS_DIR = Path(__file__).resolve().parent / "methods"
 BUILTIN_PACKAGE = "grove.builtin_methods"
-METHOD_DATA = ("*.yml", "*.md", "*.sh", "*/*.md", "*/*.sh", "*/*.json")
+METHOD_DATA = ("*.yml", "*.md", "*.sh", "*/*.md", "*/*.sh", "*/*.json", "*/*.py")
 
 
 def builtin_method_packages() -> list[str]:

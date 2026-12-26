@@ -1473,4 +1473,3 @@ class TestWave1BPanelCapabilities:
         )
         _assert_well_formed_svg(to_svg)
         assert "<title>BalancedVeryLongName-16</title>" in to_svg
-

@@ -703,9 +703,7 @@ class AtlasMethod(Method):
         act_ids = [str(ln["id"]) for ln in act_lanes]
         if act_ids and plateau.should_request(s, act_ids):
             lane_stalls = (s.get("watch") or {}).get("lane_stalls") or {}
-            stalled = plateau.stalled_lane(s, act_ids) or max(
-                act_ids, key=lambda lid: int(lane_stalls.get(lid, 0))
-            )
+            stalled = plateau.stalled_lane(s, act_ids) or max(act_ids, key=lambda lid: int(lane_stalls.get(lid, 0)))
             s["meta"]["requested"] = True
             s["stalled_lane"] = stalled
             actions.append(
@@ -1055,9 +1053,7 @@ class AtlasMethod(Method):
         out_dir = Path(str(event.task.meta["out_dir"]))
         pm = str(ctx.inputs.get("primary_metric") or "val_loss")
         res = (
-            _read_json(out_dir / "output.json")
-            or _read_json(out_dir / "metrics.json")
-            or dict(event.output_json or {})
+            _read_json(out_dir / "output.json") or _read_json(out_dir / "metrics.json") or dict(event.output_json or {})
         )
         metrics = dict(res.get("metrics") or res) if isinstance(res, Mapping) else {}
         prim = metrics.get(pm)

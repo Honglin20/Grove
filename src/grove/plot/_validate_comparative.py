@@ -35,8 +35,10 @@ def _is_safe_media_src(src: Any) -> bool:
     ):
         return False
     parts = PurePosixPath(path).parts
-    return bool(parts) and all(p not in ("..", ".") for p in parts) and (
-        PurePosixPath(path).suffix.lower() in MEDIA_IMAGE_EXTENSIONS
+    return (
+        bool(parts)
+        and all(p not in ("..", ".") for p in parts)
+        and (PurePosixPath(path).suffix.lower() in MEDIA_IMAGE_EXTENSIONS)
     )
 
 

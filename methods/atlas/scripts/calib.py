@@ -103,9 +103,7 @@ def _run_probes(
                 svals.append(float(m.get(metric, 0.0)))
             probe_raw[pname][vid] = svals
             mean_s = statistics.mean(svals)
-            probe_z[pname][vid] = round(
-                scoring.z_score(mean_s, base_by_view[vid], sigma_by_view[vid], direction), 4
-            )
+            probe_z[pname][vid] = round(scoring.z_score(mean_s, base_by_view[vid], sigma_by_view[vid], direction), 4)
             if vid == manifest["order"][0]:
                 short_r0.append(-mean_s if direction == "min" else mean_s)
         v0 = manifest["views"][manifest["order"][0]]

@@ -150,7 +150,7 @@
       })
       .join("");
     return `<section class="gcard" data-panel-id="base-nodes-table" data-panel-type="table" style="--span:2">
-      <header class="gh"><div class="ght"><h3>候选方案对比</h3><p class="gsub">点击列头排序，点击行打开节点速览抽屉</p></div>
+      <header class="gh"><div class="ght"><h3>候选方案对比</h3></div>
       <div class="gh-actions"><button type="button" class="btn-ctl" data-export-gt-csv="base-nodes-table">${icon("download", 14)}导出 CSV</button></div></header>
       <div class="twrap"><table class="gt" data-interactive-table="1"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>
     </section>`;

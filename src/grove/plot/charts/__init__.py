@@ -113,9 +113,7 @@ def _render_panel_body(panel: Mapping[str, Any], plot_w: int) -> tuple[str, str,
     if ptype == PanelType.TABLE:
         pid = str(panel.get("id") or "")
         extra = (
-            f'<button type="button" class="btn-ctl" data-export-gt-csv="{esc(pid)}">导出 CSV</button>'
-            if pid
-            else ""
+            f'<button type="button" class="btn-ctl" data-export-gt-csv="{esc(pid)}">导出 CSV</button>' if pid else ""
         )
         return render_table(data), "", extra, ""
     if ptype in (PanelType.STEPS, PanelType.GRAPH) or ptype in _SVG_RENDERERS:

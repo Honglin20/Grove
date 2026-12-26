@@ -54,8 +54,7 @@ def _node(
     **extra: Any,
 ) -> dict[str, Any]:
     metrics = [
-        {"id": m, "label": m, "value": v, "direction": d, "unit": split_metric_key(m)[1]}
-        for m, v, d in readings
+        {"id": m, "label": m, "value": v, "direction": d, "unit": split_metric_key(m)[1]} for m, v, d in readings
     ]
     node: dict[str, Any] = {
         "id": nid,
@@ -713,5 +712,3 @@ def test_base_nodes_table_sort_zh_and_milestone_label_priority() -> None:
     milestones = tr.get("milestones") or []
     assert milestones
     assert milestones[0]["label"] in {"MidStep", "BestOpt"}
-
-

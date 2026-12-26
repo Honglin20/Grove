@@ -173,9 +173,9 @@ def base_chart_panels(
     §4.9): ``(trend, panels)``.
 
     The trend of the best so far is drawn wherever a node reads something with a direction and the method did not
-    already publish its own progress chart. A 2D Pareto trade-off scatter is drawn wherever two directed metrics
+    already publish its own progress chart. A 2D trade-off scatter is drawn wherever two directed metrics
     exist and the method pushed no scatter of its own (with switchable ``views`` when ``D >= 3``). Adaptive
-    secondary panels (deltas, ranking, distribution, or Pareto front knee comparison) are added when enough
+    secondary panels (deltas, ranking, distribution, or non-dominated front knee comparison) are added when enough
     evaluated nodes exist.
     """
     measured = measured_of(nodes)  # each node's metrics, read once for all drawings
@@ -185,9 +185,8 @@ def base_chart_panels(
     made: list[dict[str, Any]] = []
     if trend is not None and not _has_progress_panel(method_panels):
         made.append(trend_panel(trend, readings=readings_of(nodes, trend, measured=measured), budget=budget))
-    if (
-        tradeoff is not None
-        and not any(isinstance(panel, Mapping) and panel.get("type") == PanelType.SCATTER for panel in method_panels)
+    if tradeoff is not None and not any(
+        isinstance(panel, Mapping) and panel.get("type") == PanelType.SCATTER for panel in method_panels
     ):
         views = build_tradeoff_views(nodes, primary=primary, baseline=baseline, measured=measured)
         made.append(tradeoff_panel(tradeoff, views=views))

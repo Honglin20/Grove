@@ -376,9 +376,7 @@ def _pick_small_y(
     tol_cands = [
         c
         for c in pool
-        if dual_objective
-        and float(c["agg_a"]) >= -abs(accuracy_tolerance)
-        and is_finite_num(c.get("latency"))
+        if dual_objective and float(c["agg_a"]) >= -abs(accuracy_tolerance) and is_finite_num(c.get("latency"))
     ]
     best_lat = min(tol_cands, key=lambda c: float(c["latency"])) if tol_cands else best_acc
 

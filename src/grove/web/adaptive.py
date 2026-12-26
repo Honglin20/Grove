@@ -151,6 +151,7 @@ def base_nodes_table(
     primary_spec = metric_cols[0]
     primary_dir = primary_spec["direction"]
     if primary_dir in ("min", "max"):
+
         def _sort_key(node: Mapping[str, Any]) -> tuple[int, float]:
             val = _node_metric_cell(node, primary_spec)
             if not isinstance(val, (int, float)):
@@ -320,9 +321,7 @@ def _build_delta_stems(
             kind = "bad"
         at = finite(node.get("evaluated_at"))
         sort_key = (at is not None, at if at is not None else 0.0, order)
-        candidates.append(
-            (sort_key, {"x": child_id, "from": p_val, "to": c_val, "kind": kind, "node": child_id})
-        )
+        candidates.append((sort_key, {"x": child_id, "from": p_val, "to": c_val, "kind": kind, "node": child_id}))
     if len(candidates) < 3:
         return None
     candidates.sort(key=lambda pair: pair[0])
@@ -454,7 +453,7 @@ def _build_group_distribution(
 
 
 def _build_front_compare(tradeoff: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Build a ``tradeoff`` bar+line compromise panel when the Pareto front has at least 3 nodes."""
+    """Build a ``tradeoff`` bar+line compromise panel when the non-dominated front has at least 3 nodes."""
     if not tradeoff:
         return None
     front = [pt for pt in (tradeoff.get("points") or ()) if isinstance(pt, Mapping) and pt.get("front")]
@@ -502,9 +501,7 @@ def adaptive_panels(
         return []
     rows = measured_of(nodes) if measured is None else measured
     evaluated_count = sum(
-        1
-        for entries in rows
-        if any(way_of(e) and finite(e.get("value")) is not None for e in entries)
+        1 for entries in rows if any(way_of(e) and finite(e.get("value")) is not None for e in entries)
     )
     if evaluated_count <= 2:
         return []

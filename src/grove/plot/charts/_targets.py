@@ -42,8 +42,9 @@ def progress_targets(
             continue
         nid = _seq_node(attempt_nodes, a_idx)
         targets.append(
-            hit_circle(frame.x(ax), frame.y(ay), point_tip(attempts_label, x_name, ax, y_name, ay),
-                       layer="attempts", node=nid)
+            hit_circle(
+                frame.x(ax), frame.y(ay), point_tip(attempts_label, x_name, ax, y_name, ay), layer="attempts", node=nid
+            )
         )
     ms_set = milestone_keys or set()
     for s_idx, s in enumerate(series):

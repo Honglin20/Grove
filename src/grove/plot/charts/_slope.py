@@ -226,8 +226,7 @@ def render_slope(data: Mapping[str, Any], width: int = 560, height: int = 340) -
         nid = nid_raw.strip() if isinstance(nid_raw, str) and nid_raw.strip() else None
         lbl = str(r.get("label") or "")
         tip = (
-            f"{lbl}\n{from_lbl} ({fmt_sig(ax_, 4)}, {fmt_sig(ay_, 4)})"
-            f"\n{to_lbl} ({fmt_sig(bx_, 4)}, {fmt_sig(by_, 4)})"
+            f"{lbl}\n{from_lbl} ({fmt_sig(ax_, 4)}, {fmt_sig(ay_, 4)})\n{to_lbl} ({fmt_sig(bx_, 4)}, {fmt_sig(by_, 4)})"
         )
         hits.append(hit_circle(px, py, tip, node=nid))
         hits.append(hit_circle(ex, ey, tip, node=nid))

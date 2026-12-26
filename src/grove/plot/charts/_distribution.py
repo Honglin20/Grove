@@ -147,8 +147,11 @@ def _render_box(
             f"{g['label']}\nmin {fmt_sig(st['min'], 4)} · q1 {fmt_sig(st['q1'], 4)}"
             f"\nmed {fmt_sig(st['median'], 4)}\nq3 {fmt_sig(st['q3'], 4)} · max {fmt_sig(st['max'], 4)}"
         )
-        hits.append(hit_rect(frame.x0 + i * slot_w, frame.y1, slot_w, frame.y0 - frame.y1, tip,
-                             layer=f"dist-{i}", node=g["node"]))
+        hits.append(
+            hit_rect(
+                frame.x0 + i * slot_w, frame.y1, slot_w, frame.y0 - frame.y1, tip, layer=f"dist-{i}", node=g["node"]
+            )
+        )
     parts.append(hit_group(hits))
     parts.append("</svg>")
     legend = [("square", g["role"], g["label"], f"dist-{i}") for i, g in enumerate(groups)]
@@ -316,7 +319,7 @@ def render_distribution(data: Mapping[str, Any], width: int = 760, height: int =
     mode = str(data.get("mode") or "box").lower()
     xconf = axis_conf(data.get("x"))
     yconf = axis_conf(data.get("y"))
-    w, h = max(420, int(width)), max(220, int(height))
+    w, h = max(320, int(width)), max(220, int(height))
     if mode == "hist":
         return _render_hist(groups, w, h, xconf, yconf)
     if mode == "ecdf":

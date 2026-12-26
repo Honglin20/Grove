@@ -499,9 +499,7 @@ def _state_of(entry: dict[str, Any], over: bool) -> str:
 _NODE_DELIVERABLES_CAP: Final[int] = 12
 
 
-def _node_apply_command(
-    task_ids: Sequence[str], by_id: Mapping[str, Mapping[str, Any]], run_id: str
-) -> str | None:
+def _node_apply_command(task_ids: Sequence[str], by_id: Mapping[str, Mapping[str, Any]], run_id: str) -> str | None:
     """Return ``grove apply`` for the newest completed agent task of a node that produced changes/deliverables."""
     if not run_id:
         return None
@@ -511,9 +509,7 @@ def _node_apply_command(
             continue
         has_commit = bool(task.get("head_commit"))
         has_non_json = any(
-            isinstance(d, Mapping)
-            and d.get("exists", True)
-            and not str(d.get("path") or "").lower().endswith(".json")
+            isinstance(d, Mapping) and d.get("exists", True) and not str(d.get("path") or "").lower().endswith(".json")
             for d in (task.get("deliverables") or ())
         )
         if has_commit or has_non_json:

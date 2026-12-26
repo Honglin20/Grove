@@ -1101,4 +1101,3 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
     assert.match(tipEl.innerHTML, /\+1\.20%/);
   });
 });
-

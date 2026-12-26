@@ -81,9 +81,9 @@ def _lane_tones(layout: GraphLayout) -> dict[str, str]:
         meta = layout.group_meta[gid]
         if meta.get("kind") == "lane":
             explicit = meta.get("role")
-            tones[gid] = str(explicit) if isinstance(explicit, str) and explicit else LANE_PALETTE[
-                lane_idx % len(LANE_PALETTE)
-            ]
+            tones[gid] = (
+                str(explicit) if isinstance(explicit, str) and explicit else LANE_PALETTE[lane_idx % len(LANE_PALETTE)]
+            )
             lane_idx += 1
     return tones
 
@@ -93,9 +93,7 @@ def _node_lane_tone(node: Mapping[str, Any], lane_tones: Mapping[str, str]) -> s
     return lane_tones.get(gid, "dim")
 
 
-def _draw_groups(
-    layout: GraphLayout, lane_tones: Mapping[str, str], data: Mapping[str, Any]
-) -> list[str]:
+def _draw_groups(layout: GraphLayout, lane_tones: Mapping[str, str], data: Mapping[str, Any]) -> list[str]:
     out: list[str] = []
     for gid in layout.group_order:
         box = layout.groups.get(gid)
@@ -135,8 +133,9 @@ def _draw_groups(
         title_x = box.x + 14.0
         title_text = fit_text(label, max(60.0, box.w - 28.0), font_px=_FONT_TITLE)
         title_role = text_role(tone) if is_lane else "ink2"
-        out.append(svg_text(title_x, box.y + 21.0, title_text, "smeta", "start", role=title_role, weight=600,
-                            size=_FONT_TITLE))
+        out.append(
+            svg_text(title_x, box.y + 21.0, title_text, "smeta", "start", role=title_role, weight=600, size=_FONT_TITLE)
+        )
 
         for g_val, gx, gy in layout.gen_columns.get(gid, ()):
             g_lbl = column_label(data, g_val)
@@ -299,8 +298,15 @@ def _draw_edges(layout: GraphLayout, lane_tones: Mapping[str, str], uid: int) ->
             clamped_x = min(max(lx, 24.0), max(24.0, layout.total_w - 24.0))
             clamped_y = min(max(ly, 16.0), max(16.0, layout.total_h - 12.0))
             out.append(
-                svg_text(clamped_x, clamped_y, fit_text(lbl, 110.0, font_px=_FONT_META), "mini", "middle",
-                         role=text_role(role), size=_FONT_META)
+                svg_text(
+                    clamped_x,
+                    clamped_y,
+                    fit_text(lbl, 110.0, font_px=_FONT_META),
+                    "mini",
+                    "middle",
+                    role=text_role(role),
+                    size=_FONT_META,
+                )
             )
     return out, drawn_kinds
 
@@ -340,10 +346,25 @@ def _draw_summary_node(nid: str, node: Mapping[str, Any], box: Box) -> list[str]
             f' transform="translate({box.x:.1f},{box.y:.1f})" style="cursor:{cursor}">',
             f"<title>{esc(aria)}</title>",
             svg_rect(0.0, 0.0, box.w, box.h, role="surface", rx=12.0, cls="card", stroke="primary", sw=1.5),
-            svg_text(14.0, 25.0, fit_text(name, box.w - 28.0, font_px=_FONT_TITLE), "cname", "start",
-                     role="ink", weight=600, size=_FONT_TITLE),
-            svg_text(14.0, 48.0, fit_text(summary, box.w - 28.0, font_px=_FONT_META), "cmeta", "start",
-                     role="dim", size=_FONT_META),
+            svg_text(
+                14.0,
+                25.0,
+                fit_text(name, box.w - 28.0, font_px=_FONT_TITLE),
+                "cname",
+                "start",
+                role="ink",
+                weight=600,
+                size=_FONT_TITLE,
+            ),
+            svg_text(
+                14.0,
+                48.0,
+                fit_text(summary, box.w - 28.0, font_px=_FONT_META),
+                "cmeta",
+                "start",
+                role="dim",
+                size=_FONT_META,
+            ),
             "</g>",
         ]
 
@@ -362,12 +383,37 @@ def _draw_summary_node(nid: str, node: Mapping[str, Any], box: Box) -> list[str]
         f' data-node-id="{esc(nid)}" tabindex="0" role="button" aria-label="{esc(aria)}"'
         f' transform="translate({box.x:.1f},{box.y:.1f})" style="cursor:pointer">',
         f"<title>{esc(aria)}</title>",
-        svg_rect(0.0, 0.0, box.w, box.h, role="surface", rx=12.0, cls="card", stroke="dim", sw=1.4,
-                 extra=' stroke-dasharray="5 3"'),
-        svg_text(14.0, 25.0, fit_text(f"▸ {name}", box.w - 28.0, font_px=_FONT_TITLE), "cname", "start",
-                 role="ink", weight=600, size=_FONT_TITLE),
-        svg_text(14.0, 48.0, fit_text(count_line, box.w - 28.0, font_px=_FONT_META), "cmeta", "start",
-                 role="dim", size=_FONT_META),
+        svg_rect(
+            0.0,
+            0.0,
+            box.w,
+            box.h,
+            role="surface",
+            rx=12.0,
+            cls="card",
+            stroke="dim",
+            sw=1.4,
+            extra=' stroke-dasharray="5 3"',
+        ),
+        svg_text(
+            14.0,
+            25.0,
+            fit_text(f"▸ {name}", box.w - 28.0, font_px=_FONT_TITLE),
+            "cname",
+            "start",
+            role="ink",
+            weight=600,
+            size=_FONT_TITLE,
+        ),
+        svg_text(
+            14.0,
+            48.0,
+            fit_text(count_line, box.w - 28.0, font_px=_FONT_META),
+            "cmeta",
+            "start",
+            role="dim",
+            size=_FONT_META,
+        ),
         "</g>",
     ]
 
@@ -419,7 +465,7 @@ def _draw_regular_node(
     out = [
         f'<g class="graph-node lineage-node" data-node-id="{esc(nid)}" data-inspect-node="{esc(nid)}"'
         f' data-node-state="{esc(state)}" data-node-kind="{esc(kind)}"'
-        f'{outcome_attr}{best_attr}{focus_attr}{focus_attrs}'
+        f"{outcome_attr}{best_attr}{focus_attr}{focus_attrs}"
         f' transform="translate({box.x:.1f},{box.y:.1f})"'
         f' style="--node-stroke:{token_color(stroke_role)};--node-sw:{sw};cursor:{cursor}"'
         f' aria-label="{esc(aria)}">',
@@ -441,20 +487,43 @@ def _draw_regular_node(
     max_text_w = max(44.0, box.w - text_x - 10.0)
     if compact:
         out.append(
-            svg_text(text_x, box.h / 2.0 + 4.0, fit_text(title, max_text_w, font_px=_FONT_META), "cmeta", "start",
-                     role="ink", weight=700 if is_best else 500, size=_FONT_META)
+            svg_text(
+                text_x,
+                box.h / 2.0 + 4.0,
+                fit_text(title, max_text_w, font_px=_FONT_META),
+                "cmeta",
+                "start",
+                role="ink",
+                weight=700 if is_best else 500,
+                size=_FONT_META,
+            )
         )
     else:
         title_y = 26.0 if box.h >= 56.0 else box.h / 2.0 + 4.0
         out.append(
-            svg_text(text_x, title_y, fit_text(title, max_text_w, font_px=_FONT_TITLE), "cname", "start",
-                     role="ink", weight=700 if is_best else 600, size=_FONT_TITLE)
+            svg_text(
+                text_x,
+                title_y,
+                fit_text(title, max_text_w, font_px=_FONT_TITLE),
+                "cname",
+                "start",
+                role="ink",
+                weight=700 if is_best else 600,
+                size=_FONT_TITLE,
+            )
         )
         if box.h >= 56.0:
             sub_role = "bad" if state == "failed" else ("running" if state == "running" else "dim")
             out.append(
-                svg_text(text_x, box.h - 15.0, fit_text(sub_text, max_text_w, font_px=_FONT_META), "smeta", "start",
-                         role=sub_role, size=_FONT_META)
+                svg_text(
+                    text_x,
+                    box.h - 15.0,
+                    fit_text(sub_text, max_text_w, font_px=_FONT_META),
+                    "smeta",
+                    "start",
+                    role=sub_role,
+                    size=_FONT_META,
+                )
             )
     out.append("</g>")
     return out

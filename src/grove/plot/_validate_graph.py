@@ -102,9 +102,7 @@ def _check_groups(data: Mapping[str, Any]) -> tuple[tuple[str, str] | None, set[
     return None, seen_ids
 
 
-def _check_node_entry(
-    idx: int, node: Any, seen_ids: set[str], group_ids: set[str]
-) -> tuple[str, str] | None:
+def _check_node_entry(idx: int, node: Any, seen_ids: set[str], group_ids: set[str]) -> tuple[str, str] | None:
     """Validate one node entry."""
     spot = f"data.nodes[{idx}]"
     if not isinstance(node, Mapping):

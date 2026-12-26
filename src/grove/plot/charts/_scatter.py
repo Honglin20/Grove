@@ -588,8 +588,7 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
     )
     has_out_pts = any(q.get("feasible") is False for q in pts)
     on_front_only = any(
-        q.get("feasible") is not False and bool(q.get("front")) and idx not in nd_indices
-        for idx, q in enumerate(pts)
+        q.get("feasible") is not False and bool(q.get("front")) and idx not in nd_indices for idx, q in enumerate(pts)
     )
     baseline_label = None if not base else baseline_name(base.get("label")) + ("" if base_inside else "（在图外）")
     legend = _scatter_legend(

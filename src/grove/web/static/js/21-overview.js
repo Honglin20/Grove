@@ -216,7 +216,13 @@
     if (node.best) return 0;
     const outcome = String(node.outcome || "").toLowerCase();
     const badges = (node.badges || []).join(" ").toLowerCase();
-    if (outcome === "accepted" || badges.includes("pareto") || badges.includes("前沿") || badges.includes("最佳"))
+    if (
+      outcome === "accepted" ||
+      node.front === true ||
+      badges.includes("pf") ||
+      badges.includes("前沿") ||
+      badges.includes("最佳")
+    )
       return 1;
     return 2;
   }

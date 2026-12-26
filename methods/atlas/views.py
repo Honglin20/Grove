@@ -153,9 +153,7 @@ def _quantile(sorted_vals: Sequence[float], q: float) -> float:
 
 def axis_stats(values: Sequence[float]) -> dict[str, float]:
     clean = sorted(
-        float(v)
-        for v in values
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+        float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
     )
     if not clean:
         return {"min": 0.0, "p10": 0.0, "q1": 0.0, "median": 0.0, "q3": 0.0, "p90": 0.0, "max": 0.0}
@@ -325,11 +323,7 @@ def _build_r0_entry(
 ) -> tuple[dict[str, Any], float, bool]:
     pool_size = len(buckets["train"])
     r0_groups = sorted({str(group_ids[i]) for i in buckets["train"]})
-    r0_pick = (
-        r0_groups
-        if pool_size <= 2 * min_tr
-        else sorted(rng.sample(r0_groups, max(1, len(r0_groups) // 2)))
-    )
+    r0_pick = r0_groups if pool_size <= 2 * min_tr else sorted(rng.sample(r0_groups, max(1, len(r0_groups) // 2)))
     r0_gset = set(r0_pick)
     r0_raw = [
         i
@@ -501,9 +495,7 @@ def build_candidate_views(
                 v["train"] = _align_indices(v["train"], common_n, rng)
                 v["n_train"] = len(v["train"])
 
-    overlap_matrix = [
-        [round(jaccard_similarity(u["train"], v["train"]), 4) for v in preselected] for u in preselected
-    ]
+    overlap_matrix = [[round(jaccard_similarity(u["train"], v["train"]), 4) for v in preselected] for u in preselected]
     v_max = min(12, views_cap if views_cap > 0 else max(2, len(preselected)))
     manifest = {
         "views": {v["id"]: v for v in preselected},

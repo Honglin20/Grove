@@ -46,10 +46,7 @@ def _figure_html(item: Mapping[str, Any]) -> str:
     tid, path = safe
     alt = str(item.get("alt") or item.get("caption") or path)
     caption = str(item.get("caption") or "")
-    img = (
-        f'<img data-media-task="{esc(tid)}" data-media-path="{esc(path)}"'
-        f' loading="lazy" alt="{esc(alt)}">'
-    )
+    img = f'<img data-media-task="{esc(tid)}" data-media-path="{esc(path)}" loading="lazy" alt="{esc(alt)}">'
     cap_html = f"<figcaption>{esc(caption)}</figcaption>" if caption else ""
     return f'<figure class="gimg-fig">{img}{cap_html}</figure>'
 

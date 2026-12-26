@@ -69,8 +69,7 @@ def _build_prep_group(s: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[s
             "label": "B 数据视图",
             "name": "证据驱动视图构建",
             "state": st("views", "B"),
-            "summary": f"视图 {len(s.get('views') or ())} 个"
-            + ("（单视图）" if s.get("single_view_mode") else ""),
+            "summary": f"视图 {len(s.get('views') or ())} 个" + ("（单视图）" if s.get("single_view_mode") else ""),
             "ref": {"meta": {"step": "views"}},
         },
         {
@@ -465,11 +464,7 @@ def _stage_b_panels(s: Mapping[str, Any]) -> list[dict[str, Any]]:
             }
         )
     # Bars: AUC (display & pre-sort only)
-    auc_rows = [
-        {"label": str(c["id"]), "value": float(c["auc"])}
-        for c in cands
-        if is_finite_num(c.get("auc"))
-    ]
+    auc_rows = [{"label": str(c["id"]), "value": float(c["auc"])} for c in cands if is_finite_num(c.get("auc"))]
     if auc_rows:
         out.append(
             {
@@ -593,9 +588,7 @@ def _stage_c_panels(s: Mapping[str, Any]) -> list[dict[str, Any]]:
     # Deviation: per-view sigma
     sigma = s.get("sigma_by_view") or {}
     if sigma:
-        sig_rows = [
-            {"label": str(v), "value": float(sig)} for v, sig in sorted(sigma.items()) if is_finite_num(sig)
-        ]
+        sig_rows = [{"label": str(v), "value": float(sig)} for v, sig in sorted(sigma.items()) if is_finite_num(sig)]
         out.append(
             {
                 "id": "atlas-view-sigma",
@@ -765,8 +758,7 @@ def _stage_d_matrix_panels(cands: list[Mapping[str, Any]], views: list[str]) -> 
                 pairs = [
                     (float(c["view_z"][u]), float(c["view_z"][v]))
                     for c in full_cands
-                    if is_finite_num((c.get("view_z") or {}).get(u))
-                    and is_finite_num((c.get("view_z") or {}).get(v))
+                    if is_finite_num((c.get("view_z") or {}).get(u)) and is_finite_num((c.get("view_z") or {}).get(v))
                 ]
                 tau_v = kendall_tau([p[0] for p in pairs], [p[1] for p in pairs]) if len(pairs) >= 2 else 0.0
                 t_row.append(round(tau_v, 3))
@@ -979,8 +971,7 @@ def _stage_d_common_panels(s: Mapping[str, Any], front_ids: set[str]) -> list[di
                 "data": {
                     "direction": "max",
                     "rows": [
-                        {"label": k, "value": round(cat_ok[k] / cat_total[k], 3)}
-                        for k in sorted(cat_total.keys())
+                        {"label": k, "value": round(cat_ok[k] / cat_total[k], 3)} for k in sorted(cat_total.keys())
                     ],
                 },
             }
@@ -1129,9 +1120,7 @@ def _overview_markdown(s: Mapping[str, Any]) -> dict[str, Any]:
     ]
     if notes_list:
         lines.append("\n**最新经验 Notes**：")
-        lines.extend(
-            f"- [{n.get('category')}] {n.get('title')}: {n.get('actionable_guidance')}" for n in notes_list
-        )
+        lines.extend(f"- [{n.get('category')}] {n.get('title')}: {n.get('actionable_guidance')}" for n in notes_list)
     if degs:
         lines.append(f"\n**自动降级记录 ({len(degs)})**：")
         lines.extend(f"- [{d.get('stage')}/{d.get('code')}] {d.get('message')}" for d in degs[-5:])
@@ -1176,9 +1165,7 @@ def publish_candidate_node(ctx: ContextProtocol, cand: Mapping[str, Any]) -> Non
     view_z = cand.get("view_z") or {}
     view_curves = cand.get("view_curves") or {}
     panels: list[dict[str, Any]] = []
-    z_rows = [
-        {"label": str(v), "value": round(float(z), 4)} for v, z in sorted(view_z.items()) if is_finite_num(z)
-    ]
+    z_rows = [{"label": str(v), "value": round(float(z), 4)} for v, z in sorted(view_z.items()) if is_finite_num(z)]
     if z_rows:
         panels.append(
             {

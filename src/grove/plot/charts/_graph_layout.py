@@ -143,9 +143,7 @@ def steps_to_graph(data: Mapping[str, Any]) -> dict[str, Any]:
     return {"groups": groups, "nodes": nodes, "edges": edges}
 
 
-def _collect_lineage_lanes(
-    raw_nodes: list[dict[str, Any]], data: Mapping[str, Any]
-) -> list[dict[str, Any]]:
+def _collect_lineage_lanes(raw_nodes: list[dict[str, Any]], data: Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_lanes = [dict(lane) for lane in (data.get("lanes") or ()) if isinstance(lane, Mapping)]
     seen: set[str] = {str(lane["id"]) for lane in raw_lanes if lane.get("id") is not None}
     for node in raw_nodes:
@@ -272,9 +270,7 @@ def _unique_summary_id(gid: str, used_ids: set[str]) -> str:
     return candidate
 
 
-def _redirect_edges(
-    raw_edges: Sequence[Mapping[str, Any]], redirect_map: Mapping[str, str]
-) -> list[dict[str, Any]]:
+def _redirect_edges(raw_edges: Sequence[Mapping[str, Any]], redirect_map: Mapping[str, str]) -> list[dict[str, Any]]:
     dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
     for edge in raw_edges:
         src = str(edge.get("from") or "")
@@ -368,9 +364,7 @@ def collapse_groups(data: Mapping[str, Any], *, max_group_nodes: int = 80) -> di
         if isinstance(gid, str) and gid in direct_by_group:
             direct_by_group[gid].append(n)
 
-    effective_collapse, hidden_groups = _select_collapsed_groups(
-        raw_groups, direct_by_group, children, max_group_nodes
-    )
+    effective_collapse, hidden_groups = _select_collapsed_groups(raw_groups, direct_by_group, children, max_group_nodes)
     used_node_ids = {str(n["id"]) for n in raw_nodes if n.get("id") is not None}
     redirect_map: dict[str, str] = {}
     summary_nodes: list[dict[str, Any]] = []
@@ -444,9 +438,7 @@ def _shift_sublayout(sub: _SubLayout, dx: float, dy: float) -> _SubLayout:
         h=sub.h,
         groups={k: v.shifted(dx, dy) for k, v in sub.groups.items()},
         nodes={k: v.shifted(dx, dy) for k, v in sub.nodes.items()},
-        gen_columns={
-            gid: [(g, gx + dx, gy + dy) for g, gx, gy in cols] for gid, cols in sub.gen_columns.items()
-        },
+        gen_columns={gid: [(g, gx + dx, gy + dy) for g, gx, gy in cols] for gid, cols in sub.gen_columns.items()},
     )
 
 

@@ -82,25 +82,53 @@ def _build_mixed_canvas() -> dict[str, Any]:
         "nodes": [
             {"id": "p_start", "group": "prep", "kind": "start", "name": "启动", "state": "done"},
             {
-                "id": "p_calib", "group": "prep", "kind": "step", "name": "校准数据",
-                "summary": "已校验", "state": "done",
+                "id": "p_calib",
+                "group": "prep",
+                "kind": "step",
+                "name": "校准数据",
+                "summary": "已校验",
+                "state": "done",
             },
             {"id": "p_gate", "group": "prep", "kind": "gate", "name": "准入判定", "state": "done"},
             {
-                "id": "a0", "group": "lane_a", "kind": "candidate", "gen": 0, "name": "A 基案",
-                "state": "done", "outcome": "accepted", "quality": 0.45,
+                "id": "a0",
+                "group": "lane_a",
+                "kind": "candidate",
+                "gen": 0,
+                "name": "A 基案",
+                "state": "done",
+                "outcome": "accepted",
+                "quality": 0.45,
             },
             {
-                "id": "a1", "group": "lane_a", "kind": "candidate", "gen": 1, "name": "A 变体1",
-                "summary": "稳定提升", "state": "done", "outcome": "accepted", "quality": 0.88,
+                "id": "a1",
+                "group": "lane_a",
+                "kind": "candidate",
+                "gen": 1,
+                "name": "A 变体1",
+                "summary": "稳定提升",
+                "state": "done",
+                "outcome": "accepted",
+                "quality": 0.88,
             },
             {
-                "id": "a2", "group": "lane_a", "kind": "candidate", "gen": 2, "name": "A 变体2",
-                "state": "running", "quality": 0.65,
+                "id": "a2",
+                "group": "lane_a",
+                "kind": "candidate",
+                "gen": 2,
+                "name": "A 变体2",
+                "state": "running",
+                "quality": 0.65,
             },
             {
-                "id": "b0", "group": "lane_b", "kind": "candidate", "gen": 0, "name": "B 基案",
-                "state": "done", "outcome": "rejected", "quality": 0.30,
+                "id": "b0",
+                "group": "lane_b",
+                "kind": "candidate",
+                "gen": 0,
+                "name": "B 基案",
+                "state": "done",
+                "outcome": "rejected",
+                "quality": 0.30,
             },
             {"id": "b1", "group": "lane_b", "kind": "candidate", "gen": 1, "name": "B 变体1", "state": "failed"},
             {"id": "c0", "group": "lane_c", "kind": "candidate", "gen": 0, "name": "C-0", "state": "done"},
@@ -323,7 +351,7 @@ def test_mixed_canvas_renders_valid_svg_without_overlaps() -> None:
     assert 'class="graph-node lineage-node"' in svg
     assert 'data-node-id="a1"' in svg
     assert 'data-inspect-node="a1"' in svg
-    assert 'data-ref=' in svg
+    assert "data-ref=" in svg
     assert 'tabindex="0" role="button"' in svg
     assert 'data-best="1"' in svg
     assert "★ A 变体1" in svg
@@ -460,12 +488,25 @@ def test_lineage_to_graph_equivalence_and_lane_id_collision() -> None:
         "nodes": [
             {"id": "n0", "lane": "lineage", "gen": 0, "name": "起点", "state": "done", "quality": 0.4},
             {
-                "id": "n1", "lane": "lineage", "gen": 1, "parent": "n0", "name": "子案",
-                "summary": "最优结果", "state": "done", "outcome": "accepted", "quality": 0.9,
+                "id": "n1",
+                "lane": "lineage",
+                "gen": 1,
+                "parent": "n0",
+                "name": "子案",
+                "summary": "最优结果",
+                "state": "done",
+                "outcome": "accepted",
+                "quality": 0.9,
             },
             {
-                "id": "n2", "lane": "aux", "gen": 1, "parent": "n0", "insp": ["n1"],
-                "name": "交叉参考", "state": "running", "quality": 0.6,
+                "id": "n2",
+                "lane": "aux",
+                "gen": 1,
+                "parent": "n0",
+                "insp": ["n1"],
+                "name": "交叉参考",
+                "state": "running",
+                "quality": 0.6,
             },
         ],
         "best": "n1",
@@ -601,4 +642,3 @@ def test_explicit_summary_node_and_cross_group_routing() -> None:
     layout = layout_graph(data, width=640)
     # Generation column label sits strictly ABOVE candidate cards (header band)
     assert layout.gen_columns["g2"][0][2] < layout.nodes["c1"].y
-

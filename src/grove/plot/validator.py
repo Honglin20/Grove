@@ -359,7 +359,7 @@ class PanelValidator:
             return fail(*type_err)
 
         v_err = self._validate_views(ptype, cleaned_panel.get("views"))
-        return (fail(*v_err) if v_err is not None else (cleaned_panel, None))
+        return fail(*v_err) if v_err is not None else (cleaned_panel, None)
 
     def _validate_views(self, ptype: str, views: Any) -> tuple[str, str] | None:
         if not _is_seq(views):

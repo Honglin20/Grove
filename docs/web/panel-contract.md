@@ -1,6 +1,6 @@
 # 面板接口
 
-2026-12-24 ｜ 状态：已实现（`grove.plot`），13 种图型都有渲染器；2026-12-19 按发起人当天的两条裁定修订；2026-12-24 按[节点页工单](../status/2026-12-23-node-page-work-order.md)第四节的契约补了节点的指标、阶段和活动、`stats` 的四个键、轴点名的指标和基线 ｜ 配套 [chart-style.md](chart-style.md)（长什么样）、[pages.md](pages.md)（进哪个页面）
+2026-12-25 ｜ 状态：已实现（`grove.plot`），18 种图型都有渲染器；2026-12-19 按发起人当天的两条裁定修订；2026-12-24 按[节点页工单](../status/2026-12-23-node-page-work-order.md)第四节的契约补了节点的指标、阶段和活动、`stats` 的四个键、轴点名的指标和基线；2026-12-25 新增 `graph`/`heatmap`/`distribution`/`image`/`gallery` 五种图型、全图型节点穿透锚点、目标自适应组套与 `ctx.publish_node` ｜ 配套 [chart-style.md](chart-style.md)（长什么样）、[pages.md](pages.md)（进哪个页面）
 
 标〔已定〕的是发起人定过的，标〔拟议〕的是设计，标〔事实〕的有出处。
 

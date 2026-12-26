@@ -670,9 +670,7 @@ def _draw_stalls(drw: _ProgressDrawing) -> None:
             lbl = str(st["label"])
             tx = (xa + xb) / 2.0
             candidates = (
-                (sy - 10.0, sy + 18.0, sy - 28.0, sy + 34.0)
-                if up
-                else (sy + 18.0, sy - 10.0, sy + 34.0, sy - 28.0)
+                (sy - 10.0, sy + 18.0, sy - 28.0, sy + 34.0) if up else (sy + 18.0, sy - 10.0, sy + 34.0, sy - 28.0)
             )
             chosen: tuple[float, tuple[float, float, float, float]] | None = None
             for cand_y in candidates:

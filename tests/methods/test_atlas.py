@@ -288,20 +288,37 @@ def test_scoring_direction_pareto_and_small_y_selection() -> None:
     cands = [
         {"id": "c1", "agg_a": 2.0, "latency": 2.0, "outcome": "ok", "params": 100, "change_categories": ["scale"]},
         {
-            "id": "c2", "agg_a": 0.5, "latency": 0.5, "outcome": "ok",
-            "params": 20, "change_categories": ["decomposition"],
+            "id": "c2",
+            "agg_a": 0.5,
+            "latency": 0.5,
+            "outcome": "ok",
+            "params": 20,
+            "change_categories": ["decomposition"],
         },
         {
-            "id": "c3", "agg_a": 0.2, "latency": 1.5, "outcome": "ok",
-            "params": 50, "change_categories": ["representation"],
+            "id": "c3",
+            "agg_a": 0.2,
+            "latency": 1.5,
+            "outcome": "ok",
+            "params": 50,
+            "change_categories": ["representation"],
         },
         {
-            "id": "c4", "agg_a": 0.8, "latency": 1.2, "outcome": "ok",
-            "params": 80, "change_categories": ["routing_attention"], "lowfi_underestimated": True,
+            "id": "c4",
+            "agg_a": 0.8,
+            "latency": 1.2,
+            "outcome": "ok",
+            "params": 80,
+            "change_categories": ["routing_attention"],
+            "lowfi_underestimated": True,
         },
         {
-            "id": "c5", "agg_a": -0.2, "latency": 1.1, "outcome": "ok",
-            "params": 120, "change_categories": ["normalization"],
+            "id": "c5",
+            "agg_a": -0.2,
+            "latency": 1.1,
+            "outcome": "ok",
+            "params": 120,
+            "change_categories": ["normalization"],
         },
     ]
     front = scoring.pareto_front_ids(cands)
@@ -498,16 +515,38 @@ def test_single_vs_dual_objective_panels_elasticity(tmp_path: Path) -> None:
         ]
         drv.state["lineage"]["cands"] = {
             "c0001": {
-                "id": "c0001", "lane": "L1", "direction_type": "accuracy", "gen": 0, "order": 1,
-                "parent": None, "agg_a": 1.2, "worst_z": 0.9, "latency": 0.2 if dual else None,
-                "latency_feasible": True, "onnx_ok": True, "outcome": "ok", "params": 10,
-                "view_z": {"R0": 1.2, "V01": 1.2}, "change_categories": ["scale"],
+                "id": "c0001",
+                "lane": "L1",
+                "direction_type": "accuracy",
+                "gen": 0,
+                "order": 1,
+                "parent": None,
+                "agg_a": 1.2,
+                "worst_z": 0.9,
+                "latency": 0.2 if dual else None,
+                "latency_feasible": True,
+                "onnx_ok": True,
+                "outcome": "ok",
+                "params": 10,
+                "view_z": {"R0": 1.2, "V01": 1.2},
+                "change_categories": ["scale"],
             },
             "c0002": {
-                "id": "c0002", "lane": "L1", "direction_type": "accuracy", "gen": 1, "order": 2,
-                "parent": "c0001", "parent_agg_a": 1.2, "agg_a": 1.8, "worst_z": 1.4,
-                "latency": 0.8 if dual else None, "latency_feasible": False, "onnx_ok": True,
-                "outcome": "ok", "params": 20, "view_z": {"R0": 2.0, "V01": 1.6},
+                "id": "c0002",
+                "lane": "L1",
+                "direction_type": "accuracy",
+                "gen": 1,
+                "order": 2,
+                "parent": "c0001",
+                "parent_agg_a": 1.2,
+                "agg_a": 1.8,
+                "worst_z": 1.4,
+                "latency": 0.8 if dual else None,
+                "latency_feasible": False,
+                "onnx_ok": True,
+                "outcome": "ok",
+                "params": 20,
+                "view_z": {"R0": 2.0, "V01": 1.6},
                 "change_categories": ["representation"],
             },
         }
@@ -584,20 +623,32 @@ def test_end_to_end_atlas_synthetic_a_to_e(tmp_path: Path) -> None:
                         {
                             "axes": [
                                 {
-                                    "name": "regime", "source": "meta", "kind": "categorical",
-                                    "evidence": "regime", "compute": "compute_regime",
+                                    "name": "regime",
+                                    "source": "meta",
+                                    "kind": "categorical",
+                                    "evidence": "regime",
+                                    "compute": "compute_regime",
                                 },
                                 {
-                                    "name": "energy", "source": "input_stat", "kind": "continuous",
-                                    "evidence": "energy", "compute": "compute_energy",
+                                    "name": "energy",
+                                    "source": "input_stat",
+                                    "kind": "continuous",
+                                    "evidence": "energy",
+                                    "compute": "compute_energy",
                                 },
                                 {
-                                    "name": "noise_scale", "source": "input_stat", "kind": "continuous",
-                                    "evidence": "noise", "compute": "compute_noise_scale",
+                                    "name": "noise_scale",
+                                    "source": "input_stat",
+                                    "kind": "continuous",
+                                    "evidence": "noise",
+                                    "compute": "compute_noise_scale",
                                 },
                                 {
-                                    "name": "difficulty", "source": "difficulty", "kind": "continuous",
-                                    "evidence": "err", "compute": "compute_difficulty",
+                                    "name": "difficulty",
+                                    "source": "difficulty",
+                                    "kind": "continuous",
+                                    "evidence": "err",
+                                    "compute": "compute_difficulty",
                                 },
                             ]
                         }
@@ -613,16 +664,25 @@ def test_end_to_end_atlas_synthetic_a_to_e(tmp_path: Path) -> None:
                         {
                             "directions": [
                                 {
-                                    "id": "L1", "type": "accuracy", "hypothesis": "增大容量提升精度",
-                                    "evidence": "probe 1.0", "change_categories": ["scale"],
+                                    "id": "L1",
+                                    "type": "accuracy",
+                                    "hypothesis": "增大容量提升精度",
+                                    "evidence": "probe 1.0",
+                                    "change_categories": ["scale"],
                                 },
                                 {
-                                    "id": "L2", "type": "latency", "hypothesis": "精简参数降低时延",
-                                    "evidence": "lat 0.25", "change_categories": ["decomposition"],
+                                    "id": "L2",
+                                    "type": "latency",
+                                    "hypothesis": "精简参数降低时延",
+                                    "evidence": "lat 0.25",
+                                    "change_categories": ["decomposition"],
                                 },
                                 {
-                                    "id": "L3", "type": "radical", "hypothesis": "表示域特征变换",
-                                    "evidence": "regime 2", "change_categories": ["representation"],
+                                    "id": "L3",
+                                    "type": "radical",
+                                    "hypothesis": "表示域特征变换",
+                                    "evidence": "regime 2",
+                                    "change_categories": ["representation"],
                                 },
                             ]
                         }
@@ -678,7 +738,12 @@ def test_six_builtin_methods_panel_alignment() -> None:
             "lineage": {
                 "cands": {
                     "c0001": {
-                        "id": "c0001", "lane": "c0001", "gen": 0, "order": 1, "fitness": 0.8, "outcome": "success"
+                        "id": "c0001",
+                        "lane": "c0001",
+                        "gen": 0,
+                        "order": 1,
+                        "fitness": 0.8,
+                        "outcome": "success",
                     }
                 },
                 "order": ["c0001"],
@@ -721,14 +786,28 @@ def test_six_builtin_methods_panel_alignment() -> None:
             self.state: dict[str, Any] = {
                 "architectures": [
                     {
-                        "id": "a1", "lane": "a1", "arch_name": "ok", "base_arch_id": "root", "order": 1,
-                        "stage": "completed", "eval_index": 1, "primary_val": 0.9,
-                        "secondary_val": 50.0, "feasible": True,
+                        "id": "a1",
+                        "lane": "a1",
+                        "arch_name": "ok",
+                        "base_arch_id": "root",
+                        "order": 1,
+                        "stage": "completed",
+                        "eval_index": 1,
+                        "primary_val": 0.9,
+                        "secondary_val": 50.0,
+                        "feasible": True,
                     },
                     {
-                        "id": "a2", "lane": "a1", "arch_name": "over", "base_arch_id": "a1", "order": 2,
-                        "stage": "completed", "eval_index": 2, "primary_val": 0.95,
-                        "secondary_val": 120.0, "feasible": False,
+                        "id": "a2",
+                        "lane": "a1",
+                        "arch_name": "over",
+                        "base_arch_id": "a1",
+                        "order": 2,
+                        "stage": "completed",
+                        "eval_index": 2,
+                        "primary_val": 0.95,
+                        "secondary_val": 120.0,
+                        "feasible": False,
                     },
                 ],
                 "best_curve": [[1, 0.9]],
@@ -923,3 +1002,9 @@ def test_atlas_round1_regressions(tmp_path: Path) -> None:
     )
     assert r_rv.returncode != 0
 
+    # 建议-2: global plateau selects active lane with highest watch.lane_stalls
+    d2.state["watch"] = {"stall_count": 99, "patience": 4, "lane_stalls": {"L1": 0, "L2": 3}}
+    d2.state["meta"] = {"requested": False, "count": 0}
+    meta_acts = d2.method._schedule_search_slots(d2._make_ctx())
+    assert any(isinstance(a, Task) and a.meta.get("step") == "meta" for a in meta_acts)
+    assert d2.state["stalled_lane"] == "L2"

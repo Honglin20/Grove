@@ -1,5 +1,5 @@
 # Non-Python files of the packages, for the sdist; the wheel takes them from package_data.
 recursive-include src/grove/host/templates *
 recursive-include src/grove/web/static *
-recursive-include methods *.yml *.md *.sh *.json
+recursive-include methods *.yml *.md *.sh *.json *.py
 global-exclude __pycache__ *.py[cod]

@@ -3561,4 +3561,3 @@ def test_universal_point_to_node_penetration_and_adaptive_suites(
             assert page.locator("#lightbox").is_hidden()
     finally:
         ctx.close()
-
