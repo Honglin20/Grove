@@ -1,0 +1,133 @@
+name: blockfit
+spec: "3.2"
+description: >-
+  BlockFit：只优化模型中的一个 block（以 Transformer block 为主），让它贴合无线通信任务的
+  第一性原理并且硬件亲和。block 外部（层数、数据管线、损失、评测、训练配方）全部固定，
+  时延只测被改动的 block。无需用户手写系统公式、特征含义、工况分档或实验保真度阶梯：
+  Agent 与脚本会自动从代码与数据张量中逆向分析任务背景、逐轴/逐特征物理意义、相关性/稀疏性原理与工况切片，
+  并根据实测吞吐自动预估全量训练耗时、划分多保真度实验标准（数据量 × epochs × seeds），
+  直至在原始完整数据上精度高于基线且 block 时延达标才验收；验收之前永不停止。
+
+when_to_use:
+  - "想为无线通信等非 CV/NLP 任务找一个符合业务物理原理、硬件亲和的 block，层数与训练配方保持不变"
+  - "希望只给代码仓库与目标 block，让方法自己逆向分析任务原理、特征物理意义、工况分档与多保真度实验方案"
+  - "验收标准是：原始完整数据上主指标优于基线指定幅度，且 block 时延低于基线指定比例"
+
+constraints:
+  - "只改 block_target 指定的类（以及同文件新增的辅助定义、blockfit_blocks/ 目录）；block 的输入输出张量形状不变"
+  - "时延只测这个 block（导出为独立静态 ONNX），block 外部全部固定"
+  - "精度按 FP32 评估，不做量化"
+  - "验收之前不会 Finish；只有基线在 max_repair 次修复后仍跑不起来时才会请求人工（Attention）"
+  - "grove.yml 不要设置 run.budget，否则基座会替方法停机"
+
+recommended_max_parallel: "建议 run.max_parallel = lineages + 3（reviewer、notes_writer、campaign_lead 各留 1 个）；gpu_slots 设为 gpu 资源令牌数"
+
+notes: accept
+
+entry: flow.py:BlockFit
+
+inputs:
+  block_target:
+    type: string
+    default: ""
+    ask: 要优化的 block，格式 `相对路径.py::类名`（例如 `model.py::TransformerBlock`）
+  acc_gain:
+    type: number
+    default: 0.0
+    ask: 验收要求：主指标在完整数据上至少比基线好多少（acc_gain_mode=abs 为绝对差值，rel 为相对比例）
+  latency_reduction:
+    type: number
+    default: 0.2
+    ask: 时延引导目标：block 时延至少降低的比例（0.2 表示目标 = 基线 × 0.8）
+  research_doc:
+    type: string
+    default: research.md
+    ask: >-
+      可选说明文件路径（默认 research.md，只需写时延/profiling 测量 skill 的 SKILL.md 路径与调用方式；
+      系统公式、特征含义、指标与工况分档无需手写，由方法自动从代码和数据中分析）
+  full_train_cmd:
+    type: array
+    default: []
+    description: >-
+      可选：原始完整数据上的训练+测试命令 argv（支持 {out_dir} {seed} {lr_scale}）。
+      留空或缺少占位符时，由 surveyor 自动从仓库训练入口识别并生成包装命令
+  latency_cmd:
+    type: array
+    default: []
+    description: >-
+      可选：测单个导出 block 时延的命令行（占位符 {onnx} {item_dir} {export_dir} {out_dir} {worktree} {name} {ablation}）。
+      留空则由 profiler 角色按 research_doc 中的测量 skill 执行
+  primary_metric:
+    type: string
+    default: ""
+    description: 可选：主指标键名（如 nmse_db）；留空则由 surveyor 从评测代码中自动识别
+  primary_direction:
+    type: string
+    enum: ["min", "max"]
+    default: min
+    description: 主指标方向（min 越小越好 / max 越大越好；primary_metric 留空时由 surveyor 自动识别校对）
+  acc_gain_mode:
+    type: string
+    enum: ["abs", "rel"]
+    default: abs
+    description: acc_gain 的含义：abs 绝对差值 / rel 相对基线比例
+  latency_target_ms:
+    type: number
+    default: 0.0
+    description: 可选：直接指定 block 时延目标（毫秒）；> 0 时覆盖 latency_reduction
+  lineages:
+    type: integer
+    default: 4
+    description: 同时存活的搜索谱系数
+  gpu_slots:
+    type: integer
+    default: 4
+    description: 方法同时保持在飞的 GPU 训练作业数（建议 = gpu 资源令牌数；同卡多作业可重复令牌）
+  full_train_slots:
+    type: integer
+    default: 0
+    description: 全量训练最多同时占用的槽位；0 = 自动（max(2, gpu_slots/2)，且不超过 gpu_slots）
+  campaign_hours:
+    type: number
+    default: 24
+    description: 一个战役的墙钟时长；战役结束只触发复盘与升级，不会停止
+  campaign_candidates:
+    type: integer
+    default: 0
+    description: 一个战役完成 rung1 评估的候选数；0 = 自动（12 × lineages）
+  rung1_job_target:
+    type: string
+    default: "auto"
+    description: rung1 单作业目标时长；默认 auto（按实测预估的全量训练耗时自动平衡，上限 20m）
+  calib_fractions:
+    type: array
+    default: []
+    description: 保真度标定的数据比例候选；默认 []（按样本规模、每 epoch 步数与预估全量耗时自动划分）
+  lr_scales:
+    type: array
+    default: [0.5, 1.0, 2.0]
+    description: rung2 的学习率倍率网格（基线同样扫描）；这是唯一允许变的训练配方项
+  stepping_stone_ratio:
+    type: number
+    default: 0.15
+    description: 比基线慢（时延档 C）的候选最多占已训练候选的比例
+  max_repair:
+    type: integer
+    default: 3
+    description: 适配、检查、修复的重试上限 R
+  max_profilers:
+    type: integer
+    default: 1
+    description: 同时进行的时延测量任务数（测量设备/许可证数）
+  full_train_timeout:
+    type: string
+    default: "auto"
+    description: 单个全量训练作业超时；默认 auto（按预估全量训练耗时的 4 倍自动设定，保底 2h）
+
+output:
+  progress:
+    - "step {done}/{total}"
+    - "Epoch {done-1}/{total}"
+  metrics:
+    - "val_{name}={value}"
+    - "train_loss={value}"

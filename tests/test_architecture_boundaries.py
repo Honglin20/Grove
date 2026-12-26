@@ -47,6 +47,7 @@ FORBIDDEN_METHOD_NAMES: frozenset[str] = frozenset(
         "rz_nas",
         "nader",
         "atlas",
+        "blockfit",
     }
 )
 
