@@ -1,8 +1,14 @@
-"""Shared helpers for BlockFit scripts (executed inside candidate or baseline worktrees)."""
+"""Shared helpers for BlockFit scripts (executed inside candidate or baseline worktrees).
+
+Isolated under ``_blockfit_common`` and actively evicts ``methods/blockfit/scripts`` from ``sys.path`` so framework
+script filenames can never shadow user modules or PEP 420 namespace packages (such as ``train/`` without ``__init__.py``
+or a user project's own ``common.py``).
+"""
 
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -10,16 +16,73 @@ import json
 import os
 import subprocess
 import sys
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+
+
+def isolate_worktree_imports() -> Path:
+    """Evict BlockFit's scripts/ directory from sys.path and pin worktree CWD at sys.path[0]."""
+    cwd = Path.cwd().resolve()
+    cleaned: list[str] = []
+    for entry in list(sys.path):
+        try:
+            resolved = (cwd if entry == "" else Path(entry)).resolve()
+        except Exception:
+            cleaned.append(entry)
+            continue
+        if resolved == SCRIPTS_DIR and cwd != SCRIPTS_DIR:
+            continue
+        if resolved == cwd:
+            continue
+        cleaned.append(entry)
+    sys.path[:] = [str(cwd), *cleaned]
+    importlib.invalidate_caches()
+    return cwd
+
 
 def ensure_cwd_on_path() -> Path:
-    cwd = Path.cwd().resolve()
-    if str(cwd) not in sys.path:
-        sys.path.insert(0, str(cwd))
-    return cwd
+    return isolate_worktree_imports()
+
+
+def load_sibling_script(stem: str) -> Any:
+    """Load another BlockFit script module under a private `_blockfit_script_*` namespace."""
+    mod_name = f"_blockfit_script_{stem}"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    target = SCRIPTS_DIR / f"{stem}.py"
+    spec = importlib.util.spec_from_file_location(mod_name, target)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load BlockFit script {target}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def format_exception_diagnostics(exc: BaseException) -> str:
+    """Format an exception with full traceback and module-resolution diagnostics for ImportErrors."""
+    tb = traceback.format_exc()[-1500:]
+    hints: list[str] = []
+    if isinstance(exc, ImportError):
+        missing_name = getattr(exc, "name", None) or ""
+        parts = [p for p in str(missing_name).split(".") if p]
+        for i in range(1, len(parts) + 1):
+            prefix = ".".join(parts[:i])
+            loaded = sys.modules.get(prefix)
+            if loaded is not None:
+                f_attr = getattr(loaded, "__file__", None)
+                p_attr = getattr(loaded, "__path__", None)
+                hints.append(f"sys.modules[{prefix!r}] -> file={f_attr!r}, path={list(p_attr) if p_attr else None}")
+        hints.append(f"cwd={str(Path.cwd().resolve())!r}, sys.path[:5]={sys.path[:5]!r}")
+    extra = ("\nImport diagnostics:\n  " + "\n  ".join(hints)) if hints else ""
+    return f"{type(exc).__name__}: {exc}{extra}\n{tb}"
+
+
+isolate_worktree_imports()
 
 
 def emit_json(payload: Mapping[str, Any], out_file: Path | None = None) -> None:
@@ -36,14 +99,12 @@ def emit_json(payload: Mapping[str, Any], out_file: Path | None = None) -> None:
 
 
 def load_adapter() -> Any:
-    ensure_cwd_on_path()
-    importlib.invalidate_caches()
+    isolate_worktree_imports()
     return importlib.import_module("blockfit_harness.adapter")
 
 
 def load_ablations_module() -> Any | None:
-    ensure_cwd_on_path()
-    importlib.invalidate_caches()
+    isolate_worktree_imports()
     try:
         return importlib.import_module("blockfit_harness.ablations")
     except ImportError:
@@ -96,7 +157,7 @@ def parse_block_target(block_target: str) -> tuple[str, str]:
 
 
 def resolve_block_class(block_target: str, worktree: Path | None = None) -> type:
-    root = (worktree or ensure_cwd_on_path()).resolve()
+    root = (worktree or isolate_worktree_imports()).resolve()
     rel_path, cls_name = parse_block_target(block_target)
     mod_name = rel_path[:-3].replace("/", ".") if rel_path.endswith(".py") else rel_path.replace("/", ".")
     try:
@@ -462,12 +523,13 @@ def load_callable(spec: str, base_dir: Path | None = None) -> Callable[..., Any]
         p = ((base_dir or Path.cwd()) / p).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Callable file not found: {p}")
+    isolate_worktree_imports()
     mod_spec = importlib.util.spec_from_file_location(f"_blockfit_dyn_{p.stem}_{fn_name}", p)
     if mod_spec is None or mod_spec.loader is None:
         raise ImportError(f"Cannot import {p}")
     mod = importlib.util.module_from_spec(mod_spec)
-    if str(p.parent) not in sys.path:
-        sys.path.insert(0, str(p.parent))
+    if str(p.parent) not in sys.path and p.parent.resolve() != SCRIPTS_DIR:
+        sys.path.insert(1 if sys.path else 0, str(p.parent))
     mod_spec.loader.exec_module(mod)
     fn = getattr(mod, fn_name.strip(), None)
     if not callable(fn):
@@ -587,3 +649,95 @@ def unpack_optimizer(opt_ret: Any) -> tuple[Any, Any | None]:
     if isinstance(opt_ret, tuple) and len(opt_ret) == 2:
         return opt_ret[0], opt_ret[1]
     return opt_ret, None
+
+
+_VENDOR_ACCEL_PKGS = ("torch_npu", "torch_mlu", "torch_musa", "habana_frameworks.torch")
+_ACCEL_BACKENDS = ("cuda", "npu", "mlu", "musa", "xpu", "hpu", "mtia", "ipu")
+
+
+def _import_vendor_accelerators() -> None:
+    """Silently import installed vendor PyTorch backends (e.g. Ascend torch_npu) so they register onto torch."""
+    for pkg in _VENDOR_ACCEL_PKGS:
+        with contextlib.suppress(Exception):
+            importlib.import_module(pkg)
+
+
+def resolve_device(adapter: Any | None = None) -> Any:
+    """Resolve active training/probing torch.device across CUDA, Ascend NPU, MLU, MUSA, XPU, HPU, MPS, or CPU."""
+    import torch
+
+    _import_vendor_accelerators()
+    env_dev = (os.environ.get("BLOCKFIT_DEVICE") or os.environ.get("GROVE_DEVICE") or "").strip()
+    if env_dev and env_dev.lower() != "auto":
+        return torch.device(env_dev)
+    if adapter is not None:
+        get_dev = getattr(adapter, "get_device", None)
+        if callable(get_dev):
+            custom = get_dev()
+            if custom is not None and str(custom).strip():
+                return custom if isinstance(custom, torch.device) else torch.device(str(custom))
+        attr_dev = getattr(adapter, "DEVICE", None)
+        if attr_dev is not None and str(attr_dev).strip():
+            return attr_dev if isinstance(attr_dev, torch.device) else torch.device(str(attr_dev))
+    for backend in _ACCEL_BACKENDS:
+        mod = getattr(torch, backend, None)
+        is_avail = getattr(mod, "is_available", None) if mod is not None else None
+        if callable(is_avail) and bool(is_avail()):
+            return torch.device(backend)
+    acc_api = getattr(torch, "accelerator", None)
+    acc_avail = getattr(acc_api, "is_available", None) if acc_api is not None else None
+    if callable(acc_avail) and bool(acc_avail()):
+        cur_fn = getattr(acc_api, "current_accelerator", None)
+        cur = cur_fn() if callable(cur_fn) else None
+        if cur is not None:
+            return cur if isinstance(cur, torch.device) else torch.device(str(cur))
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    mps_avail = getattr(mps, "is_available", None) if mps is not None else None
+    if callable(mps_avail) and bool(mps_avail()):
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def seed_everything(seed: int) -> None:
+    """Seed Python, NumPy, PyTorch CPU, and any active accelerator backend (CUDA/NPU/MLU/MUSA/XPU/HPU)."""
+    import random
+
+    import torch
+
+    random.seed(seed)
+    with contextlib.suppress(Exception):
+        import numpy as np
+
+        np.random.seed(seed)
+    _import_vendor_accelerators()
+    torch.manual_seed(seed)
+    for backend in _ACCEL_BACKENDS:
+        mod = getattr(torch, backend, None)
+        is_avail = getattr(mod, "is_available", None) if mod is not None else None
+        if not (callable(is_avail) and bool(is_avail())):
+            continue
+        seed_all_fn = getattr(mod, "manual_seed_all", None)
+        seed_one_fn = getattr(mod, "manual_seed", None)
+        if callable(seed_all_fn):
+            seed_all_fn(seed)
+        elif callable(seed_one_fn):
+            seed_one_fn(seed)
+
+
+def sync_device(device: Any) -> None:
+    """Synchronize asynchronous accelerator execution (CUDA, NPU, MLU, MUSA, XPU, HPU, MPS) for accurate timing."""
+    import torch
+
+    dev_type = str(getattr(device, "type", device) or "").split(":")[0]
+    if not dev_type or dev_type == "cpu":
+        return
+    mod = getattr(torch, dev_type, None)
+    sync_fn = getattr(mod, "synchronize", None) if mod is not None else None
+    if callable(sync_fn):
+        sync_fn()
+        return
+    acc_api = getattr(torch, "accelerator", None)
+    acc_sync = getattr(acc_api, "synchronize", None) if acc_api is not None else None
+    if callable(acc_sync):
+        with contextlib.suppress(Exception):
+            acc_sync()

@@ -12,28 +12,31 @@ from typing import Any
 from .scoring import TIER_TEXT, is_num
 
 CHARTER_TEMPLATE = """=== BLOCKFIT OBJECTIVE CHARTER (identical in every work order; do not reinterpret it) ===
-1. Goal. We are designing ONE new block (`{block}`) for a wireless-communication model. The final block must be
-   (a) grounded in the physics / first principles of the task, (b) fast on the target hardware, and
-   (c) more accurate than the baseline block.
-2. Physics first. Every change must come with a derivation chain:
-   "equation or physical fact -> property you can verify in the data -> structural choice in the block".
-   If you cannot write that chain, do not make the change. Generic tricks with no physical reason are not the goal.
+1. Goal. We are creating ONE novel, purpose-built block (`{block}`) for a wireless/communication model. The final
+   block must be (a) deeply grounded in the specific business context and communication principles excavated from THIS
+   codebase, (b) genuinely novel for this business logic (novelty >= {min_novelty}/5; never a generic off-the-shelf
+   CV/NLP/LLM tweak), (c) fast on the target chip/hardware, and (d) more accurate than the baseline block.
+2. Codebase-excavated business logic first (NO canned priors). Wireless tasks span vastly different problems, system
+   stages, and signal representations. Never assume textbook templates unless the repository's code actually implements
+   them. Excavate the real business background and underlying communication principles directly from the repository's
+   data generation/loading, signal preprocessing, feature construction, stem/head, loss, evaluation code, and live
+   tensors. Every structural design must follow an explicit chain:
+   "codebase data/preprocessing clue & communication principle -> property verified numerically on live tensors ->
+   novel block mechanism tailored to this business problem & target chip".
 3. Accuracy. Metric `{metric}` ({dir_text}). The final answer must beat the baseline by at least {need_text}
    on the full original dataset. A less accurate block can be a stepping stone, never the final answer.
-4. Latency is a guiding target, not a gate. Only the latency of THIS block is measured (the block is exported
-   alone; everything outside it is fixed). Target: block latency <= {lt} (baseline {lb}).
-   A block that misses the target is kept and improved, but every step must move closer to the target:
-   lower latency without losing accuracy, or higher accuracy without adding latency.
-5. Hardware first. Read the profiling breakdown and attack the real bottleneck (the op that takes the time, and
-   whether it is compute-bound or memory-bound). Do not just cut FLOPs.
-6. Fixed outside the block. Do not change the number of layers, the data pipeline, the loss, the evaluation or the
-   training recipe. The block's input and output tensor shapes stay exactly the same. Inside the block you may change
-   anything: token layout or token count (restore the shape at the output), internal width, fixed transforms
-   (DFT/IDFT as a constant matmul), real/imag handling, conditioning, normalization, mixing operators.
-7. Final deliverable: an accuracy-latency Pareto front. Acceptance: a block that, trained on the full original data
+4. Latency is a guiding target, not a blind FLOPs count. Only the latency of THIS block is measured (exported alone in
+   static FP32; everything outside it is fixed). Target: block latency <= {lt} (baseline {lb}).
+   Attack the real on-chip operator bottleneck reported by profiling (compute, memory-bandwidth, or layout/DMA bound).
+5. Fixed outside the block. Do not change the number of layers, the data pipeline, the loss, the evaluation or the
+   training recipe. The block's constructor signature and input/output tensor shapes stay identical. Inside the block
+   you have full creative freedom to invent internal representations, static subspace/basis projections, structured
+   axis/channel couplings, regime-adaptive modulations, and chip-aligned operators, restoring the exact output shape.
+6. Final deliverable: an accuracy-latency Pareto front of business-grounded novel blocks. Acceptance requires a novel,
+   business-aligned block (`business_fit = true`, `novelty >= {min_novelty}`) that, trained on the full original data
    with 2 seeds, beats the baseline by the required margin and meets the block latency target. The run never stops
    before that.
-8. You work unattended in a long autonomous run. Never ask questions and never wait for confirmation. When
+7. You work unattended in a long autonomous run. Never ask questions and never wait for confirmation. When
    information is missing, make the most reasonable decision under this charter, write your assumptions into your
    deliverables, and call grove_done.
 === END OF CHARTER ==="""
@@ -54,6 +57,7 @@ def charter_text(
     acc_gain: float,
     l_target: float | None,
     l_base: float | None,
+    min_novelty: int = 3,
 ) -> str:
     dir_text = "lower is better" if direction == "min" else "higher is better"
     if acc_gain_mode == "rel":
@@ -69,6 +73,7 @@ def charter_text(
         need_text=need_text,
         lt=_fmt(l_target, " ms"),
         lb=_fmt(l_base, " ms"),
+        min_novelty=int(min_novelty),
     )
 
 

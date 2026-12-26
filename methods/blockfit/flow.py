@@ -34,12 +34,56 @@ from grove.api import (
 
 from . import briefs, panels, scoring, selection
 from .charter import bottleneck_diff, charter_text, ops_text, situation_text, tier_text
-from .state import auto_fidelity_plan, fmt_lr, latency_target, missing_inputs, needed_gain, new_state, next_seq
+from .state import (
+    auto_fidelity_plan,
+    derive_config,
+    fmt_lr,
+    latency_target,
+    missing_inputs,
+    needed_gain,
+    new_state,
+    next_seq,
+)
 
-GPU_QUEUES = ("full", "base", "r2", "mech", "r1")
+ACCEL_QUEUES = ("full", "base", "r2", "mech", "r1")
 PRETRAIN_STAGES = {"propose", "check", "lat", "gate"}
 FULL_STEPS = {"full", "mech", "base_cf", "base_full"}
-TRAIN_ABORT = [r"loss[\s:=]+nan", r"CUDA out of memory", r"NaN detected"]
+OOM_ABORT_PATTERN = (
+    r"(?:CUDA|NPU|XPU|MLU|MUSA|HIP|MPS|HBM|Device) out of memory|OutOfMemoryError|alloc device memory failed"
+)
+TRAIN_ABORT = [r"loss[\s:=]+nan", OOM_ABORT_PATTERN, r"NaN detected"]
+
+_STEP_TO_NODE: dict[str, str] = {
+    "survey": "prep_survey",
+    "contract": "prep_survey",
+    "domain": "prep_domain",
+    "domain_check": "prep_domain",
+    "base_export": "prep_hw",
+    "base_lat": "prep_hw",
+    "hw": "prep_hw",
+    "calib": "prep_calib",
+    "calib_plan": "prep_calib",
+    "base_r2": "prep_calib",
+    "base_cf": "prep_calib",
+    "base_full": "prep_base_full",
+    "diagnose": "prep_diag",
+    "plan": "prep_diag",
+    "notes": "prep_diag",
+    "campaign": "prep_diag",
+    "final": "final_report",
+}
+
+
+def _with_node_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(meta)
+    if not out.get("node"):
+        if out.get("cand"):
+            out["node"] = str(out["cand"])
+        else:
+            mapped = _STEP_TO_NODE.get(str(out.get("step") or ""))
+            if mapped:
+                out["node"] = mapped
+    return out
 
 
 def _is_num(x: Any) -> bool:
@@ -55,7 +99,7 @@ def _thaw(x: Any) -> Any:
 
 
 class BlockFit(Method):
-    """Physics-first, hardware-aware search for one block; block-only latency; never stops before acceptance."""
+    """Zero-prior, business-grounded, chip-aware search for one block; hot-resumable; never stops before acceptance."""
 
     # ------------------------------------------------------------------
     # Event routing
@@ -65,9 +109,16 @@ class BlockFit(Method):
         if isinstance(event, Started):
             actions = self._start(ctx)
         elif isinstance(event, Resumed):
-            actions = self._pump(ctx)
+            actions = self._on_resume(ctx)
         elif isinstance(event, Note):
-            ctx.log(f"blockfit note: {event.text[:200]}")
+            txt = str(event.text or "").strip()
+            if txt:
+                notes = ctx.state.setdefault("user_notes", [])
+                notes.append(txt[:1500])
+                del notes[:-10]
+                ctx.headline(f"BlockFit：已接收实时人工指导（共 {len(notes)} 条），将在后续任务生效")
+            ctx.log(f"blockfit note: {txt[:200]}")
+            panels.publish_all(ctx)
             return []
         elif isinstance(event, TaskDone):
             self._release(ctx, event.task.name)
@@ -154,6 +205,36 @@ class BlockFit(Method):
             acc_gain=cfg["acc_gain"],
             l_target=self._l_target(ctx),
             l_base=self._l_base(ctx),
+            min_novelty=cfg["min_novelty"],
+        )
+
+    def _business_summary(self, ctx: ContextProtocol) -> str:
+        dm = ctx.state.get("domain", {}).get("model") or {}
+        if not isinstance(dm, Mapping):
+            return ""
+        bc = dm.get("business_context") if isinstance(dm.get("business_context"), Mapping) else {}
+        ta = dm.get("task_anatomy") if isinstance(dm.get("task_anatomy"), Mapping) else {}
+        candidates = (
+            (bc or {}).get("domain_and_scenario"),
+            (bc or {}).get("business_problem") or (ta or {}).get("problem"),
+            (bc or {}).get("baseline_block_mismatch") or (ta or {}).get("why_baseline_pipeline"),
+        )
+        parts = [str(val).strip() for val in candidates if val and str(val).strip()]
+        return " | ".join(parts)[:600]
+
+    def _wrap_brief(
+        self,
+        ctx: ContextProtocol,
+        body: str,
+        machine: Mapping[str, Any],
+        situation: str = "",
+    ) -> str:
+        return briefs.wrap(
+            self._charter(ctx),
+            body,
+            machine,
+            situation=situation,
+            user_notes=ctx.state.get("user_notes") or (),
         )
 
     def _cand_d(self, ctx: ContextProtocol, c: Mapping[str, Any], inherit: float | None = None) -> float | None:
@@ -177,8 +258,12 @@ class BlockFit(Method):
     # Task registration and queues
     # ------------------------------------------------------------------
 
-    def _register(self, ctx: ContextProtocol, task: Task, gpu: bool = False) -> Task:
-        ctx.state["inflight"][task.name] = {"step": task.meta.get("step"), "cand": task.meta.get("cand"), "gpu": gpu}
+    def _register(self, ctx: ContextProtocol, task: Task, accel: bool = False) -> Task:
+        ctx.state["inflight"][task.name] = {
+            "step": task.meta.get("step"),
+            "cand": task.meta.get("cand"),
+            "accel": accel,
+        }
         return task
 
     def _release(self, ctx: ContextProtocol, name: str) -> None:
@@ -204,7 +289,7 @@ class BlockFit(Method):
             brief=brief,
             deliverables=list(deliverables),
             workdir=dict(workdir) if workdir else None,
-            meta=dict(meta),
+            meta=_with_node_meta(meta),
         )
         return self._register(ctx, task)
 
@@ -218,7 +303,7 @@ class BlockFit(Method):
         argv: Sequence[str],
         meta: Mapping[str, Any],
         cwd: str | None = None,
-        gpu: bool = True,
+        accel: bool = True,
         timeout: str | None = None,
         watch: Mapping[str, Any] | None = None,
         max_retries: int = 0,
@@ -226,13 +311,15 @@ class BlockFit(Method):
     ) -> str:
         name = f"{stem}-{next_seq(ctx.state)}"
         argv_r = [a.replace("{job_dir}", out_dir or self._art(ctx, "jobs", name)) for a in argv]
+        res = dict(self._cfg(ctx).get("train_resources") or {}) if accel else {}
         entry = {
             "name": name,
             "title": title[:80],
             "argv": argv_r,
             "cwd": cwd,
-            "meta": dict(meta),
-            "gpu": gpu,
+            "meta": _with_node_meta(meta),
+            "accel": accel,
+            "resources": res,
             "timeout": timeout,
             "watch": dict(watch) if watch else None,
             "max_retries": max_retries,
@@ -253,7 +340,15 @@ class BlockFit(Method):
     ) -> Task:
         name = f"{stem}-{next_seq(ctx.state)}"
         argv_r = [a.replace("{job_dir}", self._art(ctx, "jobs", name)) for a in argv]
-        task = Task(kind="script", name=name, title=title[:80], argv=argv_r, cwd=cwd, meta=dict(meta), timeout=timeout)
+        task = Task(
+            kind="script",
+            name=name,
+            title=title[:80],
+            argv=argv_r,
+            cwd=cwd,
+            meta=_with_node_meta(meta),
+            timeout=timeout,
+        )
         return self._register(ctx, task)
 
     def _entry_to_task(self, entry: Mapping[str, Any]) -> Task:
@@ -262,25 +357,29 @@ class BlockFit(Method):
             "name": entry["name"],
             "title": entry["title"],
             "argv": list(entry["argv"]),
-            "meta": dict(entry["meta"]),
+            "meta": _with_node_meta(entry["meta"]),
             "max_retries": int(entry.get("max_retries") or 0),
         }
         if entry.get("cwd"):
             kwargs["cwd"] = entry["cwd"]
-        if entry.get("gpu"):
-            kwargs["resources"] = {"gpu": 1}
+        res = entry.get("resources")
+        if res is None and (entry.get("accel") or entry.get("gpu")):
+            res = {"gpu": 1}
+        if isinstance(res, Mapping) and res:
+            kwargs["resources"] = dict(res)
         if entry.get("timeout"):
             kwargs["timeout"] = entry["timeout"]
         if entry.get("watch"):
             kwargs["watch"] = dict(entry["watch"])
         return Task(**kwargs)
 
-    def _inflight_count(self, ctx: ContextProtocol, steps: set[str] | None = None, gpu: bool | None = None) -> int:
+    def _inflight_count(self, ctx: ContextProtocol, steps: set[str] | None = None, accel: bool | None = None) -> int:
         n = 0
         for info in ctx.state["inflight"].values():
             if steps is not None and info.get("step") not in steps:
                 continue
-            if gpu is not None and bool(info.get("gpu")) != gpu:
+            is_accel = bool(info.get("accel", info.get("gpu")))
+            if accel is not None and is_accel != accel:
                 continue
             n += 1
         return n
@@ -288,9 +387,10 @@ class BlockFit(Method):
     def _dispatch(self, ctx: ContextProtocol, allowed: Sequence[str]) -> list[Action]:
         s = ctx.state
         cfg = self._cfg(ctx)
+        slots = int(cfg.get("train_slots") or cfg.get("gpu_slots") or 1)
         out: list[Action] = []
-        free = cfg["gpu_slots"] - self._inflight_count(ctx, gpu=True)
-        for q in GPU_QUEUES:
+        free = slots - self._inflight_count(ctx, accel=True)
+        for q in ACCEL_QUEUES:
             if q not in allowed:
                 continue
             queue = s["queues"].setdefault(q, [])
@@ -299,7 +399,7 @@ class BlockFit(Method):
                     break
                 entry = queue.pop(0)
                 task = self._entry_to_task(entry)
-                self._register(ctx, task, gpu=True)
+                self._register(ctx, task, accel=True)
                 out.append(task)
                 free -= 1
         # latency measurements: separate device pool, capped by max_profilers
@@ -316,7 +416,7 @@ class BlockFit(Method):
                         brief=entry["brief"],
                         deliverables=[{"path": "latency.json", "kind": "json"}],
                         workdir=entry.get("workdir"),
-                        meta=dict(entry["meta"]),
+                        meta=_with_node_meta(entry["meta"]),
                     )
                 else:
                     task = self._entry_to_task(entry)
@@ -342,6 +442,7 @@ class BlockFit(Method):
         s = ctx.state
         cfg = self._cfg(ctx)
         prev = s["survey"].get("task_id")
+        s["survey_note_seen"] = len(s.get("user_notes") or [])
         body = briefs.surveyor(
             self._research_doc(ctx),
             str(ctx.inputs.get("block_target")),
@@ -351,10 +452,9 @@ class BlockFit(Method):
             self._ref(ctx, "adapter_template.py"),
             s["full_train_cmd"],
             feedback,
+            contract_check_script=self._script(ctx, "contract_check.py"),
         )
-        brief = briefs.wrap(
-            self._charter(ctx), body, {"role": "surveyor", "step": "survey", "attempt": s["survey"]["attempts"]}
-        )
+        brief = self._wrap_brief(ctx, body, {"role": "surveyor", "step": "survey", "attempt": s["survey"]["attempts"]})
         return self._agent(
             ctx,
             stem="survey",
@@ -365,6 +465,112 @@ class BlockFit(Method):
             meta={"step": "survey"},
             workdir={"from": f"task:{prev}"} if prev else {"from": "HEAD"},
         )
+
+    def _sync_inputs_on_resume(self, ctx: ContextProtocol) -> None:
+        s = ctx.state
+        old_cfg = dict(s.get("cfg") or {})
+        fresh_cfg = derive_config(ctx.inputs)
+        if not fresh_cfg.get("metric_explicit") and old_cfg.get("metric"):
+            fresh_cfg["metric"] = old_cfg["metric"]
+            fresh_cfg["direction"] = old_cfg.get("direction", fresh_cfg["direction"])
+        if not fresh_cfg.get("user_fractions") and old_cfg.get("fractions"):
+            fresh_cfg["fractions"] = old_cfg["fractions"]
+        if fresh_cfg.get("full_timeout_auto") and old_cfg.get("full_timeout"):
+            fresh_cfg["full_timeout"] = old_cfg["full_timeout"]
+        s["cfg"] = fresh_cfg
+        user_cmd = list(ctx.inputs.get("full_train_cmd") or [])
+        if user_cmd:
+            s["full_train_cmd"] = user_cmd
+
+    def _has_queued_step(self, ctx: ContextProtocol, queue_name: str, steps: set[str]) -> bool:
+        return any((e.get("meta") or {}).get("step") in steps for e in (ctx.state["queues"].get(queue_name) or ()))
+
+    def _on_resume(self, ctx: ContextProtocol) -> list[Action]:
+        """Hot-recover from any Attention pause (or normal resume) without restarting the run."""
+        s = ctx.state
+        if not s:
+            return self._start(ctx)
+        self._sync_inputs_on_resume(ctx)
+        phase = s.get("phase")
+        if phase == "done":
+            return []
+        if phase in (None, "survey"):
+            if self._inflight_count(ctx) > 0:
+                return []
+            missing = missing_inputs(ctx.inputs)
+            if missing:
+                return [Attention(f"BlockFit cannot resume: missing or invalid inputs {missing}.")]
+            s["phase"] = "survey"
+            s["survey"]["attempts"] = 0
+            notes_cnt = len(s.get("user_notes") or [])
+            has_new_note = notes_cnt > int(s.get("survey_note_seen", 0))
+            if s["survey"].get("task_id") and not has_new_note:
+                ctx.headline("BlockFit 热恢复：重新执行阶段 0 契约校验（无需重开 run）")
+                return [self._contract_task(ctx)]
+            fb = "Operator resumed the run with updated guidance/environment; verify with contract_check.py."
+            ctx.headline("BlockFit 热恢复：继续阶段 0 工程适配（继承已有工作树）")
+            return [self._survey_task(ctx, fb if (s["survey"].get("task_id") or has_new_note) else None)]
+
+        actions: list[Action] = []
+        # 1. Recover failed baseline full training (lr == "1") if needed
+        bf1 = (s["baseline"].get("full") or {}).get("1") or {}
+        if (
+            sum(1 for v in bf1.values() if _is_num(v)) < 2
+            and self._inflight_count(ctx, {"base_full"}) == 0
+            and not self._has_queued_step(ctx, "full", {"base_full"})
+        ):
+            self._enqueue_base_full(ctx, 1.0, missing_only=True)
+
+        # 2. Recover failed baseline block latency measurement if needed
+        b = s["baseline"]
+        if (
+            not _is_num(b.get("latency_ms"))
+            and self._inflight_count(ctx, {"base_export", "base_lat", "hw"}) == 0
+            and not self._has_queued_step(ctx, "lat", {"base_lat"})
+        ):
+            b["lat_attempts"] = 0
+            if b.get("export_dir"):
+                self._enqueue_latency(
+                    ctx,
+                    b["export_dir"],
+                    b.get("export_items") or ["baseline"],
+                    self._survey_cwd(ctx),
+                    {"step": "base_lat"},
+                    s["survey"]["task_id"],
+                    "基线 block 时延（热恢复）",
+                )
+            else:
+                actions.append(self._base_export_task(ctx))
+
+        # 3. Recover stalled/failed calibration if needed
+        c = s["calib"]
+        if (
+            not c.get("done")
+            and int(c.get("pending", 0)) == 0
+            and self._inflight_count(ctx, {"calib", "calib_plan"}) == 0
+            and not self._has_queued_step(ctx, "base", {"calib"})
+        ):
+            self._enqueue_calib_grid(ctx)
+
+        # 4. Recover failed baseline rung2 if calibration finished
+        if c.get("done"):
+            ver = str(s.get("proto_ver") or 1)
+            if (
+                self._base_r2_mean(ctx, ver) is None
+                and self._inflight_count(ctx, {"base_r2"}) == 0
+                and not self._has_queued_step(ctx, "base", {"base_r2"})
+            ):
+                s["baseline"]["r2_best_lr"].pop(ver, None)
+                self._enqueue_base_r2(ctx, int(ver))
+
+        if phase == "understand":
+            actions += self._maybe_diagnose(ctx)
+        elif phase == "plan" and self._inflight_count(ctx, {"plan"}) == 0:
+            s["plan"]["attempts"] = 0
+            actions.append(self._plan_task(ctx, None))
+
+        actions += self._pump(ctx)
+        return actions
 
     def _contract_task(self, ctx: ContextProtocol) -> Task:
         s = ctx.state
@@ -444,7 +650,9 @@ class BlockFit(Method):
             return [
                 Attention(
                     "BlockFit: the baseline harness still does not run after "
-                    f"{s['survey']['attempts']} attempts. Last problem:\n{feedback[:1500]}"
+                    f"{s['survey']['attempts']} attempts. You can fix the environment (or send guidance via "
+                    "`grove note`) and `grove resume` in-place without restarting the run. Last problem:\n"
+                    f"{feedback[:1800]}"
                 )
             ]
         return [self._survey_task(ctx, feedback)]
@@ -482,7 +690,7 @@ class BlockFit(Method):
     ) -> list[str]:
         argv = [
             sys.executable,
-            self._script(ctx, "train.py"),
+            self._script(ctx, "bf_train.py"),
             "--out",
             "{job_dir}",
             "--fraction",
@@ -525,34 +733,14 @@ class BlockFit(Method):
     def _full_watch(self, ctx: ContextProtocol) -> dict[str, Any]:
         metric = re.escape(self._cfg(ctx)["metric"])
         return {
-            "abort_regex": [r"CUDA out of memory"],
+            "abort_regex": [OOM_ABORT_PATTERN],
             "output_regex": rf"(?<![A-Za-z0-9_]){metric}[\s:=]+(?P<metric>-?[0-9][0-9.eE+-]*)",
         }
 
-    def _start_understand(self, ctx: ContextProtocol) -> list[Action]:
+    def _enqueue_calib_grid(self, ctx: ContextProtocol) -> None:
         s = ctx.state
-        cfg = self._cfg(ctx)
-        s["phase"] = "understand"
         rep = s["survey"]["report"]
-        plan = auto_fidelity_plan(rep, cfg)
-        cfg["fractions"] = plan["fractions"]
-        cfg["full_timeout"] = plan["full_timeout"]
-        grid = plan["grid"]
-        s["calib"]["auto_plan"] = plan
-        s["calib"]["grid"] = grid
-        s["calib"]["epochs_full"] = max(1, int(rep.get("epochs_full") or 20))
-        s["calib"]["sec_epoch_full"] = float(rep.get("sec_epoch_full") or 60.0)
-        ctx.headline(
-            f"BlockFit 阶段 0：预估全量耗时 {plan['t_full_est_s']}s（{plan['regime']}），"
-            "并行启动基线全量、任务/特征/物理逆向分析、单 block 测时与多保真标定"
-        )
-        # 1. baseline full training x2 seeds (background)
-        self._enqueue_base_full(ctx, 1.0)
-        # 2. autonomous 6-dimension task/feature/physics domain model
-        actions: list[Action] = [self._domain_task(ctx, None, None)]
-        # 3. block export (+ ablations) -> latency -> hardware map
-        actions.append(self._base_export_task(ctx))
-        # 4. fidelity calibration grid
+        grid = s["calib"]["grid"]
         ablations = [a for a in (rep.get("ablations") or []) if isinstance(a, Mapping) and a.get("name")]
         jobs: dict[str, str] = {}
         first = True
@@ -588,15 +776,43 @@ class BlockFit(Method):
         s["calib"]["jobs"] = jobs
         s["calib"]["pending"] = len(jobs)
         s["calib"]["ablations"] = [dict(a) for a in ablations]
+
+    def _start_understand(self, ctx: ContextProtocol) -> list[Action]:
+        s = ctx.state
+        cfg = self._cfg(ctx)
+        s["phase"] = "understand"
+        rep = s["survey"]["report"]
+        plan = auto_fidelity_plan(rep, cfg)
+        cfg["fractions"] = plan["fractions"]
+        cfg["full_timeout"] = plan["full_timeout"]
+        s["calib"]["auto_plan"] = plan
+        s["calib"]["grid"] = plan["grid"]
+        s["calib"]["epochs_full"] = max(1, int(rep.get("epochs_full") or 20))
+        s["calib"]["sec_epoch_full"] = float(rep.get("sec_epoch_full") or 60.0)
+        ctx.headline(
+            f"BlockFit 阶段 0：预估全量耗时 {plan['t_full_est_s']}s（{plan['regime']}），"
+            "并行启动基线全量、代码逆向业务挖掘、单 block 测时与多保真标定"
+        )
+        # 1. baseline full training x2 seeds (background)
+        self._enqueue_base_full(ctx, 1.0)
+        # 2. zero-prior codebase business context & communication-principle excavation
+        actions: list[Action] = [self._domain_task(ctx, None, None)]
+        # 3. block export (+ diagnostic ablations) -> latency -> hardware map
+        actions.append(self._base_export_task(ctx))
+        # 4. fidelity calibration grid
+        self._enqueue_calib_grid(ctx)
         return actions
 
-    def _enqueue_base_full(self, ctx: ContextProtocol, lr: float) -> None:
+    def _enqueue_base_full(self, ctx: ContextProtocol, lr: float, *, missing_only: bool = False) -> None:
         s = ctx.state
         key = fmt_lr(lr)
-        if key in s["baseline"]["full"]:
+        if key in s["baseline"]["full"] and not missing_only:
             return
-        s["baseline"]["full"][key] = {}
+        existing = s["baseline"]["full"].setdefault(key, {})
         for seed in (0, 1):
+            if missing_only and _is_num(existing.get(str(seed))):
+                continue
+            existing.pop(str(seed), None)
             out_dir = self._art(ctx, "jobs", f"base-full-lr{key}-s{seed}")
             self._enqueue(
                 ctx,
@@ -660,18 +876,15 @@ class BlockFit(Method):
             self._research_doc(ctx),
             str(ctx.inputs.get("block_target")),
             "The harness is `blockfit_harness/adapter.py` in this worktree (read-only for you).",
-            self._ref(ctx, "wireless_priors.md"),
             refresh,
             feedback,
         )
-        brief = briefs.wrap(
-            self._charter(ctx), body, {"role": "domain_analyst", "step": "domain", "refresh": bool(refresh)}
-        )
+        brief = self._wrap_brief(ctx, body, {"role": "domain_analyst", "step": "domain", "refresh": bool(refresh)})
         return self._agent(
             ctx,
             stem="domain",
             role="domain_analyst",
-            title="第一性原理建模（推导链 / 可验证量 / 反事实）" if not refresh else "物理推导链增量更新",
+            title="代码逆向挖掘业务背景与通信机理" if not refresh else "业务背景与通信机理增量更新",
             brief=brief,
             deliverables=[
                 {"path": "domain_model.json", "kind": "json"},
@@ -693,7 +906,7 @@ class BlockFit(Method):
             self._script_task(
                 ctx,
                 stem="domain-check",
-                title="检验任务/特征剖析、物理推导链与自动工况分档",
+                title="检验业务背景剖析、通信机理探针与工况分档",
                 argv=[
                     sys.executable,
                     self._script(ctx, "domain_check.py"),
@@ -723,7 +936,7 @@ class BlockFit(Method):
         if not d.get("done"):
             d["done"] = True
             d["degraded"] = True
-            self._log_fail(ctx, "domain model task failed repeatedly; continuing with physics priors")
+            self._log_fail(ctx, "domain model task failed repeatedly; continuing with direct codebase inspection")
             return self._maybe_diagnose(ctx)
         return []
 
@@ -841,7 +1054,8 @@ class BlockFit(Method):
                 ],
                 "cwd": cwd,
                 "meta": meta,
-                "gpu": False,
+                "accel": False,
+                "resources": dict(self._cfg(ctx).get("latency_resources") or {}),
                 "timeout": "2h",
                 "watch": None,
                 "max_retries": 1,
@@ -852,7 +1066,7 @@ class BlockFit(Method):
                 "name": name,
                 "title": title,
                 "agent": True,
-                "brief": briefs.wrap(self._charter(ctx), body, {"role": "profiler", **meta}),
+                "brief": self._wrap_brief(ctx, body, {"role": "profiler", **meta}),
                 "workdir": {"from": f"task:{worktree_task}"} if worktree_task else None,
                 "meta": meta,
             }
@@ -903,8 +1117,8 @@ class BlockFit(Method):
             ctx,
             stem="hw",
             role="hw_analyst",
-            title="硬件瓶颈图与可检查的硬件规则",
-            brief=briefs.wrap(self._charter(ctx), body, {"role": "hw_analyst", "step": "hw"}),
+            title="芯片瓶颈图与硬件亲和规则",
+            brief=self._wrap_brief(ctx, body, {"role": "hw_analyst", "step": "hw"}),
             deliverables=[{"path": "bottleneck_map.json", "kind": "json"}, {"path": "hw_rules.json", "kind": "json"}],
             meta={"step": "hw"},
             workdir={"from": f"task:{ctx.state['survey']['task_id']}"},
@@ -1147,13 +1361,12 @@ class BlockFit(Method):
 
     def _plan_task(self, ctx: ContextProtocol, feedback: str | None) -> Task:
         cfg = self._cfg(ctx)
-        hint = f"Fallback ideas if you are stuck: {', '.join(d['title'] for d in selection.FALLBACK_DIRECTIONS)}."
         body = briefs.planner(
-            str(ctx.state["diagnosis"].get("path") or "(diagnosis unavailable: read the research doc)"),
+            str(ctx.state["diagnosis"].get("path") or "(diagnosis unavailable: inspect codebase directly)"),
             cfg["lineages"],
             selection.CHANGE_CATEGORIES[:-1],
             self._confirmed(ctx),
-            hint,
+            self._business_summary(ctx),
         )
         if feedback:
             body += f"\n\nThe previous directions.json was invalid:\n```text\n{feedback[:1200]}\n```"
@@ -1161,10 +1374,23 @@ class BlockFit(Method):
             ctx,
             stem="plan",
             role="planner",
-            title=f"立项：{cfg['lineages']} 条搜索方向",
-            brief=briefs.wrap(self._charter(ctx), body, {"role": "planner", "step": "plan", "n": cfg["lineages"]}),
+            title=f"立项：{cfg['lineages']} 条业务原创搜索方向",
+            brief=self._wrap_brief(ctx, body, {"role": "planner", "step": "plan", "n": cfg["lineages"]}),
             deliverables=[{"path": "directions.json", "kind": "json"}],
             meta={"step": "plan"},
+        )
+
+    def _fallback_dirs(
+        self, ctx: ContextProtocol, n: int, used_titles: Sequence[str] = (), radical_first: bool = False
+    ) -> list[dict[str, Any]]:
+        s = ctx.state
+        return selection.fallback_directions(
+            n,
+            used_titles,
+            radical_first=radical_first,
+            domain_model=s["domain"].get("model"),
+            confirmed_ids=self._confirmed(ctx),
+            bottleneck=s["hw"].get("bottleneck"),
         )
 
     def _done_plan(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
@@ -1177,7 +1403,7 @@ class BlockFit(Method):
             if s["plan"]["attempts"] < cfg["max_repair"]:
                 return [self._plan_task(ctx, "\n".join(problems))]
         if len(dirs) < cfg["lineages"]:
-            dirs = dirs + selection.fallback_directions(cfg["lineages"] - len(dirs), [d["title"] for d in dirs])
+            dirs = dirs + self._fallback_dirs(ctx, cfg["lineages"] - len(dirs), [d["title"] for d in dirs])
         return self._start_search(ctx, dirs)
 
     def _failed_plan(self, ctx: ContextProtocol, ev: TaskFailed, reason: str) -> list[Action]:
@@ -1185,7 +1411,7 @@ class BlockFit(Method):
         s["plan"]["attempts"] += 1
         if s["plan"]["attempts"] < self._cfg(ctx)["max_repair"]:
             return [self._plan_task(ctx, reason)]
-        return self._start_search(ctx, selection.fallback_directions(self._cfg(ctx)["lineages"]))
+        return self._start_search(ctx, self._fallback_dirs(ctx, self._cfg(ctx)["lineages"]))
 
     def _start_search(self, ctx: ContextProtocol, dirs: Sequence[Mapping[str, Any]]) -> list[Action]:
         s = ctx.state
@@ -1224,14 +1450,15 @@ class BlockFit(Method):
     def _mint(self, ctx: ContextProtocol) -> list[Action]:
         s = ctx.state
         cfg = self._cfg(ctx)
+        slots = int(cfg.get("train_slots") or cfg.get("gpu_slots") or 1)
         out: list[Action] = []
         if s["phase"] != "search":
             return out
         backlog = len(s["queues"].get("r1") or [])
-        if backlog >= 2 * cfg["gpu_slots"]:
+        if backlog >= 2 * slots:
             return out
         active = self._active_lineages(ctx)
-        in_lin_cap = max(2, math.ceil(cfg["gpu_slots"] / max(1, len(active))) + 1)
+        in_lin_cap = max(2, math.ceil(slots / max(1, len(active))) + 1)
         for lin in active:
             pre = sum(1 for cid in lin["cands"] if s["cands"][cid].get("stage") in PRETRAIN_STAGES)
             unscored = sum(1 for cid in lin["cands"] if s["cands"][cid].get("stage") in (PRETRAIN_STAGES | {"r1"}))
@@ -1350,10 +1577,13 @@ class BlockFit(Method):
         lines = [
             f"Baseline block latency {lb:.4g} ms; latency target {lt:.4g} ms; required accuracy gain {need:.4g} "
             f"({cfg['metric']}, {'lower' if cfg['direction'] == 'min' else 'higher'} is better); "
-            f"noise sigma at rung1 = {sigma1:.3g}."
+            f"required business-grounded novelty >= {cfg['min_novelty']}/5; noise sigma at rung1 = {sigma1:.3g}."
             if _is_num(lb) and _is_num(lt)
-            else "Baseline latency not measured yet.",
+            else f"Baseline latency not measured yet; required business-grounded novelty >= {cfg['min_novelty']}/5.",
         ]
+        biz_sum = self._business_summary(ctx)
+        if biz_sum:
+            lines.append(f"Excavated codebase business context: {biz_sum}")
         best = panels.best_candidate(ctx)
         if best:
             lines.append(
@@ -1389,6 +1619,18 @@ class BlockFit(Method):
             if pc.get("lint"):
                 lines.append(f"Hardware-rule warnings on the parent: {'; '.join(map(str, pc['lint']))[:300]}")
         lin = s["lineages"].get(str(cand.get("lineage"))) or {}
+        rejected_notes = []
+        for scid in (lin.get("cands") or ())[-8:]:
+            sc = s["cands"].get(scid) or {}
+            if sc.get("outcome") == "rejected":
+                rv = sc.get("review") or {}
+                why = rv.get("reject_reason") or rv.get("comment") or "ungrounded or generic design"
+                rejected_notes.append(f"{scid} ({sc.get('title') or 'untitled'}): {str(why)[:180]}")
+        if rejected_notes:
+            lines.append(
+                "Recent pre-training review rejections in this lineage (do NOT repeat generic/ungrounded tweaks): "
+                + " | ".join(rejected_notes[-3:])
+            )
         siblings = [
             f"{scid} ({s['cands'][scid].get('title') or s['cands'][scid].get('stage')})"
             for scid in (lin.get("cands") or ())
@@ -1431,12 +1673,13 @@ class BlockFit(Method):
             "baseline block" if pc is None else f"{parent} {pc.get('title') or ''} (plan: `{pc.get('plan_path')}`)"
         )
         hint = (
-            f"Diagnosis: `{s['diagnosis'].get('path')}`. Domain model: "
+            f"Diagnosis (excavated business context, data-pipeline clues & chip bottlenecks): "
+            f"`{s['diagnosis'].get('path')}`. Domain model: "
             f"`{Path(s['domain']['dir']) / 'domain_model.json' if s['domain'].get('dir') else 'n/a'}` "
             f"(confirmed derivations: {', '.join(self._confirmed(ctx)) or 'none'}; refuted: "
-            f"{', '.join(self._refuted(ctx)) or 'none'}). Hardware rules: `{s['hw'].get('rules_path') or 'n/a'}`. "
-            f"Hardware-friendly patterns: `{self._ref(ctx, 'hw_friendly_rules.md')}`. Change categories: "
-            f"`{self._ref(ctx, 'change_categories.md')}`. Wireless priors: `{self._ref(ctx, 'wireless_priors.md')}`. "
+            f"{', '.join(self._refuted(ctx)) or 'none'}). Chip hardware rules: `{s['hw'].get('rules_path') or 'n/a'}`. "
+            f"Chip-friendly execution rules: `{self._ref(ctx, 'hw_friendly_rules.md')}`. Structural categories: "
+            f"`{self._ref(ctx, 'change_categories.md')}`. "
             f"{self._skill_hint(ctx)} You may use the skill for a quick local check of your block."
         )
         body = briefs.architect(
@@ -1451,8 +1694,8 @@ class BlockFit(Method):
             hint,
             feedback,
         )
-        brief = briefs.wrap(
-            self._charter(ctx),
+        brief = self._wrap_brief(
+            ctx,
             body,
             {"role": "architect", "step": "propose", "cand": cand["id"], "mode": mode, "parent": parent, "ref": ref},
             situation=self._situation(ctx, cand),
@@ -1610,21 +1853,25 @@ class BlockFit(Method):
             lin["stall"] = int(lin.get("stall", 0)) + 1
 
     def _review_task(self, ctx: ContextProtocol, c: Mapping[str, Any]) -> Task:
-        d = ctx.state["domain"]
+        s = ctx.state
+        d = s["domain"]
+        cfg = self._cfg(ctx)
         body = briefs.reviewer(
             c["id"],
             str(c.get("plan_path")),
             str(c.get("hyp_path")),
             str(c.get("patch") or "(see the worktree diff)"),
             str(Path(d["dir"]) / "domain_model.json") if d.get("dir") else "n/a",
+            str(s["diagnosis"].get("path") or "n/a"),
             self._refuted(ctx),
+            min_novelty=cfg["min_novelty"],
         )
         return self._agent(
             ctx,
             stem=f"review-{c['id']}",
             role="reviewer",
-            title=f"{c['id']} 算力前设计评审",
-            brief=briefs.wrap(self._charter(ctx), body, {"role": "reviewer", "step": "review", "cand": c["id"]}),
+            title=f"{c['id']} 算力前业务贴合与创新评审",
+            brief=self._wrap_brief(ctx, body, {"role": "reviewer", "step": "review", "cand": c["id"]}),
             deliverables=[{"path": "review.json", "kind": "json"}],
             meta={"step": "review", "cand": c["id"]},
         )
@@ -1635,12 +1882,20 @@ class BlockFit(Method):
             return []
         rv = ev.json("review.json", default={}) or {}
         verdict = str(rv.get("verdict") or "pass").lower() if isinstance(rv, Mapping) else "pass"
-        c["review"] = {
+        raw_nov = rv.get("novelty") if isinstance(rv, Mapping) else None
+        novelty = int(float(raw_nov)) if _is_num(raw_nov) else None
+        review_rec: dict[str, Any] = {
             "verdict": "reject" if verdict == "reject" else "pass",
             "physics_ok": bool(rv.get("physics_ok", True)) if isinstance(rv, Mapping) else True,
-            "novelty": rv.get("novelty") if isinstance(rv, Mapping) else None,
+            "business_fit": bool(rv.get("business_fit", True)) if isinstance(rv, Mapping) else True,
+            "novelty": novelty,
             "comment": str(rv.get("comment") or "")[:300] if isinstance(rv, Mapping) else "",
         }
+        ok_rv, why_rv = scoring.review_passes_gate(review_rec, min_novelty=self._cfg(ctx)["min_novelty"])
+        if not ok_rv:
+            review_rec["verdict"] = "reject"
+            review_rec["reject_reason"] = why_rv[:300]
+        c["review"] = review_rec
         c["review_inflight"] = False
         self._gate(ctx, c)
         return []
@@ -1649,7 +1904,13 @@ class BlockFit(Method):
         c = self._cand(ctx, ev)
         if c is None:
             return []
-        c["review"] = {"verdict": "pass", "physics_ok": True, "novelty": None, "comment": "review unavailable"}
+        c["review"] = {
+            "verdict": "pass",
+            "physics_ok": True,
+            "business_fit": True,
+            "novelty": None,
+            "comment": "review unavailable",
+        }
         c["review_inflight"] = False
         self._gate(ctx, c)
         return []
@@ -1684,7 +1945,8 @@ class BlockFit(Method):
     def _gate(self, ctx: ContextProtocol, c: dict[str, Any]) -> None:
         if c.get("stage") != "gate" or c.get("review") is None:
             return
-        if c["review"]["verdict"] == "reject":
+        ok_rv, _ = scoring.review_passes_gate(c["review"], min_novelty=self._cfg(ctx)["min_novelty"])
+        if not ok_rv:
             self._close(ctx, c, "rejected")
             return
         if c["tier"] == "D":
@@ -2071,7 +2333,14 @@ class BlockFit(Method):
             if c.get("mech_status") in ("pending", "running"):
                 continue
             self._set_full_gain(ctx, c, base_mean)
-            res = scoring.acceptance(c, base_mean, needed_gain(cfg, base_mean), self._l_target(ctx), cfg["direction"])
+            res = scoring.acceptance(
+                c,
+                base_mean,
+                needed_gain(cfg, base_mean),
+                self._l_target(ctx),
+                cfg["direction"],
+                min_novelty=cfg["min_novelty"],
+            )
             c["accept_result"] = res
             c["stage"] = "closed"
             c["outcome"] = "accepted" if res["accepted"] else "full_done"
@@ -2122,8 +2391,8 @@ class BlockFit(Method):
                 stem="notes",
                 role="notes_writer",
                 title="蒸馏经验规则（触发→动作）",
-                brief=briefs.wrap(
-                    self._charter(ctx),
+                brief=self._wrap_brief(
+                    ctx,
                     briefs.notes_writer(panels.candidate_table_text(ctx, 30)),
                     {"role": "notes_writer", "step": "notes"},
                 ),
@@ -2180,8 +2449,8 @@ class BlockFit(Method):
                 stem=f"campaign{camp['index']}",
                 role="campaign_lead",
                 title=f"战役 {camp['index']} 复盘与升级",
-                brief=briefs.wrap(
-                    self._charter(ctx), body, {"role": "campaign_lead", "step": "campaign", "index": camp["index"]}
+                brief=self._wrap_brief(
+                    ctx, body, {"role": "campaign_lead", "step": "campaign", "index": camp["index"]}
                 ),
                 deliverables=[{"path": "campaign.json", "kind": "json"}],
                 meta={"step": "campaign", "index": camp["index"]},
@@ -2217,11 +2486,11 @@ class BlockFit(Method):
         new_dirs, _ = selection.validate_directions(data, max(0, n_new), self._confirmed(ctx), existing)
         new_dirs = new_dirs[: max(0, n_new)]
         if k_next >= 5 and n_new > 0 and not any(d.get("radical") for d in new_dirs):
-            rad = selection.fallback_directions(1, [d.get("title", "") for d in existing], radical_first=True)[0]
+            rad = self._fallback_dirs(ctx, 1, [d.get("title", "") for d in existing], radical_first=True)[0]
             rad["radical"] = True
             new_dirs = [rad, *new_dirs][:n_new]
         if len(new_dirs) < n_new:
-            new_dirs += selection.fallback_directions(n_new - len(new_dirs), [d.get("title", "") for d in existing])
+            new_dirs += self._fallback_dirs(ctx, n_new - len(new_dirs), [d.get("title", "") for d in existing])
         for d in new_dirs:
             self._add_lineage(ctx, d)
         if k_next >= 2:
@@ -2290,9 +2559,9 @@ class BlockFit(Method):
             accepted,
             key=lambda c: (
                 0 if c.get("mech_status") == "pass" else 1,
+                -int((c.get("review") or {}).get("novelty") or 0),
                 -float(c.get("gain_full") or 0.0),
                 float(c.get("latency") or 1e9),
-                -int((c.get("review") or {}).get("novelty") or 0),
             ),
         )[0]
 

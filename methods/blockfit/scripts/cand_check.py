@@ -1,8 +1,9 @@
-"""Candidate pre-GPU check: scope & external fingerprint lock, I/O shape, smoke steps, ONNX export, and HW rules."""
+"""Candidate pre-training check: scope & external fingerprint lock, I/O shape, smoke steps, export, and HW rules."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 import traceback
@@ -10,10 +11,22 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common
-import domain_check
-import export_block
+
+def _load_common() -> Any:
+    name = "_blockfit_common"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "_bf_common.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+common = _load_common()
+domain_check = common.load_sibling_script("domain_check")
+export_block = common.load_sibling_script("export_block")
 
 
 def _eval_hw_rules(rules_path: str, exp_meta: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -154,23 +167,27 @@ def _fail(msg: str, *, violation: bool = False, **extra: Any) -> dict[str, Any]:
 
 
 def _load_and_verify_scope(
-    args: argparse.Namespace, worktree: Path, device: Any
-) -> tuple[Any, Any, dict[str, Any] | None]:
+    args: argparse.Namespace, worktree: Path
+) -> tuple[Any, Any, Any, dict[str, Any] | None]:
     scope_ok, scope_msg = common.check_git_scope(worktree, args.base_commit, args.block_target)
     if not scope_ok:
-        return None, None, _fail(scope_msg, violation=True)
+        return None, None, None, _fail(scope_msg, violation=True)
 
     try:
         adapter = common.load_adapter()
+        device = common.resolve_device(adapter)
         model = adapter.build_model().float()
     except Exception as exc:
-        return None, None, _fail(f"Model build failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-800:]}")
+        return None, None, None, _fail(
+            f"Model build failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-800:]}"
+        )
 
     blocks = common.find_block_instances(model, args.block_target)
     if not blocks:
-        return None, None, _fail("Scope check failed: target block instances are missing.", violation=True)
+        return None, None, None, _fail("Scope check failed: target block instances are missing.", violation=True)
     if args.fingerprint and common.external_fingerprint(model, args.block_target) != args.fingerprint:
         return (
+            None,
             None,
             None,
             _fail("Scope check failed: modules or layer count outside the target block were altered.", violation=True),
@@ -178,17 +195,13 @@ def _load_and_verify_scope(
 
     io_err = _check_block_io(adapter, model, blocks, args.block_target, device)
     if io_err:
-        return None, None, _fail(io_err)
-    return adapter, model, None
+        return None, None, None, _fail(io_err)
+    return adapter, model, device, None
 
 
 def _check_candidate(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
-    import torch
-
     worktree = Path.cwd().resolve()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    adapter, model, scope_err = _load_and_verify_scope(args, worktree, device)
+    adapter, model, device, scope_err = _load_and_verify_scope(args, worktree)
     if scope_err is not None:
         return scope_err
 

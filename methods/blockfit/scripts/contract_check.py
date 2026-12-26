@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import sys
 import time
-import traceback
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common
+
+def _load_common() -> Any:
+    name = "_blockfit_common"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "_bf_common.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+common = _load_common()
 
 
 def _check_full_cmd(raw_cmd: str, failures: list[str]) -> None:
@@ -73,7 +85,7 @@ def _probe_loaders(
         tr0_fresh, val0_fresh = adapter.make_loaders(f_min, 0)
         return tr0_fresh, val0_fresh, n_batches_0
     except Exception as exc:
-        failures.append(f"make_loaders failed: {type(exc).__name__}: {exc}")
+        failures.append(f"make_loaders failed: {common.format_exception_diagnostics(exc)}")
         return None
 
 
@@ -92,13 +104,6 @@ def _has_block_grad(b_instances: Sequence[tuple[str, Any]]) -> bool:
     return False
 
 
-def _sync_cuda(device: Any) -> None:
-    import torch
-
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-
-
 def _probe_training_throughput(
     adapter: Any,
     tr0: Iterable[Any],
@@ -111,7 +116,7 @@ def _probe_training_throughput(
     import torch
 
     try:
-        torch.manual_seed(42)
+        common.seed_everything(42)
         m_a = adapter.build_model().float().to(device)
         m_a.train()
         opt, sched = common.unpack_optimizer(adapter.make_optimizer(m_a, 1.0, max(8, n_batches_0)))
@@ -121,7 +126,7 @@ def _probe_training_throughput(
         if not torch.isfinite(loss0).all():
             failures.append(f"Non-finite initial loss: {loss0.item()}")
 
-        torch.manual_seed(42)
+        common.seed_everything(42)
         m_b = adapter.build_model().float().to(device)
         m_b.train()
         loss0_b = common.compute_batch_loss(adapter, m_b, first_batch, device)
@@ -145,7 +150,7 @@ def _probe_training_throughput(
         t_start = 0.0
         for idx, b in enumerate(batches):
             if idx == n_warmup:
-                _sync_cuda(device)
+                common.sync_device(device)
                 t_start = time.perf_counter()
             opt.zero_grad(set_to_none=True)
             loss = common.compute_batch_loss(adapter, m_a, b, device)
@@ -162,7 +167,7 @@ def _probe_training_throughput(
                 timed_steps += 1
                 if time.perf_counter() - t_start > 5.0:
                     break
-        _sync_cuda(device)
+        common.sync_device(device)
         sec_per_step = max(1e-4, time.perf_counter() - t_start) / max(1, timed_steps)
         report["sec_per_step"] = round(sec_per_step, 5)
         report["sec_epoch_full"] = round(sec_per_step * report["steps_per_epoch_full"], 3)
@@ -170,7 +175,7 @@ def _probe_training_throughput(
             failures.append(f"No non-zero finite gradient reached parameters of {block_target!r}")
         return m_a
     except Exception as exc:
-        failures.append(f"Smoke training failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-600:]}")
+        failures.append(f"Smoke training failed: {common.format_exception_diagnostics(exc)}")
         return None
 
 
@@ -207,17 +212,17 @@ def _resolve_epochs_full(adapter: Any) -> int:
 
 
 def _run_checks(args: argparse.Namespace) -> dict[str, Any]:
-    import torch
-
     failures: list[str] = []
     report: dict[str, Any] = {"passed": False, "failures": failures}
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     try:
         adapter = common.load_adapter()
     except Exception as exc:
-        failures.append(f"Cannot import blockfit_harness.adapter: {type(exc).__name__}: {exc}")
+        failures.append(f"Cannot import blockfit_harness.adapter: {common.format_exception_diagnostics(exc)}")
         return report
+
+    device = common.resolve_device(adapter)
+    report["device"] = str(device)
 
     required_fns = ("build_model", "example_input", "make_loaders", "loss_fn", "evaluate", "make_optimizer")
     missing = [fn for fn in required_fns if not callable(getattr(adapter, fn, None))]
@@ -228,7 +233,7 @@ def _run_checks(args: argparse.Namespace) -> dict[str, Any]:
     _check_full_cmd(args.full_train_cmd, failures)
 
     try:
-        torch.manual_seed(0)
+        common.seed_everything(0)
         model = adapter.build_model().float()
         if not common.find_block_instances(model, args.block_target):
             failures.append(f"No instance of {args.block_target!r} found in build_model()")
@@ -241,9 +246,7 @@ def _run_checks(args: argparse.Namespace) -> dict[str, Any]:
         report["block_out_shape"] = io["out_shape"]
         report["params"] = int(sum(p.numel() for p in model.parameters()))
     except Exception as exc:
-        failures.append(
-            f"Model build / block capture failed: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-600:]}"
-        )
+        failures.append(f"Model build / block capture failed: {common.format_exception_diagnostics(exc)}")
         return report
 
     loader_info = _probe_loaders(adapter, args.fractions, report, failures)
@@ -258,7 +261,7 @@ def _run_checks(args: argparse.Namespace) -> dict[str, Any]:
     try:
         t_v0 = time.perf_counter()
         ev = adapter.evaluate(m_a, val0, device)
-        _sync_cuda(device)
+        common.sync_device(device)
         report["sec_val"] = round(max(1e-4, time.perf_counter() - t_v0), 3)
         if not isinstance(ev, dict) or args.metric not in ev:
             failures.append(
@@ -271,7 +274,7 @@ def _run_checks(args: argparse.Namespace) -> dict[str, Any]:
             report["smoke_metric"] = float(ev[args.metric])
             report["has_breakdown"] = isinstance(ev.get("breakdown"), dict) and len(ev["breakdown"]) > 0
     except Exception as exc:
-        failures.append(f"evaluate() failed: {type(exc).__name__}: {exc}")
+        failures.append(f"evaluate() failed: {common.format_exception_diagnostics(exc)}")
         return report
 
     report["epochs_full"] = _resolve_epochs_full(adapter)
@@ -281,7 +284,7 @@ def _run_checks(args: argparse.Namespace) -> dict[str, Any]:
         exp_meta = common.export_single_block(io["block"], io["args"], io["kwargs"], Path(args.out) / "smoke_export")
         report["onnx_exported"] = bool(exp_meta.get("onnx_exported"))
     except Exception as exc:
-        failures.append(f"Single-block export failed: {type(exc).__name__}: {exc}")
+        failures.append(f"Single-block export failed: {common.format_exception_diagnostics(exc)}")
 
     _probe_ablations(adapter, args.block_target, device, report)
     report["passed"] = len(failures) == 0
