@@ -1,5 +1,6 @@
 ---
 name: sim_gatekeeper
+inherit_claude_tools: true
 description: Guard scarce real simulation slots via First-Principles admission — enforcing Full-Train integrity, interface soundness, and Structural Novelty (bouncing lazy hyperparameter micro-tweaks), while welcoming all Pareto latency stepping stones.
 ---
 

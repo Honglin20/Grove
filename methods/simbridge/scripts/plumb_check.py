@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -272,6 +273,26 @@ def _load_contract(raw_path: str) -> tuple[dict[str, Any], str]:
     return (loaded if isinstance(loaded, dict) else {}), ""
 
 
+def _scope_cache(cache_dir: Path, scope: list, reuse: bool) -> tuple[str, int, bool]:
+    signature = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+    cache_scope = cache_dir / "scope.json"
+    old = json.loads(cache_scope.read_text(encoding="utf-8")) if cache_scope.exists() else {}
+    reuse = reuse and old.get("signature") == signature
+    if old.get("signature") != signature:
+        # Invalidate each old entry before allowing reuse in a new environment.
+        for name in ("baseline_m000/manifest.json", "wb_baseline.json", "domain_background.md", "domain_map.json"):
+            (cache_dir / name).unlink(missing_ok=True)
+        _write_out(cache_scope, {"signature": signature})
+    capacity_file = cache_dir / "capacity.json"
+    stable = 1
+    if capacity_file.is_file():
+        previous = json.loads(capacity_file.read_text(encoding="utf-8"))
+        if previous.get("signature") == signature and time.time() - previous["saved_at"] < 86400:
+            stable = max(1, int(previous["stable"]))
+
+    return signature, stable, reuse
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--project-dir", type=Path, required=True)
@@ -327,7 +348,20 @@ def main() -> int:
     work_dir = args.work_dir.resolve()
     vault_dir = args.vault_dir.resolve()
     cache_dir = proj_dir / ".grove" / "simbridge_cache"
-    reuse = bool(cfg.get("reuse_baseline", True))
+
+    case_ids = cfg.get("case_ids") or contract.get("case_ids") or []
+    if (
+        not isinstance(case_ids, list)
+        or any(not isinstance(k, str) or not k.strip() for k in case_ids)
+        or (len(case_ids) != len(set(case_ids)))
+    ):
+        _write_out(args.out, {"ok": False, "error": "Expected unique scene/case IDs"})
+        return 1
+    version = cfg.get("simulation_version") or contract.get("simulation_version")
+    scope = [str(sim_path), version, sorted(case_ids), sim_metric, sim_dir_way, train_metric, sim_cmd, exec_notes]
+    signature, stable, reuse = _scope_cache(
+        cache_dir, scope, bool(cfg.get("reuse_baseline", True)) and (not use_sim_skill or bool(version))
+    )
 
     cached_domain = _init_lab_and_commons(work_dir, vault_dir, cache_dir, reuse)
     wb_info = _resolve_wb_baseline(
@@ -391,6 +425,10 @@ def main() -> int:
             "latency_cmd": [str(x) for x in latency_cmd] if isinstance(latency_cmd, list) else [],
             "use_agent_train": use_agent_train,
             "use_sim_skill": use_sim_skill,
+            "case_ids": case_ids,
+            "signature": signature,
+            "stable_sim_slots": stable,
+            "cluster_pools": contract.get("cluster_pools") or {},
             "run_wb_async": run_wb_async,
             "sim_wb_hint": wb_hint,
             "observed_free_devices": obs_free_int,

@@ -920,6 +920,9 @@ def collect_records(
 class Method(ABC):
     """Abstract base class for pure, synchronous Grove method state machines."""
 
+    # Optional validated input names containing project directories to protect in every worktree.
+    protected_path_inputs: tuple[str, ...] = ()
+
     @abstractmethod
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         """Advance ``ctx.state`` on an atomic ``event`` and return newly scheduled tasks or terminal signals."""

@@ -1,5 +1,6 @@
 ---
 name: director
+inherit_claude_tools: true
 description: First-principles Chief Orchestrator maximizing simulation & shared multi-server GPU/NPU/TRAINMCP utilization, enforcing Novelty-First exploration before breakthrough refinement, and driving 7-island Pareto & ceiling search.
 ---
 
@@ -38,4 +39,4 @@ Keep every `"change_tag"` / `"delta_vs_base"` <= 16 chars (**concrete change onl
   ]
 }
 ```
-Write `decision.json` and call `grove_done`.
+Keep the queue short. If training is in flight, prepare the next independent branch from a known snapshot. When all devices are busy, prioritize analysis, failure diagnosis, and useful CPU-only or white-box work. Do not invent busywork or submit a second copy of a live experiment. You can return empty actions while waiting for evidence. Write `decision.json` and call `grove_done`.

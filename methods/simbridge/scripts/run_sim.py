@@ -1,4 +1,4 @@
-"""Seal pre-reg receipt, execute Stage-1 Sentinel or Stage-2 Full simulation, and update ledgers & baseline cache."""
+"""Run a sentinel or full simulation and return measurements for validation."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import json
 import math
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -34,84 +33,20 @@ def _extract_sim_results(
         for k, v in cases_raw.items():
             if _is_num(v):
                 cases[str(k)] = float(v)
+    if len(cases) != len(cases_raw or {}) or (cases_filter and set(cases) != set(cases_filter)):
+        return preferred_metric, None, cases
     if cases_filter and cases:
         filtered = {k: v for k, v in cases.items() if k in cases_filter}
-        if filtered:
+        if set(filtered) == set(cases_filter):
             return preferred_metric or "sim_gain", round(sum(filtered.values()) / len(filtered), 5), filtered
 
     if preferred_metric and _is_num(raw.get(preferred_metric)):
         return preferred_metric, float(raw[preferred_metric]), cases
     if _is_num(raw.get("sim_gain")):
         return "sim_gain", float(raw["sim_gain"]), cases
-    for k, v in raw.items():
-        if k != "cases" and _is_num(v):
-            return str(k), float(v), cases
     if cases:
         return preferred_metric or "sim_gain", sum(cases.values()) / len(cases), cases
     return preferred_metric or "sim_gain", None, cases
-
-
-def _save_m000_cache(project_dir: Path | None, entry: dict[str, Any], artifact_dir: Path) -> None:
-    if project_dir is None or not artifact_dir.is_dir():
-        return
-    proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_dir, capture_output=True, text=True, check=False)
-    head = proc.stdout.strip() if proc.returncode == 0 else ""
-    m0_cache = project_dir / ".grove" / "simbridge_cache" / "baseline_m000"
-    bundle_dst = m0_cache / "bundle"
-    if bundle_dst.exists():
-        shutil.rmtree(bundle_dst)
-    bundle_dst.mkdir(parents=True, exist_ok=True)
-    for item in sorted(artifact_dir.iterdir()):
-        dst = bundle_dst / item.name
-        if item.is_dir():
-            shutil.copytree(item, dst)
-        elif item.is_file():
-            shutil.copy2(item, dst)
-    _write_out(
-        m0_cache / "manifest.json",
-        {
-            "repo_head": head,
-            "train_val": entry.get("train_val"),
-            "latency_ms": entry.get("latency_ms"),
-            "sim_gain": entry["sim_gain"],
-            "cases": entry.get("cases") or {},
-            "saved_at_unix": time.time(),
-        },
-    )
-
-
-def _update_ledgers_and_archive(work_dir: Path, entry: dict[str, Any]) -> str:
-    ledger_path = work_dir / "benchmark" / "public_ledger.json"
-    data: dict[str, Any] = {"models": []}
-    if ledger_path.is_file():
-        try:
-            loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except ValueError:
-            pass
-    models_list = [m for m in (data.get("models") or []) if isinstance(m, dict) and m.get("id") != entry["id"]]
-    models_list.append(entry)
-    data["models"] = models_list
-    _write_out(ledger_path, data)
-
-    b_idx = work_dir / "commons" / "bundles" / "index.json"
-    if b_idx.is_file():
-        try:
-            bdata = json.loads(b_idx.read_text(encoding="utf-8"))
-            if isinstance(bdata, dict) and isinstance(bdata.get("bundles"), list):
-                for item in bdata["bundles"]:
-                    if isinstance(item, dict) and item.get("id") == entry["id"]:
-                        item["sim_gain"] = entry["sim_gain"]
-                        item["cases"] = entry["cases"]
-                _write_out(b_idx, bdata)
-        except ValueError:
-            pass
-
-    arch_dir = work_dir / "benchmark" / "sim_archive" / str(entry["id"])
-    arch_dir.mkdir(parents=True, exist_ok=True)
-    _write_out(arch_dir / "sim_record.json", entry)
-    return str(arch_dir)
 
 
 def _seal_prereg(vault_dir: Path, model_id: str, meta: dict[str, Any]) -> None:
@@ -156,7 +91,6 @@ def main() -> int:
     raw_cmd: list[str] = (meta.get("sim_fast_cmd") or meta["sim_cmd"]) if sim_tier == "fast" else meta["sim_cmd"]
     preferred_metric = str(meta.get("sim_metric") or "").strip()
     vault_dir = args.vault_dir.resolve()
-    work_dir = args.work_dir.resolve()
     sim_dir_str = str(Path(args.sim_dir).resolve()) if args.sim_dir.strip() else ""
     _seal_prereg(vault_dir, args.model_id, meta)
 
@@ -179,6 +113,7 @@ def main() -> int:
         f"(island={meta.get('island', 'baseline')}, cases={cases_csv or 'ALL'})",
         flush=True,
     )
+    (sim_out / "sim_metrics.json").unlink(missing_ok=True)
     t0 = time.monotonic()
     proc = subprocess.run(resolved_argv, check=False)
     elapsed = round(time.monotonic() - t0, 3)
@@ -208,25 +143,7 @@ def main() -> int:
         print(f"case {idx}/{len(cases)} {cname}={cval:.5g}", flush=True)
     print(f"sim_{s_name}={s_val:.6g}", flush=True)
 
-    arch_dir = ""
-    if sim_tier == "full":
-        entry = {
-            "id": args.model_id,
-            "island": meta.get("island", "baseline"),
-            "title": meta.get("title", args.model_id),
-            "parent": meta.get("parent"),
-            "intent": meta.get("intent", "gain"),
-            "train_val": meta.get("train_val"),
-            "latency_ms": meta.get("latency_ms"),
-            "prereg": meta.get("prereg") or {},
-            "sim_gain": s_val,
-            "cases": cases,
-            "sim_duration_sec": elapsed,
-        }
-        arch_dir = _update_ledgers_and_archive(work_dir, entry)
-        if args.model_id == "M000" and args.project_dir is not None:
-            _save_m000_cache(args.project_dir.resolve(), entry, Path(model_dir))
-
+    # Only the state machine can validate the case manifest before publication.
     _write_out(
         args.out,
         {
@@ -237,7 +154,6 @@ def main() -> int:
             "sim_metric": s_name,
             "sim_gain": s_val,
             "cases": cases,
-            "archive_dir": arch_dir,
             "duration_sec": elapsed,
         },
     )

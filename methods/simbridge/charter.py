@@ -19,6 +19,8 @@ CHARTER_TEMPLATE = """=== SIMBRIDGE FIRST-PRINCIPLES CHARTER (Resource Maximizat
        - `whitebox_algo` & `unconstrained` push the absolute simulation gain ceiling with NO artificial cap!
    (b) **Trusted Universal Offline Proxy**: Build an offline `Script` or `LLM Skill` Proxy ranking any candidate bundle.
    (c) **Shared Domain Map & Empirical Archive**: Evolve `{work_dir}/commons/domain_background.md` and `bulletin.md`.
+   Cases and simulation definitions are immutable. Analyze code, data and scenarios freely. Use authorized tools.
+   Do not change Grove state, launch subagents, edit cases, stop unrelated jobs or power off machines.
    User Goal: {goal}
    Execution / Skills / Cluster / MCP Directives: {exec_notes}
 

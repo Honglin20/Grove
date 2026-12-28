@@ -16,6 +16,7 @@ from grove.runtime._contracts import (
     ProcessSupervisorProtocol,
     ResourcePoolProtocol,
     RunRow,
+    TaskRow,
     WorkdirSpec,
     WorkspaceManagerProtocol,
 )
@@ -43,6 +44,12 @@ MAX_ABNORMAL_EXIT_RETRIES: Final[int] = 2
 WAITER_LEASE_MARGIN_SECONDS: Final[float] = 60.0
 WAITER_SPAWN_RESERVATION_SECONDS: Final[float] = 60.0
 WAITER_HEARTBEAT_TTL_SECONDS: Final[float] = 45.0
+
+
+def _dispatch_priority(task: TaskRow) -> int:
+    """Optional method hint. Equal priorities retain the store's FIFO order."""
+    value = json.loads(task.meta_json).get("dispatch_priority")
+    return value if type(value) is int else 0
 
 
 def resolve_git_ref_sha(project_dir: Path, ref_expr: str) -> str | None:
@@ -432,7 +439,7 @@ def claim_agent_dispatches(
             ready_agents = store.list_tasks(run.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))
             if not ready_agents:
                 break
-            task = ready_agents[0]
+            task = max(ready_agents, key=_dispatch_priority)
             dispatch_num = task.dispatch_count + 1
             updated_task = replace(
                 task,

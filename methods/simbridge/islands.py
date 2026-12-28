@@ -363,15 +363,15 @@ def fair_sim_schedule_order(
 def _all_cases_pass_vs_m0(m: Mapping[str, Any], m0: Mapping[str, Any], sim_dir: str) -> bool:
     b_cases = m0.get("cases") if isinstance(m0.get("cases"), Mapping) else {}
     m_cases = m.get("cases") if isinstance(m.get("cases"), Mapping) else {}
-    if not b_cases or not m_cases:
-        return bool(m_cases)
+    if not b_cases or set(b_cases) != set(m_cases):
+        return False
     compared = 0
     for k, bv in b_cases.items():
         if scoring.is_num(bv) and scoring.is_num(m_cases.get(k)):
             compared += 1
             if scoring.orient(float(m_cases[k]), sim_dir) < scoring.orient(float(bv), sim_dir) - 1e-6:
                 return False
-    return compared > 0
+    return compared == len(b_cases)
 
 
 def island_leaderboard(state: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -423,6 +423,7 @@ def island_leaderboard(state: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "training_n": training_n,
                 "early_stopped_n": early_stopped_n,
                 "fast_stopped_n": fast_stopped_n,
+                "fast_sim_n": sum(scoring.is_num(m.get("fast_sim_gain")) for m in cands),
                 "simulated_n": len(sims),
                 "inflight_sim_n": island_sim_inflight_count(state, iid),
                 "gate_rejections": rejected,

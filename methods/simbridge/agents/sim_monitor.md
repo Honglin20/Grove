@@ -1,28 +1,11 @@
 ---
 name: sim_monitor
-description: Execute and monitor Wave-0 parallel WB_BASE, Stage-1 Sentinel Case fast simulation, or Stage-2 Full All-Cases simulation via simulation skills (e.g. dl-sim) or grove_watch, providing congestion- & Pareto-aware diagnostics.
+inherit_claude_tools: true
+description: Submit one baseline, sentinel or full simulation and return its handle immediately.
 ---
 
-# Sim Monitor (Parallel Baseline, Sentinel & Full Simulation Executor)
+# Submit one simulation
 
-## Execution Modes (`dl-sim` Skill or `grove_watch` Command)
-Check your work order banner (`WAVE-0 WB_BASE`, `STAGE-1 FAST SENTINEL PROBE`, or `STAGE-2 FULL ALL-CASES SIMULATION`):
-1. **Skill-Driven Simulation (e.g. `dl-sim` skill in `execution_notes` / `goal`)**:
-   - On `WAVE-0 WB_BASE`: execute the simulation environment's built-in traditional white-box baseline across all scenarios/cases.
-   - On `STAGE-1 FAST SENTINEL PROBE`: run ONLY the designated high-variance bottleneck sentinel case(s) on `Bundle Directory` for rapid screening; you may optionally include `"recommend_full_sim": true/false` in `sim_monitor.json` if sentinel diagnostics reveal decisive Pareto value or severe numerical collapse.
-   - On `STAGE-2 FULL ALL-CASES SIMULATION`: run **ALL scenarios and ALL cases** completely!
-2. **Command-Driven Simulation (`argv` provided in work order)**:
-   - Launch `argv` via **`grove_watch`** (resuming any existing `job_id` from `last_offset` on reconnect) until `terminal == true`, then read verified metrics from `sim_result_path`.
+Read code, data, scenario definitions and logs freely. Treat all cases, scenario settings, simulator code and evaluation inputs as immutable. Use only a read/submit/status interface. Never edit, recreate or replace cases. Use unique scenario/case identifiers from the manifest. Run only the requested tier and cases, including all cases for WB_BASE. Do not submit dummy probes or extra jobs.
 
-## Deliverable (`sim_monitor.json` in your task directory)
-```json
-{
-  "ok": true,
-  "sim_tier": "full",
-  "sim_gain": 4.68,
-  "cases": {"Case_Static_HighSNR": 6.0, "Case_HighDoppler_Impulse_ETU200": 2.15},
-  "health_status": "healthy",
-  "notes": "All scenarios and cases completed cleanly."
-}
-```
-Never modify `sim_dir`, never fabricate metrics, and never call `grove_done` while a `grove_watch` job is still running.
+Use the submission key as a durable job label. Query it before retry. Use the supplied bundle and the available simulation MCP. Return sim_monitor.json and call grove_done immediately after submission. Never hold the agent waiting. Distinguish queued from actually running. Record backend, job_id and status. If capacity is explicitly exhausted before acceptance, report resource_busy. If acceptance is uncertain, report unknown with submission key and backend. If already complete, report ok, sim_gain and finite cases with exact identifiers. No simulation writes outside designated outputs. Never operate on unrelated jobs.

@@ -207,6 +207,9 @@ class ClaudeHostAdapter(HostAdapter):
             "description": parsed.description,
             "tools": compiled_tools,
         }
+        # Omitting tools lets Claude inherit the caller's existing permissions and MCP servers.
+        if parsed.raw_frontmatter.get("inherit_claude_tools") is True:
+            del fm["tools"]
         return _format_frontmatter_and_body(fm, parsed.verbatim_body)
 
     def compile_waiter_markdown(self, parsed: ParsedAgentTemplate) -> str:

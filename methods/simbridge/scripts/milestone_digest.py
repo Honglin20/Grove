@@ -159,13 +159,13 @@ def _render_islands_table(islands_board: list[dict[str, Any]]) -> list[str]:
             f"{r.get('fast_sim_n', 0)} / {r.get('simulated_n', 0)}"
         )
         lat_txt = f"{float(r['best_latency_ms']):.3g}ms" if isinstance(r.get("best_latency_ms"), (int, float)) else "—"
-        if isinstance(r.get("best_lat_drop_pct"), (int, float)):
-            lat_txt += f" ({r['best_lat_drop_pct']:+.0f}%)"
-        ac_val = r.get("all_cases_pass")
+        if isinstance(r.get("best_lat_delta_pct"), (int, float)):
+            lat_txt += f" ({r['best_lat_delta_pct']:+.0f}%)"
+        ac_val = r.get("best_all_cases_pass") if r.get("best_model_id") else None
         ac_txt = "全达标" if ac_val is True else ("有退化" if ac_val is False else "—")
         lines.append(
             f"| `{r['id']}` {r.get('short', '')} | {mode} | {funnel} | "
-            f"`{r.get('best_model_id') or '—'}` | {r.get('best_change_tag') or '—'} | "
+            f"`{r.get('best_model_id') or '—'}` | {r.get('rep_change_tag') or '—'} | "
             f"{_fmt(r.get('best_sim_gain'))} | {dm0} | {dwb} | {lat_txt} | {ac_txt} |"
         )
     return lines

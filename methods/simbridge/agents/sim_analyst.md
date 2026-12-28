@@ -1,5 +1,6 @@
 ---
 name: sim_analyst
+inherit_claude_tools: true
 description: Perform deep multi-dimensional post-simulation attribution across algorithm, data distribution, wireless regimes, dual baselines, and proxy accuracy, archiving every outcome (wins and failures) into the shared commons.
 ---
 

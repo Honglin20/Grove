@@ -597,7 +597,8 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
             "ok": True,
             "sim_dir": str(drv.proj_dir / "wireless_sim_repo"),
             "train_cmd": ["python3", "train.py"],
-            "sim_cmd": ["python3", "sim.py"],
+            "sim_cmd": [],
+            "use_sim_skill": True,
             "train_metric": "val_mse",
             "train_direction": "min",
             "sim_metric": "sim_gain_db",
@@ -682,6 +683,8 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
             "anon_artifact_dir": "/tmp/m0_anon",
         },
     )
+    for tick in drv.tasks.list(status="running", name="watch_tick"):
+        drv.done(tick.id, output_json={"live": []})
     pr_tv = next(tv for tv in drv.tasks.list(status="running", name="prereg_eval"))
     skill_acts = drv.done(
         pr_tv.id,
@@ -925,6 +928,11 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
     assert any(isinstance(a, Task) and a.name == "sim_analyze" and a.role == "sim_analyst" for a in ana_acts)
 
     ana1_tv = next(tv for tv in drv.tasks.list(status="running", name="sim_analyze"))
+    retry = drv.done(ana1_tv.id, files={"attribution.json": {}, "attribution.md": ""})
+    assert any(isinstance(a, Task) and a.name == "sim_analyze" for a in retry)
+    assert drv.state["models"]["M001"]["stage"] == "analyzing"
+    assert drv.state["models"]["M001"]["sim_gain"] == 3.45
+    ana1_tv = next(tv for tv in drv.tasks.list(status="running", name="sim_analyze"))
     ms_acts = drv.done(
         ana1_tv.id,
         files={
@@ -1065,6 +1073,8 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
     for d_tv in list(drv.tasks.list(status="running", name="direct")):
         drv.done(d_tv.id, files={"decision.json": {"mode": "dispatch", "actions": []}})
 
+    for sync in drv.tasks.list(status="running", name="cache_sync"):
+        drv.done(sync.id, output_json={"ok": True})
     fin_stats = next(tv for tv in drv.tasks.list(status="running", name="milestone_stats"))
     drv.done(
         fin_stats.id,
@@ -1099,7 +1109,7 @@ def test_user_prompt_skill_mcp_mid_train_early_stop_and_speculative_concurrency(
             "latency_reduction": 0.50,
             "require_all_cases_non_regression": True,
             "train_slots": 0,
-            "sim_slots": 0,
+            "sim_slots": 2,
             "per_island_sim_queue_cap": 0,
             "parallel_scientists": 1,
             "execution_notes": (
@@ -1441,7 +1451,6 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
 
     director_phase = 0
     rejected_m002_once = False
-    fast_sim_runs = 0
 
     deadline = time.monotonic() + 100.0
     while time.monotonic() < deadline:
@@ -1733,32 +1742,7 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
                     )["ok"]
 
             elif role == "sim_monitor":
-                argv_raw = order_md.split("`argv = ", 1)[1].split("`\n", 1)[0]
-                res_path_raw = order_md.split("Read the verified output JSON at:\n   `", 1)[1].split("`", 1)[0]
-                sim_argv = json.loads(argv_raw)
-                is_stage1_fast = "STAGE-1 FAST SENTINEL PROBE" in order_md
-                if is_stage1_fast:
-                    fast_sim_runs += 1
-                subprocess.run(sim_argv, check=True, capture_output=True, text=True)
-                verified = json.loads(Path(res_path_raw).read_text(encoding="utf-8"))
-                if is_stage1_fast:
-                    assert len(verified["cases"]) == 1, "Stage-1 sentinel fast sim must run only 1 sentinel case!"
-                (tdir / "sim_monitor.json").write_text(
-                    json.dumps(
-                        {
-                            "ok": True,
-                            "sim_gain": verified["sim_gain"],
-                            "cases": verified["cases"],
-                            "archive_dir": verified.get("archive_dir", ""),
-                            "health_status": "healthy",
-                            "notes": f"Tier {verified.get('sim_tier')} executed cleanly",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                assert engine.complete_task(
-                    run_id, tid, dispatch_n, status="ok", summary=f"Monitored sim_gain={verified['sim_gain']}"
-                )["ok"]
+                pytest.fail("Local simulation must run as a background script without claiming an agent")
 
             elif role == "sim_analyst":
                 mid = order_md.split("## Post-Simulation Deep Attribution for `", 1)[1].split("`", 1)[0]
@@ -1809,7 +1793,9 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
 
     status = engine.get_status(run_id)
     assert status["status"] == "finished"
-    assert fast_sim_runs >= 3, "All 3 candidates M001..M003 must pass through Stage-1 sentinel fast sim!"
+    for mid in ("M001", "M002", "M003"):
+        assert len(status["state"]["models"][mid]["fast_sim_cases"]) == 1
+        assert (work_dir / "benchmark" / "sim_archive" / mid / "sim_record.json").exists()
     st_data = status["state"]
 
     # 1. Simulation repo remained 100% untouched
@@ -2173,3 +2159,400 @@ def test_first_principles_zero_idle_sim_cluster_coordination_and_pareto_novelty(
     # And M002 (which beat M000 & WB_BASE) is now unlocked as a breakthrough parent eligible for refinement!
     bt_unlocked = [m["id"] for m in st_mod.breakthrough_models(drv.state)]
     assert "M002" in bt_unlocked
+
+
+def _tid(d: _Driver, name: str, mid: str | None = None) -> str:
+    return next(t.id for t in d.tasks.list(name=name, status="running") if not mid or t.meta["model_id"] == mid)
+
+
+def _remote(d: _Driver, *, whitebox: bool = False) -> None:
+    d.start()
+    d.done("t-0001", files={"contract.json": {"use_agent_train": True, "use_sim_skill": True}})
+    d.done(
+        _tid(d, "plumb_check"),
+        output_json={
+            "ok": True,
+            "sim_dir": "",
+            "train_cmd": [],
+            "sim_cmd": [],
+            "use_agent_train": True,
+            "use_sim_skill": True,
+            "run_wb_async": whitebox,
+            "observed_free_devices": 3,
+            "train_metric": "loss",
+            "train_direction": "min",
+            "sim_metric": "gain",
+            "sim_direction": "max",
+            "case_ids": ["A/1", "B/1"],
+        },
+    )
+
+
+def _nas(d: _Driver) -> str:
+    d.done(
+        _tid(d, "direct"),
+        files={
+            "decision.json": {
+                "actions": [
+                    {"type": "propose_model", "island": "arch_nas", "change_tag": "attention"},
+                ]
+            }
+        },
+    )
+    code = _tid(d, "propose")
+    d.done(code, files={"proposal.json": {"change_tag": "attention", "latency_ms": 1.2}})
+    d.done(_tid(d, "cand_check"), output_json={"ok": True, "changed_files": ["model.py"]})
+    return code
+
+
+def test_queued_training_single_poll_resume_cancel_and_repair(tmp_path: Path) -> None:
+    from grove.api import Resumed
+
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": [], "agentic_train": True})
+    _remote(d)
+    for mid in ("M000", "M001"):
+        if mid == "M001":
+            code = _nas(d)
+        d.done(
+            _tid(d, "train_runner", mid),
+            files={
+                "train_result.json": {
+                    "status": "submitted",
+                    "job_id": mid,
+                    "backend": "gpu-a",
+                    "cluster_pools": {"gpu-a": "busy"},
+                }
+            },
+        )
+    assert not list(d.tasks.list(name="train_runner", status="running"))
+    assert len(list(d.tasks.list(name="watch_tick", status="running"))) == 1
+    assert not d.state["models"]["M001"]["full_trained"]
+    d.state = json.loads(json.dumps(d.state))
+    resumed = d.method.on_event(d._ctx(), Resumed(after=30))
+    assert not any(isinstance(a, Task) and a.name in ("watch_tick", "train_runner") for a in resumed)
+
+    d.done(_tid(d, "watch_tick"))
+    observations = {
+        "M000": {"job_id": "M000", "backend": "gpu-a", "status": "running"},
+        "M001": {"job_id": "stale", "backend": "gpu-a", "status": "failed"},
+    }
+    d.done(_tid(d, "inspect_jobs"), files={"observations.json": {"jobs": observations}})
+    assert set(d.state["jobs"]) == {"M000", "M001"}
+    d.done(_tid(d, "watch_tick"))
+    observations["M001"].update(job_id="M001", status="cancel_pending")
+    d.done(_tid(d, "inspect_jobs"), files={"observations.json": {"jobs": observations}})
+    assert d.state["jobs"]["M001"]["status"] == "cancel_pending"
+    d.done(_tid(d, "watch_tick"))
+    observations["M001"].update(status="failed", reason="shape mismatch at encoder.py:28")
+    observations["M000"].update(
+        status="completed", full_trained=True, train_val=0.1, artifact_dir="/tmp/real", anon_artifact_dir="/tmp/anon"
+    )
+    actions = d.done(_tid(d, "inspect_jobs"), files={"observations.json": {"jobs": observations}})
+    repair = next(t for t in actions if isinstance(t, Task) and t.name == "propose")
+    assert repair.workdir["from"] == f"task:{code}" and "shape mismatch" in repair.brief
+    assert d.state["models"]["M002"]["parent"] == "M001"
+    assert d.state["models"]["M001"]["stage"] == "failed"
+    assert not d.state["jobs"]
+    assert _tid(d, "prereg_eval", "M000")
+
+
+def test_backoff_no_busy_loop_and_invalid_receipt_blocks_sim(tmp_path: Path) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": [], "poll_seconds": 7})
+    _remote(d)
+    for seconds in (7, 14):
+        acts = d.done(_tid(d, "train_runner"), files={"train_result.json": {"status": "deferred_no_resource"}})
+        assert not list(d.tasks.list(name="train_runner", status="running"))
+        tick = next(a for a in acts if isinstance(a, Task) and a.name == "watch_tick")
+        assert str(seconds) in tick.argv
+        d.done(_tid(d, "watch_tick"))
+    from grove.api import Attention
+
+    failed = d.done(_tid(d, "train_runner"), files={"train_result.json": {"status": "failed"}})
+    assert all(isinstance(a, Task) for a in failed)
+    archive = next(t for t in d.tasks.list(name="cache_sync") if t.meta["sync_mode"] == "reflection")
+    (notice,) = d.done(archive.id)
+    assert isinstance(notice, Attention) and "Baseline training failed" in notice.message
+    assert not d.state["models"]["M000"]["full_trained"]
+    assert not list(d.tasks.list(name="prereg_eval"))
+
+
+def test_shared_quota_and_case_manifest(tmp_path: Path) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": [], "sim_slots": 1})
+    _remote(d, whitebox=True)
+    d.done(
+        _tid(d, "train_runner"),
+        files={
+            "train_result.json": {
+                "status": "completed",
+                "full_trained": True,
+                "train_val": 0.1,
+                "artifact_dir": "/tmp/art",
+                "anon_artifact_dir": "/tmp/anon",
+            }
+        },
+    )
+    d.done(_tid(d, "prereg_eval"), output_json={"script_scores": {}})
+    assert not list(d.tasks.list(name="sim_monitor"))
+    d.done(
+        _tid(d, "wb_sim"),
+        files={
+            "sim_monitor.json": {
+                "ok": True,
+                "sim_gain": 1.0,
+                "cases": {"A/1": 1.0, "B/1": 1.0},
+            }
+        },
+    )
+    d.done(
+        _tid(d, "sim_monitor"),
+        files={
+            "sim_monitor.json": {
+                "ok": True,
+                "sim_gain": 2.0,
+                "cases": {"A/1": 2.0},
+            }
+        },
+    )
+    assert d.state["models"]["M000"]["stage"] == "failed"
+    assert "sim_gain" not in d.state["models"]["M000"]
+    base = {"cases": {"A/1": 2.0, "B/1": 2.0}}
+    partial = {"cases": {"A/1": 2.1}}
+    assert not _load_sub("islands")._all_cases_pass_vs_m0(partial, base, "max")
+    d.state["models"]["M000"].update(base)
+    assert not _load_sub("state").case_regression_summary(d.state, partial)["all_non_regressing"]
+
+
+def test_simulation_capacity_learns_from_running_not_tickets(tmp_path: Path) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": []})
+    _remote(d, whitebox=True)
+    receipt = {"status": "submitted", "backend": "sim", "job_id": "w"}
+    d.done(_tid(d, "wb_sim"), files={"sim_monitor.json": receipt})
+    assert d.state["capacity"]["window"] == 1
+    d.done(_tid(d, "watch_tick"))
+    receipt.update(status="running")
+    d.done(_tid(d, "inspect_jobs"), files={"observations.json": {"jobs": {"WB_BASE": receipt}}})
+    assert d.state["capacity"]["window"] == 2
+    d.done(
+        _tid(d, "train_runner"),
+        files={
+            "train_result.json": {
+                "status": "completed",
+                "full_trained": True,
+                "train_val": 0.1,
+                "artifact_dir": "/tmp/art",
+                "anon_artifact_dir": "/tmp/anon",
+            }
+        },
+    )
+    d.done(_tid(d, "prereg_eval"), output_json={"script_scores": {}})
+    queued = {"status": "queued", "backend": "sim", "job_id": "a"}
+    d.done(_tid(d, "sim_monitor"), files={"sim_monitor.json": queued})
+    assert d.state["capacity"]["window"] == 1
+    assert set(d.state["jobs"]) == {"M000", "WB_BASE"}
+    d.done(_tid(d, "watch_tick"))
+    for item in (queued, receipt):
+        item.update(status="completed", ok=True, cases={"A/1": 1, "B/1": 2}, sim_gain=1.5)
+    d.done(_tid(d, "inspect_jobs"), files={"observations.json": {"jobs": {"WB_BASE": receipt, "M000": queued}}})
+    assert d.state["models"]["M000"]["stage"] == "simulated"
+    assert not d.state["jobs"] and not d.state["wb_sim_busy"]
+
+
+def test_concurrent_archive_keeps_every_result(tmp_path: Path) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    def store(i: int) -> None:
+        payload = {"id": f"M00{i}", "cases": {"A/1": i}, "sim_gain": i}
+        subprocess.run(
+            [
+                sys.executable,
+                str(SIMBRIDGE_DIR / "scripts" / "cache_sync.py"),
+                "--mode",
+                "sim_record",
+                "--work-dir",
+                str(tmp_path),
+                "--project-dir",
+                str(tmp_path),
+                "--out",
+                str(tmp_path / f"{i}.json"),
+            ],
+            env={**os.environ, "SIMBRIDGE_SYNC_JSON": json.dumps(payload)},
+            check=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(store, range(1, 5)))
+    board = tmp_path / "benchmark"
+    rows = json.loads((board / "public_ledger.json").read_text(encoding="utf-8"))["models"]
+    assert {item["id"] for item in rows} == {f"M00{i}" for i in range(1, 5)}
+    for item in rows:
+        assert json.loads((board / "sim_archive" / item["id"] / "sim_record.json").read_text()) == item
+
+
+def test_claude_tools_inherited_only_when_requested() -> None:
+    adapter = get_host_adapter(HostName.CLAUDE)
+    for src in load_method(REPO_ROOT, "simbridge").agent_files:
+        parsed = split_agent_frontmatter(src.read_text(encoding="utf-8"), fallback_name=src.stem)
+        compiled = adapter.compile_agent_markdown("simbridge", parsed)
+        assert "tools" not in yaml.safe_load(compiled.split("---")[1])
+    legacy = split_agent_frontmatter("# Example", fallback_name="x")
+    assert "mcp__grove__grove_watch" in adapter.compile_agent_markdown("other", legacy)
+
+
+def test_runtime_one_agent_can_design_while_training_is_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
+    proj = tmp_path / "single"
+    shutil.copytree(EXAMPLE_DIR, proj)
+    config = yaml.safe_load((proj / "grove.yml").read_text(encoding="utf-8"))
+    config["run"] = {"max_parallel": 1}
+    config["inputs"].update(
+        agentic_train=True,
+        parallel_scientists=1,
+        poll_seconds=20,
+        sim_wb_baseline={"sim_gain": 1.0, "cases": {"A": 1.0}},
+    )
+    (proj / "grove.yml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    for args in (["init"], ["config", "user.email", "sb@grove.local"], ["config", "user.name", "Grove"]):
+        subprocess.run(["git", *args], cwd=proj, capture_output=True, check=True)
+    _git_commit_all(proj, "simbridge single slot")
+    engine = RuntimeEngine(proj)
+    run = engine.start_or_resume()["run_id"]
+    try:
+        cfg = json.loads((proj / ".grove" / "runs" / run / "config.json").read_text(encoding="utf-8"))
+        assert "wireless_sim_repo" in cfg["run"]["workspace"]["protected_paths"]
+        limit = time.monotonic() + 55
+        submitted = False
+        while time.monotonic() < limit:
+            step = engine.next_step(run)
+            if not step.get("dispatch"):
+                engine.wait_for_change(run, seconds=0.2)
+                continue
+            (disp,) = step["dispatch"]
+            order = proj / disp["order_path"]
+            text = order.read_text(encoding="utf-8")
+            header = parse_order_header(text)
+            assert header
+            role = header["role"]
+            if role == "architect":
+                state = engine.get_status(run)["state"]
+                assert state["jobs"]["M000"]["job_id"] == "pending-42"
+                assert state["models"]["M000"]["stage"] == "training"
+                assert state["models"]["M001"]["island"] == "arch_nas"
+                return
+            if role == "train_runner":
+                assert not submitted and "submission" in text.lower()
+                submitted = True
+                files = {"train_result.json": {"status": "running", "backend": "test", "job_id": "pending-42"}}
+            elif role == "domain_analyst":
+                files = {"domain_background.md": "# Channel", "domain_map.json": {"summary": "Channel"}}
+            elif role == "scientist":
+                files = {"lab_note.md": "# Test", "outcome.json": {"summary": "Explore"}}
+            elif role == "director":
+                files = {"decision.json": {"actions": [{"type": "propose_model", "island": "arch_nas"}]}}
+            else:
+                pytest.fail(f"Unexpected agent {role}")
+            for name, data in files.items():
+                (order.parent / name).write_text(json.dumps(data), encoding="utf-8")
+            assert engine.complete_task(run, disp["task_id"], int(header["dispatch"]), status="ok", summary=role)["ok"]
+        pytest.fail("No design work dispatched while training")
+    finally:
+        engine.control_run(run, action="stop")
+
+
+def test_local_early_stop_targets_only_this_training_attempt(tmp_path: Path) -> None:
+    import os
+
+    live = tmp_path / "models/M007/train-2"
+    out = tmp_path / "out.json"
+    cmd = [sys.executable, "-u", "-c", "import time;print('epoch=9');time.sleep(40)"]
+    env = {**os.environ, "SIMBRIDGE_TRAIN_CMD": json.dumps(cmd), "SIMBRIDGE_ATTEMPT": "train-2"}
+    args = [
+        sys.executable,
+        str(SIMBRIDGE_DIR / "scripts/run_train.py"),
+        "--vault-dir",
+        str(tmp_path),
+        "--model-id",
+        "M007",
+        "--out",
+        str(out),
+    ]
+    with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True) as proc:
+        assert proc.stdout.readline().strip() == "epoch=9"
+        (live / "stop.request").write_text("diverged", encoding="utf-8")
+        assert proc.wait(timeout=12) == 0
+    assert json.loads(out.read_text()) == {"status": "early_stopped", "reason": "diverged"}
+    assert (live / "done").exists()
+
+
+def test_mixed_placement_uses_only_chosen_device(tmp_path: Path) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": [], "agentic_train": True})
+    _remote(d)
+    d.state["plumb"]["train_cmd"] = ["python", "train.py"]
+    pick = {"status": "local", "backend": "local-npu", "accelerator": "npu", "device": "4"}
+    actions = d.done(_tid(d, "train_runner"), files={"train_result.json": pick})
+    script = next(a for a in actions if isinstance(a, Task) and a.name == "model_train")
+    assert script.kind == "script" and script.env["ASCEND_RT_VISIBLE_DEVICES"] == "4"
+    assert script.env["SIMBRIDGE_LOCAL_CLAIM"] == "local-npu" and "CUDA_VISIBLE_DEVICES" not in script.env
+    job = d.state["jobs"]["M000"]
+    assert job["backend"] == "local-npu" and job["device"] == "4"
+    d.done(_tid(d, "watch_tick"), output_json={"live": [job["local"]]})
+    obs = {"M000": {"status": "completed", "backend": "local-npu", "job_id": job["job_id"], "progress": "epoch 3"}}
+    d.done(_tid(d, "inspect_jobs"), files={"observations.json": {"jobs": obs}})
+    assert d.state["jobs"]["M000"]["progress"] == "epoch 3"
+    assert not d.state["models"]["M000"]["full_trained"]
+
+
+def test_lost_receipt_must_match_original_key_and_backend(tmp_path: Path) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": []})
+    _remote(d)
+    d.done(_tid(d, "train_runner"), files={"train_result.json": {"status": "unknown", "backend": "gpu-a"}})
+    key = d.state["jobs"]["M000"]["submission_key"]
+    for backend in ("gpu-b", "gpu-a"):
+        d.done(_tid(d, "watch_tick"))
+        obs = {"M000": {"status": "running", "backend": backend, "job_id": "recovered", "submission_key": key}}
+        d.done(_tid(d, "inspect_jobs"), files={"observations.json": {"jobs": obs}})
+        assert d.state["jobs"]["M000"]["job_id"] == ("" if backend == "gpu-b" else "recovered")
+        assert not list(d.tasks.list(name="train_runner", status="running"))
+
+
+def test_capacity_cache_scoped_to_simulation_version(tmp_path: Path) -> None:
+    import os
+
+    script_dir = SIMBRIDGE_DIR / "scripts"
+
+    def plumb(version: str) -> dict:
+        target = tmp_path / "plumb.json"
+        cmd = [
+            sys.executable,
+            str(script_dir / "plumb_check.py"),
+            "--project-dir",
+            str(tmp_path),
+            "--work-dir",
+            str(tmp_path / "work"),
+            "--vault-dir",
+            str(tmp_path / "vault"),
+            "--out",
+            str(target),
+        ]
+        cfg = {"execution_notes": "training and simulation mcp", "simulation_version": version, "case_ids": ["a/1"]}
+        subprocess.run(cmd, env={**os.environ, "SIMBRIDGE_CFG_JSON": json.dumps(cfg)}, check=True)
+        return json.loads(target.read_text(encoding="utf-8"))
+
+    first = plumb("v1")
+    assert first["stable_sim_slots"] == 1
+    payload = {"stable": 3, "seq": 1, "signature": first["signature"]}
+    cmd = [
+        sys.executable,
+        str(script_dir / "cache_sync.py"),
+        "--mode",
+        "capacity",
+        "--project-dir",
+        str(tmp_path),
+        "--work-dir",
+        str(tmp_path / "work"),
+        "--out",
+        str(tmp_path / "capacity-out.json"),
+    ]
+    subprocess.run(cmd, env={**os.environ, "SIMBRIDGE_SYNC_JSON": json.dumps(payload)}, check=True)
+    assert plumb("v1")["stable_sim_slots"] == 3
+    assert plumb("v2")["stable_sim_slots"] == 1

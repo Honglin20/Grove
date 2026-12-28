@@ -17,7 +17,7 @@ constraints:
   - "若配置了本地仿真工程目录（sim_dir），该目录全程只读保护；若通过仿真 Skill（如 dl-sim）执行则无需本地 sim_dir"
   - "各岛 Git 代码分支严格岛内树隔离，跨岛共享仅通过只读公共阅览室（commons/bulletin.md）、产物快照库（commons/bundles/）与共享业务背景（domain_background.md）"
 
-recommended_max_parallel: "多卡/多服务器 GPU·NPU 或远程 MCP 不限并发场景建议设为 12~24+（有资源即并发扩展各岛演化树）；单机环境建议 6~8"
+recommended_max_parallel: "按 Claude 可用名额设置，1 个也能交替先提交再巡检。多名额可并行设计。训练卡和仿真容量单独管理。"
 
 notes: accept
 
@@ -141,14 +141,26 @@ inputs:
     type: integer
     default: 0
     description: 同时在飞的模型训练槽位上限（0 = 不限卡数与并发，有资源即并发启动，适合多服务器/远程 NPU/TRAINMCP；> 0 时按槽位限流）
+  poll_seconds:
+    type: integer
+    default: 60
+    description: 后台批量复查作业的间隔秒数，设备忙时逐步退避，代理不驻留等待。
+  case_ids:
+    type: array
+    default: []
+    description: 冻结的全量场景/Case 唯一标识列表，留空时由接口勘察或基线确定。
+  simulation_version:
+    type: string
+    default: ""
+    description: 本次任务数据和仿真环境版本，用于隔离基线缓存。远程环境请填写或由勘察角色提供。
   sim_slots:
     type: integer
     default: 0
-    description: 同时在飞的真实仿真槽位上限（0 = 弹性不限并发；> 0 时按槽位限流）
+    description: 同时在飞的真实仿真槽位上限（0 = 通过真实实验自适应探测；> 0 时设固定上限，含白盒基线）
   per_island_sim_queue_cap:
     type: integer
     default: 0
-    description: 单岛在途仿真上限（0 = 不硬卡单岛并发，由跨岛公平赤字轮转调度防饿死；> 0 时限制单岛在途数）
+    description: 单岛在途仿真上限（0 = 不硬卡单岛并发，按历史份额排序；> 0 时限制单岛在途数）
   max_gate_rejections:
     type: integer
     default: 2

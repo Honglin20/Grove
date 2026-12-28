@@ -28,7 +28,9 @@ from grove.api import (
 )
 
 from . import briefs, charter, islands, panels, scoring
+from . import operations as ops
 from . import state as st
+from .lifecycle import JobLifecycle
 
 _REPORT_NOTE_TRIGGERS = ("[report]", "阶段报告", "立即汇报", "milestone report")
 _FINISH_NOTE_TRIGGERS = ("[finish]", "收尾", "结束并出报告", "wrap up", "stop and report")
@@ -205,10 +207,17 @@ def _milestone_snapshot(state: dict[str, Any], prev_sim_count: int) -> dict[str,
     )
 
 
-class SimBridge(Method):
+class SimBridge(JobLifecycle, Method):
     """High-concurrency 7-island speculative tree search, early-stop full-train, staged sim & Proxy state machine."""
 
+    protected_path_inputs = ("sim_dir",)
+
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
+        if ctx.state:
+            ctx.state.setdefault("jobs", {})
+            ctx.state.setdefault("case_ids", sorted((st.baseline_model(ctx.state) or {}).get("cases", {})))
+            ctx.state.setdefault("capacity", {"window": 1, "peak": 0, "stable": 1})
+            ctx.state["cfg"].setdefault("poll_seconds", 60)
         if isinstance(event, Started):
             actions = self._on_started(ctx)
         elif isinstance(event, Resumed):
@@ -225,6 +234,18 @@ class SimBridge(Method):
                 actions.extend(self._pump(ctx))
         else:
             return []
+        cap = ctx.state["capacity"]
+        if cap.pop("dirty", False):
+            payload = {**cap, "signature": ctx.state["plumb"].get("signature")}
+            actions.append(self._make_cache_sync_task(ctx, mode="capacity", payload=payload))
+        # Grove accepts an Attention only as a standalone action. Let archive tasks
+        # from this batch finish before requesting human intervention.
+        issues = [a.message for a in actions if isinstance(a, Attention)]
+        if issues:
+            ctx.state["pending_attention"] = "\n".join(issues)
+            actions = [a for a in actions if isinstance(a, Task)]
+        if ctx.state.get("pending_attention") and not actions:
+            actions = [Attention(ctx.state.pop("pending_attention"))]
         panels.publish_all(ctx)
         return actions
 
@@ -349,6 +370,7 @@ class SimBridge(Method):
             title="同步共享业务背景与跨Run基线缓存",
             argv=argv,
             timeout="3m",
+            max_retries=2,
             env=env,
             meta={"node_id": node_id, "sync_mode": mode},
         )
@@ -427,7 +449,7 @@ class SimBridge(Method):
             ),
             deliverables=["proposal.json"],
             workdir=wdir,
-            meta={"model_id": model["id"], "island": isl_id},
+            meta={"model_id": model["id"], "island": isl_id, "dispatch_priority": 60 if error_hint else 0},
         )
 
     def _make_cand_check_task(self, ctx: ContextProtocol, model: dict[str, Any]) -> Task:
@@ -437,6 +459,10 @@ class SimBridge(Method):
         plumb = s["plumb"]
         isl_id = str(model.get("island") or "arch_nas")
         allowed = islands.island_editable_scope(cfg, isl_id)
+        sim_path = Path(plumb["sim_dir"]) if plumb.get("sim_dir") else None
+        readonly = ""
+        if sim_path and sim_path.is_relative_to(ctx.paths.project_dir):
+            readonly = str(sim_path.relative_to(ctx.paths.project_dir))
         pack_direct = not bool(model.get("needs_train", True)) or bool(model.get("skip_train"))
         lat_cmd = plumb.get("latency_cmd") or cfg.get("latency_cmd") or []
         reported_lat = float(model["latency_ms"]) if scoring.is_num(model.get("latency_ms")) else 0.0
@@ -469,6 +495,7 @@ class SimBridge(Method):
             ],
             timeout="10m",
             env={
+                "SIMBRIDGE_READONLY": readonly,
                 "SIMBRIDGE_EDITABLE_JSON": json.dumps(allowed, ensure_ascii=False),
                 "SIMBRIDGE_LATENCY_CMD": json.dumps(lat_cmd, ensure_ascii=False),
                 "SIMBRIDGE_REPORTED_LATENCY_MS": str(reported_lat),
@@ -486,7 +513,10 @@ class SimBridge(Method):
         code_tid = model.get("code_task")
         use_agent_train = bool(plumb.get("use_agent_train") or cfg.get("agentic_train") or not plumb.get("train_cmd"))
 
-        if use_agent_train and not cfg["train_resources"]:
+        model["attempt"] = model.get("attempt", 0) + 1
+        attempt = f"train-{model['attempt']}"
+        model["submission_key"] = f"{ctx.paths.run_dir.name}/{mid}/{attempt}"
+        if use_agent_train:
             m_vault = Path(_vault_dir(ctx)) / "models" / mid
             art_dir = str(m_vault / "train_out" / "artifact")
             anon_dir = str(m_vault / "anon_artifact")
@@ -518,7 +548,7 @@ class SimBridge(Method):
                 kind="agent",
                 name="train_runner",
                 role="train_runner",
-                title=f"完整训练与盘中盯盘早停 {mid} · {model.get('change_tag') or model.get('title', '')}",
+                title=f"提交训练并登记作业 {mid} · {model.get('change_tag') or model.get('title', '')}",
                 brief=briefs.train_runner_brief(
                     ctx,
                     model,
@@ -529,18 +559,38 @@ class SimBridge(Method):
                     cluster_claim_script=_script_path(ctx, "cluster_claim.py"),
                 ),
                 deliverables=["train_result.json"],
-                timeout=cfg["train_timeout"],
+                timeout="10m",
                 env={
                     "SIMBRIDGE_TRAIN_CMD": json.dumps(plumb.get("train_cmd") or [], ensure_ascii=False),
                     "SIMBRIDGE_TRAIN_METRIC": str(plumb.get("train_metric") or ""),
                     "SIMBRIDGE_ISLAND": str(model.get("island") or "baseline"),
                     "SIMBRIDGE_TITLE": str(model.get("change_tag") or model.get("title") or mid),
                 },
-                meta={"model_id": mid, "island": str(model.get("island") or "baseline")},
+                meta={"model_id": mid, "island": str(model.get("island") or "baseline"), "dispatch_priority": 25},
                 **w_kw,
             )
 
-        res = cfg["train_resources"] or None
+        return self._local_train(ctx, model)
+
+    def _local_train(self, ctx: ContextProtocol, model: dict[str, Any], placement: Mapping | None = None) -> Task:
+        cfg = ctx.state["cfg"]
+        plumb = ctx.state["plumb"]
+        code_tid = model.get("code_task")
+        mid = model["id"]
+        attempt = f"train-{model['attempt']}"
+        ops.local_job(ctx, model, attempt)
+        device_env = {}
+        if placement:
+            device = str(placement["device"])
+            accelerator = str(placement["accelerator"])
+            variable = "CUDA_VISIBLE_DEVICES" if accelerator == "gpu" else "ASCEND_RT_VISIBLE_DEVICES"
+            device_env = {
+                variable: device,
+                "SIMBRIDGE_DEVICE": device,
+                "SIMBRIDGE_LOCAL_CLAIM": str(placement["backend"]),
+            }
+            ctx.state["jobs"][mid].update(device=device, backend=str(placement["backend"]))
+        res = None if placement else cfg["train_resources"] or None
         kwargs: dict[str, Any] = {"cwd": f"task:{code_tid}"} if code_tid else {"workdir": {"from": "HEAD"}}
         return Task(
             kind="script",
@@ -564,6 +614,8 @@ class SimBridge(Method):
             timeout=cfg["train_timeout"],
             watch={"abort_regex": [r"CUDA out of memory", r"NaN detected"]},
             env={
+                **device_env,
+                "SIMBRIDGE_ATTEMPT": attempt,
                 "SIMBRIDGE_TRAIN_CMD": json.dumps(plumb["train_cmd"], ensure_ascii=False),
                 "SIMBRIDGE_TRAIN_METRIC": str(plumb["train_metric"]),
                 "SIMBRIDGE_ISLAND": str(model.get("island") or "baseline"),
@@ -665,11 +717,12 @@ class SimBridge(Method):
         sim_tier = "fast" if is_fast else "full"
         sentinels = st.pick_sentinel_cases(ctx.state) if is_fast else []
         sim_job = self._sim_job_dict(ctx, model, sim_tier=sim_tier, sentinel_cases=sentinels)
-        out_name = "fast_sim_verified.json" if is_fast else "sim_verified.json"
-        sim_res_path = str(Path(_vault_dir(ctx)) / "models" / mid / out_name)
         has_local_cmd = bool(plumb.get("sim_cmd")) and not bool(plumb.get("use_sim_skill"))
 
-        if cfg["sim_resources"] and has_local_cmd:
+        model["expected_cases"] = sentinels if is_fast else ctx.state["case_ids"]
+        model["sim_attempt"] = model.get("sim_attempt", 0) + 1
+        model["submission_key"] = f"{ctx.paths.run_dir.name}/{mid}/{sim_tier}-{model['sim_attempt']}"
+        if has_local_cmd:
             model["stage"] = "fast_simulating" if is_fast else "simulating"
             return Task(
                 kind="script",
@@ -699,39 +752,13 @@ class SimBridge(Method):
                     "--out",
                     "$OUTPUT_JSON",
                 ],
-                resources=cfg["sim_resources"],
+                resources=cfg["sim_resources"] or None,
                 timeout=cfg["sim_timeout"],
                 env={"SIMBRIDGE_SIM_JOB_JSON": json.dumps(sim_job, ensure_ascii=False)},
                 meta={"model_id": mid, "island": str(model.get("island") or "baseline"), "sim_tier": sim_tier},
             )
 
         model["stage"] = "fast_simulating" if is_fast else "monitoring"
-        sim_argv = (
-            [
-                sys.executable,
-                _script_path(ctx, "run_sim.py"),
-                "--model-id",
-                mid,
-                "--sim-dir",
-                str(plumb.get("sim_dir") or ""),
-                "--project-dir",
-                str(ctx.paths.project_dir),
-                "--vault-dir",
-                _vault_dir(ctx),
-                "--work-dir",
-                str(ctx.paths.work_dir),
-                "--sim-tier",
-                sim_tier,
-                "--cases",
-                ",".join(sentinels),
-                "--job-spec",
-                json.dumps(sim_job, ensure_ascii=False),
-                "--out",
-                sim_res_path,
-            ]
-            if has_local_cmd
-            else []
-        )
         return Task(
             kind="agent",
             name="sim_fast" if is_fast else "sim_monitor",
@@ -746,13 +773,16 @@ class SimBridge(Method):
                 model,
                 sim_tier=sim_tier,
                 sentinel_cases=sentinels,
-                sim_argv=sim_argv,
-                sim_result_path=sim_res_path,
             ),
             deliverables=["sim_monitor.json"],
-            timeout=cfg["sim_timeout"],
+            timeout="10m",
             env={"SIMBRIDGE_SIM_JOB_JSON": json.dumps(sim_job, ensure_ascii=False)},
-            meta={"model_id": mid, "island": str(model.get("island") or "baseline"), "sim_tier": sim_tier},
+            meta={
+                "model_id": mid,
+                "island": str(model.get("island") or "baseline"),
+                "sim_tier": sim_tier,
+                "dispatch_priority": 30,
+            },
         )
 
     def _make_sim_analyze_task(self, ctx: ContextProtocol, model: dict[str, Any]) -> Task:
@@ -819,6 +849,7 @@ class SimBridge(Method):
 
     def _make_wb_sim_task(self, ctx: ContextProtocol) -> Task:
         ctx.state["wb_sim_busy"] = True
+        ctx.state["wb_pending"] = False
         return Task(
             kind="agent",
             name="wb_sim",
@@ -826,8 +857,8 @@ class SimBridge(Method):
             title="并行实测仿真内置白盒基线 WB_BASE",
             brief=briefs.wb_sim_brief(ctx),
             deliverables=["sim_monitor.json"],
-            timeout=ctx.state["cfg"]["sim_timeout"],
-            meta={"node_id": "plumb"},
+            timeout="10m",
+            meta={"node_id": "plumb", "dispatch_priority": 20},
         )
 
     # ------------------------------------------------------------------
@@ -840,9 +871,15 @@ class SimBridge(Method):
             return [self._make_plumb_check_task(ctx, str(ev.task.dir / "contract.json"))]
         if name == "cache_sync":
             return []
+        if name == "watch_tick":
+            live = list(ev.output_json.get("live", [])) if ev.task.meta.get("local_only") else None
+            return ops.inspect_jobs(ctx, live)
+        if name == "inspect_jobs":
+            return self._done_inspection(ctx, ev)
+        if name in ("train_runner", "sim_fast", "model_sim", "sim_monitor", "wb_sim"):
+            return self._submission(ctx, ev)
         table = {
             "plumb_check": self._done_plumb_check,
-            "wb_sim": self._done_wb_sim,
             "domain_survey": self._done_domain_survey,
             "explore": self._done_explore,
             "proxy_backfill": self._done_backfill,
@@ -850,13 +887,9 @@ class SimBridge(Method):
             "propose": self._done_propose,
             "cand_check": self._done_cand_check,
             "model_train": self._done_train,
-            "train_runner": self._done_train_runner,
             "prereg_eval": self._done_prereg_eval,
             "prereg_skill": self._done_prereg_skill,
             "sim_gate": self._done_sim_gate,
-            "sim_fast": self._done_sim_fast,
-            "model_sim": self._done_sim_execution,
-            "sim_monitor": self._done_sim_execution,
             "sim_analyze": self._done_sim_analyze,
             "milestone_stats": self._done_milestone,
             "milestone_report": self._done_milestone,
@@ -883,6 +916,18 @@ class SimBridge(Method):
             s["cluster"]["saturated"] = int(obs_free) == 0
 
         s["plumb"] = {**o, "ready": True, "attempts": s["plumb"]["attempts"]}
+        stable = int(o.get("stable_sim_slots") or 1)
+        s["capacity"].update(window=stable, stable=stable)
+        s["case_ids"] = list(s["cfg"].get("case_ids") or o.get("case_ids") or [])
+        for ref in (cached_m0, s.get("wb_baseline")):
+            cases = (ref or {}).get("cases") or {}
+            if cases and s["case_ids"] and set(cases) != set(s["case_ids"]):
+                return [Attention("Cached baseline case IDs differ from the frozen simulation manifest.")]
+            if cases:
+                s["case_ids"] = sorted(cases)
+        ops.resources(s, o, ctx.wall_seconds)
+        if s["cluster"]["saturated"]:
+            s["cluster"]["probe"] = True
         s["phase"] = "co_evolving"
         s["wake_director"] = True
 
@@ -907,11 +952,9 @@ class SimBridge(Method):
             return [self._make_wb_sim_task(ctx)]
         return []
 
-    def _done_wb_sim(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
+    def _done_wb_sim(self, ctx: ContextProtocol, rep: Mapping) -> list[Action]:
         s = ctx.state
         s["wb_sim_busy"] = False
-        rep = ev.json("sim_monitor.json", default={})
-        rep = rep if isinstance(rep, Mapping) else {}
         if scoring.is_num(rep.get("sim_gain")):
             wb_payload = {
                 "ready": True,
@@ -1140,7 +1183,7 @@ class SimBridge(Method):
             s["empty_direct"] = 0
             return []
         s["empty_direct"] = int(s.get("empty_direct") or 0) + 1
-        if s["empty_direct"] >= 2:
+        if s["empty_direct"] >= 2 and not (s["jobs"] or s.get("watch_pending")):
             return [Attention("Director emitted no actions for 2 consecutive turns while pools were open.")]
         return []
 
@@ -1336,8 +1379,18 @@ class SimBridge(Method):
         s = ctx.state
         s["cluster"]["saturated"] = False
         mid = str(ev.task.meta["model_id"])
+        s["jobs"].pop(mid, None)
         m = s["models"][mid]
         o = ev.output_json if isinstance(ev.output_json, Mapping) else {}
+        if o.get("status") == "early_stopped":
+            return self._done_train_runner(ctx, ev, mid, o)
+        if (
+            o.get("ok") is not True
+            or not scoring.is_num(o.get("train_val"))
+            or not o.get("artifact_dir")
+            or not o.get("anon_artifact_dir")
+        ):
+            return self._training_failure(ctx, m, "Missing verified training result")
         m["train_val"] = float(o["train_val"])
         m["full_trained"] = True
         m["artifact_dir"] = str(o["artifact_dir"])
@@ -1348,19 +1401,27 @@ class SimBridge(Method):
             s["plumb"]["train_metric"] = str(o["train_metric"])
         return [self._make_prereg_task(ctx, m)]
 
-    def _done_train_runner(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
+    def _done_train_runner(self, ctx: ContextProtocol, ev: TaskDone, mid: str, res: Mapping) -> list[Action]:
         s = ctx.state
-        mid = str(ev.task.meta["model_id"])
         m = s["models"][mid]
-        res = ev.json("train_result.json", default={})
-        res = res if isinstance(res, Mapping) else {}
         if scoring.is_num(res.get("latency_ms")) and float(res["latency_ms"]) > 0.0:
             m["latency_ms"] = float(res["latency_ms"])
         if scoring.is_num(res.get("observed_free_devices")) and int(res["observed_free_devices"]) >= 0:
             s["cluster"]["observed_free_slots"] = int(res["observed_free_devices"])
 
-        status = str(res.get("status") or "completed").strip().lower()
-        if status in ("deferred", "deferred_no_resource", "resource_busy"):
+        status = str(res.get("status") or "").strip().lower()
+        if status == "local":
+            if not (
+                s["plumb"].get("train_cmd")
+                and res.get("backend")
+                and str(res.get("device", "")).isdigit()
+                and res.get("accelerator") in ("gpu", "npu")
+            ):
+                return [Attention(f"Invalid local placement for {mid}. Check device, backend and training command.")]
+            s["cluster"].update(saturated=False, defer_count=0)
+            return [self._local_train(ctx, m, res)]
+        if status in ops.DEFERRED:
+            s["cluster"]["probe"] = False
             m["stage"] = "ready_train"
             s["cluster"]["saturated"] = True
             s["cluster"]["observed_free_slots"] = 0
@@ -1375,7 +1436,7 @@ class SimBridge(Method):
             return []
 
         s["cluster"]["saturated"] = False
-        if status in ("early_stopped", "killed", "aborted") or res.get("full_trained") is False:
+        if status in ("early_stopped", "killed", "aborted", "cancelled"):
             m["stage"] = "early_stopped"
             m["full_trained"] = False
             m["early_stop_reason"] = str(res.get("reason") or ev.summary or "Early-stopped mid-training")[:220]
@@ -1386,14 +1447,23 @@ class SimBridge(Method):
                 f"{mid} [{m.get('island')}] early-stopped to free GPU/NPU: {m['early_stop_reason']}"
                 + (f" | insight={insight}" if insight else ""),
             )
-            return []
-
-        m_vault = Path(_vault_dir(ctx)) / "models" / mid
-        m["full_trained"] = True
-        if scoring.is_num(res.get("train_val")):
-            m["train_val"] = float(res["train_val"])
-        m["artifact_dir"] = str(res.get("artifact_dir") or (m_vault / "train_out" / "artifact"))
-        m["anon_artifact_dir"] = str(res.get("anon_artifact_dir") or (m_vault / "anon_artifact"))
+            m["analysis_summary"] = f"{m['early_stop_reason']} {insight}"
+            return self._reflection(ctx, m, "early_stop")
+        if (
+            status != "completed"
+            or res.get("ok") is False
+            or res.get("full_trained") is not True
+            or not scoring.is_num(res.get("train_val"))
+            or not res.get("artifact_dir")
+            or not res.get("anon_artifact_dir")
+        ):
+            return self._training_failure(ctx, m, str(res.get("reason") or "Unverified full training receipt"))
+        m.update(
+            full_trained=True,
+            train_val=float(res["train_val"]),
+            artifact_dir=str(res["artifact_dir"]),
+            anon_artifact_dir=str(res["anon_artifact_dir"]),
+        )
         return [self._make_prereg_task(ctx, m)]
 
     def _enter_gate_or_sim(self, ctx: ContextProtocol, m: dict[str, Any]) -> list[Action]:
@@ -1454,11 +1524,11 @@ class SimBridge(Method):
         m = s["models"][mid]
         gd = ev.json("gate_decision.json", default={})
         gd = gd if isinstance(gd, Mapping) else {}
-        decision = str(gd.get("decision") or "approve").strip().lower()
+        decision = str(gd.get("decision") or "reject").strip().lower()
         reason = str(gd.get("reason") or ev.summary or "Reviewed by sim_gatekeeper").strip()[:240]
         fix = str(gd.get("fix_instructions") or "").strip()[:320]
 
-        if decision == "reject":
+        if decision != "approve":
             m["gate_rejections"] = int(m.get("gate_rejections") or 0) + 1
             m["last_gate_rejection"] = f"{reason}" + (f"\nFix instructions: {fix}" if fix else "")
             if m["gate_rejections"] > int(s["cfg"]["max_gate_rejections"]):
@@ -1486,24 +1556,18 @@ class SimBridge(Method):
             bool(s["cfg"].get("enable_staged_sim", True))
             and bool(st.pick_sentinel_cases(s))
             and (has_case_anchor or sim_busy)
+            and (
+                s["plumb"].get("use_sim_skill")
+                or s["plumb"].get("sim_fast_cmd")
+                or any("{cases}" in tok for tok in s["plumb"].get("sim_cmd", []))
+            )
         )
         m["stage"] = "ready_fast_sim" if use_staged else "ready_sim"
         return []
 
-    def _done_sim_fast(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
+    def _done_sim_fast(self, ctx: ContextProtocol, mid: str, o: Mapping) -> list[Action]:
         s = ctx.state
-        mid = str(ev.task.meta["model_id"])
         m = s["models"][mid]
-        o = (
-            _thaw(ev.json("sim_monitor.json", default={}))
-            if ev.task.kind == "agent"
-            else (_thaw(ev.output_json) if isinstance(ev.output_json, Mapping) else {})
-        )
-        if not isinstance(o, Mapping) or not scoring.is_num(o.get("sim_gain")):
-            m["stage"] = "failed"
-            st.push_notice(s, "fast_sim_invalid", f"{mid} Stage-1 sentinel sim returned no finite sim_gain: {o}")
-            return []
-
         fast_gain = float(o["sim_gain"])
         fast_cases = {str(k): float(v) for k, v in (o.get("cases") or {}).items() if scoring.is_num(v)}
         m["fast_sim_gain"] = fast_gain
@@ -1521,8 +1585,9 @@ class SimBridge(Method):
             recommend_override=rec_override,
         )
         if promote:
+            m["analysis_summary"] = f"哨兵晋级全量仿真 · {promo_reason}"
             m["stage"] = "ready_sim"
-            return []
+            return self._reflection(ctx, m, "sentinel")
 
         m["stage"] = "fast_sim_stopped"
         m["verdict_tag"] = "FAST_STOP"
@@ -1532,23 +1597,11 @@ class SimBridge(Method):
             "fast_sim_stopped",
             f"{mid} [{m.get('island')}] (`{m.get('change_tag')}`) stopped at Stage-1 Sentinel Sim: {promo_reason}",
         )
-        return []
+        return self._reflection(ctx, m, "sentinel")
 
-    def _done_sim_execution(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
+    def _done_sim_execution(self, ctx: ContextProtocol, ev: TaskDone, mid: str, o: Mapping) -> list[Action]:
         s = ctx.state
-        mid = str(ev.task.meta["model_id"])
         m = s["models"][mid]
-        if ev.task.name == "sim_monitor":
-            rep = ev.json("sim_monitor.json", default={})
-            o = _thaw(rep) if isinstance(rep, Mapping) else {}
-        else:
-            o = _thaw(ev.output_json) if isinstance(ev.output_json, Mapping) else {}
-
-        if not scoring.is_num(o.get("sim_gain")):
-            m["stage"] = "failed"
-            st.push_notice(s, "sim_invalid_output", f"{mid} simulation returned no finite sim_gain: {o}")
-            return []
-
         prev_sim_n = len(st.simulated_models(s))
         m["sim_gain"] = float(o["sim_gain"])
         m["cases"] = {str(k): float(v) for k, v in (o.get("cases") or {}).items() if scoring.is_num(v)}
@@ -1600,14 +1653,12 @@ class SimBridge(Method):
             "cases": m["cases"],
             "artifact_dir": m.get("artifact_dir") or "",
         }
-        need_sync = bool(s["plumb"].get("use_sim_skill")) or (mid == "M000" and ev.task.name == "sim_monitor")
-        extra_acts = (
-            [self._make_cache_sync_task(ctx, mode="sim_record", payload=sync_payload, node_id=mid)] if need_sync else []
-        )
+        sync_payload["sim_duration_sec"] = o.get("duration_sec")
+        extra_acts = [self._make_cache_sync_task(ctx, mode="sim_record", payload=sync_payload, node_id=mid)]
 
         if mid == "M000":
             m["verdict_tag"] = "BASELINE"
-            m["analysis_summary"] = f"起始基线实测完成并写入跨Run缓存：{s_met}={charter.fmt_num(m['sim_gain'])}"
+            m["analysis_summary"] = f"起始基线实测完成：{s_met}={charter.fmt_num(m['sim_gain'])}"
             st.push_notice(
                 s,
                 "baseline_simulated",
@@ -1623,8 +1674,10 @@ class SimBridge(Method):
         m = s["models"][mid]
         an = ev.json("attribution.json", default={})
         an = an if isinstance(an, Mapping) else {}
-        m["verdict_tag"] = str(an.get("verdict_tag") or "ARCHIVED")[:24]
-        m["analysis_summary"] = str(an.get("summary") or ev.summary or "Archived to commons")[:280]
+        if any(not isinstance(an.get(k), str) or not an[k].strip() for k in ("summary", "verdict_tag")):
+            return self._analysis_failure(ctx, m, "Missing verdict_tag or summary in attribution.json")
+        m["verdict_tag"] = an["verdict_tag"][:24]
+        m["analysis_summary"] = an["summary"][:280]
         m["island_next_hint"] = str(an.get("island_next_hint") or "")[:240]
         m["proxy_feedback"] = str(an.get("proxy_feedback") or "")[:240]
         m["stage"] = "simulated"
@@ -1648,7 +1701,7 @@ class SimBridge(Method):
         if st.convergence_reached(s):
             s["closing"] = True
             s["finish_reason"] = "target_reached"
-        return []
+        return self._reflection(ctx, m, "attribution", str(ev.task.dir))
 
     def _done_milestone(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
         s = ctx.state
@@ -1713,6 +1766,9 @@ class SimBridge(Method):
         err_str = str(ev.error)
         if name in ("plumb", "plumb_check"):
             return self._retry_or_halt_plumb(ctx, err_str)
+        handled = self._on_operation_failed(ctx, ev)
+        if handled is not None:
+            return handled
         if name == "domain_survey":
             s["domain_bg"]["busy"] = False
             s["domain_bg"]["state"] = "failed"
@@ -1753,23 +1809,36 @@ class SimBridge(Method):
         m = s["models"][mid]
         if name in ("propose", "cand_check"):
             return self._repair_or_fail_model(ctx, m, err_str)
+        if name in ("train_runner", "model_train"):
+            s["jobs"].pop(mid, None)
+            return self._training_failure(ctx, m, f"{err_str} (logs: {ev.task.dir})")
         if name == "sim_gate":
-            use_staged = bool(s["cfg"].get("enable_staged_sim", True)) and bool(st.pick_sentinel_cases(s))
-            m["stage"] = "ready_fast_sim" if use_staged else "ready_sim"
-            m["gate_note"] = f"Gatekeeper fallback-open after agent error: {err_str[:80]}"
-        elif name in ("model_train", "train_runner", "prereg_eval", "sim_fast", "model_sim", "sim_monitor"):
-            m["stage"] = "failed"
+            m["gate_rejections"] += 1
+            if m["gate_rejections"] <= s["cfg"]["max_gate_rejections"]:
+                return [self._make_sim_gate_task(ctx, m)]
+            m.update(stage="failed", gate_note=f"Gate unavailable: {err_str}")
+            st.push_notice(s, "gate_failed", f"{mid} blocked: {err_str}")
+        elif name in ("prereg_eval", "sim_fast", "model_sim", "sim_monitor"):
+            m.update(stage="failed", analysis_summary=err_str[:300])
             st.push_notice(s, f"{name}_failed", f"Candidate {mid} failed in {name}: {err_str}")
+            if mid == "M000":
+                return [Attention(f"Baseline failed in {name}: {err_str}")]
         elif name == "sim_analyze":
-            m["stage"] = "simulated"
-            m["analysis_summary"] = f"Simulation recorded (analyst fallback: {err_str[:80]})"
-            st.push_notice(s, "sim_analyzed_fallback", f"{mid} simulated with sim_gain={m.get('sim_gain')}")
+            return self._analysis_failure(ctx, m, err_str)
         elif name == "prereg_skill":
             pid = str(ev.task.meta["proxy_id"])
             m["pending_skills"] = [x for x in m.get("pending_skills") or () if x != pid]
             if not m["pending_skills"] and m.get("stage") == "prereg":
                 return self._enter_gate_or_sim(ctx, m)
         return []
+
+    def _analysis_failure(self, ctx: ContextProtocol, m: dict, reason: str) -> list[Action]:
+        m["analysis_attempts"] = m.get("analysis_attempts", 0) + 1
+        if m["analysis_attempts"] < ctx.state["cfg"]["max_repair"]:
+            return [self._make_sim_analyze_task(ctx, m)]
+        m.update(stage="analysis_failed", analysis_summary=reason[:300])
+        st.push_notice(ctx.state, "analysis_failed", f"{m['id']} pending review: {reason}")
+        return self._reflection(ctx, m, "analysis_failure")
 
     def _retry_or_halt_plumb(self, ctx: ContextProtocol, error_msg: str) -> list[Action]:
         p = ctx.state["plumb"]
@@ -1807,16 +1876,17 @@ class SimBridge(Method):
 
     def _pump(self, ctx: ContextProtocol) -> list[Action]:
         s = ctx.state
-        if not s["plumb"].get("ready"):
+        if s.get("pending_attention") or not s["plumb"].get("ready"):
             return []
         if s.get("closing"):
-            return self._pump_closing(ctx)
+            return ops.arm(ctx) if s["jobs"] else self._pump_closing(ctx)
 
         out: list[Action] = []
         if s["domain_bg"].get("state") == "queued" and not s["domain_bg"].get("busy"):
             focus = str(s["domain_bg"].pop("focus", "") or "")
             out.append(self._make_domain_task(ctx, focus=focus))
         out.extend(self._pump_models_and_explorations(ctx))
+        out.extend(ops.arm(ctx))
         if st.should_trigger_milestone(s, ctx.wall_seconds):
             out.append(self._make_milestone_stats_task(ctx, is_final=False))
         out.extend(self._pump_director(ctx, already_scheduled=len(out)))
@@ -1827,15 +1897,17 @@ class SimBridge(Method):
         cfg = s["cfg"]
         out: list[Action] = []
 
-        # 1. Dispatch architect code tasks (0 = unlimited per-island concurrency!)
+        # Keep the design queue short. Live experiments do not reserve a design turn.
+        designing = {m["island"] for m in s["models"].values() if m["stage"] == "proposed"}
         isl_cap = int(cfg["per_island_sim_queue_cap"])
         for mid in s["model_order"]:
             m = s["models"][mid]
             if m["stage"] != "need_code":
                 continue
             isl = str(m.get("island") or "")
-            if isl_cap > 0 and isl and islands.island_sim_inflight_count(s, isl) >= isl_cap:
+            if isl in designing or (isl_cap > 0 and isl and islands.island_sim_inflight_count(s, isl) >= isl_cap):
                 continue
+            designing.add(isl)
             out.append(self._make_propose_task(ctx, m))
 
         # 2. Fill GPU/NPU Training Pool (train_slots == 0 means UNLIMITED elastic parallel launches!)
@@ -1843,26 +1915,17 @@ class SimBridge(Method):
         running_train = sum(1 for m in s["models"].values() if m["stage"] == "training")
         cluster_sat = bool((s.get("cluster") or {}).get("saturated"))
         for mid in s["model_order"]:
-            if cluster_sat and running_train > 0:
+            if cluster_sat and not s["cluster"].get("probe"):
                 break
             if train_cap > 0 and running_train >= train_cap:
                 break
             m = s["models"][mid]
             if m["stage"] == "ready_train":
+                s["cluster"]["probe"] = False
                 out.append(self._make_train_task(ctx, m))
                 running_train += 1
 
-        # 3. Fill Real Simulation Pool (Stage-1 Sentinel Fast Sim + Stage-2 Full Sim; sim_slots == 0 -> UNLIMITED!)
-        sim_cap = int(cfg["sim_slots"])
-        running_sim = sum(
-            1 for m in s["models"].values() if m["stage"] in ("fast_simulating", "simulating", "monitoring")
-        )
-        ready_sims = [
-            s["models"][mid] for mid in s["model_order"] if s["models"][mid]["stage"] in ("ready_fast_sim", "ready_sim")
-        ]
-        ordered_sims = st.schedule_ready_sims(s, ready_sims)
-        to_launch = ordered_sims if sim_cap <= 0 else ordered_sims[: max(0, sim_cap - running_sim)]
-        out.extend(self._make_sim_exec_or_monitor_task(ctx, m) for m in to_launch)
+        out.extend(self._schedule_sims(ctx))
 
         # 4. Fill Parallel Proxy-Lab Scientist Slots
         running_sci = sum(1 for e in s["explorations"].values() if e["state"] == "running")
@@ -1873,6 +1936,33 @@ class SimBridge(Method):
             if exp["state"] == "pending":
                 out.append(self._make_explore_task(ctx, exp))
                 running_sci += 1
+        return out
+
+    def _schedule_sims(self, ctx: ContextProtocol) -> list[Action]:
+        s = ctx.state
+        cfg = s["cfg"]
+        limit = cfg["sim_slots"] or s["capacity"]["window"]
+        room = limit - ops.sim_count(s)
+        out: list[Action] = []
+        if (
+            room <= 0
+            or s.get("sim_paused")
+            or any(j["status"] == "queued" and j["name"] != "train_runner" for j in s["jobs"].values())
+        ):
+            return out
+        if s.get("wb_pending"):
+            out.append(self._make_wb_sim_task(ctx))
+        ready = [m for m in s["models"].values() if m["stage"] in ("ready_fast_sim", "ready_sim")]
+        per_island = cfg["per_island_sim_queue_cap"]
+        for m in st.schedule_ready_sims(s, ready):
+            if len(out) >= room:
+                break
+            if m["id"] != "M000" and not s["case_ids"]:
+                continue
+            active = sum(x["stage"] in ops.SIM_STAGES and x["island"] == m["island"] for x in s["models"].values())
+            if per_island and active >= per_island:
+                continue
+            out.append(self._make_sim_exec_or_monitor_task(ctx, m))
         return out
 
     def _pump_director(self, ctx: ContextProtocol, already_scheduled: int) -> list[Action]:
@@ -1973,6 +2063,8 @@ class SimBridge(Method):
 
     def _pump_closing(self, ctx: ContextProtocol) -> list[Action]:
         s = ctx.state
+        if s.get("watch_pending"):
+            return []
         in_flight = ctx.tasks.list(status=("ready", "running"))
         if in_flight or s.get("report_busy"):
             return []
