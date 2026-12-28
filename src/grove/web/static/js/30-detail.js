@@ -455,6 +455,24 @@
   detail.openView = openView;
   detail.back = back;
 
+  // Internal SPA hash links inside Markdown panels navigate in-place (preserving project) instead of opening a new tab
+  function openMarkdownHash(el, _t, ev) {
+    const raw = el.getAttribute("href") || "";
+    if (!raw.startsWith("#/")) return;
+    const parsed = route.parse(raw);
+    if (!parsed || parsed.view === "home") return;
+    ev.preventDefault();
+    const project = parsed.project || (route.current && projectOf(route.current));
+    const params = {};
+    parsed.params.forEach((v, key) => {
+      params[key] = v;
+    });
+    if (project && !params.project) params.project = project;
+    route.go(route.build(parsed, { params }));
+  }
+
+  G.onClick('.md a[href^="#/"]', openMarkdownHash);
+
   // Once the page is on screen: back to the top on another task or view
   G.afterDraw(() => backToTop(route.current));
 })(window.Grove);

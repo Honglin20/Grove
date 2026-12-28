@@ -1016,36 +1016,88 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
     assert drv.state["models"]["M002"]["borrowed_bundles"] == ["M001"]
     assert drv.state["models"]["M002"]["skip_train"] is True
 
-    # Verify Executive Overviews, Smooth Frontier-Only Pareto Chart, domain_bg node & Zero Cross-Lane Wire Graph!
-    panel_ids = {p["id"] for p in drv.latest_panels}
+    # Verify redesigned goal-first SimBridge Web panels: full-width KPIs, best-so-far curves + turning points,
+    # unified Proxy alignment center, Pareto scatter, Overview knowledge/domain_bg, and 1-island-per-row swimlanes!
+    panel_by_id = {p["id"]: p for p in drv.latest_panels}
     assert {
         "simbridge-stats",
         "simbridge-islands-overview",
-        "simbridge-sim-tiers-overview",
+        "simbridge-knowledge",
+        "simbridge-domain-bg",
         "simbridge-graph",
-        "simbridge-pareto-front",
         "simbridge-gain-progress",
         "simbridge-proxy-progress",
-        "simbridge-islands-table",
-        "simbridge-rank-slope",
-        "simbridge-proxy-scatter",
+        "simbridge-pareto-front",
         "simbridge-case-heatmap",
+        "simbridge-islands-table",
         "simbridge-proxies-table",
         "simbridge-models-table",
-        "simbridge-latest-report",
-    }.issubset(panel_ids)
+        "simbridge-resources",
+    }.issubset(panel_by_id.keys())
 
-    # Verify smooth direct-line Pareto panel (`draw == "line"`) labels ONLY frontier point M001 (not dominated M000!)
-    pareto_panel = next(p for p in drv.latest_panels if p["id"] == "simbridge-pareto-front")
-    assert pareto_panel["type"] == "progress"
-    assert pareto_panel["data"]["series"][0]["draw"] == "line"
-    ms_labels = [ms["label"] for ms in pareto_panel["data"]["milestones"]]
-    assert ms_labels == ["M001 · 多普勒阻尼+2.45量化限幅"]
-    assert [pt[2] for pt in pareto_panel["data"]["attempts"]] == ["M000"]
+    # Dedicated full-width KPI row on Charts
+    assert panel_by_id["simbridge-stats"]["span"] == 2
 
-    # Verify ZERO cross-lane wires in simbridge-graph (every edge stays strictly inside its own swimlane!)
-    graph_panel = next(p for p in drv.latest_panels if p["id"] == "simbridge-graph")
+    # First progress panel must be Gain Progress (so Overview split & Home sparkline track real sim gain, not latency!)
+    first_progress = next(p for p in drv.latest_panels if p["type"] == "progress")
+    assert first_progress["id"] == "simbridge-gain-progress"
+    assert first_progress["span"] == 2
+    gain_series_ids = [s["id"] for s in first_progress["data"]["series"]]
+    assert gain_series_ids[0] == "best_sim"
+    assert "isl_whitebox_algo" in gain_series_ids
+    gain_ms = first_progress["data"]["milestones"]
+    assert any("M001[白盒]" in ms["label"] and "多普勒阻尼+2.45量化限幅" in ms["label"] for ms in gain_ms)
+    assert len(first_progress["views"]) == 2
+
+    # Unified Proxy alignment panel: monotonic best-so-far curve + switchable scatter/bars views
+    proxy_panel = panel_by_id["simbridge-proxy-progress"]
+    assert proxy_panel["span"] == 2
+    assert proxy_panel["type"] == "progress"
+    assert proxy_panel["data"]["series"][0]["id"] == "proxy_best_so_far"
+    assert proxy_panel["data"]["series"][0]["draw"] == "step"
+    proxy_view_types = [v["type"] for v in proxy_panel["views"]]
+    assert proxy_view_types[0] == "progress"
+    assert "scatter" in proxy_view_types and "bars" in proxy_view_types
+
+    # Pareto frontier is a proper scatter panel (pairs in Overview split right pane) labeling frontier point M001
+    pareto_panel = panel_by_id["simbridge-pareto-front"]
+    assert pareto_panel["type"] == "scatter"
+    assert pareto_panel["place"] == "charts"
+    assert pareto_panel["span"] == 2
+    front_pts = [pt for pt in pareto_panel["data"]["points"] if pt.get("front")]
+    assert [pt["id"] for pt in front_pts] == ["M001"]
+    assert "多普勒阻尼+2.45量化限幅" in front_pts[0]["label"]
+    assert pareto_panel["data"]["baseline"]["label"] == "起始基线 M000"
+    assert len(pareto_panel["views"]) == 2  # Full Sim + Sentinel Fast Sim views
+
+    # Case heatmap defaults to Delta vs M000 view with switchable Absolute view
+    hm_panel = panel_by_id["simbridge-case-heatmap"]
+    assert len(hm_panel["views"]) == 2
+    assert "差值" in hm_panel["views"][0]["label"]
+
+    # Overview directly renders accumulated knowledge & domain background (like EvoTrias Notes) + clickable links
+    know_panel = panel_by_id["simbridge-knowledge"]
+    assert know_panel["place"] == "overview"
+    assert "M001" in know_panel["data"]["text"] and "正向" in know_panel["data"]["text"]
+    assert "Proxy 对账反馈" in know_panel["data"]["text"]
+    assert "/node/R01" in know_panel["data"]["text"]
+    assert any(v["label"] == "最新阶段汇报" for v in know_panel.get("views", []))
+
+    dom_panel = panel_by_id["simbridge-domain-bg"]
+    assert dom_panel["place"] == "overview"
+    assert "/node/domain_bg" in dom_panel["data"]["text"]
+    assert "LLR 软解调温度敏感度矩阵" in dom_panel["data"]["text"]
+    assert "pilot_conv" in dom_panel["data"]["text"]
+
+    # Verify strict 1-island-per-row swimlanes (nested under layout="lanes" root) & ZERO cross-lane wires!
+    graph_panel = panel_by_id["simbridge-graph"]
     assert "place" not in graph_panel, "simbridge-graph must omit place so Grove Web mounts it as process_canvas!"
+    groups_by_id = {g["id"]: g for g in graph_panel["data"]["groups"]}
+    assert groups_by_id["sb_lanes"]["layout"] == "lanes"
+    lane_groups = [g for g in graph_panel["data"]["groups"] if g.get("kind") == "lane"]
+    assert len(lane_groups) >= 4
+    assert all(g.get("parent") == "sb_lanes" for g in lane_groups)
+    assert groups_by_id["grp_isl_whitebox_algo"]["role"] == "amber"
     node_groups = {n["id"]: n["group"] for n in graph_panel["data"]["nodes"]}
     assert "domain_bg" in node_groups and node_groups["domain_bg"] == "grp_boot"
     dom_node = next(n for n in graph_panel["data"]["nodes"] if n["id"] == "domain_bg")

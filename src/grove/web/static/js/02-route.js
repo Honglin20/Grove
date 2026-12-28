@@ -143,7 +143,7 @@
   // ---------- the address of before node and task pages had their own ----------
 
   // What a tab's address carries for the tab alone: it does not go along to a task's or a node's page
-  const TAB_PARAMS = ["zoom", "status", "q", "page", "sort", "dir", "events"];
+  const TAB_PARAMS = ["zoom", "lane", "status", "q", "page", "sort", "dir", "events"];
   // What a reading view carries: a node's page has none
   const VIEW_PARAMS = ["view", "dispatch", "raw", "line", "logq", "diff", "mode", "full", "all", "file", "expand"];
 

@@ -267,7 +267,7 @@ def _api_run(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     reg.note_job_logs(run_dir, job_logs)
     canvas = payload.get("process_canvas")
     if have_canvas and isinstance(canvas, dict) and canvas.get("canvas_sig") == have_canvas:
-        payload = {**payload, "process_canvas": {**canvas, "svg_html": None, "unchanged": True}}
+        payload = {**payload, "process_canvas": {**canvas, "svg_html": None, "lane_views": None, "unchanged": True}}
     # The stamp now holds the logs just read: it is what the next unchanged answer is known by. The plans
     # were looked at a moment ago in this same answer and are not walked again
     etag = _etag_of((reg.run_stamp(run_dir, plans=stamp[1]), full_width, half_width, have_canvas))
