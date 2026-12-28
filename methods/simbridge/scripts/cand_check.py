@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from sb_storage import upsert
+
 
 def _is_num(val: Any) -> bool:
     return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
@@ -25,7 +27,7 @@ def _write_out(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _in_editable_scope(rel_path: str, allowed: list[str]) -> bool:
-    norm = rel_path.strip().replace("\\", "/").lstrip("./")
+    norm = rel_path.strip().replace("\\", "/").removeprefix("./")
     if norm == ".grove" or norm.startswith(".grove/"):
         return False
     if not allowed:
@@ -98,16 +100,9 @@ def _register_commons_bundle(
     dst = bundles_root / model_id
     _copy_dir_clean(bundle_src, dst)
     idx_path = bundles_root / "index.json"
-    data: dict[str, Any] = {"bundles": []}
-    if idx_path.is_file():
-        try:
-            loaded = json.loads(idx_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except ValueError:
-            pass
-    entries = [b for b in (data.get("bundles") or []) if isinstance(b, dict) and b.get("id") != model_id]
-    entries.append(
+    upsert(
+        idx_path,
+        "bundles",
         {
             "id": model_id,
             "island": island,
@@ -117,10 +112,8 @@ def _register_commons_bundle(
             "train_val": None,
             "latency_ms": latency_ms,
             "sim_gain": None,
-        }
+        },
     )
-    data["bundles"] = entries
-    _write_out(idx_path, data)
 
 
 def _measure_latency(worktree: Path, latency_cmd: list[str]) -> tuple[float | None, str]:
@@ -233,7 +226,13 @@ def main() -> int:
     train_cmd: list[str] = json.loads(os.environ.get("SIMBRIDGE_TRAIN_CMD", "[]"))
     changed = _changed_files(wt)
 
-    outside = [f for f in changed if not _in_editable_scope(f, allowed)]
+    sim_path = os.environ.get("SIMBRIDGE_READONLY", "")
+    outside = [
+        f
+        for f in changed
+        if not _in_editable_scope(f, allowed)
+        or (sim_path and (wt / f).resolve().is_relative_to((wt / sim_path).resolve()))
+    ]
     if outside:
         scope_msg = f"island editable scope {allowed}" if allowed else "protected internal paths (.grove/)"
         _write_out(args.out, {"ok": False, "error": f"Modified files outside {scope_msg}: {outside}"})

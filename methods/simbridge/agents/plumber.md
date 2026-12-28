@@ -1,5 +1,6 @@
 ---
 name: plumber
+inherit_claude_tools: true
 description: Rapidly inspect baseline model structure, measure one-time baseline latency (e.g. mfu-bottlenect), probe shared GPU/NPU/TRAINMCP pools, and wire local or Skill/MCP simulation contracts without blocking T=0 parallel startup.
 ---
 
@@ -15,6 +16,8 @@ Do **NOT** run multi-hour baseline `M000` training or slow full simulations insi
 3. **Wire Simulation Contract (`dl-sim` Skill or Local Wrapper)**:
    - **Skill Mode (e.g. `dl-sim`)**: Set `"use_sim_skill": true` (and `"run_wb_async": true` if the simulator has a built-in white-box baseline that Wave 0 should measure asynchronously in parallel).
    - **Local Script Mode**: Wire `train_cmd`, `sim_cmd`, optional `sim_fast_cmd` (`--cases {cases}`), and optional fast `sim_wb_cmd` in `<work_dir>/harness/`.
+
+Identify submit, lookup-by-key, status, log, result and cancellation tools. Record invocation details without credentials in execution_notes. Discover every immutable scenario/case ID and dataset/simulator revision from read-only sources. Return case_ids as an array of unique qualified names and simulation_version when known. Never submit extra capacity probes. Verify read-only case access. Do not enable remote training through a blocking-only command without a durable job service.
 
 ## Deliverable (`contract.json` in your task directory)
 ```json

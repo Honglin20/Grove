@@ -54,8 +54,8 @@ def _auto_agentic_train(inputs: Mapping[str, Any]) -> bool:
     if bool(inputs.get("agentic_train")):
         return True
     notes = str(inputs.get("execution_notes") or inputs.get("goal") or "").lower()
-    remote_tokens = ("trainmcp", "mcp", "npu", "服务器", "remote", "ssh")
-    return bool(any(tok in notes for tok in remote_tokens) and not inputs.get("train_cmd"))
+    remote_tokens = ("trainmcp", "训练mcp", "训练 mcp", "npu", "服务器", "remote", "ssh")
+    return any(tok in notes for tok in remote_tokens)
 
 
 def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -93,6 +93,9 @@ def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "editable_paths": [str(x) for x in (inputs.get("editable_paths") or ())],
         "parallel_scientists": max(1, int(inputs.get("parallel_scientists") or 2)),
         "train_slots": max(0, int(inputs.get("train_slots") or 0)),
+        "poll_seconds": max(1, int(inputs.get("poll_seconds") or 60)),
+        "case_ids": [str(k) for k in inputs.get("case_ids") or ()],
+        "simulation_version": str(inputs.get("simulation_version") or ""),
         "sim_slots": max(0, int(inputs.get("sim_slots") or 0)),
         "per_island_sim_queue_cap": max(0, int(inputs.get("per_island_sim_queue_cap") or 0)),
         "max_gate_rejections": max(0, int(inputs.get("max_gate_rejections") or 2)),
@@ -115,6 +118,9 @@ def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "plumb": {"ready": False, "attempts": 0, "error": ""},
         "wb_baseline": _init_wb_baseline(raw_wb),
         "wb_sim_busy": False,
+        "jobs": {},
+        "case_ids": cfg["case_ids"],
+        "capacity": {"window": 1, "peak": 0, "stable": 1},
         "cluster": {
             "observed_free_slots": None,
             "saturated": False,
@@ -183,7 +189,7 @@ def simulated_models(state: Mapping[str, Any]) -> list[dict[str, Any]]:
         models[mid]
         for mid in state.get("model_order") or ()
         if mid in models
-        and models[mid].get("stage") in ("analyzing", "simulated")
+        and models[mid].get("stage") in ("analyzing", "analysis_failed", "simulated")
         and scoring.is_num(models[mid].get("sim_gain"))
     ]
     out.sort(key=lambda m: int(m.get("sim_seq") or 0))
@@ -252,7 +258,7 @@ def case_regression_summary(state: Mapping[str, Any], model: Mapping[str, Any] |
         return {
             "checked_n": 0,
             "passed_n": 0,
-            "all_non_regressing": bool(m_cases),
+            "all_non_regressing": False,
             "worst_case": "",
             "worst_delta": None,
         }
@@ -274,7 +280,7 @@ def case_regression_summary(state: Mapping[str, Any], model: Mapping[str, Any] |
     return {
         "checked_n": checked,
         "passed_n": passed,
-        "all_non_regressing": checked > 0 and passed == checked,
+        "all_non_regressing": set(b_cases) == set(m_cases) and passed == checked == len(b_cases),
         "worst_case": worst_case,
         "worst_delta": worst_delta,
     }
@@ -348,9 +354,12 @@ def pareto_frontier_models(
 def pick_sentinel_cases(state: Mapping[str, Any], max_cases: int = 1) -> list[str]:
     """Select the most informative high-variance / bottleneck sentinel case(s) for Stage-1 Fast Simulation."""
     dom_cases = [str(c).strip() for c in ((state.get("domain_bg") or {}).get("sentinel_cases") or ()) if str(c).strip()]
+    frozen = state.get("case_ids") or []
+    dom_cases = [case for case in dom_cases if not frozen or case in frozen]
     if dom_cases:
         return dom_cases[:max_cases]
     cfg_cases = [str(c).strip() for c in (state["cfg"].get("sentinel_cases") or ()) if str(c).strip()]
+    cfg_cases = [case for case in cfg_cases if not frozen or case in frozen]
     if cfg_cases:
         return cfg_cases[:max_cases]
 

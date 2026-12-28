@@ -14,7 +14,7 @@ from . import state as st
 def _model_node_state(stage: str) -> str:
     if stage == "simulated":
         return "done"
-    if stage in ("failed", "early_stopped", "fast_sim_stopped"):
+    if stage in ("failed", "early_stopped", "fast_sim_stopped", "analysis_failed"):
         return "failed"
     if stage in (
         "need_code",
@@ -42,6 +42,7 @@ def _model_stage_info(stage: str, *, needs_train: bool = True) -> dict[str, Any]
         "checking": ("免训打包校验" if not needs_train else "静态与时延校验", 2, 6),
         "ready_train": ("待完整训练", 2, 6),
         "training": ("完整训练中(盯盘早停)", 2, 6),
+        "analysis_failed": ("仿真已落盘，复盘失败", 6, 6),
         "early_stopped": ("盘中早停止损", 2, 6),
         "prereg": ("离线Proxy锁分", 3, 6),
         "gating": ("仿真海关审核", 4, 6),
@@ -1462,6 +1463,11 @@ def _build_model_customs_panel(
             f"- **全场景不掉点核验**：`{c_chk['passed_n']}/{c_chk['checked_n']}` 个场景 ≥ 基线 M000"
             f"（最弱场景 `{c_chk['worst_case']}` 差值 `{charter.fmt_num(c_chk['worst_delta'])}`）"
         )
+    job = s.get("jobs", {}).get(mid) or m.get("last_job")
+    if job:
+        customs_lines.append(f"- 作业 {job['backend']} / {job['job_id']} · {job['status']} · {job.get('details', '')}")
+    if m.get("island_next_hint"):
+        customs_lines.append(f"- 下一步建议 {m['island_next_hint']}")
     if m.get("early_stop_reason"):
         customs_lines.append(f"- **盘中盯训早停止损原因**：{m['early_stop_reason']}")
     if m.get("borrowed_bundles"):
@@ -1889,6 +1895,49 @@ def _publish_milestone_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
         pub_node(str(rid), node_panels)
 
 
+def _resource_panel(s: dict) -> dict[str, Any]:
+    cluster = s["cluster"]
+    cap = s["capacity"]
+    fixed = s["cfg"]["sim_slots"]
+    limit = str(fixed) if fixed else f"自动 {cap['window']}"
+    free = cluster["observed_free_slots"]
+    rows = [
+        [
+            "计算资源",
+            "空闲设备",
+            str(free) if free is not None else "未知",
+            "等待复查" if cluster.get("saturated") else "提交前复核",
+            f"暂缓 {cluster['defer_count']} 次",
+        ],
+        [
+            "仿真",
+            "提交窗口",
+            limit,
+            "退避" if s.get("sim_paused") else "共享",
+            f"已观测并行峰值 {cap['peak']} · 拥堵 {cap.get('congestion', 0)} 次",
+        ],
+    ]
+    for pool, summary in cluster.get("pools", {}).items():
+        rows.append([pool, "设备池", "—", summary, f"运行第 {int(cluster.get('observed_at', 0))} 秒更新"])
+    for mid, j in s["jobs"].items():
+        rows.append(
+            [
+                mid,
+                j["backend"],
+                j.get("device") or j["job_id"] or "待核对",
+                j["status"],
+                j.get("progress") or j.get("details") or j["island"],
+            ]
+        )
+    return {
+        "id": "simbridge-resources",
+        "type": "table",
+        "title": "资源与在途作业",
+        "span": 2,
+        "data": {"columns": ["对象", "后端", "数量 / 设备 / 作业号", "状态", "最近观测"], "rows": rows},
+    }
+
+
 def publish_all(ctx: ContextProtocol) -> None:
     """Publish executive 7-island & staged-sim overviews, smooth Pareto front, clean graph, and node panels."""
     s = ctx.state
@@ -1901,6 +1950,7 @@ def publish_all(ctx: ContextProtocol) -> None:
         _stats_panel(s),
         _graph_panel(s),
         _islands_overview_panel(s),
+        _resource_panel(s),
         _sim_tiers_overview_panel(s),
     ]
     pareto = _pareto_frontier_panel(s)

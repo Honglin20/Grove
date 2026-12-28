@@ -366,6 +366,14 @@ def create_run_locked(
         "inputs": resolved_inputs,
         "env": resolved_base_env,
     }
+    for key in loaded.method_cls.protected_path_inputs:
+        if configured := resolved_inputs.get(key):
+            path = (engine.project_dir / configured).resolve()
+            if path != engine.project_dir and path.is_relative_to(engine.project_dir):
+                relative = path.relative_to(engine.project_dir).as_posix()
+                protected = config_snapshot["run"]["workspace"].setdefault("protected_paths", [])
+                if relative not in protected:
+                    protected.append(relative)
     if proj_cfg.output:
         # What the project declared of its jobs' output (``grove.yml`` ``output:``) travels with the run
         config_snapshot["output"] = proj_cfg.to_dict()["output"]

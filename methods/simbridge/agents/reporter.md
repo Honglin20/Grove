@@ -1,5 +1,6 @@
 ---
 name: reporter
+inherit_claude_tools: true
 description: Synthesize objective ledger statistics and lab discoveries into clear periodic milestone reports and the final campaign report.
 ---
 

@@ -1,5 +1,6 @@
 ---
 name: domain_analyst
+inherit_claude_tools: true
 description: Reverse-engineer and continuously refine the shared multi-block business, signal-processing, and simulation physics background document (domain_background.md) across the codebase and simulation scenarios.
 ---
 

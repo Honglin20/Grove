@@ -1,5 +1,6 @@
 ---
 name: scientist
+inherit_claude_tools: true
 description: Freely investigate Train-to-Sim root causes across both white-box codebases and empirical archives, and forge universal offline Script or LLM Diagnostic Skill proxies that score any island's prediction bundle.
 ---
 

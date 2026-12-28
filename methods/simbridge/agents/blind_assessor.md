@@ -1,5 +1,6 @@
 ---
 name: blind_assessor
+inherit_claude_tools: true
 description: Execute an LLM Diagnostic Skill Proxy (SKILL.md) in a blind pre-simulation sandbox to lock a prospective offline prediction for a newly trained model.
 ---
 

@@ -56,7 +56,8 @@ def plumber_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
         '   - Measure baseline model structure latency ONCE (e.g. via `mfu-bottlenect`) into `"base_latency_ms"`.\n'
         f"Configured hints: train_cmd={json.dumps(cfg['train_cmd'])}, sim_cmd={json.dumps(cfg['sim_cmd'])}, "
         f"sim_wb_cmd={json.dumps(cfg['sim_wb_cmd'])}, execution_notes={json.dumps(cfg['execution_notes'])}.\n"
-        "Deliver `contract.json` and call `grove_done`."
+        "List immutable case_ids, simulation_version and backend submission/query/cancel instructions in "
+        "execution_notes. Do not place secrets in any report. Deliver `contract.json` and call `grove_done`."
     )
 
 
@@ -140,6 +141,9 @@ def director_brief(
         )
         + ("\n\n## User Runtime Guidance (`grove_note`)\n" + "\n".join(notes_lines) if notes_lines else "")
         + "\n\n## Your Decision Task (`decision.json`)\n"
+        "Limit each design to one testable hypothesis. When busy, repair, review historical evidence and plan "
+        "useful offline work. Avoid duplicate proposals and give each enabled island turns. "
+        "Never reserve a worker for waiting.\n"
         "1. **Maximize Resource Utilization**: Launch parallel novel island proposals right from `T=0` (only baseline "
         "structure & latency are needed!). Whenever simulation is idle and neural models are still training, keep "
         "iterating `whitebox_algo` / `skip_train` `graybox_hybrid`; once neural models arrive, prioritize starved "
@@ -288,8 +292,12 @@ def train_runner_brief(
         if cluster_claim_script
         else ""
     )
+    exec_notes = s["plumb"].get("execution_notes") or s["cfg"].get("execution_notes") or s["cfg"].get("goal") or "local"
     cmd_hint = (
-        f"- Local Full-Train Wrapper Command (usable via `grove_watch` if running locally): "
+        "To select an idle LOCAL GPU/NPU, atomically claim its numeric device then return train_result.json "
+        '{"status":"local","backend":"local-gpu","device":"0","accelerator":"gpu"} and grove_done. '
+        "Use local-npu and npu for NPU. Grove launches the local script itself. Never launch it manually. "
+        f"Training command reference: "
         f"`{json.dumps(local_train_argv, ensure_ascii=False)}`\n"
         if local_train_argv
         else "- Execute full training via the healthiest currently-free GPU/NPU server or `TRAINMCP` tool described "
@@ -302,7 +310,7 @@ def train_runner_brief(
         f"(`novelty_axis={model.get('novelty_axis', 'novel')}`)\n"
         f"- Reported Latency (ms): `{charter.fmt_num(model.get('latency_ms'))}`\n"
         f"- Baseline M000 Train Metric: `{charter.fmt_num(base.get('train_val'))}`\n"
-        f"- Execution / Hardware / MCP Notes: {s['cfg'].get('execution_notes') or s['cfg'].get('goal') or 'local'}\n"
+        f"- Execution / Hardware / MCP Notes: {exec_notes}\n"
         f"{claim_hint}{cmd_hint}"
         f"- Target Exported Bundle Directory (`artifact_dir`): `{artifact_dir}`\n"
         f"- Anonymized Blind Bundle Copy (`anon_artifact_dir`): `{anon_artifact_dir}`\n"
@@ -311,12 +319,12 @@ def train_runner_brief(
         "1. Probe free capacity across allowed GPU/NPU servers & `TRAINMCP`. If ALL shared devices are temporarily "
         "100% occupied by colleagues and no remote queue is available, do NOT crash — write `train_result.json` with "
         '`{"status": "deferred_no_resource", "observed_free_devices": 0, "reason": "..."}` and call `grove_done`.\n'
-        "2. Launch **FULL dataset, FULL epochs** training. Apply GAP-aware live monitoring (and probe intermediate "
-        "checkpoints with fast offline Script Proxies in `<work_dir>/lab/proxies/` when available): kill true "
-        'collapses early (`"status": "early_stopped"`), but NEVER false-kill smooth physical-regularized runs!\n'
-        "3. On **100% Full Train** completion, stage the bundle into all three target directories, release your device "
-        'claim, write `train_result.json` (`"status": "completed"`, `"full_trained": true`, `"train_val": <float>`, '
-        '`"observed_free_devices": <int>`), and call `grove_done`.'
+        f"2. Submit full training asynchronously with key {model['submission_key']}. Check key before any retry. "
+        'Return train_result.json immediately: {"status":"submitted","backend":"...","job_id":"...",'
+        '"device":"...","notes":"log location","cluster_pools":{},"observed_free_devices":0}. '
+        "Use running or queued only if confirmed. Never block on grove_watch. Do not release the claim until "
+        "the job ends. Report status unknown on uncertain submission and failed only on definite failure. "
+        "Call grove_done. Subsequent batch inspections handle monitoring, cancellation and fetching artifacts."
     )
 
 
@@ -397,6 +405,9 @@ def wb_sim_brief(ctx: ContextProtocol) -> str:
         "=== WAVE-0 PARALLEL BUILT-IN WHITE-BOX BASELINE (`WB_BASE`) MEASUREMENT ===\n"
         f"Built-in White-Box Baseline Hint: {hint}\n"
         f"Simulation Environment / Skill Directives: {exec_notes}\n\n"
+        f"Submission key {ctx.paths.run_dir.name}/WB_BASE/wb_sim. Cases: {s['case_ids']}. "
+        "Submit once. Immediately return sim_monitor.json with status submitted/running/queued, backend and job_id "
+        "and call grove_done. Only if already completed use the following result format. "
         "1. Run the simulation environment's built-in traditional white-box baseline across all scenarios/cases "
         "(using `dl-sim` or the simulation entrypoint).\n"
         '2. Write `sim_monitor.json` (`{"ok": true, "name": "WB_BASE", "sim_gain": <float>, "cases": {...}, '
@@ -410,8 +421,6 @@ def sim_monitor_brief(
     *,
     sim_tier: str,
     sentinel_cases: list[str],
-    sim_argv: list[str],
-    sim_result_path: str,
 ) -> str:
     """Build brief for ``sim_monitor`` executing Stage-1 Sentinel Fast Sim or Stage-2 Full Sim (CLI or Skill)."""
     s = ctx.state
@@ -425,23 +434,8 @@ def sim_monitor_brief(
         if sim_tier == "fast"
         else "STAGE-2 FULL ALL-SCENARIOS / ALL-CASES SIMULATION"
     )
-    exec_notes = s["cfg"].get("execution_notes") or s["cfg"].get("goal") or ""
-    cmd_block = (
-        "1. Execute and monitor the simulation command using `grove_watch`:\n"
-        f"   `argv = {json.dumps(sim_argv, ensure_ascii=False)}`\n"
-        "   Read the verified output JSON at:\n"
-        f"   `{sim_result_path}`\n"
-        if sim_argv
-        else (
-            f"1. Execute simulation using the simulation Skill / tool specified in `execution_notes` ({exec_notes}) "
-            f"on Bundle Directory `{model.get('artifact_dir')}` "
-            + (
-                f"for sentinel case(s) `{sentinel_cases}`.\n"
-                if sim_tier == "fast"
-                else "across ALL scenarios & cases.\n"
-            )
-        )
-    )
+    exec_notes = s["plumb"].get("execution_notes") or s["cfg"].get("execution_notes") or s["cfg"].get("goal") or ""
+    cmd_block = f"Use simulation Skill/MCP per these instructions: {exec_notes}.\n"
     fast_note = (
         f'   (Live Full-Sim Queue Backlog = `{backlog}`. You may optionally include `"recommend_full_sim": true/false` '
         "in `sim_monitor.json` if sentinel diagnostics reveal decisive Pareto value or severe numerical collapse.)\n"
@@ -454,6 +448,9 @@ def sim_monitor_brief(
         f"latency_ms=`{charter.fmt_num(model.get('latency_ms'))}`)\n"
         f"Bundle Directory: `{model.get('artifact_dir')}`\n"
         f"Simulation Tier: `{sim_tier}`\n\n"
+        f"Submission key {model['submission_key']}. Frozen case IDs: {model['expected_cases']}. "
+        "Submit only once, immediately return sim_monitor.json with status submitted/running/queued, backend and "
+        "job_id and call grove_done. Only provide final scores if already completed.\n"
         f"{cmd_block}"
         "2. Verify clean execution (no NaN/Inf/hangs) and write `sim_monitor.json` "
         f'(`{{"ok": true, "sim_tier": "{sim_tier}", "sim_gain": <float>, "cases": {{...}}, '

@@ -7,11 +7,15 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from threading import Thread
 from typing import Any
+
+from sb_storage import locked, upsert, write_json
 
 
 def _is_num(val: Any) -> bool:
@@ -63,16 +67,9 @@ def _publish_commons_bundle(
     dst = bundles_root / model_id
     _copy_clean_bundle(source, dst)
     idx_path = bundles_root / "index.json"
-    data: dict[str, Any] = {"bundles": []}
-    if idx_path.is_file():
-        try:
-            loaded = json.loads(idx_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except ValueError:
-            pass
-    entries = [b for b in (data.get("bundles") or []) if isinstance(b, dict) and b.get("id") != model_id]
-    entries.append(
+    upsert(
+        idx_path,
+        "bundles",
         {
             "id": model_id,
             "island": island,
@@ -81,10 +78,78 @@ def _publish_commons_bundle(
             "mode": "trained",
             "train_val": train_val,
             "sim_gain": None,
-        }
+        },
     )
-    data["bundles"] = entries
-    _write_out(idx_path, data)
+
+
+def _stop_training(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        killed = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], check=False)
+        if killed.returncode:
+            proc.terminate()
+    elif os.getsid(0) == os.getpid() == os.getpgrp() == os.getpgid(proc.pid):
+        # Grove runs this wrapper as a session leader. Include its training workers,
+        # while retaining the wrapper to confirm the exit and release the device.
+        original = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            os.killpg(os.getpgrp(), signal.SIGTERM)
+        finally:
+            signal.signal(signal.SIGTERM, original)
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def _run(cmd: list[str], live: Path) -> tuple[int, bool]:
+    """The wrapper owns its process. An agent may request a stop only for this attempt."""
+    live.mkdir(parents=True, exist_ok=True)
+    with (
+        (live / "train.log").open("wb") as log,
+        subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"}
+        ) as proc,
+    ):
+
+        def relay() -> None:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log.write(line)
+                log.flush()
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+
+        reader = Thread(target=relay, daemon=True)
+        reader.start()
+        stopped = False
+        while proc.poll() is None:
+            if (live / "stop.request").exists():
+                _stop_training(proc)
+                stopped = True
+                break
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                continue
+        reader.join()
+        return proc.wait(), stopped
+
+
+def _check_claim(work: Path, mid: str, backend: str, *, finished: bool = False) -> None:
+    commons = work / "commons"
+    with locked(commons / ".cluster_status.lock"):
+        path = commons / "cluster_status.json"
+        board = json.loads(path.read_text(encoding="utf-8"))
+        device = os.environ["SIMBRIDGE_DEVICE"]
+        key = f"{backend}::{device}"
+        if board["claims"].get(key, {}).get("model_id") != mid:
+            raise RuntimeError(f"{mid} does not own local device {key}")
+        if finished:
+            del board["claims"][key]
+            board["updated_at_unix"] = time.time()
+            write_json(path, board)
 
 
 def main() -> int:
@@ -116,11 +181,26 @@ def main() -> int:
     ]
 
     t0 = time.monotonic()
-    proc = subprocess.run(resolved_argv, check=False)
+    live = model_vault / os.environ.get("SIMBRIDGE_ATTEMPT", "local")
+    (train_out / "train_metrics.json").unlink(missing_ok=True)
+    backend = os.environ.get("SIMBRIDGE_LOCAL_CLAIM")
+    if backend:
+        _check_claim(args.work_dir, args.model_id, backend)
+    try:
+        code, stopped = _run(resolved_argv, live)
+    finally:
+        live.mkdir(parents=True, exist_ok=True)
+        (live / "done").touch()
+        if backend:
+            _check_claim(args.work_dir, args.model_id, backend, finished=True)
+    if stopped:
+        reason = (live / "stop.request").read_text(encoding="utf-8")[:400]
+        _write_out(args.out, {"status": "early_stopped", "reason": reason})
+        return 0
     elapsed = round(time.monotonic() - t0, 3)
-    if proc.returncode != 0:
-        _write_out(args.out, {"ok": False, "model_id": args.model_id, "error": f"train_cmd exited {proc.returncode}"})
-        return proc.returncode
+    if code != 0:
+        _write_out(args.out, {"ok": False, "model_id": args.model_id, "error": f"train_cmd exited {code}"})
+        return code
 
     metrics_file = train_out / "train_metrics.json"
     if not metrics_file.is_file():

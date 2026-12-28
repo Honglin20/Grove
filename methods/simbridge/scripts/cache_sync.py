@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from sb_storage import update, upsert, write_json
+
 
 def _write_out(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,22 +56,14 @@ def _sync_domain(task_dir: Path, work_dir: Path, project_dir: Path) -> dict[str,
 def _sync_sim_record(work_dir: Path, project_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     mid = str(payload["id"])
     ledger_path = work_dir / "benchmark" / "public_ledger.json"
-    data: dict[str, Any] = {"models": []}
-    if ledger_path.is_file():
-        try:
-            loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except ValueError:
-            pass
-    models_list = [m for m in (data.get("models") or []) if isinstance(m, dict) and m.get("id") != mid]
-    models_list.append(payload)
-    data["models"] = models_list
-    _write_out(ledger_path, data)
-
     arch_dir = work_dir / "benchmark" / "sim_archive" / mid
     arch_dir.mkdir(parents=True, exist_ok=True)
-    _write_out(arch_dir / "sim_record.json", payload)
+    write_json(arch_dir / "sim_record.json", payload)
+    upsert(ledger_path, "models", payload)
+    with update(work_dir / "commons" / "bundles" / "index.json") as index:
+        for row in index.get("bundles", []):
+            if row["id"] == mid:
+                row.update(sim_gain=payload["sim_gain"], cases=payload["cases"])
 
     art_str = str(payload.get("artifact_dir") or "")
     art_path = Path(art_str) if art_str else None
@@ -87,8 +81,7 @@ def _sync_sim_record(work_dir: Path, project_dir: Path, payload: dict[str, Any])
         if art_path and art_path.is_dir():
             _copy_dir_clean(art_path, m0_cache / "bundle")
         else:
-            (m0_cache / "bundle").mkdir(parents=True, exist_ok=True)
-            _write_out(m0_cache / "bundle" / "baseline_stub.json", {"id": "M000"})
+            return {"ok": True, "id": mid, "cached": False}
         _write_out(
             m0_cache / "manifest.json",
             {
@@ -109,20 +102,14 @@ def _sync_wb_baseline(work_dir: Path, project_dir: Path, payload: dict[str, Any]
     _write_out(cache_dir / "wb_baseline.json", payload)
 
     ledger_path = work_dir / "benchmark" / "public_ledger.json"
-    if ledger_path.is_file():
-        try:
-            loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                loaded["wb_baseline"] = payload
-                _write_out(ledger_path, loaded)
-        except ValueError:
-            pass
+    with update(ledger_path) as data:
+        data["wb_baseline"] = payload
     return {"ok": True, "wb_baseline": payload}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("domain", "sim_record", "wb_baseline"), required=True)
+    ap.add_argument("--mode", choices=("domain", "sim_record", "wb_baseline", "reflection", "capacity"), required=True)
     ap.add_argument("--project-dir", type=Path, required=True)
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--task-dir", type=Path, default=None)
@@ -134,6 +121,20 @@ def main() -> int:
     if args.mode == "domain":
         assert args.task_dir is not None
         res = _sync_domain(args.task_dir.resolve(), work, proj)
+    elif args.mode == "capacity":
+        payload = json.loads(os.environ["SIMBRIDGE_SYNC_JSON"])
+        path = proj / ".grove" / "simbridge_cache" / "capacity.json"
+        with update(path) as data:
+            if data.get("run") != str(work.parent) or data.get("seq", 0) < payload["seq"]:
+                data.update(payload, run=str(work.parent), saved_at=time.time())
+        res = {"ok": True}
+    elif args.mode == "reflection":
+        payload = json.loads(os.environ["SIMBRIDGE_SYNC_JSON"])
+        target = work / "benchmark" / "sim_archive" / payload["id"]
+        write_json(target / (payload["record"] + ".json"), payload)
+        if args.task_dir and (args.task_dir / "attribution.md").is_file():
+            shutil.copy2(args.task_dir / "attribution.md", target / "attribution.md")
+        res = {"ok": True}
     elif args.mode == "wb_baseline":
         payload = json.loads(os.environ["SIMBRIDGE_SYNC_JSON"])
         res = _sync_wb_baseline(work, proj, payload)
