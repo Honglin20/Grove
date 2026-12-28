@@ -1,0 +1,216 @@
+name: simbridge
+spec: "3.2"
+description: >-
+  SimBridge（七岛高并发演进版）：面向“模型训练工程 + 多场景无线/系统仿真（支持本地双库或外部 Skill / 远程 GPU·NPU·MCP）”
+  的异构七岛投机树搜索、多级盯训早停与分级仿真海关闭环方法。默认全开 7 座异构探索岛（单Block时延岛、整网架构×时延NAS岛、
+  特征与数据工程岛、无限制摸高极限岛、免训练纯白盒算法岛、物理代理Loss与校准岛、灰盒跨岛融合岛），支持共享可演进业务背景节点
+  （domain_background.md）、跨 Run 自动复用基线缓存（免重复训仿基线）、盘中看走势智能早停（kill 劣质实验释放卡）、
+  哨兵 Case 初筛→全场景 Full Run 二级仿真加速、节点自报时延免重测、平滑点对点帕累托前沿与零穿线清晰流程图。
+
+when_to_use:
+  - "手头有模型训练代码与仿真评测流程（支持本地仿真仓库或 dl-sim 等仿真 Skill、mfu-bottlenect 等测时延 Skill、远程 GPU/NPU/TRAINMCP）"
+  - "希望一次启动同时推进单Block降时延、整网NAS帕累托、特征工程、纯白盒超基线、无限制冲增益天花板、物理Loss校准、灰盒融合与离线 Proxy 挖掘"
+  - "算力充足希望最大化多岛异步并发（投机扩展演化树 + 盘中劣质实验早停 + 哨兵Case快速初筛 + 必须Full Train进仿真 + 全场景不掉点核验 + 基线跨Run复用）"
+
+constraints:
+  - "所有进入仿真的深度学习方案必须已完成完整训练流程（Full Train），严禁拿半成品污染仿真槽位；盘中早停（early-stop/kill）仅在训练池内提前释放算力"
+  - "若配置了本地仿真工程目录（sim_dir），该目录全程只读保护；若通过仿真 Skill（如 dl-sim）执行则无需本地 sim_dir"
+  - "各岛 Git 代码分支严格岛内树隔离，跨岛共享仅通过只读公共阅览室（commons/bulletin.md）、产物快照库（commons/bundles/）与共享业务背景（domain_background.md）"
+
+recommended_max_parallel: "多卡/多服务器 GPU·NPU 或远程 MCP 不限并发场景建议设为 12~24+（有资源即并发扩展各岛演化树）；单机环境建议 6~8"
+
+notes: accept
+
+entry: flow.py:SimBridge
+
+inputs:
+  sim_dir:
+    type: string
+    default: ""
+    ask: 下游仿真工程目录路径（若使用 dl-sim 等仿真 Skill 或远程仿真工具，可直接回车留空 ""）
+  execution_notes:
+    type: string
+    default: ""
+    ask: >-
+      测量/仿真 Skill 与算力资源说明（例如：使用 mfu-bottlenect 测模型时延、使用 dl-sim skill 仿真、
+      可用 XX服务器 GPU/NPU 或调用 TRAINMCP 远程 NPU；本地脚本模式可留空）
+  goal:
+    type: string
+    default: "七岛全开高并发突破训练-仿真 GAP，满足模型时延目标并实现全仿真场景/Case增益超越或持平基线，白盒与无限制岛摸高增益极限，沉淀可信离线 Proxy 与根因报告"
+    ask: 本次多岛优化与探索的具体目标要求（无额外补充可直接回车）
+  latency_reduction:
+    type: number
+    default: 0.0
+    ask: 模型时延下降目标比例（如 0.5 表示要求模型时延下降 50%，即 ≤ 0.5 × 基线时延；0 表示不强制降时延；无限制岛与纯白盒岛不受此限）
+  require_all_cases_non_regression:
+    type: boolean
+    default: false
+    description: 是否要求全量仿真中所有场景和 Case 增益均高于或持平基线 M000（全场景零掉点准出标准）
+  reuse_baseline:
+    type: boolean
+    default: true
+    description: 自动缓存并跨 Run 复用基线模型 M000、时延、内置白盒基线与初始业务背景（保存在 .grove/simbridge_cache/，重启新 Run 免重复跑基线）
+  enabled_islands:
+    type: array
+    default:
+      - "block_fit"
+      - "arch_nas"
+      - "data_feature"
+      - "unconstrained"
+      - "whitebox_algo"
+      - "loss_calib"
+      - "graybox_hybrid"
+    description: 启用的异构方案演化岛列表（默认 7 岛全开）
+  agentic_train:
+    type: boolean
+    default: false
+    description: >-
+      启用智能体托管完整训练与盘中早停（支持调用 TRAINMCP / 远程服务器 GPU·NPU，并在完整数据集与完整 Epochs 训练中实时观察曲线走势，
+      对明显无望实验直接 kill 早停释放算力；当 train_cmd 留空或 execution_notes 含远程/MCP 算力时自动启用）
+  enable_staged_sim:
+    type: boolean
+    default: true
+    description: 启用二级仿真加速（先跑 1~2 个高区分度哨兵 Case 快速初筛，达标后再跑全场景所有 Case 的 Full Run）
+  sentinel_cases:
+    type: array
+    default: []
+    description: 可选：指定一级初筛仿真的哨兵 Case 名称列表（留空则由业务背景分析与基线场景方差自动优选高区分度瓶颈 Case）
+  sim_wb_cmd:
+    type: array
+    default: []
+    description: '可选：运行仿真内置传统白盒基线的命令 argv（占位符 {sim_dir} {out_dir}，写出 {out_dir}/sim_metrics.json）'
+  sim_wb_baseline:
+    type: object
+    default: {}
+    description: '可选：直接传入已知的仿真内置白盒基线结果，如 {"name": "Sim Built-in LMMSE", "sim_gain": 2.8, "cases": {}}'
+  sim_wb_hint:
+    type: string
+    default: ""
+    description: 可选：关于仿真内置白盒基线调用方式的提示说明
+  train_cmd:
+    type: array
+    default: []
+    description: '可选：本地完整训练并导出预测包的命令 argv（占位符 {out_dir} {seed}；使用 TRAINMCP 或 Agent 托管训练时可留空）'
+  sim_cmd:
+    type: array
+    default: []
+    description: '可选：本地执行全量仿真的命令 argv（占位符 {model_dir} {sim_dir} {out_dir}；可选支持 {cases}；使用 dl-sim skill 时可留空）'
+  sim_fast_cmd:
+    type: array
+    default: []
+    description: '可选：本地执行一级哨兵 Case 快速仿真的命令 argv（占位符 {model_dir} {sim_dir} {out_dir} {cases}）'
+  block_paths:
+    type: array
+    default: []
+    description: 可选：岛1（block_fit 单Block岛）专用的可编辑文件/目录白名单
+  latency_cmd:
+    type: array
+    default: []
+    description: '可选：未由节点自报 latency_ms 时的兜底测时延命令 argv（占位符 {worktree} {out_json}，输出 {"latency_ms": <float>}；节点已用 mfu-bottlenect 等上报时自动跳过不重复测）'
+  latency_cap_ratio:
+    type: number
+    default: 1.25
+    description: 未设置 latency_reduction 时，时延敏感岛相对基线时延的软约束倍率上限
+  train_metric:
+    type: string
+    default: ""
+    description: 可选：原始离线训练/验证主指标键名
+  train_direction:
+    type: string
+    enum: ["min", "max"]
+    default: min
+    description: 原始训练主指标方向（min 越小越好 / max 越大越好）
+  sim_metric:
+    type: string
+    default: ""
+    description: 可选：真实仿真的主增益指标键名（如 sim_gain_db）
+  sim_direction:
+    type: string
+    enum: ["min", "max"]
+    default: max
+    description: 真实仿真主增益指标方向（默认 max 越高越好）
+  editable_paths:
+    type: array
+    default: []
+    description: 可选：允许修改的训练仓库相对路径列表（留空则按各岛专属范式边界管理）
+  parallel_scientists:
+    type: integer
+    default: 2
+    description: Proxy 实验室同时并行挖掘根因与通用 Script/Skill Proxy 的支线数
+  train_slots:
+    type: integer
+    default: 0
+    description: 同时在飞的模型训练槽位上限（0 = 不限卡数与并发，有资源即并发启动，适合多服务器/远程 NPU/TRAINMCP；> 0 时按槽位限流）
+  sim_slots:
+    type: integer
+    default: 0
+    description: 同时在飞的真实仿真槽位上限（0 = 弹性不限并发；> 0 时按槽位限流）
+  per_island_sim_queue_cap:
+    type: integer
+    default: 0
+    description: 单岛在途仿真上限（0 = 不硬卡单岛并发，由跨岛公平赤字轮转调度防饿死；> 0 时限制单岛在途数）
+  max_gate_rejections:
+    type: integer
+    default: 2
+    description: 单个候选方案被仿真守门官驳回打回原岛返修的最大次数
+  train_resources:
+    type: object
+    default: {}
+    description: '本地脚本训练模式可选申请的资源令牌，如 {"gpu": 1}'
+  sim_resources:
+    type: object
+    default: {}
+    description: '本地脚本仿真模式可选申请的资源令牌，如 {"sim": 1}'
+  report_every_sims:
+    type: integer
+    default: 3
+    description: 每新增完成多少个全量仿真闭环方案，自动产出一份非阻塞阶段性可视化汇报节点
+  report_every_hours:
+    type: number
+    default: 4.0
+    description: 距离上次阶段报告满多少小时且有新进展，自动产出一份非阻塞阶段性报告
+  min_prospective_trials:
+    type: integer
+    default: 4
+    description: 候选 Proxy 晋升为 Verified 所需的最少事前盲猜新方案场次
+  target_rank_corr:
+    type: number
+    default: 0.0
+    description: 自动收敛开关（默认 0.0 = 增益无上限、不限轮次与深度持续摸高；设为 (0, 1] 时达标后自动收尾）
+  target_sim_gain:
+    type: number
+    default: 0.0
+    description: 可选：配合 target_rank_corr > 0 使用的真实仿真主指标达标线
+  min_verified_models:
+    type: integer
+    default: 8
+    description: 启用 target_rank_corr > 0 自动收敛时最少需完成全量仿真的方案数
+  train_timeout:
+    type: string
+    default: "8h"
+    description: 单次完整训练作业超时时间
+  sim_timeout:
+    type: string
+    default: "8h"
+    description: 单次真实仿真作业超时时间
+  proxy_timeout:
+    type: string
+    default: "15m"
+    description: 单个 Script Proxy 离线评估超时时间
+  max_repair:
+    type: integer
+    default: 3
+    description: 管道打通与岛内静态检查的最大自动修复重试次数
+
+output:
+  progress:
+    - "Epoch {done-1}/{total}"
+    - "step {done}/{total}"
+    - "case {done}/{total}"
+    - "{percent}|{*}| {done}/{total} [{*}"
+    - "{done}/{total} [{*}"
+  metrics:
+    - "train_{name}={value}"
+    - "val_{name}={value}"
+    - "sim_{name}={value}"
+    - "proxy_score={value}"
