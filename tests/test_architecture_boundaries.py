@@ -48,6 +48,7 @@ FORBIDDEN_METHOD_NAMES: frozenset[str] = frozenset(
         "nader",
         "atlas",
         "blockfit",
+        "simbridge",
     }
 )
 
@@ -154,11 +155,7 @@ def _extract_static_expr_template(expr: ast.AST) -> str:
         return f"{left or '<expr>'}{right or '<expr>'}"
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
         return _extract_static_expr_template(expr.left)
-    if (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Attribute)
-        and expr.func.attr == "format"
-    ):
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
         return _extract_static_expr_template(expr.func.value)
     return ""
 

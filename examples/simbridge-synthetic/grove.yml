@@ -1,0 +1,32 @@
+method: simbridge
+
+run:
+  max_parallel: 5
+  workspace:
+    protected_paths: ["train.py", "wireless_sim_repo"]
+
+inputs:
+  sim_dir: wireless_sim_repo
+  goal: >-
+    在 7 个异构范式岛（单 Block 时延岛、整网 NAS 岛、特征数据岛、无限制冲增益岛、免训练纯白盒算法岛、
+    零推理增量物理 Loss 校准岛、灰盒跨岛融合岛）协同探索下，挖掘离线 val_mse 与多场景无线仿真 sim_gain_db
+    之间的 GAP 根因，构建可准确预估仿真排序的通用离线 Proxy（Script 或 LLM Skill 均可），
+    并在真实仿真增益上同时超越初始训练基线 M000 与仿真内置传统 LMMSE 白盒基线 WB_BASE。
+  train_cmd: ["$GROVE_PYTHON", "train.py", "--out-dir", "{out_dir}", "--seed", "{seed}"]
+  sim_cmd: ["$GROVE_PYTHON", "{sim_dir}/run_wireless_sim.py", "--model-dir", "{model_dir}", "--sim-dir", "{sim_dir}", "--out-dir", "{out_dir}"]
+  sim_fast_cmd: ["$GROVE_PYTHON", "{sim_dir}/run_wireless_sim.py", "--model-dir", "{model_dir}", "--sim-dir", "{sim_dir}", "--out-dir", "{out_dir}", "--cases", "{cases}"]
+  sim_wb_cmd: ["$GROVE_PYTHON", "{sim_dir}/run_wireless_sim.py", "--builtin-whitebox", "--sim-dir", "{sim_dir}", "--out-dir", "{out_dir}"]
+  sim_wb_hint: "wireless_sim_repo/run_wireless_sim.py 内置 BUILTIN_WHITEBOX_WEIGHTS 传统 LMMSE 白盒基线"
+  train_metric: val_mse
+  train_direction: min
+  sim_metric: sim_gain_db
+  sim_direction: max
+  latency_reduction: 0.50
+  editable_paths: ["model.py", "export_bundle.py", "bundle_export"]
+  parallel_scientists: 2
+  train_slots: 0
+  sim_slots: 0
+  per_island_sim_queue_cap: 0
+  report_every_sims: 3
+  report_every_hours: 2.0
+  min_prospective_trials: 3
