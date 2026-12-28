@@ -642,3 +642,37 @@ def test_explicit_summary_node_and_cross_group_routing() -> None:
     layout = layout_graph(data, width=640)
     # Generation column label sits strictly ABOVE candidate cards (header band)
     assert layout.gen_columns["g2"][0][2] < layout.nodes["c1"].y
+
+
+def test_graph_canvas_multi_lane_views() -> None:
+    """Multi-lane graphs expose focused solo SVG views per lane (including uncollapsed view of folded lanes)."""
+    from grove.web.canvas import _graph_canvas
+
+    panel = {"id": "mixed-graph", "type": "graph", "title": "多泳道画布", "data": _build_mixed_canvas()}
+    canvas, _ = _graph_canvas(panel, width=900)
+    lane_views = canvas["lane_views"]
+    assert [lv["id"] for lv in lane_views] == ["lane_a", "lane_b", "lane_c", "lane_d"]
+
+    by_id = {lv["id"]: lv for lv in lane_views}
+    assert by_id["lane_a"]["count"] == 3
+    assert by_id["lane_c"]["count"] == 4
+    # Solo view of a collapsed lane expands its cards so the user can inspect every node inside it
+    _assert_valid_svg_and_min_font(by_id["lane_c"]["svg_html"])
+    assert 'data-node-id="c0"' in by_id["lane_c"]["svg_html"]
+    assert 'data-node-id="c3"' in by_id["lane_c"]["svg_html"]
+    assert 'data-node-id="a0"' not in by_id["lane_c"]["svg_html"]
+
+    # Single-lane graph should not emit a redundant lane switcher
+    single_panel = {
+        "id": "single-lane",
+        "type": "graph",
+        "title": "单泳道",
+        "data": {
+            "groups": [{"id": "only", "label": "仅一泳道", "kind": "lane", "layout": "flow"}],
+            "nodes": [{"id": "n1", "group": "only", "kind": "step", "name": "步骤1", "state": "done"}],
+            "edges": [],
+        },
+    }
+    single_canvas, _ = _graph_canvas(single_panel, width=900)
+    assert single_canvas["lane_views"] == []
+

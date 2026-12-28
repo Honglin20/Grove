@@ -31,15 +31,42 @@
           </div>`;
   }
 
+  // Active focused lane view (from URL `?lane=<id>`), or null when showing all lanes together
+  function activeLaneView(cv) {
+    const lanes = cv.lane_views || [];
+    if (lanes.length < 2) return null;
+    const picked = route.current.get("lane") || "";
+    return picked ? lanes.find((ln) => ln.id === picked) || null : null;
+  }
+
+  function laneBar(cv, activeId) {
+    const lanes = cv.lane_views || [];
+    if (lanes.length < 2) return "";
+    const total = lanes.reduce((acc, ln) => acc + Number(ln.count || 0), 0);
+    const allOn = !activeId;
+    const allBtn = `<button type="button" class="cv-lane-btn${allOn ? " on" : ""}" data-canvas-lane="" aria-pressed="${allOn}"><span>全部泳道</span><span class="cv-lane-cnt">${total}</span></button>`;
+    const items = lanes
+      .map((ln) => {
+        const on = ln.id === activeId;
+        const dot = ln.role ? `<i class="cv-lane-dot" data-role="${esc(ln.role)}"></i>` : "";
+        return `<button type="button" class="cv-lane-btn${on ? " on" : ""}" data-canvas-lane="${esc(ln.id)}" aria-pressed="${on}" title="${esc(ln.label)}">${dot}<span>${esc(ln.label)}</span><span class="cv-lane-cnt">${Number(ln.count || 0)}</span></button>`;
+      })
+      .join("");
+    return `<div class="cv-lanes" role="group" aria-label="泳道视图切换">${allBtn}${items}</div>`;
+  }
+
   function processTab(run) {
     const cv = run.process_canvas || {};
-    const size = cv.size || [0, 0];
+    const lane = activeLaneView(cv);
+    const view = lane || cv;
+    const size = view.size || [0, 0];
     const w = size[0] * TEXT_SCALE;
     const h = size[1] * TEXT_SCALE;
-    const { z, mode } = zoomOf(cv);
-    const canvas = cv.svg_html
-      ? `<div class="cv-zoom" style="width:${(w * z).toFixed(0)}px;height:${(h * z).toFixed(0)}px"><div class="cv-scale" style="width:${w.toFixed(0)}px;transform:scale(${z.toFixed(4)})">${cv.svg_html}</div></div>`
+    const { z, mode } = zoomOf(view);
+    const canvas = view.svg_html
+      ? `<div class="cv-zoom" style="width:${(w * z).toFixed(0)}px;height:${(h * z).toFixed(0)}px"><div class="cv-scale" style="width:${w.toFixed(0)}px;transform:scale(${z.toFixed(4)})">${view.svg_html}</div></div>`
       : `<div class="state state-in-card">${icon("branch", 32)}<h2>还没有可画的流程</h2><p>方法开始推送步骤或候选之后，这里会出现画布；在此之前，任务按分组显示。</p></div>`;
+    const legend = view.legend_html || "";
     return `<div class="container wide" data-key="tab:process">
       <section class="card canvas-card">
         <div class="cv-head">
@@ -49,8 +76,9 @@
           </div>
           ${zoomControls(z, mode)}
         </div>
+        ${laneBar(cv, lane ? lane.id : "")}
         <div class="cv-body" data-canvas tabindex="0" aria-label="流程画布，可以滚动">${canvas}</div>
-        ${cv.legend_html ? `<div class="cv-foot">${cv.legend_html}</div>` : ""}
+        ${legend ? `<div class="cv-foot">${legend}</div>` : ""}
       </section>
     </div>`;
   }
@@ -136,7 +164,8 @@
   function setZoom(el) {
     const run = store.run;
     if (!run) return;
-    const { z } = zoomOf(run.process_canvas || {});
+    const cv = run.process_canvas || {};
+    const { z } = zoomOf(activeLaneView(cv) || cv);
     const kind = el.getAttribute("data-zoom");
     const next =
       kind === "in" ? Math.min(2.5, z + 0.1) : kind === "out" ? Math.max(0.2, z - 0.1) : kind === "fit" ? "fit" : 1;
@@ -145,7 +174,15 @@
     });
   }
 
-  for (const [selector, action] of [["[data-zoom]", setZoom]]) {
+  function setCanvasLane(el) {
+    const lane = el.getAttribute("data-canvas-lane") || "";
+    route.go(route.with({ lane: lane || null }), { replace: true });
+  }
+
+  for (const [selector, action] of [
+    ["[data-zoom]", setZoom],
+    ["[data-canvas-lane]", setCanvasLane],
+  ]) {
     G.onClick(selector, action);
   }
 })(window.Grove);

@@ -325,6 +325,79 @@ def _graph_canvas_node(node: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _lane_descendants(root_gid: str, groups: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Return ``root_gid`` and every descendant group id nested beneath it."""
+    by_parent: dict[str, list[str]] = {}
+    for g in groups:
+        pid = g.get("parent")
+        if isinstance(pid, str) and pid:
+            by_parent.setdefault(pid, []).append(str(g["id"]))
+    seen = {root_gid}
+    stack = [root_gid]
+    while stack:
+        cur = stack.pop()
+        for child in by_parent.get(cur, ()):
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return seen
+
+
+def _graph_lane_views(panel: Mapping[str, Any], width: int) -> list[dict[str, Any]]:
+    """Pre-render focused solo SVG views for each ``lane`` group when a graph has 2..12 lanes."""
+    data = panel.get("data")
+    if not isinstance(data, Mapping):
+        return []
+    raw_groups = [dict(g) for g in (data.get("groups") or ()) if isinstance(g, Mapping) and g.get("id")]
+    raw_nodes = [dict(n) for n in (data.get("nodes") or ()) if isinstance(n, Mapping) and n.get("id")]
+    raw_edges = [dict(e) for e in (data.get("edges") or ()) if isinstance(e, Mapping)]
+    lanes = [g for g in raw_groups if g.get("kind") == "lane"]
+    if not (2 <= len(lanes) <= 12) or len(raw_nodes) > 240:
+        return []
+
+    best = data.get("best")
+    out: list[dict[str, Any]] = []
+    for lane in lanes:
+        lid = str(lane["id"])
+        keep_gids = _lane_descendants(lid, raw_groups)
+        sub_groups: list[dict[str, Any]] = []
+        for g in raw_groups:
+            gid = str(g["id"])
+            if gid not in keep_gids:
+                continue
+            copy_g = dict(g)
+            if gid == lid:
+                copy_g.pop("parent", None)
+                copy_g.pop("collapsed", None)
+            sub_groups.append(copy_g)
+        sub_nodes = [n for n in raw_nodes if str(n.get("group") or "") in keep_gids]
+        if not sub_nodes:
+            continue
+        keep_nids = {str(n["id"]) for n in sub_nodes}
+        sub_edges = [
+            e for e in raw_edges if str(e.get("from") or "") in keep_nids and str(e.get("to") or "") in keep_nids
+        ]
+        sub_data: dict[str, Any] = {"groups": sub_groups, "nodes": sub_nodes, "edges": sub_edges}
+        if best and str(best) in keep_nids:
+            sub_data["best"] = best
+        if data.get("col_label") is not None:
+            sub_data["col_label"] = data["col_label"]
+        sub_panel = {"id": f"{panel.get('id', 'graph')}:lane:{lid}", "type": PanelType.GRAPH, "data": sub_data}
+        svg_html, legend_html = process_drawing(sub_panel, width)
+        out.append(
+            {
+                "id": lid,
+                "label": str(lane.get("label") or lid),
+                "role": str(lane.get("role") or ""),
+                "count": sum(1 for n in sub_nodes if n.get("kind") != "summary"),
+                "svg_html": svg_html,
+                "size": _svg_units(svg_html),
+                "legend_html": legend_html,
+            }
+        )
+    return out if len(out) >= 2 else []
+
+
 def _graph_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """The canvas and overview strip for a composable ``graph`` panel."""
     data = panel["data"]
@@ -336,6 +409,7 @@ def _graph_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any],
         if isinstance(n, Mapping) and n.get("kind") != "summary" and n.get("clickable") is not False
     ]
     best = data.get("best")
+    lane_views = _graph_lane_views(panel, width)
     canvas = _canvas(
         "graph",
         str(panel.get("title") or "组合画布"),
@@ -343,6 +417,7 @@ def _graph_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any],
         process_drawing(panel, width),
         [_graph_canvas_node(n) for n in raw_nodes if isinstance(n, Mapping)],
         groups=raw_groups,
+        lane_views=lane_views,
         best=best,
     )
     strip = [

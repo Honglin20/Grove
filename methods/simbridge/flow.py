@@ -1862,13 +1862,33 @@ class SimBridge(JobLifecycle, Method):
         return [self._make_propose_task(ctx, model, error_hint=error_msg)]
 
     def _record_proxy_progress(self, state: dict[str, Any]) -> None:
-        champ = st.best_proxy(state)
+        board = st.refresh_proxy_leaderboard(state)
+        champ = board[0] if board else None
         if champ is None:
             return
-        corr = champ["stats"].get("effective_corr")
+        cst = champ.get("stats") or {}
+        corr = cst.get("effective_corr")
         if scoring.is_num(corr):
             step = len(state["proxy_history"]) + 1
-            state["proxy_history"].append({"step": step, "best_corr": float(corr), "proxy_id": champ["id"]})
+            gap = st.raw_train_gap_stats(state)
+            per_proxy = {
+                str(p["id"]): round(float((p.get("stats") or {})["effective_corr"]), 4)
+                for p in board[:8]
+                if scoring.is_num((p.get("stats") or {}).get("effective_corr"))
+            }
+            state["proxy_history"].append(
+                {
+                    "step": step,
+                    "best_corr": float(corr),
+                    "proxy_id": str(champ["id"]),
+                    "proxy_name": st.clean_change_tag(champ.get("name"), fallback=str(champ["id"]), max_len=18),
+                    "proxy_kind": str(champ.get("kind") or "script"),
+                    "tier": str(cst.get("tier") or "calibrating"),
+                    "prospective_pairs": list(cst.get("prospective_pairs") or [0, 0]),
+                    "raw_tau": float(gap["tau"]) if scoring.is_num(gap.get("tau")) else None,
+                    "per_proxy": per_proxy,
+                }
+            )
 
     # ------------------------------------------------------------------
     # Elastic high-concurrency multi-island & staged-sim scheduler pump

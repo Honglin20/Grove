@@ -1,14 +1,59 @@
-"""Spec v3.2 Multi-Island Executive Overviews, Smooth Frontier-Only Pareto, Zero-Spaghetti Graph & Node Panels."""
+"""SimBridge Web Panels: goal-focused best-so-far curves, island comparisons, swimlane flow, and knowledge views."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from grove.api import ContextProtocol
 
 from . import charter, islands, scoring
 from . import state as st
+
+# Deterministic semantic color role per island — shared across Gain curves, Process swimlanes, and Scatter groups.
+ISLAND_ROLES: dict[str, str] = {
+    "block_fit": "blue",
+    "arch_nas": "violet",
+    "data_feature": "teal",
+    "unconstrained": "coral",
+    "whitebox_algo": "amber",
+    "loss_calib": "indigo",
+    "graybox_hybrid": "lilac",
+}
+_PROXY_SERIES_ROLES: tuple[str, ...] = ("blue", "violet", "teal", "amber", "coral")
+_FALLBACK_ISLAND_ROLES: tuple[str, ...] = ("blue", "violet", "teal", "coral", "amber", "indigo", "lilac")
+_MAX_DOC_CHARS: int = 24000
+
+
+def _island_role(island_id: str) -> str:
+    if island_id in ISLAND_ROLES:
+        return ISLAND_ROLES[island_id]
+    idx = sum(ord(ch) for ch in island_id) % len(_FALLBACK_ISLAND_ROLES)
+    return _FALLBACK_ISLAND_ROLES[idx]
+
+
+ISLAND_BADGE: dict[str, str] = {
+    "block_fit": "单块",
+    "arch_nas": "NAS",
+    "data_feature": "特征",
+    "unconstrained": "摸高",
+    "whitebox_algo": "白盒",
+    "loss_calib": "Loss",
+    "graybox_hybrid": "灰盒",
+}
+
+
+def _island_short(island_id: str) -> str:
+    if not island_id or island_id == "baseline":
+        return "起始基线"
+    return str(islands.get_island_spec(island_id)["short"])
+
+
+def _island_badge(island_id: str) -> str:
+    if not island_id or island_id == "baseline":
+        return "基线"
+    return ISLAND_BADGE.get(island_id, _island_short(island_id)[:3])
 
 
 def _model_node_state(stage: str) -> str:
@@ -41,27 +86,23 @@ def _model_stage_info(stage: str, *, needs_train: bool = True) -> dict[str, Any]
         "proposed": ("编码中", 1, 6),
         "checking": ("免训打包校验" if not needs_train else "静态与时延校验", 2, 6),
         "ready_train": ("待完整训练", 2, 6),
-        "training": ("完整训练中(盯盘早停)", 2, 6),
+        "training": ("完整训练中", 2, 6),
         "analysis_failed": ("仿真已落盘，复盘失败", 6, 6),
         "early_stopped": ("盘中早停止损", 2, 6),
         "prereg": ("离线Proxy锁分", 3, 6),
-        "gating": ("仿真海关审核", 4, 6),
-        "ready_fast_sim": ("待哨兵初筛仿真", 4, 6),
-        "fast_simulating": ("哨兵初筛仿真中", 5, 6),
+        "gating": ("仿真准入审核", 4, 6),
+        "ready_fast_sim": ("待哨兵初筛", 4, 6),
+        "fast_simulating": ("哨兵初筛中", 5, 6),
         "fast_sim_stopped": ("哨兵初筛止损", 5, 6),
-        "ready_sim": ("待全场景Full仿真", 5, 6),
-        "simulating": ("全场景Full仿真中", 5, 6),
-        "monitoring": ("全场景Full仿真中", 5, 6),
-        "analyzing": ("多维归因复盘中", 6, 6),
-        "simulated": ("全场景终仿完成", 6, 6),
+        "ready_sim": ("待全场景终仿", 5, 6),
+        "simulating": ("全场景终仿中", 5, 6),
+        "monitoring": ("全场景终仿中", 5, 6),
+        "analyzing": ("归因复盘中", 6, 6),
+        "simulated": ("终仿完成", 6, 6),
         "failed": ("未通过门控", 6, 6),
     }
     lbl, idx, tot = table.get(stage, ("处理中", 1, 6))
     return {"label": lbl, "index": idx, "total": tot}
-
-
-def _intent_zh(intent: str) -> str:
-    return {"baseline": "起始基线", "gain": "冲刺增益", "falsify": "证伪探针"}.get(intent, intent or "候选")
 
 
 def _fmt_lat_badge(lat_ms: Any, base_lat: float | None) -> str:
@@ -74,8 +115,44 @@ def _fmt_lat_badge(lat_ms: Any, base_lat: float | None) -> str:
     return f"{lv:.3g}ms"
 
 
+def _read_doc_excerpt(path: Path, *, max_chars: int = _MAX_DOC_CHARS) -> str:
+    """Safely read a run-local Markdown artifact (trimmed cleanly if very large)."""
+    try:
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        return text[:max_chars].rstrip() + "\n\n> *（文档过长已截断显示，完整文件位于上方链接节点产物中）*"
+    return text
+
+
+def _has_real_bulletin_entries(text: str) -> bool:
+    """Ignore an empty freshly-initialized bulletin header with no empirical entries yet."""
+    if not text:
+        return False
+    body_lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip()
+        and not ln.strip().startswith("#")
+        and "Voluntary cross-island empirical" not in ln
+        and "Append concise" not in ln
+    ]
+    return bool(body_lines)
+
+
+def _node_href(ctx: ContextProtocol, node_id: str) -> str:
+    run_id = getattr(getattr(ctx, "paths", None), "run_dir", None)
+    rid = run_id.name if isinstance(run_id, Path) and run_id.name else ""
+    return f"#/run/{rid}/node/{node_id}" if rid else f"#/node/{node_id}"
+
+
 # ------------------------------------------------------------------
-# 1. Executive Overview Panels (stats + 7-Island Progress + Multi-Tier Sim + Smooth Pareto)
+# 1. Full-Width KPI Row (dedicated single row on Charts + pinned Home/Overview KPIs)
 # ------------------------------------------------------------------
 
 
@@ -120,14 +197,15 @@ def _stats_panel(state: dict[str, Any]) -> dict[str, Any]:
         if scoring.is_num(cst.get("effective_corr")):
             champ_val = round(float(cst["effective_corr"]), 4)
         pp = cst.get("prospective_pairs") or [0, 0]
-        champ_cmp = (
-            f"{champ['id']} [{champ.get('kind', 'script')}·{cst.get('tier', 'calibrating')}] 盲猜 {pp[0]}/{pp[1]}"
-        )
+        champ_cmp = f"{champ['id']} [{cst.get('tier', 'calibrating')}] 盲猜 {pp[0]}/{pp[1]}"
 
-    base_s = f"基线M000={charter.fmt_num(base.get('sim_gain'))}" if scoring.is_num(base.get("sim_gain")) else "基线待测"
-    if base.get("reused_cache"):
-        base_s += "(缓存⚡)"
+    base_s = f"基线={charter.fmt_num(base.get('sim_gain'))}" if scoring.is_num(base.get("sim_gain")) else "基线待测"
     wb_s = f" · 白盒={charter.fmt_num(wb['sim_gain'])}" if wb else ""
+    best_cmp = (
+        f"{best_m['id']}({_island_short(str(best_m.get('island') or ''))}) · {base_s}{wb_s}"
+        if best_m
+        else f"{base_s}{wb_s}"
+    )
 
     lt = st.target_latency_ms(state)
     if best_lat_m:
@@ -138,53 +216,729 @@ def _stats_panel(state: dict[str, Any]) -> dict[str, Any]:
         lat_cmp = f"{best_lat_m['id']} · {lb_txt} · {c_txt}"
     else:
         lat_val = f"≤{lt:.3g}ms" if lt is not None else "未设硬限"
-        lat_cmp = f"基线时延 {charter.fmt_num(base_lat)} ms" if base_lat else "节点上报时延自动免重测"
+        lat_cmp = f"基线时延 {charter.fmt_num(base_lat)} ms" if base_lat else "等待时延读数"
 
-    items: list[dict[str, Any]] = [
-        {
-            "id": "sim_benchmark",
-            "caption": "七岛并发与终仿完成数",
-            "value": len(sims),
-            "unit": "个终仿",
-            "pin": True,
-            "progress": True,
-            "compare": f"在训 {n_train} · 在仿 {n_sim} · 哨兵初筛 {n_fast} · 早停止损 {n_early}",
-        },
-        {
-            "id": "best_sim_gain",
-            "caption": "全局摸高最优仿真增益",
-            "value": round(float(best_m["sim_gain"]), 5) if best_m else "—",
-            "pin": True,
-            "best": True,
-            "metric": s_met,
-            "compare": f"{base_s}{wb_s}",
-        },
-        {
-            "id": "latency_compliant_best",
-            "caption": "时延达标最优仿真增益",
-            "value": lat_val,
-            "pin": True,
-            "compare": lat_cmp,
-        },
-        {
-            "id": "best_proxy_corr",
-            "caption": "最优通用 Proxy 排序一致性",
-            "value": champ_val,
-            "pin": True,
-            "compare": champ_cmp,
-        },
-    ]
     return {
         "id": "simbridge-stats",
         "type": "stats",
-        "title": "七岛高并发演化与分级仿真核心总览",
+        "title": "核心目标达成总览",
+        "span": 2,
         "order": 1,
-        "data": {"items": items},
+        "data": {
+            "items": [
+                {
+                    "id": "sim_benchmark",
+                    "caption": "终仿完成数",
+                    "value": len(sims),
+                    "unit": "个终仿",
+                    "pin": True,
+                    "progress": True,
+                    "compare": f"在训 {n_train} · 在仿 {n_sim} · 哨兵 {n_fast} · 早停 {n_early}",
+                },
+                {
+                    "id": "best_sim_gain",
+                    "caption": "全局最优仿真增益",
+                    "value": round(float(best_m["sim_gain"]), 5) if best_m else "—",
+                    "pin": True,
+                    "best": True,
+                    "metric": s_met,
+                    "compare": best_cmp,
+                },
+                {
+                    "id": "latency_compliant_best",
+                    "caption": "时延达标最优增益",
+                    "value": lat_val,
+                    "pin": True,
+                    "compare": lat_cmp,
+                },
+                {
+                    "id": "best_proxy_corr",
+                    "caption": "最优 Proxy 排序一致性 (τ)",
+                    "value": champ_val,
+                    "pin": True,
+                    "compare": champ_cmp,
+                },
+            ]
+        },
     }
 
 
+# ------------------------------------------------------------------
+# 2. Hero Chart #1: Global Best-So-Far Gain Curve + Multi-Island Comparison + Turning Points
+# ------------------------------------------------------------------
+
+
+def _island_best_series(
+    state: dict[str, Any],
+    sims: Sequence[Mapping[str, Any]],
+    *,
+    s_dir: str,
+    s_met: str,
+) -> list[dict[str, Any]]:
+    """Build one distinct-colored best-so-far step curve per active island along the shared sim index."""
+    total_n = len(sims)
+    base_first = sims[0] if sims and sims[0].get("id") == "M000" else None
+    base_gain = float(base_first["sim_gain"]) if base_first else None
+
+    seen_islands: list[str] = []
+    for m in sims:
+        isl = str(m.get("island") or "")
+        if isl and isl != "baseline" and isl not in seen_islands:
+            seen_islands.append(isl)
+    ordered = [iid for iid in state["cfg"]["enabled_islands"] if iid in seen_islands] + [
+        iid for iid in seen_islands if iid not in state["cfg"]["enabled_islands"]
+    ]
+
+    series_out: list[dict[str, Any]] = []
+    for iid in ordered:
+        pts: list[list[Any]] = []
+        if base_gain is not None:
+            pts.append([1, round(base_gain, 5), "M000"])
+        best_or: float | None = None
+        best_raw: float | None = None
+        best_mid = ""
+        for idx, m in enumerate(sims, start=1):
+            if str(m.get("island") or "") != iid:
+                continue
+            val = float(m["sim_gain"])
+            v_or = scoring.orient(val, s_dir)
+            if best_or is None or v_or > best_or:
+                best_or = v_or
+                best_raw = val
+                best_mid = str(m["id"])
+                pts.append([idx, round(val, 5), best_mid])
+        if best_raw is None:
+            continue
+        if pts and pts[-1][0] < total_n:
+            pts.append([total_n, round(best_raw, 5), best_mid])
+        series_out.append(
+            {
+                "id": f"isl_{iid}",
+                "name": _island_short(iid),
+                "role": _island_role(iid),
+                "draw": "step",
+                "metric": s_met,
+                "points": pts,
+            }
+        )
+    return series_out
+
+
+def _gain_progress_panel(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Global best-so-far gain step curve with per-island colored curves and turning-point annotations."""
+    sims = st.simulated_models(state)
+    if not sims:
+        return None
+    plumb = state.get("plumb") or {}
+    s_met = str(plumb.get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
+    s_dir = str(plumb.get("sim_direction") or state["cfg"]["sim_direction"])
+
+    best_pts: list[list[Any]] = []
+    attempts: list[list[Any]] = []
+    milestones: list[dict[str, Any]] = []
+    cur_best_or: float | None = None
+    cur_best_raw = 0.0
+    cur_best_mid = ""
+
+    for idx, m in enumerate(sims, start=1):
+        val = float(m["sim_gain"])
+        mid = str(m["id"])
+        isl = str(m.get("island") or "baseline")
+        attempts.append([idx, round(val, 5), mid])
+        v_or = scoring.orient(val, s_dir)
+        if cur_best_or is None or v_or > cur_best_or + 1e-12:
+            prev_or = cur_best_or
+            cur_best_or = v_or
+            cur_best_raw = val
+            cur_best_mid = mid
+            best_pts.append([idx, round(val, 5), mid])
+            if mid != "M000" or len(sims) == 1:
+                delta = (v_or - prev_or) if prev_or is not None else 0.0
+                c_tag = st.clean_change_tag(
+                    m.get("delta_vs_base") or m.get("change_tag") or m.get("title"),
+                    fallback=mid,
+                    max_len=14,
+                )
+                lbl = "M000 · 起始基线" if mid == "M000" else f"{mid}[{_island_badge(isl)}] {c_tag}"
+                milestones.append(
+                    {
+                        "x": idx,
+                        "y": round(val, 5),
+                        "gain": round(abs(delta), 6) if prev_or is not None else 0.01,
+                        "node": mid,
+                        "label": lbl,
+                        "delta_text": f"{delta:+.3g}" if prev_or is not None else "",
+                        "role": _island_role(isl) if mid != "M000" else "baseline",
+                    }
+                )
+    if best_pts and best_pts[-1][0] < len(sims):
+        best_pts.append([len(sims), round(cur_best_raw, 5), cur_best_mid])
+    if milestones:
+        milestones[-1]["is_latest"] = True
+
+    refs: list[dict[str, Any]] = []
+    base = st.baseline_model(state)
+    if base and scoring.is_num(base.get("sim_gain")):
+        refs.append({"value": round(float(base["sim_gain"]), 5), "label": "起始基线 M000", "role": "baseline"})
+    wb = st.wb_baseline(state)
+    if wb:
+        refs.append({"value": round(float(wb["sim_gain"]), 5), "label": f"内置白盒 ({wb['name']})", "role": "amber"})
+    tgt = float(state["cfg"].get("target_sim_gain") or 0.0)
+    if tgt > 0.0:
+        refs.append({"value": round(tgt, 5), "label": "目标增益", "role": "good"})
+
+    global_series = {
+        "id": "best_sim",
+        "name": "全局历史最优",
+        "role": "primary",
+        "draw": "step",
+        "metric": s_met,
+        "points": best_pts,
+    }
+    isl_series = _island_best_series(state, sims, s_dir=s_dir, s_met=s_met)
+
+    base_data: dict[str, Any] = {
+        "x": {"label": "全场景终仿完成次序", "kind": "index"},
+        "y": {"label": s_met, "direction": s_dir, "metric": s_met},
+        "attempts": attempts,
+        "attempts_label": "各次终仿实测",
+        "refs": refs,
+    }
+    if milestones:
+        base_data["milestones"] = milestones[-12:]
+
+    multi_data = {**base_data, "series": [global_series, *isl_series]}
+    solo_data = {**base_data, "series": [global_series]}
+
+    panel: dict[str, Any] = {
+        "id": "simbridge-gain-progress",
+        "type": "progress",
+        "title": f"真实仿真增益历史最优曲线与各岛对比 ({s_met})",
+        "span": 2,
+        "height": 340,
+        "order": 2,
+        "data": multi_data,
+    }
+    if isl_series:
+        panel["views"] = [
+            {"label": "全局最优 · 分岛对比", "data": multi_data},
+            {"label": "仅全局历史最优", "data": solo_data},
+        ]
+    return panel
+
+
+# ------------------------------------------------------------------
+# 3. Hero Chart #2: Unified Proxy Ranking Alignment (Best-So-Far Curve + Scatter + Bars)
+# ------------------------------------------------------------------
+
+
+def _proxy_scatter_view(
+    state: dict[str, Any],
+    sims: Sequence[Mapping[str, Any]],
+    scores_map: Mapping[str, float],
+    *,
+    x_label: str,
+    x_dir: str,
+    s_met: str,
+    s_dir: str,
+) -> dict[str, Any] | None:
+    paired = [m for m in sims if str(m["id"]) in scores_map and scoring.is_num(m.get("sim_gain"))]
+    if len(paired) < 2:
+        return None
+    base = st.baseline_model(state)
+    wb = st.wb_baseline(state)
+    pts: list[dict[str, Any]] = []
+    baseline_obj: dict[str, Any] | None = None
+    for m in paired:
+        mid = str(m["id"])
+        xv = round(float(scores_map[mid]), 5)
+        yv = round(float(m["sim_gain"]), 5)
+        if mid == "M000" and len(paired) >= 3:
+            baseline_obj = {"x": xv, "y": yv, "label": "起始基线 M000"}
+            continue
+        pts.append(
+            {
+                "id": mid,
+                "node": mid,
+                "label": mid if len(paired) <= 18 else "",
+                "x": xv,
+                "y": yv,
+                "group": _island_short(str(m.get("island") or "baseline")),
+                "front": False,
+            }
+        )
+    if not pts:
+        return None
+    data: dict[str, Any] = {
+        "x": {"label": x_label, "direction": x_dir},
+        "y": {"label": s_met, "direction": s_dir, "metric": s_met},
+        "points": pts,
+    }
+    if baseline_obj is not None:
+        data["baseline"] = baseline_obj
+    elif base and str(base.get("id")) in scores_map and scoring.is_num(base.get("sim_gain")):
+        data["baseline"] = {
+            "x": round(float(scores_map[str(base["id"])]), 5),
+            "y": round(float(base["sim_gain"]), 5),
+            "label": "起始基线 M000",
+        }
+    if wb:
+        data["refs"] = [{"y": round(float(wb["sim_gain"]), 5), "label": f"内置白盒 ({wb['name']})", "role": "amber"}]
+    return data
+
+
+def _proxy_bars_view(state: dict[str, Any]) -> dict[str, Any] | None:
+    board = st.refresh_proxy_leaderboard(state)
+    gap = st.raw_train_gap_stats(state)
+    raw_tau = float(gap["tau"]) if scoring.is_num(gap.get("tau")) else None
+    rows: list[dict[str, Any]] = []
+    if raw_tau is not None:
+        rows.append({"label": "RAW_TRAIN (原训练)", "value": round(raw_tau, 4), "role": "amber"})
+    for idx, p in enumerate(board[:10]):
+        ps = p.get("stats") or {}
+        if not scoring.is_num(ps.get("effective_corr")):
+            continue
+        pp = ps.get("prospective_pairs") or [0, 0]
+        pid = str(p["id"])
+        short_pid = pid.split("_", 1)[0] if len(pid) > 10 else pid
+        p_name = st.clean_change_tag(p.get("name"), fallback=pid, max_len=9)
+        bar_lbl = f"{short_pid} · {p_name}" if p_name and p_name != pid else pid[:16]
+        row: dict[str, Any] = {
+            "label": bar_lbl,
+            "value": round(float(ps["effective_corr"]), 4),
+            "node": pid,
+        }
+        if idx == 0:
+            row["role"] = "primary"
+        if pp[1] > 0:
+            row["delta"] = {"text": f"盲猜 {pp[0]}/{pp[1]}", "role": "good" if pp[0] == pp[1] else "dim"}
+        rows.append(row)
+    if not rows:
+        return None
+    data: dict[str, Any] = {
+        "direction": "max",
+        "sort": True,
+        "y": {"label": "综合排序一致性 (Kendall τ)", "direction": "max"},
+        "rows": rows,
+    }
+    if raw_tau is not None and raw_tau >= 0.0:
+        data["baseline"] = round(raw_tau, 4)
+        data["baseline_label"] = "原训练指标"
+    return data
+
+
+def _proxy_comparison_series(
+    proxies: Mapping[str, Any],
+    per_proxy_pts: Mapping[str, list[list[Any]]],
+    cur_pts: list[list[Any]],
+    *,
+    any_dip: bool,
+) -> list[dict[str, Any]]:
+    if len(per_proxy_pts) >= 2:
+        ranked_pids = sorted(per_proxy_pts, key=lambda k: per_proxy_pts[k][-1][1], reverse=True)[:4]
+        out: list[dict[str, Any]] = []
+        for idx, ppid in enumerate(ranked_pids):
+            p_obj = proxies.get(ppid) or {}
+            pname = st.clean_change_tag(p_obj.get("name"), fallback=ppid, max_len=12)
+            out.append(
+                {
+                    "id": f"proxy_{ppid}",
+                    "name": f"{ppid} ({pname})" if pname != ppid else ppid,
+                    "role": _PROXY_SERIES_ROLES[idx % len(_PROXY_SERIES_ROLES)],
+                    "draw": "line",
+                    "points": per_proxy_pts[ppid],
+                }
+            )
+        return out
+    if any_dip:
+        return [{"id": "proxy_current", "name": "当轮最优实测 τ", "role": "neutral", "draw": "line", "points": cur_pts}]
+    return []
+
+
+def _proxy_best_curve_data(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Monotonic historical best-so-far Proxy ranking consistency curve with turning-point pills."""
+    hist = [
+        h
+        for h in (state.get("proxy_history") or ())
+        if isinstance(h, Mapping) and scoring.is_num(h.get("best_corr"))
+    ]
+    if not hist:
+        return None
+    proxies = state.get("proxies") or {}
+    best_pts: list[list[Any]] = []
+    cur_pts: list[list[Any]] = []
+    attempts: list[list[Any]] = []
+    milestones: list[dict[str, Any]] = []
+    per_proxy_pts: dict[str, list[list[Any]]] = {}
+
+    run_best: float | None = None
+    run_best_pid = ""
+    any_dip = False
+    for h in hist:
+        step = int(h["step"])
+        val = round(float(h["best_corr"]), 4)
+        pid = str(h.get("proxy_id") or "")
+        attempts.append([step, val, pid or None])
+        cur_pts.append([step, val, pid or None])
+        if run_best is None or val > run_best + 1e-9:
+            prev = run_best
+            run_best = val
+            run_best_pid = pid
+            best_pts.append([step, val, pid or None])
+            p_obj = proxies.get(pid) if pid in proxies else {}
+            pname = str(h.get("proxy_name") or st.clean_change_tag((p_obj or {}).get("name"), fallback=pid, max_len=14))
+            lbl = f"{pid} · {pname}" if pname and pname != pid else (pid or f"第{step}轮")
+            delta = (val - prev) if prev is not None else None
+            milestones.append(
+                {
+                    "x": step,
+                    "y": val,
+                    "gain": round(abs(delta), 4) if delta is not None else 0.05,
+                    "node": pid or None,
+                    "label": lbl,
+                    "delta_text": f"{delta:+.2f}" if delta is not None else f"τ={val:.2f}",
+                    "role": "primary",
+                }
+            )
+        elif val < run_best - 1e-9:
+            any_dip = True
+        pp_map = h.get("per_proxy")
+        if isinstance(pp_map, Mapping):
+            for ppid, pval in pp_map.items():
+                if scoring.is_num(pval):
+                    per_proxy_pts.setdefault(str(ppid), []).append([step, round(float(pval), 4), str(ppid)])
+
+    last_step = int(hist[-1]["step"])
+    if best_pts and best_pts[-1][0] < last_step and run_best is not None:
+        best_pts.append([last_step, run_best, run_best_pid or None])
+    if milestones:
+        milestones[-1]["is_latest"] = True
+
+    series: list[dict[str, Any]] = [
+        {
+            "id": "proxy_best_so_far",
+            "name": "历史最优 Proxy 一致性",
+            "role": "primary",
+            "draw": "step",
+            "points": best_pts,
+        },
+        *_proxy_comparison_series(proxies, per_proxy_pts, cur_pts, any_dip=any_dip),
+    ]
+
+    gap = st.raw_train_gap_stats(state)
+    refs: list[dict[str, Any]] = []
+    if scoring.is_num(gap.get("tau")):
+        refs.append({"value": round(float(gap["tau"]), 4), "label": "原训练指标基线 (RAW_TRAIN)", "role": "amber"})
+    tgt_corr = float(state["cfg"].get("target_rank_corr") or 0.0)
+    if tgt_corr > 0.0:
+        refs.append({"value": round(tgt_corr, 4), "label": "目标一致性", "role": "good"})
+
+    data: dict[str, Any] = {
+        "x": {"label": "Proxy 校验与仿真对账轮次", "kind": "index"},
+        "y": {"label": "排序一致性 (Kendall τ)", "direction": "max"},
+        "series": series,
+        "attempts": attempts,
+        "attempts_label": "每轮实测一致性",
+        "refs": refs,
+    }
+    if milestones:
+        data["milestones"] = milestones[-10:]
+    return data
+
+
+def _proxy_alignment_panel(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Unified Proxy alignment center: Best-so-far τ curve + Best Proxy scatter + Proxy bars + Raw GAP scatter."""
+    sims = st.simulated_models(state)
+    plumb = state.get("plumb") or {}
+    s_met = str(plumb.get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
+    s_dir = str(plumb.get("sim_direction") or state["cfg"]["sim_direction"])
+    t_met = str(plumb.get("train_metric") or state["cfg"]["train_metric"] or "train_metric")
+    t_dir = str(plumb.get("train_direction") or state["cfg"]["train_direction"])
+
+    curve_data = _proxy_best_curve_data(state)
+    champ = st.best_proxy(state)
+    proxy_scatter: dict[str, Any] | None = None
+    if champ is not None:
+        p_scores = {
+            str(m["id"]): float((champ.get("scores") or {}).get(m["id"], (m.get("prereg") or {}).get(champ["id"])))
+            for m in sims
+            if scoring.is_num((champ.get("scores") or {}).get(m["id"]))
+            or scoring.is_num((m.get("prereg") or {}).get(champ["id"]))
+        }
+        proxy_scatter = _proxy_scatter_view(
+            state,
+            sims,
+            p_scores,
+            x_label=f"最优 Proxy ({champ['id']}) 离线打分",
+            x_dir=str(champ.get("direction") or "max"),
+            s_met=s_met,
+            s_dir=s_dir,
+        )
+
+    raw_map = {str(m["id"]): float(m["train_val"]) for m in sims if scoring.is_num(m.get("train_val"))}
+    raw_scatter = _proxy_scatter_view(
+        state,
+        sims,
+        raw_map,
+        x_label=f"原训练指标 ({t_met})",
+        x_dir=t_dir,
+        s_met=s_met,
+        s_dir=s_dir,
+    )
+    bars_data = _proxy_bars_view(state)
+
+    views: list[dict[str, Any]] = []
+    if curve_data is not None:
+        views.append({"label": "历史最优一致性曲线", "type": "progress", "data": curve_data})
+    if proxy_scatter is not None and champ is not None:
+        views.append({"label": f"最优 Proxy 对账 ({champ['id']})", "type": "scatter", "data": proxy_scatter})
+    if bars_data is not None and len(bars_data["rows"]) >= 2:
+        views.append({"label": "各 Proxy 排行", "type": "bars", "data": bars_data})
+    if raw_scatter is not None:
+        views.append({"label": f"原训练指标 GAP ({t_met})", "type": "scatter", "data": raw_scatter})
+
+    if not views:
+        return None
+    primary_view = views[0]
+    panel: dict[str, Any] = {
+        "id": "simbridge-proxy-progress",
+        "type": primary_view["type"],
+        "title": "离线 Proxy 与真实仿真排序一致性演进及对账",
+        "span": 2,
+        "height": 340,
+        "order": 3,
+        "data": primary_view["data"],
+    }
+    if len(views) >= 2:
+        panel["views"] = views
+    return panel
+
+
+# ------------------------------------------------------------------
+# 4. Hero Chart #3: Gain x Latency Pareto Frontier (proper scatter + island groups + Overview split)
+# ------------------------------------------------------------------
+
+
+def _build_pareto_scatter_data(
+    state: Mapping[str, Any],
+    pool: Sequence[Mapping[str, Any]],
+    *,
+    gain_key: str,
+    y_label: str,
+    s_dir: str,
+    s_met: str,
+) -> dict[str, Any] | None:
+    """Build island-colored Pareto scatter with frontier labels, M000 baseline diamond, and latency constraint."""
+    valid = [
+        dict(m)
+        for m in pool
+        if scoring.is_num(m.get("latency_ms")) and float(m["latency_ms"]) > 0.0 and scoring.is_num(m.get(gain_key))
+    ]
+    if not valid:
+        return None
+    front = st.pareto_frontier_models(valid, sim_direction=s_dir, gain_key=gain_key)
+    front_ids = {str(m["id"]) for m in front}
+    non_m0 = [m for m in valid if str(m["id"]) != "M000"]
+
+    baseline_obj: dict[str, Any] | None = None
+    base = st.baseline_model(state)
+    if (
+        base
+        and scoring.is_num(base.get("latency_ms"))
+        and float(base["latency_ms"]) > 0.0
+        and scoring.is_num(base.get(gain_key))
+    ):
+        baseline_obj = {
+            "x": round(float(base["latency_ms"]), 5),
+            "y": round(float(base[gain_key]), 5),
+            "label": "起始基线 M000",
+        }
+
+    # Keep M000 purely as the baseline diamond once candidates exist (unless M000 is the sole point or on front)
+    pts_source = [m for m in valid if not (str(m["id"]) == "M000" and non_m0 and "M000" not in front_ids)]
+    show_non_front_ids = sum(1 for m in pts_source if str(m["id"]) not in front_ids) <= 12
+    pts: list[dict[str, Any]] = []
+    for m in pts_source:
+        mid = str(m["id"])
+        is_front = mid in front_ids
+        delta_tag = st.clean_change_tag(
+            m.get("delta_vs_base") or m.get("change_tag") or m.get("title"),
+            fallback="基线" if mid == "M000" else mid,
+            max_len=16,
+        )
+        lbl = f"{mid} · {delta_tag}" if is_front else (mid if show_non_front_ids else "")
+        pts.append(
+            {
+                "id": mid,
+                "node": mid,
+                "label": lbl,
+                "x": round(float(m["latency_ms"]), 5),
+                "y": round(float(m[gain_key]), 5),
+                "group": _island_short(str(m.get("island") or "baseline")),
+                "front": is_front,
+            }
+        )
+    if not pts:
+        return None
+
+    data: dict[str, Any] = {
+        "x": {"label": "模型推理时延 (ms)", "direction": "min", "unit": "ms"},
+        "y": {"label": y_label, "direction": s_dir, "metric": s_met},
+        "points": pts,
+    }
+    if baseline_obj is not None and not any(p["id"] == "M000" for p in pts):
+        data["baseline"] = baseline_obj
+
+    lt = st.target_latency_ms(state)
+    lat_red = float(state["cfg"].get("latency_reduction") or 0.0)
+    if lt is not None and lat_red > 0.0:
+        data["constraint"] = {
+            "at_most": True,
+            "value": round(lt, 5),
+            "label": f"≤{lt:.3g}ms (-{lat_red * 100:.0f}%)",
+        }
+
+    refs: list[dict[str, Any]] = []
+    wb = st.wb_baseline(state)
+    if wb and gain_key == "sim_gain":
+        refs.append({"y": round(float(wb["sim_gain"]), 5), "label": f"内置白盒 ({wb['name']})", "role": "amber"})
+    if refs:
+        data["refs"] = refs
+    return data
+
+
+def _pareto_frontier_panel(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Gain x Latency Pareto frontier scatter (Full Sim / Fast Sentinel Sim views, pairs in Overview split)."""
+    plumb = state.get("plumb") or {}
+    s_met = str(plumb.get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
+    s_dir = str(plumb.get("sim_direction") or state["cfg"]["sim_direction"])
+
+    full_data = _build_pareto_scatter_data(
+        state,
+        st.simulated_models(state),
+        gain_key="sim_gain",
+        y_label=f"全场景真实仿真 {s_met}",
+        s_dir=s_dir,
+        s_met=s_met,
+    )
+    fast_data = _build_pareto_scatter_data(
+        state,
+        st.fast_sim_models(state),
+        gain_key="fast_sim_gain",
+        y_label=f"哨兵初筛仿真 {s_met}",
+        s_dir=s_dir,
+        s_met=s_met,
+    )
+    views: list[dict[str, Any]] = []
+    if full_data is not None:
+        views.append({"label": "全场景终仿前沿", "data": full_data})
+    if fast_data is not None:
+        views.append({"label": "哨兵初筛前沿", "data": fast_data})
+
+    primary = full_data or fast_data
+    if primary is None:
+        return None
+    panel: dict[str, Any] = {
+        "id": "simbridge-pareto-front",
+        "type": "scatter",
+        "title": f"增益 × 推理时延 帕累托前沿 ({s_met})",
+        "place": "charts",
+        "span": 2,
+        "height": 340,
+        "order": 4,
+        "data": primary,
+    }
+    if len(views) >= 2:
+        panel["views"] = views
+    return panel
+
+
+# ------------------------------------------------------------------
+# 5. Case Non-Regression Heatmap (Delta vs M000 default + Absolute view)
+# ------------------------------------------------------------------
+
+
+def _case_heatmap_panel(state: dict[str, Any]) -> dict[str, Any] | None:
+    sims = st.simulated_models(state)
+    s_dir = str((state.get("plumb") or {}).get("sim_direction") or state["cfg"]["sim_direction"])
+    case_stats = scoring.case_variance_shares(sims, sim_direction=s_dir)
+    if len(sims) < 2 or len(case_stats) < 2:
+        return None
+    cols = [str(c["case"]) for c in case_stats[:16]]
+    rows = [f"{m['id']} · {st.clean_change_tag(m.get('change_tag') or m.get('title'), max_len=10)}" for m in sims]
+    row_nodes = [str(m["id"]) for m in sims]
+    abs_vals = [
+        [
+            round(float(m["cases"][c]), 4)
+            if isinstance(m.get("cases"), Mapping) and scoring.is_num(m["cases"].get(c))
+            else None
+            for c in cols
+        ]
+        for m in sims
+    ]
+    abs_data: dict[str, Any] = {
+        "rows": rows,
+        "row_nodes": row_nodes,
+        "columns": cols,
+        "values": abs_vals,
+        "direction": s_dir,
+        "annotate": True,
+    }
+
+    base = st.baseline_model(state) or {}
+    b_cases = base.get("cases") if isinstance(base.get("cases"), Mapping) else {}
+    non_m0 = [m for m in sims if m["id"] != "M000"]
+    delta_data: dict[str, Any] | None = None
+    if b_cases and non_m0:
+        d_rows = [
+            f"{m['id']} · {st.clean_change_tag(m.get('change_tag') or m.get('title'), max_len=10)}" for m in non_m0
+        ]
+        d_nodes = [str(m["id"]) for m in non_m0]
+        d_vals = [
+            [
+                round(scoring.orient(float(m["cases"][c]), s_dir) - scoring.orient(float(b_cases[c]), s_dir), 4)
+                if isinstance(m.get("cases"), Mapping)
+                and scoring.is_num(m["cases"].get(c))
+                and scoring.is_num(b_cases.get(c))
+                else None
+                for c in cols
+            ]
+            for m in non_m0
+        ]
+        delta_data = {
+            "rows": d_rows,
+            "row_nodes": d_nodes,
+            "columns": cols,
+            "values": d_vals,
+            "direction": "max",
+            "annotate": True,
+        }
+
+    primary = delta_data or abs_data
+    panel: dict[str, Any] = {
+        "id": "simbridge-case-heatmap",
+        "type": "heatmap",
+        "title": "全场景不掉点核验矩阵（方案 × 场景）",
+        "place": "charts",
+        "span": 2,
+        "order": 5,
+        "data": primary,
+    }
+    if delta_data is not None:
+        panel["views"] = [
+            {"label": "相对基线 M000 差值 (≥0 达标)", "data": delta_data},
+            {"label": "各场景绝对得分", "data": abs_data},
+        ]
+    return panel
+
+
+# ------------------------------------------------------------------
+# 6. Overview Panels: Island Summary + Accumulated Knowledge + Domain Background
+# ------------------------------------------------------------------
+
+
 def _islands_overview_panel(state: dict[str, Any]) -> dict[str, Any]:
-    """At-a-glance live progress & gain/latency/Pareto summary for EVERY enabled island on the Overview tab."""
+    """Concise live status & lead-solution table for every enabled island."""
     isl_board = islands.island_leaderboard(state)
     s_dir = str((state.get("plumb") or {}).get("sim_direction") or state["cfg"]["sim_direction"])
     front_ids = {m["id"] for m in st.pareto_frontier_models(st.simulated_models(state), sim_direction=s_dir)}
@@ -192,15 +946,17 @@ def _islands_overview_panel(state: dict[str, Any]) -> dict[str, Any]:
     row_nodes: list[str | None] = []
 
     for r in isl_board:
+        stopped_n = r["early_stopped_n"] + r["fast_stopped_n"]
         prog = (
-            f"提案{r['proposed_n']} · 在训{r['training_n']} · 在仿{r['inflight_sim_n']} · "
             f"终仿{r['simulated_n']}"
-            + (f" · 早停{r['early_stopped_n']}" if r["early_stopped_n"] else "")
-            + (f" · 哨兵止损{r['fast_stopped_n']}" if r["fast_stopped_n"] else "")
+            + (f" · 在训{r['training_n']}" if r["training_n"] else "")
+            + (f" · 在仿{r['inflight_sim_n']}" if r["inflight_sim_n"] else "")
+            + (f" · 提案{r['proposed_n']}" if r["proposed_n"] else "")
+            + (f" · 止损{stopped_n}" if stopped_n else "")
         )
         dm0 = f"{r['improvement_vs_m000']:+.4g}" if scoring.is_num(r.get("improvement_vs_m000")) else "—"
-        dwb = f" / vs白盒 {r['improvement_vs_wb']:+.4g}" if scoring.is_num(r.get("improvement_vs_wb")) else ""
-        delta_col = f"vs基线 {dm0}{dwb}" if dm0 != "—" else "等待终仿出分"
+        dwb = f" / 白盒 {r['improvement_vs_wb']:+.4g}" if scoring.is_num(r.get("improvement_vs_wb")) else ""
+        delta_col = f"基线 {dm0}{dwb}" if dm0 != "—" else "待终仿"
 
         if scoring.is_num(r.get("best_latency_ms")):
             pct_s = f" ({r['best_lat_delta_pct']:+.0f}%)" if scoring.is_num(r.get("best_lat_delta_pct")) else ""
@@ -209,16 +965,16 @@ def _islands_overview_panel(state: dict[str, Any]) -> dict[str, Any]:
             lat_col = "免训直出" if not r["needs_train"] else "—"
 
         b_id = r.get("best_model_id")
-        front_badge = " [前沿★]" if (b_id and b_id in front_ids) else ""
-        cases_col = "全场景≥基线 ✓" if (b_id and r.get("best_all_cases_pass")) else ("局部优化" if b_id else "—")
+        front_badge = " ★前沿" if (b_id and b_id in front_ids) else ""
+        cases_col = "全达标 ✓" if (b_id and r.get("best_all_cases_pass")) else ("局部优化" if b_id else "—")
         rep_id = r.get("rep_model_id")
-        rep_col = f"{rep_id}{front_badge} · {r['rep_change_tag']}" if rep_id else "待首轮派单"
+        rep_col = f"{rep_id}{front_badge} · {r['rep_change_tag']}" if rep_id else "待派单"
 
         rows.append(
             [
-                f"{r['short']} ({r['id']})",
+                f"{r['short']}",
                 prog,
-                charter.fmt_num(r["best_sim_gain"], 4) if scoring.is_num(r.get("best_sim_gain")) else "—",
+                round(float(r["best_sim_gain"]), 4) if scoring.is_num(r.get("best_sim_gain")) else None,
                 delta_col,
                 lat_col,
                 cases_col,
@@ -230,322 +986,236 @@ def _islands_overview_panel(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": "simbridge-islands-overview",
         "type": "table",
-        "title": "七大异构探索岛实时进度与代表战果总览（点击直达各岛领跑方案）",
+        "title": "各异构探索岛进展与领跑方案",
         "place": "overview",
         "span": 2,
-        "order": 2,
+        "order": 1,
         "data": {
             "columns": [
                 "探索岛",
-                "实时流水线进度",
+                "流水线状态",
                 "岛内最高增益",
-                "双基线增益对比",
-                "最优时延 (vs基线)",
+                "双基线对比",
+                "最优时延",
                 "全场景不掉点",
-                "代表方案与核心改动",
+                "领跑方案与核心改动",
             ],
             "rows": rows,
             "row_nodes": row_nodes,
+            "highlight": 2,
+            "direction_col": 2,
+            "direction": s_dir,
         },
     }
 
 
-def _sim_tiers_overview_panel(state: dict[str, Any]) -> dict[str, Any]:
-    """Multi-tier training & simulation funnel overview showing baselines, fast sentinel tier, and champions."""
-    models = state.get("models") or {}
-    sims = st.simulated_models(state)
-    fast_sims = st.fast_sim_models(state)
+def _collect_empirical_lessons(state: dict[str, Any]) -> list[tuple[str, str, str, str]]:
+    """Collect distilled lessons as ``(kind_tag, model_id, headline, detail)`` from evaluated/stopped models."""
     base = st.baseline_model(state) or {}
-    wb = st.wb_baseline(state)
+    base_gain = float(base["sim_gain"]) if scoring.is_num(base.get("sim_gain")) else None
     s_dir = str((state.get("plumb") or {}).get("sim_direction") or state["cfg"]["sim_direction"])
-    s_met = str((state.get("plumb") or {}).get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
-    base_lat = (
-        float(base["latency_ms"]) if scoring.is_num(base.get("latency_ms")) and float(base["latency_ms"]) > 0 else None
-    )
+    models = state.get("models") or {}
+    lessons: list[tuple[str, str, str, str]] = []
 
-    # Champions across categories
-    best_all = st.best_sim_model(state)
-    best_lat_ok = st.best_sim_model(state, latency_compliant_only=True)
-    wb_isl_sims = [m for m in sims if m.get("island") == "whitebox_algo"]
-    best_wb_isl = max(wb_isl_sims, key=lambda m: scoring.orient(float(m["sim_gain"]), s_dir)) if wb_isl_sims else None
-    uncon_sims = [m for m in sims if m.get("island") == "unconstrained"]
-    best_uncon = max(uncon_sims, key=lambda m: scoring.orient(float(m["sim_gain"]), s_dir)) if uncon_sims else None
+    for mid in state.get("model_order") or ():
+        if mid == "M000":
+            continue
+        m = models[mid]
+        stage = str(m.get("stage") or "")
+        isl = _island_short(str(m.get("island") or ""))
+        tag = st.clean_change_tag(m.get("change_tag") or m.get("title"), fallback=mid, max_len=18)
+        summary = str(m.get("analysis_summary") or "").strip()
+        hint = str(m.get("island_next_hint") or "").strip()
 
-    n_total_cand = max(0, len(models) - (1 if "M000" in models else 0))
-    n_in_train = sum(1 for k, m in models.items() if k != "M000" and m.get("stage") in ("ready_train", "training"))
-    n_early_kill = sum(1 for m in models.values() if m.get("stage") == "early_stopped")
-    n_full_trained = sum(1 for k, m in models.items() if k != "M000" and m.get("full_trained"))
-    n_fast_stop = sum(1 for m in models.values() if m.get("stage") == "fast_sim_stopped")
-    n_all_cases_ok = sum(
-        1 for m in sims if m["id"] != "M000" and st.case_regression_summary(state, m)["all_non_regressing"]
-    )
-    sentinels = st.pick_sentinel_cases(state)
-
-    rows: list[list[Any]] = []
-    r_nodes: list[str | None] = []
-
-    m0_state = (
-        "缓存秒级复用 ⚡"
-        if base.get("reused_cache")
-        else ("已完成实测" if scoring.is_num(base.get("sim_gain")) else str(base.get("stage") or "待运行"))
-    )
-    rows.append(
-        [
-            "基线 1 · 起始训练模型 (M000)",
-            m0_state,
-            charter.fmt_num(base.get("sim_gain"), 4),
-            f"{charter.fmt_num(base_lat, 3)} ms" if base_lat else "—",
-            f"共 {len(base.get('cases') or {})} 个仿真场景/Case 基准锚点",
-        ]
-    )
-    r_nodes.append("M000" if "M000" in models else None)
-
-    if wb:
-        wb_beaten = "已被超越 ✓" if st.beats_wb_baseline(state, best_all) else "重点追赶中"
-        wb_src = "缓存复用 ⚡" if wb.get("reused_cache") else "实测接入"
-        rows.append(
-            [
-                f"基线 2 · 仿真内置白盒 ({wb.get('name')})",
-                f"{wb_src} · {wb_beaten}",
-                charter.fmt_num(wb.get("sim_gain"), 4),
-                "内置参考",
-                "白盒与各岛必须超越的硬标尺",
-            ]
-        )
-        r_nodes.append(None)
-
-    rows.append(
-        [
-            "L0 · 完整训练与盘中早停层",
-            f"在训 {n_in_train} · 早停 {n_early_kill} · 满训完赛 {n_full_trained}/{n_total_cand}",
-            "—",
-            "—",
-            "铁律：仅 100% Full Train 完赛方案与免训白盒包可进仿真",
-        ]
-    )
-    r_nodes.append(None)
-
-    best_fast = max(fast_sims, key=lambda m: scoring.orient(float(m["fast_sim_gain"]), s_dir)) if fast_sims else None
-    rows.append(
-        [
-            "L1 · 哨兵 Case 初筛仿真层",
-            f"已初筛 {len(fast_sims)} · 提前止损 {n_fast_stop}",
-            charter.fmt_num(best_fast["fast_sim_gain"], 4) if best_fast else "—",
-            _fmt_lat_badge(best_fast.get("latency_ms"), base_lat) or "—" if best_fast else "—",
-            f"哨兵场景: {','.join(sentinels) or '待基线定标'}"
-            + (f" · 哨兵最优 {best_fast['id']} ({best_fast.get('change_tag')})" if best_fast else ""),
-        ]
-    )
-    r_nodes.append(str(best_fast["id"]) if best_fast else None)
-
-    rows.append(
-        [
-            f"L2 · 全场景 Full Run 终仿层 ({s_met})",
-            f"完赛 {len(sims)} · 全场景零掉点 {n_all_cases_ok} 个",
-            charter.fmt_num(best_all["sim_gain"], 4) if best_all else "—",
-            _fmt_lat_badge(best_all.get("latency_ms"), base_lat) or "—" if best_all else "—",
-            (
-                f"全局总冠军 {best_all['id']} [{best_all.get('island')}] · {best_all.get('change_tag')}"
-                if best_all
-                else "等待首个终仿完成"
-            ),
-        ]
-    )
-    r_nodes.append(str(best_all["id"]) if best_all else None)
-
-    champ_parts = []
-    if best_lat_ok:
-        champ_parts.append(
-            f"时延达标王 {best_lat_ok['id']}({charter.fmt_num(best_lat_ok['sim_gain'], 4)}, "
-            f"{_fmt_lat_badge(best_lat_ok.get('latency_ms'), base_lat)})"
-        )
-    if best_wb_isl:
-        champ_parts.append(f"纯白盒王 {best_wb_isl['id']}({charter.fmt_num(best_wb_isl['sim_gain'], 4)})")
-    if best_uncon:
-        champ_parts.append(f"无限制摸高王 {best_uncon['id']}({charter.fmt_num(best_uncon['sim_gain'], 4)})")
-    if champ_parts:
-        pick_node = (best_lat_ok or best_wb_isl or best_uncon or best_all or {}).get("id")
-        rows.append(["分赛道领跑方案速览", "实时更新", "—", "—", " ｜ ".join(champ_parts)])
-        r_nodes.append(str(pick_node) if pick_node else None)
-
-    return {
-        "id": "simbridge-sim-tiers-overview",
-        "type": "table",
-        "title": "双基线与分级训练/仿真漏斗总览（基线增益 · 哨兵初筛 · 全场景终仿最优）",
-        "place": "overview",
-        "span": 2,
-        "order": 3,
-        "data": {
-            "columns": ["层级 / 锚点", "当前进度与状态", f"最优 {s_met}", "对应时延", "关键说明与领跑改动"],
-            "rows": rows,
-            "row_nodes": r_nodes,
-        },
-    }
+        if stage in ("simulated", "analysis_failed") and scoring.is_num(m.get("sim_gain")):
+            gv = float(m["sim_gain"])
+            delta = (scoring.orient(gv, s_dir) - scoring.orient(base_gain, s_dir)) if base_gain is not None else None
+            verdict = str(m.get("verdict_tag") or "").upper()
+            if verdict in ("GAIN", "BREAKTHROUGH", "FRONTIER") or (delta is not None and delta > 1e-4):
+                kind = "正向"
+            elif verdict in ("DROP", "REGRESS") or (delta is not None and delta < -1e-4):
+                kind = "退步"
+            else:
+                kind = "持平"
+            d_txt = f" ({delta:+.4g})" if delta is not None else ""
+            body = summary or f"终仿 {charter.fmt_num(gv, 4)}"
+            if hint:
+                body += f" → 下一步：{hint}"
+            lessons.append((kind, str(mid), f"{mid} [{isl}] {tag}{d_txt}", body))
+        elif stage == "early_stopped":
+            reason = str(m.get("early_stop_reason") or summary or "训练轨迹不佳早停")
+            lessons.append(("早停", str(mid), f"{mid} [{isl}] {tag}", reason))
+        elif stage == "fast_sim_stopped":
+            reason = summary or f"哨兵初筛止损 ({charter.fmt_num(m.get('fast_sim_gain'), 4)})"
+            lessons.append(("哨兵止损", str(mid), f"{mid} [{isl}] {tag}", reason))
+    return lessons
 
 
-def _build_pareto_progress_data(
-    state: Mapping[str, Any],
-    pool: Sequence[Mapping[str, Any]],
-    *,
-    gain_key: str,
-    y_label: str,
-    s_dir: str,
-    s_met: str,
-) -> dict[str, Any] | None:
-    """Build smooth direct-line (`draw: 'line'`) Pareto data labeling ONLY frontier points with `delta_vs_base`."""
-    valid = [
-        dict(m)
-        for m in pool
-        if scoring.is_num(m.get("latency_ms")) and float(m["latency_ms"]) > 0.0 and scoring.is_num(m.get(gain_key))
+def _knowledge_summary_markdown(ctx: ContextProtocol, *, has_bulletin: bool, has_report: bool) -> str:
+    """Evotrias-style accumulated experience & root-cause hypotheses card rendered directly on Overview."""
+    s = ctx.state
+    lessons = _collect_empirical_lessons(s)
+    hyps = [h for h in (s.get("hypotheses") or ()) if isinstance(h, Mapping) and h.get("claim")]
+    proxy_notes = [
+        (str(m["id"]), str(m["proxy_feedback"]).strip())
+        for m in (s.get("models") or {}).values()
+        if str(m.get("proxy_feedback") or "").strip()
     ]
-    if not valid:
-        return None
-    front = st.pareto_frontier_models(valid, sim_direction=s_dir, gain_key=gain_key)
-    if not front:
-        return None
-    front_ids = {str(m["id"]) for m in front}
+    links: list[str] = []
+    if int(s.get("director_turn") or 0) > 0 or s.get("director_busy"):
+        links.append(f"[调度中枢与假设全表 ↗]({_node_href(ctx, 'director')})")
+    ms_order = list(s.get("milestone_order") or ())
+    if ms_order:
+        latest_r = str(ms_order[-1])
+        links.append(f"[最新阶段汇报 {latest_r} ↗]({_node_href(ctx, latest_r)})")
+    if has_bulletin:
+        links.append("上方标签可直阅 `bulletin.md` 原文")
+    if has_report:
+        links.append("可切至「最新阶段汇报」")
 
-    front_pts = [[round(float(m["latency_ms"]), 5), round(float(m[gain_key]), 5), str(m["id"])] for m in front]
-    bg_attempts = [
-        [round(float(m["latency_ms"]), 5), round(float(m[gain_key]), 5), str(m["id"])]
-        for m in valid
-        if str(m["id"]) not in front_ids
-    ]
+    lines: list[str] = []
+    if links:
+        lines.append(" · ".join(links))
+        lines.append("")
 
-    # Label ONLY Pareto frontier points with concise net change relative to baseline M000!
-    milestones: list[dict[str, Any]] = []
-    for idx, m in enumerate(front):
-        mid = str(m["id"])
-        delta_tag = st.clean_change_tag(
-            m.get("delta_vs_base") or m.get("change_tag") or m.get("title"),
-            fallback="基线" if mid == "M000" else mid,
-            max_len=18,
-        )
-        lbl = "M000 · 起始基线" if mid == "M000" else f"{mid} · {delta_tag}"
-        milestones.append(
-            {
-                "x": round(float(m["latency_ms"]), 5),
-                "y": round(float(m[gain_key]), 5),
-                "gain": float(idx + 1),
-                "node": mid,
-                "role": "primary",
-                "label": lbl,
-                "is_latest": idx == len(front) - 1,
-            }
-        )
+    if lessons:
+        pos_n = sum(1 for k, *_ in lessons if k == "正向")
+        neg_n = sum(1 for k, *_ in lessons if k == "退步")
+        stop_n = sum(1 for k, *_ in lessons if k in ("早停", "哨兵止损"))
+        lines.append(f"共沉淀 **{len(lessons)}** 条实证经验（正向 `{pos_n}` · 退步 `{neg_n}` · 止损 `{stop_n}`）：")
+        lines.append("")
+        for kind, mid, head, body in lessons[-8:]:
+            lines.append(f"- **[{kind}] [{head}]({_node_href(ctx, mid)})**：{body}")
+    else:
+        lines.append("尚无终仿或止损沉淀经验。随着各岛完成全场景终仿归因或早停止损，规律会自动蒸馏并汇入此处。")
 
-    refs: list[dict[str, Any]] = []
-    base = st.baseline_model(state)
-    if base and scoring.is_num(base.get(gain_key)):
-        refs.append({"value": round(float(base[gain_key]), 5), "label": "起始基线 M000", "role": "baseline"})
-    wb = st.wb_baseline(state)
-    if wb and gain_key == "sim_gain":
-        refs.append({"value": round(float(wb["sim_gain"]), 5), "label": f"内置白盒 ({wb['name']})", "role": "amber"})
+    if hyps:
+        lines.append("")
+        lines.append(f"#### GAP 根因假设库（共 {len(hyps)} 条）")
+        status_zh = {"confirmed": "已证实", "refuted": "已证伪", "testing": "验证中", "proposed": "待验证"}
+        for h in hyps[-6:]:
+            st_lbl = status_zh.get(str(h.get("status") or "").lower(), str(h.get("status") or "验证中"))
+            ev_txt = f" — *{h['evidence']}*" if h.get("evidence") else ""
+            lines.append(f"- **[{st_lbl}] `{h.get('id', '')}`**：{h['claim']}{ev_txt}")
 
-    lt = st.target_latency_ms(state)
-    x_label = "模型推理时延 (ms，越左越快)"
-    if lt is not None and float(state["cfg"].get("latency_reduction") or 0.0) > 0.0:
-        red_pct = float(state["cfg"]["latency_reduction"]) * 100.0
-        x_label = f"模型推理时延 (ms，目标 ≤ {lt:.3g}ms [-{red_pct:.0f}%])"
+    if proxy_notes:
+        lines.append("")
+        lines.append("#### Proxy 对账反馈")
+        for mid, fb in proxy_notes[-4:]:
+            lines.append(f"- `{mid}`：{fb}")
 
-    data: dict[str, Any] = {
-        "x": {"label": x_label, "kind": "number"},
-        "y": {"label": y_label, "direction": s_dir, "metric": s_met},
-        "series": [
-            {
-                "id": "pareto_front",
-                "name": "帕累托前沿解 (平滑直连)",
-                "role": "primary",
-                "draw": "line",
-                "metric": s_met,
-                "points": front_pts,
-            }
-        ],
-        "attempts": bg_attempts,
-        "attempts_label": "非前沿候选 (静默背景)",
-        "milestones": milestones,
-    }
-    if refs:
-        data["refs"] = refs
-    return data
+    return "\n".join(lines)
 
 
-def _pareto_frontier_panel(state: dict[str, Any]) -> dict[str, Any] | None:
-    """Multi-stage smooth direct-line Pareto panel (Full Sim / Fast Sentinel Sim / Latency-Compliant views)."""
-    plumb = state.get("plumb") or {}
-    s_met = str(plumb.get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
-    s_dir = str(plumb.get("sim_direction") or state["cfg"]["sim_direction"])
+def _knowledge_panel(ctx: ContextProtocol) -> dict[str, Any]:
+    """Direct Overview experience & lessons panel (like EvoTrias Notes), with switchable bulletin & milestone views."""
+    s = ctx.state
+    bulletin_path = Path(ctx.paths.work_dir) / "commons" / "bulletin.md"
+    raw_bulletin = _read_doc_excerpt(bulletin_path)
+    bulletin_md = raw_bulletin if _has_real_bulletin_entries(raw_bulletin) else ""
+    report_md = str(s.get("latest_report_md") or "").strip()
 
-    full_data = _build_pareto_progress_data(
-        state,
-        st.simulated_models(state),
-        gain_key="sim_gain",
-        y_label=f"全场景真实仿真 {s_met}",
-        s_dir=s_dir,
-        s_met=s_met,
-    )
-    fast_data = _build_pareto_progress_data(
-        state,
-        st.fast_sim_models(state),
-        gain_key="fast_sim_gain",
-        y_label=f"哨兵初筛仿真 {s_met}",
-        s_dir=s_dir,
-        s_met=s_met,
-    )
-    compliant_pool = [m for m in st.simulated_models(state) if st.meets_latency_target(state, m)]
-    comp_data = (
-        _build_pareto_progress_data(
-            state,
-            compliant_pool,
-            gain_key="sim_gain",
-            y_label=f"时延达标区真实仿真 {s_met}",
-            s_dir=s_dir,
-            s_met=s_met,
-        )
-        if float(state["cfg"].get("latency_reduction") or 0.0) > 0.0 and len(compliant_pool) >= 1
-        else None
-    )
+    summary_md = _knowledge_summary_markdown(ctx, has_bulletin=bool(bulletin_md), has_report=bool(report_md))
+    views: list[dict[str, Any]] = [{"label": "沉淀经验与根因", "data": {"text": summary_md}}]
+    if bulletin_md:
+        views.append({"label": "公共阅览室 (bulletin.md)", "data": {"text": bulletin_md}})
+    if report_md:
+        views.append({"label": "最新阶段汇报", "data": {"text": report_md}})
 
-    views: list[dict[str, Any]] = []
-    if full_data is not None:
-        views.append(
-            {
-                "label": "全场景终仿前沿",
-                "title": "全场景终仿 增益×时延 帕累托前沿（仅标注前沿相对基线改动）",
-                "data": full_data,
-            }
-        )
-    if fast_data is not None:
-        views.append({"label": "哨兵初筛前沿", "title": "一级哨兵初筛 增益×时延 帕累托前沿", "data": fast_data})
-    if comp_data is not None and len(views) >= 1:
-        views.append({"label": "时延达标子前沿", "title": "满足时延下降目标的帕累托前沿解", "data": comp_data})
-
-    primary = full_data or fast_data
-    if primary is None:
-        return None
     panel: dict[str, Any] = {
-        "id": "simbridge-pareto-front",
-        "type": "progress",
-        "title": "分阶段 增益×时延 帕累托前沿（平滑直连 · 仅标注前沿解相对基线改动）",
+        "id": "simbridge-knowledge",
+        "type": "markdown",
+        "title": "沉淀经验与 GAP 根因知识库",
         "place": "overview",
         "span": 2,
-        "order": 4,
-        "data": primary,
+        "order": 2,
+        "data": {"text": summary_md},
     }
     if len(views) >= 2:
         panel["views"] = views
     return panel
 
 
+def _domain_background_summary_markdown(ctx: ContextProtocol, *, has_full_doc: bool) -> str:
+    s = ctx.state
+    dom = s.get("domain_bg") or {}
+    ver = int(dom.get("version") or 0)
+    dom_state = str(dom.get("state") or "pending")
+    blocks = [b for b in (dom.get("blocks") or ()) if isinstance(b, Mapping) and b.get("name")]
+    sents = st.pick_sentinel_cases(s)
+    lt = st.target_latency_ms(s)
+    cases_n = len(s.get("case_ids") or ())
+    dom_path = dom.get("path") or (Path(ctx.paths.work_dir) / "commons" / "domain_background.md")
+
+    head_links = [f"[打开 `domain_bg` 节点与下载文件 ↗]({_node_href(ctx, 'domain_bg')})"]
+    if has_full_doc:
+        head_links.append("上方标签可直阅 `domain_background.md` 原文")
+    lines: list[str] = [" · ".join(head_links), ""]
+
+    if ver > 0 or dom.get("summary"):
+        lines.append(f"- **业务与信号链路摘要 (`v{max(1, ver)}`)**：{dom.get('summary') or '已就绪'}")
+    elif dom_state == "running":
+        lines.append("- **状态**：正在逆向梳理双库代码、多 Block 信号物理含义与下游仿真场景…")
+    else:
+        lines.append("- **状态**：等待契约勘察完成后自动梳理共享业务与物理背景 (`domain_background.md`)。")
+
+    meta_parts: list[str] = []
+    if sents:
+        meta_parts.append(f"哨兵场景 `{', '.join(sents)}`")
+    if cases_n:
+        meta_parts.append(f"冻结全量场景 `{cases_n}` 个")
+    if lt is not None:
+        meta_parts.append(f"时延锚点 `≤ {lt:.3g}ms`")
+    if meta_parts:
+        lines.append(f"- **关键约束与锚点**：{' · '.join(meta_parts)}")
+    lines.append(f"- **共享文档路径**：`{dom_path}`")
+
+    if blocks:
+        lines.append("")
+        lines.append("| Block / 模块 | 代码位置 | 业务与物理职责 | 耗时与精度瓶颈 |")
+        lines.append("|---|---|---|---|")
+        for b in blocks[:12]:
+            name = str(b.get("name") or "").replace("|", "/")
+            path = str(b.get("path") or "—").replace("|", "/")
+            role = str(b.get("role") or "—").replace("|", "/")
+            bneck = str(b.get("bottleneck") or "—").replace("|", "/")
+            lines.append(f"| **{name}** | `{path}` | {role} | {bneck} |")
+    return "\n".join(lines)
+
+
+def _domain_background_panel(ctx: ContextProtocol) -> dict[str, Any]:
+    """Direct Overview business & physics background panel with switchable full ``domain_background.md`` view."""
+    dom = ctx.state.get("domain_bg") or {}
+    raw_path = dom.get("path") or (Path(ctx.paths.work_dir) / "commons" / "domain_background.md")
+    full_md = _read_doc_excerpt(Path(str(raw_path)))
+    summary_md = _domain_background_summary_markdown(ctx, has_full_doc=bool(full_md))
+
+    panel: dict[str, Any] = {
+        "id": "simbridge-domain-bg",
+        "type": "markdown",
+        "title": "梳理的业务与物理背景 (domain_background.md)",
+        "place": "overview",
+        "span": 2,
+        "order": 3,
+        "data": {"text": summary_md},
+    }
+    if full_md:
+        panel["views"] = [
+            {"label": "核心摘要与 Block 地图", "data": {"text": summary_md}},
+            {"label": "domain_background.md 原文", "data": {"text": full_md}},
+        ]
+    return panel
+
+
 # ------------------------------------------------------------------
-# 2. Zero-Spaghetti Composable Process Graph (No Cross-Lane Wire Crossings!)
+# 7. Process Canvas: Strict 1-Island-Per-Row Swimlanes (with Generic Lane Switcher!)
 # ------------------------------------------------------------------
 
 
 def _boot_and_milestone_lane(
     state: dict[str, Any], *, best_mid: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Build clean single-lane horizontal orchestration pipeline: plumb -> domain_bg -> M000 -> director -> R01.."""
+    """Clean single-lane orchestration row: plumb -> domain_bg -> M000 -> director -> R01.."""
     plumb = state.get("plumb") or {}
     cfg = state["cfg"]
     wb = st.wb_baseline(state)
@@ -557,8 +1227,8 @@ def _boot_and_milestone_lane(
     p_ready = bool(plumb.get("ready"))
     p_failed = bool(plumb.get("failed"))
     p_state = "done" if p_ready else ("failed" if p_failed else "running")
-    wb_note = f" · 内置白盒={charter.fmt_num(wb['sim_gain'])}" if wb else ""
-    p_sum = f"已就绪 {t_met}→{s_met}{wb_note}" if p_ready else (str(plumb.get("error") or "契约勘察中…"))
+    wb_note = f" · 白盒={charter.fmt_num(wb['sim_gain'])}" if wb else ""
+    p_sum = f"已就绪 {t_met}→{s_met}{wb_note}" if p_ready else str(plumb.get("error") or "契约勘察中…")
 
     nodes: list[dict[str, Any]] = [
         {
@@ -566,23 +1236,21 @@ def _boot_and_milestone_lane(
             "group": "grp_boot",
             "kind": "step",
             "state": p_state,
-            "label": "契约与基线缓存",
+            "label": "契约与基线",
             "name": "契约与双基线定标",
             "summary": p_sum[:96],
-            "badges": ["双库/Skill契约"] + ([f"白盒={charter.fmt_num(wb['sim_gain'])}"] if wb else []),
+            "badges": ["契约"] + ([f"白盒={charter.fmt_num(wb['sim_gain'])}"] if wb else []),
             "ref": {"meta": {"node_id": "plumb"}},
         }
     ]
     edges: list[dict[str, Any]] = []
     chain_tail = "plumb"
 
-    # Shared evolvable business & multi-block physics background node (highlights domain_background.md!)
     dom_ver = int(dom.get("version") or 0)
     dom_state_raw = str(dom.get("state") or "pending")
     if p_ready or dom_ver > 0 or dom_state_raw in ("running", "done", "failed"):
         d_state = "done" if dom_state_raw == "done" else ("failed" if dom_state_raw == "failed" else "running")
         n_blks = len(dom.get("blocks") or ())
-        # Bind to domain_bg task if domain_survey ran, else plumb fallback when hydrated purely from cache
         dom_ref = {"meta": {"node_id": "domain_bg"}} if dom.get("has_task") else {"meta": {"node_id": "plumb"}}
         d_badges = ["domain_background.md", f"v{max(1, dom_ver)}"] + ([f"{n_blks}个Block"] if n_blks else [])
         nodes.append(
@@ -594,7 +1262,7 @@ def _boot_and_milestone_lane(
                 "clickable": True,
                 "label": f"业务背景 v{max(1, dom_ver)}",
                 "name": f"共享业务背景 · domain_background.md (v{max(1, dom_ver)})",
-                "summary": str(dom.get("summary") or "逆向梳理多Block职责、信号物理含义与瓶颈场景…")[:96],
+                "summary": str(dom.get("summary") or "梳理多Block职责与物理瓶颈…")[:96],
                 "badges": d_badges,
                 "ref": dom_ref,
             }
@@ -602,7 +1270,6 @@ def _boot_and_milestone_lane(
         edges.append({"from": chain_tail, "to": "domain_bg", "kind": "flow"})
         chain_tail = "domain_bg"
 
-    # Baseline M000 sits cleanly inside Lane 0 so it never shoots 30 cross-lane wires across 7 island lanes!
     m0 = (state.get("models") or {}).get("M000")
     if isinstance(m0, Mapping):
         m0_metrics: list[dict[str, Any]] = []
@@ -618,7 +1285,7 @@ def _boot_and_milestone_lane(
         m0_sum = (
             f"{cache_tag} · {s_met}={charter.fmt_num(m0.get('sim_gain'))}{lat_txt}"
             if m0.get("stage") == "simulated"
-            else "正在运行基线完整训练与全场景仿真…"
+            else "基线训练与仿真中…"
         )
         nodes.append(
             {
@@ -650,9 +1317,9 @@ def _boot_and_milestone_lane(
                 "kind": "step",
                 "state": "running" if d_busy else "done",
                 "label": f"七岛调度 ({turns}轮)",
-                "name": f"七岛并发调度中枢 ({turns}轮)",
-                "summary": str(state.get("director_summary") or "按空闲算力持续投机扩展各岛演化树")[:96],
-                "badges": [f"{turns}轮调度"],
+                "name": f"七岛并发调度 ({turns}轮)",
+                "summary": str(state.get("director_summary") or "持续调度各岛演化")[:96],
+                "badges": [f"{turns}轮"],
                 "ref": {"name": "direct"},
             }
         )
@@ -666,7 +1333,7 @@ def _boot_and_milestone_lane(
         snap = ms.get("snapshot") if isinstance(ms.get("snapshot"), Mapping) else {}
         sim_n = int(snap.get("simulated_count") or 0)
         kind_badge = "终版结项" if is_final else "阶段汇报"
-        head = str(ms.get("headline") or ms.get("next_judgment") or "点击查看七岛图表与下一步判断").strip()
+        head = str(ms.get("headline") or ms.get("next_judgment") or "查看阶段进展与下一步判断").strip()
         nodes.append(
             {
                 "id": rid,
@@ -707,15 +1374,15 @@ def _candidate_node_summary(
             else charter.fmt_num(gv, 4)
         )
         c_chk = st.case_regression_summary(state, m)
-        c_str = " · 全场景≥基线✓" if c_chk["all_non_regressing"] else ""
+        c_str = " · 全场景✓" if c_chk["all_non_regressing"] else ""
         lat_part = f" · {lat_badge}" if lat_badge else ""
         return f"{s_met}={charter.fmt_num(gv, 4)} ({d_str}){lat_part}{c_str}"
     if stage == "early_stopped":
-        return f"盘中早停止损 · {str(m.get('early_stop_reason') or '释放算力')[:42]}"
+        return f"早停止损 · {str(m.get('early_stop_reason') or '释放算力')[:42]}"
     if stage == "fast_sim_stopped":
-        return f"哨兵初筛止损 ({charter.fmt_num(m.get('fast_sim_gain'), 3)}) · 免跑全量仿真"
+        return f"哨兵止损 ({charter.fmt_num(m.get('fast_sim_gain'), 3)})"
     if stage == "failed":
-        return "未通过门控或执行中止"
+        return "未通过门控或中止"
     lat_part = f" · {lat_badge}" if lat_badge else ""
     return f"{stg_label}{lat_part}"
 
@@ -736,7 +1403,7 @@ def _candidate_node_metrics(
             {"id": f"fast_{s_met}", "label": "哨兵初筛", "value": float(m["fast_sim_gain"]), "direction": s_dir}
         )
     if scoring.is_num(m.get("latency_ms")):
-        m_metrics.append({"id": "latency_ms", "label": "时延(ms)", "value": float(m["latency_ms"]), "direction": "min"})
+        m_metrics.append({"id": "latency_ms", "label": "时延", "value": float(m["latency_ms"]), "direction": "min"})
     if scoring.is_num(m.get("train_val")):
         m_metrics.append({"id": t_met, "label": t_met, "value": float(m["train_val"]), "direction": t_dir})
     return m_metrics
@@ -747,7 +1414,7 @@ def _island_lanes_nodes_and_edges(
     *,
     best_mid: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Build strictly intra-island generational trees (ZERO cross-lane wires!) with concise change tags & latency."""
+    """Build strictly intra-island generational trees (zero cross-lane wires)."""
     plumb = state.get("plumb") or {}
     cfg = state["cfg"]
     s_met = str(plumb.get("sim_metric") or cfg["sim_metric"] or "sim_gain")
@@ -787,7 +1454,7 @@ def _island_lanes_nodes_and_edges(
         c_tag = st.clean_change_tag(m.get("change_tag") or m.get("title"), fallback=mid, max_len=16)
         lat_badge = _fmt_lat_badge(m.get("latency_ms"), base_lat)
 
-        badges = ([lat_badge] if lat_badge else (["免训直出"] if not needs_tr else [])) + (
+        badges = ([lat_badge] if lat_badge else (["免训"] if not needs_tr else [])) + (
             ["前沿★"] if mid in front_ids else []
         )
         if m.get("borrowed_bundles"):
@@ -835,7 +1502,7 @@ def _island_lanes_nodes_and_edges(
 
 
 def _lab_nodes_and_edges(state: dict[str, Any], *, champ_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Build strictly intra-lane Proxy Lab nodes (`E001..` and `P01..`) with zero cross-lane wires."""
+    """Strictly intra-lane Proxy Lab nodes (E001.. and P01..)."""
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     explorations = state.get("explorations") or {}
@@ -899,7 +1566,7 @@ def _lab_nodes_and_edges(state: dict[str, Any], *, champ_id: str) -> tuple[list[
                 "outcome": "rejected" if disabled else ("accepted" if (pid == champ_id or tier == "verified") else ""),
                 "label": f"{pid} [{p_kind}]",
                 "name": f"{pid} · [{p_kind}] {st.clean_change_tag(p.get('name') or pid, max_len=18)}",
-                "summary": f"{'已停用 · ' if disabled else ''}[{tier}] 事前盲猜 {pp[0]}/{pp[1]}",
+                "summary": f"{'已停用 · ' if disabled else ''}[{tier}] 盲猜 {pp[0]}/{pp[1]}",
                 "badges": [p_kind, "已停用" if disabled else tier],
                 "metrics": p_metrics,
                 "ref": ref,
@@ -913,42 +1580,52 @@ def _lab_nodes_and_edges(state: dict[str, Any], *, champ_id: str) -> tuple[list[
 
 
 def _graph_panel(state: dict[str, Any]) -> dict[str, Any]:
+    """Full-width 1-island-per-row swimlane topology wrapped in a ``lanes`` phase container."""
     champ = st.best_proxy(state)
     best_m = st.best_sim_model(state)
     champ_id = str(champ["id"]) if champ else ""
     best_mid = str(best_m["id"]) if best_m else ""
 
-    # Track whether domain_survey actually ran in this run so ref resolution is 100% accurate
-    dom = state.get("domain_bg")
-    if isinstance(dom, dict) and dom.get("version", 0) > 0 and not dom.get("has_task"):
-        # If M000 was NOT reused from cache (or domain_survey ran), mark has_task when state transitioned via task
-        pass
-
     b_nodes, b_edges = _boot_and_milestone_lane(state, best_mid=best_mid)
     m_nodes, m_edges, used_islands = _island_lanes_nodes_and_edges(state, best_mid=best_mid)
     l_nodes, l_edges = _lab_nodes_and_edges(state, champ_id=champ_id)
 
+    # Outer ``layout: "lanes"`` container guarantees EVERY island occupies its own dedicated full-width row!
     groups: list[dict[str, Any]] = [
+        {"id": "sb_lanes", "label": "七岛并发演化与协同流水线", "kind": "phase", "layout": "lanes"},
         {
             "id": "grp_boot",
-            "label": "0. 双库中枢 · 共享业务背景 (domain_background.md) · 阶段汇报",
+            "parent": "sb_lanes",
+            "label": "中枢 · 契约 / 业务背景 / 基线 / 汇报",
             "kind": "lane",
             "layout": "flow",
-        }
+            "role": "neutral",
+        },
     ]
     ordered_isl = [iid for iid in state["cfg"]["enabled_islands"] if iid in used_islands] + [
         iid for iid in used_islands if iid not in state["cfg"]["enabled_islands"]
     ]
     for iid in ordered_isl:
         spec = islands.get_island_spec(iid)
-        groups.append({"id": f"grp_isl_{iid}", "label": spec["title"], "kind": "lane", "layout": "generations"})
+        groups.append(
+            {
+                "id": f"grp_isl_{iid}",
+                "parent": "sb_lanes",
+                "label": spec["title"],
+                "kind": "lane",
+                "layout": "generations",
+                "role": _island_role(iid),
+            }
+        )
     if l_nodes:
         groups.append(
             {
                 "id": "grp_lab",
-                "label": "Proxy 实验室 · 根因挖掘与通用 Script/Skill 锻造",
+                "parent": "sb_lanes",
+                "label": "Proxy 实验室 · 根因与通用 Proxy",
                 "kind": "lane",
                 "layout": "flow",
+                "role": "good",
             }
         )
 
@@ -969,269 +1646,66 @@ def _graph_panel(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": "simbridge-graph",
         "type": "graph",
-        "title": "七岛独立演化树与分级仿真清晰拓扑（零跨泳道穿线 · 节点仅展示核心改动与时延）",
+        "title": "七岛分泳道演化拓扑（每岛独立成行 · 支持顶部按泳道聚焦切换）",
         "order": 2,
         "data": data,
     }
 
 
 # ------------------------------------------------------------------
-# 3. Supporting Global Progress, Alignment, Heatmap & Detailed Tables
+# 8. Tables Tab: Models, Proxies, Islands & Live Resources / In-Flight Jobs
 # ------------------------------------------------------------------
 
 
-def _gain_progress_panel(state: dict[str, Any]) -> dict[str, Any] | None:
-    sims = st.simulated_models(state)
-    if not sims:
-        return None
-    plumb = state.get("plumb") or {}
-    s_met = str(plumb.get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
-    s_dir = str(plumb.get("sim_direction") or state["cfg"]["sim_direction"])
-    best_pts: list[list[Any]] = []
-    attempts: list[list[Any]] = []
-    cur_best_or: float | None = None
-    cur_best_raw = 0.0
-
-    for idx, m in enumerate(sims, start=1):
-        val = float(m["sim_gain"])
-        mid = str(m["id"])
-        attempts.append([idx, val, mid])
-        v_or = scoring.orient(val, s_dir)
-        if cur_best_or is None or v_or > cur_best_or:
-            cur_best_or = v_or
-            cur_best_raw = val
-        best_pts.append([idx, cur_best_raw, mid])
-
-    refs: list[dict[str, Any]] = []
-    wb = st.wb_baseline(state)
-    if wb:
-        refs.append({"value": float(wb["sim_gain"]), "label": f"仿真内置白盒 ({wb['name']})", "role": "amber"})
-    base = st.baseline_model(state)
-    if base and scoring.is_num(base.get("sim_gain")):
-        refs.append({"value": float(base["sim_gain"]), "label": "起始训练基线 M000", "role": "baseline"})
-
-    return {
-        "id": "simbridge-gain-progress",
-        "type": "progress",
-        "title": "全场景终仿主指标演进轨迹（对标双基线）",
-        "span": 1,
-        "order": 5,
-        "data": {
-            "x": {"label": "已完成全场景终仿序号", "kind": "index"},
-            "y": {"label": s_met, "direction": s_dir, "metric": s_met},
-            "series": [
-                {
-                    "id": "best_sim",
-                    "name": "全局最高终仿表现",
-                    "role": "primary",
-                    "draw": "step",
-                    "metric": s_met,
-                    "points": best_pts,
-                }
-            ],
-            "attempts": attempts,
-            "refs": refs,
-        },
-    }
-
-
-def _proxy_progress_panel(state: dict[str, Any]) -> dict[str, Any] | None:
-    hist = state.get("proxy_history") or []
-    if not hist:
-        return None
-    pts = [
-        [int(h["step"]), float(h["best_corr"]), str(h.get("proxy_id") or "")]
-        for h in hist
-        if scoring.is_num(h.get("best_corr"))
-    ]
-    if not pts:
-        return None
-    gap = st.raw_train_gap_stats(state)
-    refs = (
-        [{"value": float(gap["tau"]), "label": "原训练指标相关性基线", "role": "amber"}]
-        if scoring.is_num(gap.get("tau"))
-        else []
-    )
-    return {
-        "id": "simbridge-proxy-progress",
-        "type": "progress",
-        "title": "通用离线 Proxy 排序预测相关性收敛轨迹",
-        "span": 1,
-        "order": 6,
-        "data": {
-            "x": {"label": "仿真开奖对账轮次", "kind": "index"},
-            "y": {"label": "Kendall τ 排序一致性", "direction": "max"},
-            "series": [
-                {"id": "proxy_tau", "name": "当前最优 Proxy 相关性", "role": "good", "draw": "line", "points": pts}
-            ],
-            "refs": refs,
-        },
-    }
-
-
-def _slope_rows(
-    sims: Sequence[Mapping[str, Any]],
-    offline_scores: Mapping[str, float],
-    offline_dir: str,
-    sim_dir: str,
-) -> list[dict[str, Any]]:
-    paired = [m for m in sims if str(m["id"]) in offline_scores and scoring.is_num(m.get("sim_gain"))]
-    if len(paired) < 2:
-        return []
-    off_or = [scoring.orient(offline_scores[str(m["id"])], offline_dir) for m in paired]
-    sim_or = [scoring.orient(float(m["sim_gain"]), sim_dir) for m in paired]
-    r_off = scoring.average_ranks(off_or)
-    r_sim = scoring.average_ranks(sim_or)
-    denom = float(max(1, len(paired) - 1))
-    rows: list[dict[str, Any]] = []
-    for idx, m in enumerate(paired):
-        q_off = (r_off[idx] - 1.0) / denom
-        q_sim = (r_sim[idx] - 1.0) / denom
-        role = "good" if abs(q_off - q_sim) <= 0.2 else ("bad" if abs(q_off - q_sim) >= 0.45 else "primary")
-        rows.append(
-            {
-                "label": str(m["id"]),
-                "node": str(m["id"]),
-                "from": [0.0, round(q_off, 4)],
-                "to": [1.0, round(q_sim, 4)],
-                "role": role,
-            }
-        )
-    return rows
-
-
-def _rank_alignment_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
-    sims = st.simulated_models(state)
-    if len(sims) < 2:
-        return []
-    plumb = state.get("plumb") or {}
-    s_met = str(plumb.get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
-    s_dir = str(plumb.get("sim_direction") or state["cfg"]["sim_direction"])
-    t_met = str(plumb.get("train_metric") or state["cfg"]["train_metric"] or "train_metric")
-    t_dir = str(plumb.get("train_direction") or state["cfg"]["train_direction"])
-    champ = st.best_proxy(state)
-
-    raw_map = {str(m["id"]): float(m["train_val"]) for m in sims if scoring.is_num(m.get("train_val"))}
-    raw_rows = _slope_rows(sims, raw_map, t_dir, s_dir)
-    out: list[dict[str, Any]] = []
-
-    if champ is not None:
-        p_scores = {
-            str(m["id"]): float((champ.get("scores") or {}).get(m["id"], (m.get("prereg") or {}).get(champ["id"])))
-            for m in sims
-            if scoring.is_num((champ.get("scores") or {}).get(m["id"]))
-            or scoring.is_num((m.get("prereg") or {}).get(champ["id"]))
-        }
-        p_dir = str(champ.get("direction") or "max")
-        p_rows = _slope_rows(sims, p_scores, p_dir, s_dir)
-        if p_rows:
-            panel: dict[str, Any] = {
-                "id": "simbridge-rank-slope",
-                "type": "slope",
-                "title": f"跨岛离线排序分位 → 真实仿真分位对齐图（{champ['id']}）",
-                "place": "charts",
-                "span": 1,
-                "order": 7,
-                "data": {"rows": p_rows},
-            }
-            if raw_rows:
-                panel["views"] = [
-                    {"label": f"最优 Proxy ({champ['id']})", "data": {"rows": p_rows}},
-                    {"label": f"原训练指标 ({t_met})", "data": {"rows": raw_rows}},
-                ]
-            out.append(panel)
-            pts = [
-                {"id": mid, "node": mid, "x": sc, "y": float(state["models"][mid]["sim_gain"]), "front": False}
-                for mid, sc in p_scores.items()
-            ]
-            out.append(
-                {
-                    "id": "simbridge-proxy-scatter",
-                    "type": "scatter",
-                    "title": f"最优 Proxy ({champ['id']}) 离线分 vs 真实仿真 {s_met}",
-                    "place": "charts",
-                    "span": 1,
-                    "order": 8,
-                    "data": {
-                        "x": {"label": f"{champ['id']} score", "direction": p_dir},
-                        "y": {"label": s_met, "direction": s_dir, "metric": s_met},
-                        "points": pts,
-                    },
-                }
-            )
-            return out
-
-    if raw_rows:
-        out.append(
-            {
-                "id": "simbridge-rank-slope",
-                "type": "slope",
-                "title": f"原训练指标 ({t_met}) → 真实仿真 ({s_met}) 排序反转诊断",
-                "place": "charts",
-                "span": 1,
-                "order": 7,
-                "data": {"rows": raw_rows},
-            }
-        )
-        pts_raw = [
-            {
-                "id": str(m["id"]),
-                "node": str(m["id"]),
-                "x": float(m["train_val"]),
-                "y": float(m["sim_gain"]),
-                "front": False,
-            }
-            for m in sims
-            if scoring.is_num(m.get("train_val"))
-        ]
-        out.append(
-            {
-                "id": "simbridge-proxy-scatter",
-                "type": "scatter",
-                "title": f"原训练指标 ({t_met}) vs 真实仿真 {s_met} (GAP 散点)",
-                "place": "charts",
-                "span": 1,
-                "order": 8,
-                "data": {
-                    "x": {"label": t_met, "direction": t_dir},
-                    "y": {"label": s_met, "direction": s_dir, "metric": s_met},
-                    "points": pts_raw,
-                },
-            }
-        )
-    return out
-
-
-def _case_heatmap_panel(state: dict[str, Any]) -> dict[str, Any] | None:
-    sims = st.simulated_models(state)
-    s_dir = str((state.get("plumb") or {}).get("sim_direction") or state["cfg"]["sim_direction"])
-    case_stats = scoring.case_variance_shares(sims, sim_direction=s_dir)
-    if not sims or not case_stats:
-        return None
-    cols = [str(c["case"]) for c in case_stats[:16]]
-    rows = [f"{m['id']} · {st.clean_change_tag(m.get('change_tag') or m.get('title'), max_len=14)}" for m in sims]
-    row_nodes = [str(m["id"]) for m in sims]
-    values = [
+def _resource_panel(s: dict[str, Any]) -> dict[str, Any]:
+    cluster = s["cluster"]
+    cap = s["capacity"]
+    fixed = s["cfg"]["sim_slots"]
+    limit = str(fixed) if fixed else f"自动 {cap['window']}"
+    free = cluster["observed_free_slots"]
+    rows: list[list[Any]] = [
         [
-            float(m["cases"][c]) if isinstance(m.get("cases"), Mapping) and scoring.is_num(m["cases"].get(c)) else None
-            for c in cols
-        ]
-        for m in sims
+            "计算资源",
+            "空闲设备",
+            str(free) if free is not None else "未知",
+            "等待复查" if cluster.get("saturated") else "提交前复核",
+            f"暂缓 {cluster['defer_count']} 次",
+        ],
+        [
+            "仿真窗口",
+            "共享配额",
+            limit,
+            "退避" if s.get("sim_paused") else "正常",
+            f"并行峰值 {cap['peak']} · 拥堵 {cap.get('congestion', 0)} 次",
+        ],
     ]
+    row_nodes: list[str | None] = [None, None]
+    for pool, summary in cluster.get("pools", {}).items():
+        rows.append([str(pool), "设备池", "—", str(summary), f"第 {int(cluster.get('observed_at', 0))} 秒更新"])
+        row_nodes.append(None)
+    models = s.get("models") or {}
+    for mid, j in s["jobs"].items():
+        rows.append(
+            [
+                str(mid),
+                str(j["backend"]),
+                str(j.get("device") or j["job_id"] or "待核对"),
+                str(j["status"]),
+                str(j.get("progress") or j.get("details") or _island_short(str(j.get("island") or ""))),
+            ]
+        )
+        row_nodes.append(str(mid) if mid in models else None)
     return {
-        "id": "simbridge-case-heatmap",
-        "type": "heatmap",
-        "title": "各岛终仿方案 × 全部仿真场景/Case 增益矩阵（核验全场景不掉点）",
-        "place": "charts",
+        "id": "simbridge-resources",
+        "type": "table",
+        "title": "资源池与在途作业",
+        "place": "tables",
         "span": 2,
-        "order": 9,
+        "order": 13,
         "data": {
+            "columns": ["对象", "后端", "数量 / 设备 / 作业号", "状态", "最近观测"],
             "rows": rows,
             "row_nodes": row_nodes,
-            "columns": cols,
-            "values": values,
-            "direction": s_dir,
-            "annotate": True,
         },
     }
 
@@ -1239,6 +1713,8 @@ def _case_heatmap_panel(state: dict[str, Any]) -> dict[str, Any] | None:
 def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
     board = st.refresh_proxy_leaderboard(state)
     champ = board[0] if board else None
+    s_dir = str((state.get("plumb") or {}).get("sim_direction") or state["cfg"]["sim_direction"])
+
     p_rows: list[list[Any]] = []
     p_nodes: list[str | None] = []
     gap = st.raw_train_gap_stats(state)
@@ -1249,10 +1725,10 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
             "baseline",
             "—",
             gap["n"],
-            charter.fmt_num(gap.get("tau"), 3),
-            charter.fmt_num(gap.get("spearman"), 3),
+            round(float(gap["tau"]), 3) if scoring.is_num(gap.get("tau")) else None,
+            round(float(gap["spearman"]), 3) if scoring.is_num(gap.get("spearman")) else None,
             "—",
-            charter.fmt_num(gap.get("top1_regret"), 4),
+            round(float(gap["top1_regret"]), 4) if scoring.is_num(gap.get("top1_regret")) else None,
         ]
     )
     p_nodes.append(None)
@@ -1268,10 +1744,10 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
                 str(p.get("kind") or "script"),
                 str(ps.get("tier") or "calibrating"),
                 int(ps.get("evaluated_n") or 0),
-                charter.fmt_num(ps.get("hist_tau"), 3),
-                charter.fmt_num(ps.get("hist_spearman"), 3),
+                round(float(ps["hist_tau"]), 3) if scoring.is_num(ps.get("hist_tau")) else None,
+                round(float(ps["hist_spearman"]), 3) if scoring.is_num(ps.get("hist_spearman")) else None,
                 f"{p_acc_str} ({pp[0]}/{pp[1]}, N={p_cnt})",
-                charter.fmt_num(ps.get("top1_regret"), 4),
+                round(float(ps["top1_regret"]), 4) if scoring.is_num(ps.get("top1_regret")) else None,
             ]
         )
         p_nodes.append(str(p["id"]))
@@ -1286,7 +1762,6 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
         m = state["models"][mid]
         prereg_sc = (m.get("prereg") or {}).get(champ["id"]) if champ else None
         isl_id = str(m.get("island") or "baseline")
-        isl_lbl = "起始基线" if isl_id == "baseline" else islands.get_island_spec(isl_id)["short"]
         c_chk = st.case_regression_summary(state, m)
         case_badge = (
             f"{c_chk['passed_n']}/{c_chk['checked_n']} ✓"
@@ -1296,14 +1771,14 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
         m_rows.append(
             [
                 str(mid),
-                isl_lbl,
+                _island_short(isl_id),
                 str(m.get("parent") or "HEAD"),
-                str(m.get("stage") or "pending"),
+                _model_stage_info(str(m.get("stage") or ""))["label"],
                 _fmt_lat_badge(m.get("latency_ms"), base_lat) or "—",
-                charter.fmt_num(m.get("train_val"), 4),
-                charter.fmt_num(prereg_sc, 4),
-                charter.fmt_num(m.get("fast_sim_gain"), 4),
-                charter.fmt_num(m.get("sim_gain"), 4),
+                round(float(m["train_val"]), 4) if scoring.is_num(m.get("train_val")) else None,
+                round(float(prereg_sc), 4) if scoring.is_num(prereg_sc) else None,
+                round(float(m["fast_sim_gain"]), 4) if scoring.is_num(m.get("fast_sim_gain")) else None,
+                round(float(m["sim_gain"]), 4) if scoring.is_num(m.get("sim_gain")) else None,
                 case_badge,
                 str(m.get("change_tag") or m.get("title") or mid),
             ]
@@ -1313,38 +1788,16 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
     isl_copy = dict(_islands_overview_panel(state))
     isl_copy["id"] = "simbridge-islands-table"
     isl_copy["place"] = "tables"
-    isl_copy["order"] = 10
+    isl_copy["order"] = 12
 
     return [
-        isl_copy,
-        {
-            "id": "simbridge-proxies-table",
-            "type": "table",
-            "title": "通用离线 Proxy 赛马与前瞻军令状盲猜准确率榜（Script & LLM Skill）",
-            "place": "tables",
-            "order": 11,
-            "data": {
-                "columns": [
-                    "Proxy ID",
-                    "名称",
-                    "形态",
-                    "可信等级",
-                    "评估方案数",
-                    "历史 Kendall τ",
-                    "历史 Spearman ρ",
-                    "事前盲猜胜率 (对数/新方案数)",
-                    "Top-1 遗憾值",
-                ],
-                "rows": p_rows,
-                "row_nodes": p_nodes,
-            },
-        },
         {
             "id": "simbridge-models-table",
             "type": "table",
-            "title": "跨岛候选方案全生命周期明细表（时延 · 哨兵初筛 · 全场景终仿 · 零掉点核验）",
+            "title": "跨岛候选方案明细表（时延 · 哨兵初筛 · 全场景终仿）",
             "place": "tables",
-            "order": 12,
+            "span": 2,
+            "order": 10,
             "data": {
                 "columns": [
                     "方案 ID",
@@ -1361,32 +1814,44 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
                 ],
                 "rows": m_rows,
                 "row_nodes": m_nodes,
+                "highlight": 8,
+                "direction_col": 8,
+                "direction": s_dir,
             },
         },
+        {
+            "id": "simbridge-proxies-table",
+            "type": "table",
+            "title": "离线 Proxy 赛马与盲猜准确率榜",
+            "place": "tables",
+            "span": 2,
+            "order": 11,
+            "data": {
+                "columns": [
+                    "Proxy ID",
+                    "名称",
+                    "形态",
+                    "可信等级",
+                    "评估数",
+                    "Kendall τ",
+                    "Spearman ρ",
+                    "事前盲猜胜率",
+                    "Top-1 遗憾值",
+                ],
+                "rows": p_rows,
+                "row_nodes": p_nodes,
+                "highlight": 5,
+                "direction_col": 5,
+                "direction": "max",
+            },
+        },
+        isl_copy,
+        _resource_panel(state),
     ]
 
 
-def _report_panel(state: dict[str, Any]) -> dict[str, Any]:
-    md = str(state.get("latest_report_md") or "").strip()
-    if not md:
-        md = (
-            "### 七岛实时态势摘要（等待首份阶段性里程碑汇报节点生成）\n\n```\n"
-            + charter.situation_text(state)
-            + "\n```"
-        )
-    return {
-        "id": "simbridge-latest-report",
-        "type": "markdown",
-        "title": "最新阶段性多岛里程碑汇报与根因地图",
-        "place": "overview",
-        "span": 2,
-        "order": 13,
-        "data": {"text": md},
-    }
-
-
 # ------------------------------------------------------------------
-# 4. Node-Scoped Visual & Analytical Panels (Process Canvas Click Drawer)
+# 9. Node-Scoped Analytical Panels (Click Drawer & Full Node Page)
 # ------------------------------------------------------------------
 
 
@@ -1411,7 +1876,7 @@ def _publish_domain_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
             {
                 "id": "domain-blocks-map",
                 "type": "table",
-                "title": "多 Block / 模块业务物理职责与耗时瓶颈共享地图",
+                "title": "多 Block 业务物理职责与耗时瓶颈地图",
                 "span": 2,
                 "data": {
                     "columns": ["Block / 模块", "代码位置", "业务与信号处理职责", "耗时与精度瓶颈"],
@@ -1420,23 +1885,27 @@ def _publish_domain_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
             }
         )
     sents = st.pick_sentinel_cases(ctx.state)
-    dom_path = dom.get("path") or (ctx.paths.work_dir / "commons" / "domain_background.md")
-    lines = [
-        f"### 📄 共享可演进业务与物理背景文档 (`v{max(1, int(dom.get('version') or 1))}`)",
-        f"- **共享文件路径（全部 7 岛与多 Block 共享）**：`{dom_path}`",
-        "- **上方产物栏已高亮标出 `domain_background.md`**，可直接点击在线预览全文或下载。",
-        f"- **当前核心业务与物理摘要**：{dom.get('summary') or '正在逆向梳理双库代码…'}",
-        f"- **推荐一级初筛哨兵 Case**：`{sents or '待定标'}`",
+    dom_path = Path(str(dom.get("path") or (ctx.paths.work_dir / "commons" / "domain_background.md")))
+    full_md = _read_doc_excerpt(dom_path)
+    summary_lines = [
+        f"### 共享业务与物理背景 (`v{max(1, int(dom.get('version') or 1))}`)",
+        f"- **共享文件路径**：`{dom_path}`",
+        f"- **核心摘要**：{dom.get('summary') or '正在梳理双库代码…'}",
+        f"- **推荐一级哨兵场景**：`{sents or '待定标'}`",
     ]
-    panels_list.append(
-        {
-            "id": "domain-overview-md",
-            "type": "markdown",
-            "title": "共享业务与物理背景文件索引 (domain_background.md)",
-            "span": 2,
-            "data": {"text": "\n".join(lines)},
-        }
-    )
+    md_panel: dict[str, Any] = {
+        "id": "domain-overview-md",
+        "type": "markdown",
+        "title": "共享业务与物理背景文档 (domain_background.md)",
+        "span": 2,
+        "data": {"text": full_md or "\n".join(summary_lines)},
+    }
+    if full_md:
+        md_panel["views"] = [
+            {"label": "domain_background.md 原文", "data": {"text": full_md}},
+            {"label": "结构化摘要", "data": {"text": "\n".join(summary_lines)}},
+        ]
+    panels_list.append(md_panel)
     pub_node("domain_bg", panels_list)
 
 
@@ -1454,7 +1923,7 @@ def _build_model_customs_panel(
     customs_lines = [
         f"### {mid} · {m.get('change_tag') or m.get('title')}（{isl_title}）",
         f"- **相对基线 M000 累计核心改动**：`{m.get('delta_vs_base') or m.get('change_tag')}`",
-        f"- **推理时延（节点上报免重测）**：`{_fmt_lat_badge(m.get('latency_ms'), base_lat) or '未上报'}`"
+        f"- **推理时延**：`{_fmt_lat_badge(m.get('latency_ms'), base_lat) or '未上报'}`"
         + (f"（硬件备注：`{m['hw_info']}`）" if m.get("hw_info") else ""),
         f"- **核心机理假设**：{m.get('hypothesis') or m.get('brief') or '—'}",
     ]
@@ -1465,27 +1934,27 @@ def _build_model_customs_panel(
         )
     job = s.get("jobs", {}).get(mid) or m.get("last_job")
     if job:
-        customs_lines.append(f"- 作业 {job['backend']} / {job['job_id']} · {job['status']} · {job.get('details', '')}")
+        job_detail = f"{job['backend']} / {job['job_id']}"
+        customs_lines.append(f"- **作业**：`{job_detail}` · `{job['status']}` · {job.get('details', '')}")
     if m.get("island_next_hint"):
-        customs_lines.append(f"- 下一步建议 {m['island_next_hint']}")
+        customs_lines.append(f"- **下一步建议**：{m['island_next_hint']}")
     if m.get("early_stop_reason"):
-        customs_lines.append(f"- **盘中盯训早停止损原因**：{m['early_stop_reason']}")
+        customs_lines.append(f"- **盘中早停止损原因**：{m['early_stop_reason']}")
     if m.get("borrowed_bundles"):
-        customs_lines.append(f"- **跨岛只读借用产物快照**：`{m['borrowed_bundles']}`")
+        customs_lines.append(f"- **跨岛借用产物快照**：`{m['borrowed_bundles']}`")
     if m.get("gate_rejections") or m.get("gate_note"):
         customs_lines.append(
-            f"- **仿真守门官审核记录**：准入备注 `{m.get('gate_note') or '待审'}`"
-            f"（历史打回修复 `{m.get('gate_rejections', 0)}` 次）"
+            f"- **仿真准入记录**：`{m.get('gate_note') or '待审'}`（打回修复 `{m.get('gate_rejections', 0)}` 次）"
         )
     if wb and scoring.is_num(m.get("sim_gain")):
-        wb_cmp = "已超越仿真内置白盒基线 ✓" if st.beats_wb_baseline(s, m) else "尚未超越仿真内置白盒基线"
+        wb_cmp = "已超越内置白盒 ✓" if st.beats_wb_baseline(s, m) else "尚未超越内置白盒"
         customs_lines.append(f"- **对标内置白盒 (`{wb['name']}`={charter.fmt_num(wb['sim_gain'])})**：**{wb_cmp}**")
     if m.get("analysis_summary"):
-        customs_lines.append(f"- **复盘分析官核心归因 (`{m.get('verdict_tag', '')}`)**：{m['analysis_summary']}")
+        customs_lines.append(f"- **复盘归因 (`{m.get('verdict_tag', '')}`)**：{m['analysis_summary']}")
     return {
         "id": f"node-customs-{mid}",
         "type": "markdown",
-        "title": f"{mid} 改动摘要 · 时延 · 分级仿真与归因档案",
+        "title": f"{mid} 改动摘要 · 时延与归因档案",
         "span": 2,
         "data": {"text": "\n".join(customs_lines)},
     }
@@ -1519,9 +1988,9 @@ def _publish_model_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
                 rows.append({"label": str(cname), "value": val})
             if rows:
                 ttl = (
-                    f"{mid} 各仿真场景绝对得分"
+                    f"{mid} 各场景绝对得分"
                     if (mid == "M000" or not base_cases)
-                    else f"{mid} {'哨兵初筛' if is_fast_only else '全场景'}相对基线 M000 增益差值 (≥0 为不掉点)"
+                    else f"{mid} {'哨兵初筛' if is_fast_only else '全场景'}相对基线 M000 差值 (≥0 不掉点)"
                 )
                 b_data: dict[str, Any] = {"direction": "max" if mid != "M000" else s_dir, "rows": rows}
                 if mid != "M000" and base_cases:
@@ -1545,7 +2014,7 @@ def _publish_model_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
                 {
                     "id": f"node-prereg-{mid}",
                     "type": "table",
-                    "title": f"{mid} 进仿真前锁定的军令状离线盲评分",
+                    "title": f"{mid} 仿真前锁定的离线 Proxy 盲评分",
                     "span": 1,
                     "data": {"columns": ["Proxy ID", "形态", "方向", "事前锁定分数"], "rows": p_rows},
                 }
@@ -1574,12 +2043,20 @@ def _publish_proxy_and_lab_node_panels(ctx: ContextProtocol, pub_node: Any) -> N
             prereg_v = (m.get("prereg") or {}).get(pid)
             hist_v = scores.get(mid, prereg_v)
             if scoring.is_num(hist_v):
-                pts.append({"id": mid, "node": mid, "x": float(hist_v), "y": float(m["sim_gain"])})
+                pts.append(
+                    {
+                        "id": mid,
+                        "node": mid,
+                        "x": float(hist_v),
+                        "y": float(m["sim_gain"]),
+                        "group": _island_short(str(m.get("island") or "baseline")),
+                    }
+                )
                 t_rows.append(
                     [
                         mid,
-                        str(m.get("island") or "baseline"),
-                        "事前盲评锁分" if scoring.is_num(prereg_v) else "历史回测",
+                        _island_short(str(m.get("island") or "baseline")),
+                        "事前盲评" if scoring.is_num(prereg_v) else "历史回测",
                         charter.fmt_num(hist_v, 4),
                         charter.fmt_num(m.get("sim_gain"), 4),
                     ]
@@ -1591,7 +2068,7 @@ def _publish_proxy_and_lab_node_panels(ctx: ContextProtocol, pub_node: Any) -> N
                 {
                     "id": f"proxy-scatter-{pid}",
                     "type": "scatter",
-                    "title": f"{pid} 跨岛离线预测分 vs 真实仿真 {s_met}",
+                    "title": f"{pid} 离线预测分 vs 真实仿真 {s_met}",
                     "span": 1,
                     "data": {
                         "x": {"label": f"{pid} ({p_dir})", "direction": p_dir},
@@ -1605,7 +2082,7 @@ def _publish_proxy_and_lab_node_panels(ctx: ContextProtocol, pub_node: Any) -> N
                 {
                     "id": f"proxy-ledger-{pid}",
                     "type": "table",
-                    "title": f"{pid} 各岛方案盲评与实测对账表",
+                    "title": f"{pid} 盲评与实测对账表",
                     "span": 1 if len(pts) >= 2 else 2,
                     "data": {
                         "columns": ["方案 ID", "所属岛", "评分性质", "Proxy 分数", f"真实 {s_met}"],
@@ -1678,7 +2155,7 @@ def _milestone_island_bars(rid: str, snap: Mapping[str, Any]) -> dict[str, Any] 
     base_m = snap.get("baseline_model") if isinstance(snap.get("baseline_model"), Mapping) else {}
     wb = snap.get("wb_baseline") if isinstance(snap.get("wb_baseline"), Mapping) else {}
     if scoring.is_num(base_m.get("sim_gain")):
-        isl_rows.insert(0, {"label": "起始训练基线 M000", "value": round(float(base_m["sim_gain"]), 4)})
+        isl_rows.insert(0, {"label": "起始基线 M000", "value": round(float(base_m["sim_gain"]), 4)})
     if wb.get("ready") and scoring.is_num(wb.get("sim_gain")):
         isl_rows.insert(0, {"label": f"内置白盒 ({wb.get('name', 'WB')})", "value": round(float(wb["sim_gain"]), 4)})
     if len(isl_rows) < 2:
@@ -1694,7 +2171,7 @@ def _milestone_island_bars(rid: str, snap: Mapping[str, Any]) -> dict[str, Any] 
     return {
         "id": f"{rid}-island-gains",
         "type": "bars",
-        "title": "各异构岛最高真实仿真增益对比（对标双基线）",
+        "title": "各岛最高真实仿真增益对比（对标双基线）",
         "span": 1,
         "data": data,
     }
@@ -1720,7 +2197,7 @@ def _milestone_proxy_bars(rid: str, snap: Mapping[str, Any]) -> dict[str, Any] |
     panel: dict[str, Any] = {
         "id": f"{rid}-proxy-accuracy",
         "type": "bars",
-        "title": "通用离线 Proxy vs 原训练指标排序预测一致性对比",
+        "title": "离线 Proxy vs 原训练指标排序一致性对比",
         "span": 1,
         "data": {"direction": "max", "baseline": round(raw_tau, 4), "rows": corr_rows},
     }
@@ -1776,7 +2253,7 @@ def _milestone_scatter_panel(rid: str, snap: Mapping[str, Any]) -> dict[str, Any
             panel: dict[str, Any] = {
                 "id": f"{rid}-align-scatter",
                 "type": "scatter",
-                "title": f"跨岛离线预测分 vs 真实仿真 {s_met} 对账图",
+                "title": f"离线预测分 vs 真实仿真 {s_met} 对账图",
                 "span": 1,
                 "data": p_data,
             }
@@ -1812,7 +2289,7 @@ def _milestone_markdown_text(ms: Mapping[str, Any]) -> str:
     raw_md = str(ms.get("markdown") or "").strip()
     box_lines: list[str] = []
     if nxt or prios:
-        box_lines.append("### 🧭 阶段研判与对下一步各岛策略的明确决定")
+        box_lines.append("### 阶段研判与下一步策略")
         if nxt:
             box_lines.append(f"- **核心瓶颈与态势判断**：{nxt}")
         for idx, item in enumerate(prios, start=1):
@@ -1859,7 +2336,7 @@ def _publish_milestone_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
             t_rows = [
                 [
                     str(m["id"]),
-                    str(m.get("island") or "baseline"),
+                    _island_short(str(m.get("island") or "baseline")),
                     charter.fmt_num(m.get("latency_ms"), 3),
                     charter.fmt_num(m.get("sim_gain"), 4),
                     "✓" if m.get("all_cases_pass") else "—",
@@ -1895,53 +2372,14 @@ def _publish_milestone_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
         pub_node(str(rid), node_panels)
 
 
-def _resource_panel(s: dict) -> dict[str, Any]:
-    cluster = s["cluster"]
-    cap = s["capacity"]
-    fixed = s["cfg"]["sim_slots"]
-    limit = str(fixed) if fixed else f"自动 {cap['window']}"
-    free = cluster["observed_free_slots"]
-    rows = [
-        [
-            "计算资源",
-            "空闲设备",
-            str(free) if free is not None else "未知",
-            "等待复查" if cluster.get("saturated") else "提交前复核",
-            f"暂缓 {cluster['defer_count']} 次",
-        ],
-        [
-            "仿真",
-            "提交窗口",
-            limit,
-            "退避" if s.get("sim_paused") else "共享",
-            f"已观测并行峰值 {cap['peak']} · 拥堵 {cap.get('congestion', 0)} 次",
-        ],
-    ]
-    for pool, summary in cluster.get("pools", {}).items():
-        rows.append([pool, "设备池", "—", summary, f"运行第 {int(cluster.get('observed_at', 0))} 秒更新"])
-    for mid, j in s["jobs"].items():
-        rows.append(
-            [
-                mid,
-                j["backend"],
-                j.get("device") or j["job_id"] or "待核对",
-                j["status"],
-                j.get("progress") or j.get("details") or j["island"],
-            ]
-        )
-    return {
-        "id": "simbridge-resources",
-        "type": "table",
-        "title": "资源与在途作业",
-        "span": 2,
-        "data": {"columns": ["对象", "后端", "数量 / 设备 / 作业号", "状态", "最近观测"], "rows": rows},
-    }
+# ------------------------------------------------------------------
+# 10. Top-Level Entrypoint
+# ------------------------------------------------------------------
 
 
 def publish_all(ctx: ContextProtocol) -> None:
-    """Publish executive 7-island & staged-sim overviews, smooth Pareto front, clean graph, and node panels."""
+    """Publish focused SimBridge charts, per-island swimlane graph, Overview knowledge & node panels."""
     s = ctx.state
-    # Mark domain_bg.has_task accurately from ctx.tasks
     dom_tasks = list(ctx.tasks.list(name="domain_survey"))
     if isinstance(s.get("domain_bg"), dict):
         s["domain_bg"]["has_task"] = bool(dom_tasks)
@@ -1949,25 +2387,25 @@ def publish_all(ctx: ContextProtocol) -> None:
     panels_out: list[dict[str, Any]] = [
         _stats_panel(s),
         _graph_panel(s),
-        _islands_overview_panel(s),
-        _resource_panel(s),
-        _sim_tiers_overview_panel(s),
     ]
-    pareto = _pareto_frontier_panel(s)
-    if pareto is not None:
-        panels_out.append(pareto)
-    gain_p = _gain_progress_panel(s)
-    if gain_p is not None:
-        panels_out.append(gain_p)
-    prox_p = _proxy_progress_panel(s)
-    if prox_p is not None:
-        panels_out.append(prox_p)
-    panels_out.extend(_rank_alignment_panels(s))
-    hmap = _case_heatmap_panel(s)
-    if hmap is not None:
-        panels_out.append(hmap)
-    panels_out.extend(_table_panels(s))
-    panels_out.append(_report_panel(s))
+    # Ordering matters: simbridge-gain-progress is the FIRST progress panel (drives Overview + sparkline),
+    # and simbridge-pareto-front is the FIRST top-level scatter panel (drives Overview split right pane).
+    optional_charts = (
+        _gain_progress_panel(s),
+        _proxy_alignment_panel(s),
+        _pareto_frontier_panel(s),
+        _case_heatmap_panel(s),
+    )
+    panels_out.extend(opt for opt in optional_charts if opt is not None)
+
+    panels_out.extend(
+        [
+            _islands_overview_panel(s),
+            _knowledge_panel(ctx),
+            _domain_background_panel(ctx),
+            *_table_panels(s),
+        ]
+    )
     ctx.publish(panels_out)
 
     pub_node = getattr(ctx, "publish_node", None)
@@ -1978,4 +2416,4 @@ def publish_all(ctx: ContextProtocol) -> None:
         _publish_milestone_node_panels(ctx, pub_node)
 
 
-__all__ = ["publish_all"]
+__all__ = ["ISLAND_ROLES", "publish_all"]

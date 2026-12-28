@@ -1100,4 +1100,36 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
     assert.match(tipEl.innerHTML, /移除冗余通道/);
     assert.match(tipEl.innerHTML, /\+1\.20%/);
   });
+
+  test("22-process renders multi-lane switcher bar and switches SVG when ?lane= matches", () => {
+    const { G } = loadPage({ hash: "#/run/r-1/process?project=p-1&lane=lane_b" });
+    G.route.current = G.route.parse();
+    const run = {
+      run_id: "r-1",
+      process_canvas: {
+        title: "探索流程",
+        now_label: "运行中",
+        svg_html: '<svg data-kind="all"></svg>',
+        legend_html: "<span>all-legend</span>",
+        size: [800, 400],
+        lane_views: [
+          { id: "lane_a", label: "泳道 A", role: "blue", count: 3, svg_html: '<svg data-kind="a"></svg>', legend_html: "", size: [600, 180] },
+          { id: "lane_b", label: "泳道 B", role: "amber", count: 2, svg_html: '<svg data-kind="b"></svg>', legend_html: "<span>b-legend</span>", size: [600, 160] },
+        ],
+      },
+    };
+    const html = G.views.runTab.process(run);
+    assert.match(html, /class="cv-lanes"/);
+    assert.match(html, /data-canvas-lane="lane_a"/);
+    assert.match(html, /data-canvas-lane="lane_b" aria-pressed="true"/);
+    assert.match(html, /data-kind="b"/);
+    assert.doesNotMatch(html, /data-kind="all"/);
+    assert.match(html, /b-legend/);
+
+    // Clearing lane parameter falls back to the combined all-lanes canvas
+    G.route.current = G.route.parse("#/run/r-1/process?project=p-1");
+    const allHtml = G.views.runTab.process(run);
+    assert.match(allHtml, /data-canvas-lane="" aria-pressed="true"/);
+    assert.match(allHtml, /data-kind="all"/);
+  });
 });

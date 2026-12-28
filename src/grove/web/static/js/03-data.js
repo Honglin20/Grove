@@ -124,7 +124,12 @@
       ) {
         return {
           ...data,
-          process_canvas: { ...data.process_canvas, svg_html: prev.process_canvas.svg_html, unchanged: false },
+          process_canvas: {
+            ...data.process_canvas,
+            svg_html: prev.process_canvas.svg_html,
+            lane_views: data.process_canvas.lane_views || prev.process_canvas.lane_views,
+            unchanged: false,
+          },
         };
       }
       return data;
