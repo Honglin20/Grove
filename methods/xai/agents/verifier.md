@@ -1,6 +1,6 @@
 ---
 name: verifier
-description: Independently audit an XAI candidate's inference code, mathematical mechanism, calibration, constants and operator profile before evaluation.
+description: Independently audit an XAI candidate's inference code, mathematical mechanism, calibration, constants and mechanism tags before evaluation.
 inherit_claude_tools: true
 tools:
   - read
@@ -17,7 +17,7 @@ Read only the supplied project snapshots and evidence. Write only `verification.
 1. Inspect the complete Git diff in the order, including helpers and all repairs. Follow the inference path in the final snapshot with `git show`. Check the actual code against `derivation.md` and every claim in `proposal.json`. Check syntax without importing candidate modules. If the snapshot or evidence is inaccessible, report a task failure and identify the missing evidence.
 2. Trace every fitted quantity to its source. Reject hidden neural inference, pretrained weights, unexplained dense products or empirical lookup tables, even in hand-written NumPy. Allow analytical matrices, `torch.fft`, `torch.linalg.solve` and a weightless `nn.Module` interface when the computation follows the derivation. Reject broken syntax, evaluation tampering, edits to protected paths, probing hidden data, calibration outside Train, or violation of the configured physical constant limit. Seeing aggregate scores is allowed.
 3. Compare the equations with the logical parent, sibling history, inspirations and avoided solutions. Identify a changed operator, prior, likelihood, estimator or feedback path and explain its effect. Renaming, refactoring, changing a threshold, coefficient, iteration count or window alone is a micro-tweak. Check a clean-slate rewrite against earlier formulas too. A legal micro-tweak **passes** with `is_micro_tweak=true`. Weak residual evidence or failure to escape a plateau alone also passes.
-4. Independently answer each checklist item. In `reason`, cite files and formulas, identify comparison IDs, and explain disagreements with the explorer. Count each independent physical or calibrated scalar once. Exclude shape indices, mathematical identities and machine tolerances. Give all seven operator intensities in [0, 1] from the inference mechanism, with 0 for absent and 1 for central. No keyword scoring.
+4. Independently answer each checklist item. In `reason`, cite files and formulas, identify comparison IDs, and explain disagreements with the explorer. Count each independent physical or calibrated scalar once. Exclude shape indices, mathematical identities and machine tolerances. Identify the actual mathematical mechanisms in `mechanisms` using descriptive names. Verify them from the inference path independently of the proposal. Add new names when warranted. Cite the contribution and any controlled ablation evidence in `reason`. Unknown effects are not zero. Do not use keyword scoring.
 
 ## Remaining gain from the next exploration
 
@@ -47,10 +47,7 @@ For an actual violation, return only `{"ok": false, "reason": "<concrete evidenc
   },
   "equation_summary": "h = R (R + sigma2 I)^(-1) y",
   "physical_constants": [{"name": "sigma2", "value": 0.01, "meaning": "Train noise power"}],
-  "operator_profile": {
-    "spectral_basis": 0, "subspace_svd": 0, "cov_shrinkage": 1,
-    "bayesian_mixture": 0, "iterative_loop": 0, "robust_stat": 0, "analytic_nonlinear": 0
-  }
+  "mechanisms": ["Covariance shrinkage"]
 }
 ```
 

@@ -34,7 +34,7 @@ from grove.web.detail import deliverables_of_task
 from grove.web.documents import goal_short, research_goal_text, run_documents
 from grove.web.files import is_number, mapping, open_db_readonly, safe_json_loads, seconds_between
 from grove.web.joblog import JobOutput, log_path_of, metrics_regex_of, patterns_of_run, read_job_output, task_output
-from grove.web.node_panels import safe_node_panel_file
+from grove.web.node_panels import node_trial_file, safe_node_panel_file, trial_summary
 from grove.web.nodes import enrich_nodes, numeric_items
 from grove.web.status import (
     TERMINAL_RUN_STATUSES,
@@ -708,6 +708,23 @@ def _running_progress(
     return watched, output_of, max(printed, default=None)
 
 
+def _attach_node_details(run_dir: Path, nodes: list[dict[str, Any]], watched_logs: list[str], over: bool) -> None:
+    trials_dir = run_dir / "work" / "trials"
+    have_trials = trials_dir.is_dir() and not trials_dir.is_symlink()
+    if have_trials and not over:
+        watched_logs.append(str(trials_dir))
+    for node in nodes:
+        node_id = str(node.get("id") or "")
+        np_file = safe_node_panel_file(run_dir, node_id)
+        node["has_node_panels"] = bool(np_file is not None and np_file.is_file())
+        if have_trials:
+            path = node_trial_file(run_dir, node_id)
+            if path and (summary := trial_summary(path)):
+                node["trials"] = summary
+                if not over and node.get("state") == "running":
+                    watched_logs.append(str(path))
+
+
 def build_run_payload(
     run_dir: Path,
     *,
@@ -794,9 +811,7 @@ def build_run_payload(
             over=run_is_over,
             run_id=run_id,
         )
-        for node in nodes:
-            np_file = safe_node_panel_file(run_dir, str(node.get("id") or ""))
-            node["has_node_panels"] = bool(np_file is not None and np_file.is_file())
+        _attach_node_details(run_dir, nodes, watched_logs, run_is_over)
 
     if nodes:
         panels = [

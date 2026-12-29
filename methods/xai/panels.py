@@ -215,17 +215,6 @@ def _authoritative_split(done_wb: Sequence[Mapping[str, Any]], m0: Mapping[str, 
     return "valid"
 
 
-def _operator_vector(cand: Mapping[str, Any]) -> dict[str, float]:
-    """Use only the independent verifier's operator intensities."""
-    prof = cand.get("operator_profile") or {}
-    return {ax: round(float(prof.get(ax, 0.0)), 3) for ax in st.OPERATOR_AXES}
-
-
-def _concise_op_col(axis: str) -> str:
-    lbl = st.OPERATOR_LABELS.get(axis, axis)
-    return lbl.split("(", 1)[0].strip()[:12]
-
-
 # ---------------------------------------------------------------------------
 # 1. Overview KPI Strip: xai-stats (Authoritative Test Verdict + 3-Split Comparison)
 # ---------------------------------------------------------------------------
@@ -457,7 +446,7 @@ def _cand_node_state(stage: str) -> str:
     s_low = stage.strip().lower()
     if s_low in ("done", "evaluated", "completed", "simulated"):
         return "done"
-    if s_low in ("failed", "rejected", "error", "aborted"):
+    if s_low in ("failed", "disproved", "rejected", "error", "aborted"):
         return "failed"
     if s_low in ("coding", "repair_pending", "verifying", "ready_eval", "evaluating", "running"):
         return "running"
@@ -476,6 +465,7 @@ def _cand_stage_info(stage: str) -> dict[str, Any]:
         "evaluating": ("三集客观评测中", 4, 4),
         "done": ("评测完成", 4, 4),
         "failed": ("核验拦截或失败", 3, 4),
+        "disproved": ("假设已证伪", 2, 4),
         "rejected": ("白盒审核不通过", 3, 4),
     }
     lbl, idx, tot = table.get(s_low, ("探索处理中", 2, 4))
@@ -636,7 +626,7 @@ def _boot_group_nodes_edges(
         m0_sum = f"Valid={_fmt_db(m0_va) if is_db else _fmt_num(m0_va)}"
         m0_b = [f"V:{m0_va:.2f}dB" if is_db else f"V:{_fmt_num(m0_va, 3)}"]
     else:
-        m0_sum = "参考神经网络三集基线评测中…"
+        m0_sum = "参考神经网络三集基线评测中…" if has_contract else "等待 Scout 确认评测入口"
         m0_b = []
 
     m0_node: dict[str, Any] = {
@@ -1408,16 +1398,12 @@ def _nmse_progress_panel(state: Mapping[str, Any]) -> dict[str, Any]:
     done_wb = st.evaluated_whitebox_cands(state)
     m0 = st.baseline_cand(state)
 
-    tri_view = _tri_split_trajectory_view(
-        state, done_wb, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale, use_db=is_db
-    )
+    tri_view = _tri_split_trajectory_view(state, done_wb, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale, use_db=is_db)
     dir_view = _per_direction_progress_view(
         state, done_wb, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale, use_db=is_db
     )
     gain_view = _relative_gain_progress_view(state, done_wb, m0, m_dir=m_dir, m_scale=m_scale)
-    raw_view = _tri_split_trajectory_view(
-        state, done_wb, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale, use_db=False
-    )
+    raw_view = _tri_split_trajectory_view(state, done_wb, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale, use_db=False)
 
     unit_tag = "dB" if is_db else m_name
     views: list[dict[str, Any]] = [
@@ -1720,9 +1706,7 @@ def _direction_bars_view(
     sp_lbl = "Test" if auth_sp == "test" else "Valid"
     dirs = state.get("directions") or {}
 
-    dir_entries = _collect_direction_bar_entries(
-        state, done_wb, m0, auth_sp=auth_sp, m_dir=m_dir, m_scale=m_scale
-    )
+    dir_entries = _collect_direction_bar_entries(state, done_wb, m0, auth_sp=auth_sp, m_dir=m_dir, m_scale=m_scale)
     if not dir_entries:
         return None
 
@@ -1950,7 +1934,7 @@ def _attribution_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Mathematical Operator X-Ray & Regime Slice Heatmap: xai-operator-heatmap
+# 7. Measured split and regime scores
 # ---------------------------------------------------------------------------
 
 
@@ -2070,40 +2054,14 @@ def _split_matrix_heatmap_view(
     }
 
 
-def _operator_heatmap_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
+def _score_heatmap_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
     done_wb = st.evaluated_whitebox_cands(state)
     if len(done_wb) < 2:
         return None
     m_name, m_dir, m_scale = st.resolved_metric_info(state)
     m0 = st.baseline_cand(state)
     ranked = _ranked_whitebox(done_wb, m_dir=m_dir)
-    top_wb = ranked[:16]
-
-    op_rows = [
-        f"{c['id']} · "
-        + st.clean_tag(
-            c.get("change_tag") or c.get("paradigm_family"),
-            fallback=str(c.get("direction_id") or c["id"]),
-            max_len=10,
-        )
-        for c in top_wb
-    ]
-    op_nodes = [str(c["id"]) for c in top_wb]
-    op_cols = [_concise_op_col(ax) for ax in st.OPERATOR_AXES]
-    op_vals = [[_operator_vector(c)[ax] for ax in st.OPERATOR_AXES] for c in top_wb]
-
-    op_data: dict[str, Any] = {
-        "rows": op_rows,
-        "row_nodes": op_nodes,
-        "columns": op_cols,
-        "values": op_vals,
-        "vrange": [0.0, 1.0],
-        "direction": "max",
-        "annotate": True,
-        "color_label": "数学算子机理激活强度 (0..1)",
-    }
-
-    views: list[dict[str, Any]] = [{"label": "7维数学算子机理强度谱", "data": op_data}]
+    views: list[dict[str, Any]] = []
     aux_data = _aux_metrics_heatmap_view(ranked, m0, m_name=m_name, m_dir=m_dir)
     if aux_data is not None:
         views.append({"label": "分场景/切片精度矩阵 (Aux Metrics)", "data": aux_data})
@@ -2111,15 +2069,17 @@ def _operator_heatmap_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
     if split_mat is not None:
         views.append({"label": "Top 候选 × Train/Valid/Test 矩阵", "data": split_mat})
 
+    if not views:
+        return None
     panel: dict[str, Any] = {
-        "id": "xai-operator-heatmap",
+        "id": "xai-split-heatmap",
         "type": "heatmap",
-        "title": "领跑纯白盒算法 × 7维数学算子机理强度与多场景切片归因矩阵",
+        "title": "候选三集成绩与分场景误差",
         "place": "charts",
         "span": 2,
         "height": 340,
         "order": 50,
-        "data": op_data,
+        "data": views[0]["data"],
     }
     if len(views) >= 2:
         panel["views"] = views
@@ -2170,15 +2130,13 @@ def _strategic_fallback_markdown(state: Mapping[str, Any]) -> str:
     elif ret_dirs:
         lines.extend(["", "#### 已淘汰停滞方向"])
         lines.extend(
-            f"- **`{d['id']}` {d['title']}**：{d.get('retire_reason') or '连续停滞触发淘汰重开'}"
-            for d in ret_dirs[-6:]
+            f"- **`{d['id']}` {d['title']}**：{d.get('retire_reason') or '连续停滞触发淘汰重开'}" for d in ret_dirs[-6:]
         )
     else:
         lines.extend(
             [
                 "",
-                "> 当前各正交数学方向处于发散冲顶期；一旦某结构盆地连续无显著 dB 突破，"
-                "Critic 将自动封禁该局部最优并开辟正交新方向。",
+                "> 方向停滞时由 Critic 复盘。若有新的实验依据，可以继续现有方向或探索其他机理。",
             ]
         )
 
@@ -2365,7 +2323,10 @@ def _review_label(cand: Mapping[str, Any]) -> str:
     if not cand.get("is_pure_whitebox"):
         return "—"
     label = "微调" if cand.get("is_micro_tweak") else "白盒"
-    label += "，停止深化" if cand.get("basin_exhausted") else "，可深化"
+    if cand.get("stage") != "done" or cand.get("waiting_for_baseline"):
+        label += "，等待实测"
+    else:
+        label += "，建议止步" if cand.get("basin_exhausted") else "，可深化"
     return f"{label} · {cand.get('checklist_passed', '—')}/5"
 
 
@@ -2412,7 +2373,8 @@ def _cand_table_row(
         d_te = _opt_round(_split_gain_vs_m0(cand, m0, "valid", m_dir=m_dir, m_scale=m_scale), 3 if is_db else 5)
 
     gap_v = _opt_round(_cand_gen_gap(cand, m_scale), 3 if is_db else 5)
-    return [cid, dir_txt, mode_lbl, eq_cell, n_wp, review, raw_va, tr_v, va_v, te_v, d_te, gap_v]
+    tags = "、".join(st.canonical_tags(state, cand.get("mechanisms", []))) or "—"
+    return [cid, dir_txt, mode_lbl, eq_cell, n_wp, review, raw_va, tr_v, va_v, te_v, d_te, gap_v, tags]
 
 
 def _candidates_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -2429,10 +2391,7 @@ def _candidates_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
         if cid in cands and cid not in ordered_ids:
             ordered_ids.append(cid)
 
-    rows = [
-        _cand_table_row(cid, cands[cid], state, m0, m_dir=m_dir, m_scale=m_scale)
-        for cid in ordered_ids
-    ]
+    rows = [_cand_table_row(cid, cands[cid], state, m0, m_dir=m_dir, m_scale=m_scale) for cid in ordered_ids]
     any_test = any(r[9] is not None for r in rows)
     hi_col = 9 if any_test else (8 if is_db else 6)
     unit_s = "dB" if is_db else m_name
@@ -2450,6 +2409,7 @@ def _candidates_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
         f"Test 最终验收 ({unit_s})",
         f"Δ vs M000 ({'dB' if is_db else 'Δ'})",
         "泛化差 (Test-Valid)",
+        "核验机理",
     ]
     return {
         "id": "xai-candidates-table",
@@ -2574,32 +2534,6 @@ def _node_stats_card(
     }
 
 
-def _node_operator_bars(cid: str, cand: Mapping[str, Any]) -> dict[str, Any]:
-    op_vec = _operator_vector(cand)
-    rows = [
-        {
-            "label": st.OPERATOR_LABELS.get(ax, ax),
-            "value": round(op_vec[ax], 3),
-            "role": "primary" if op_vec[ax] >= 0.5 else ("blue" if op_vec[ax] >= 0.2 else "dim"),
-        }
-        for ax in st.OPERATOR_AXES
-    ]
-    return {
-        "id": f"node-ops-{cid}",
-        "type": "bars",
-        "title": f"{cid} 7维纯白盒数学算子机理强度谱 (0..1)",
-        "span": 1,
-        "data": {
-            "direction": "max",
-            "sort": False,
-            "domain": [0.0, 1.0],
-            "dec": 2,
-            "x": {"label": "算子机理构成权重 (0..1)", "direction": "max"},
-            "rows": rows,
-        },
-    }
-
-
 def _node_split_grouped(
     cid: str,
     cand: Mapping[str, Any],
@@ -2676,6 +2610,11 @@ def _node_markdown_card(
         "#### 闭式数学方程与算法结构摘要 (`equation_summary`)",
         f"```text\n{eq}\n```",
         "",
+    ]
+    if is_m0:
+        contract = state.get("contract", {})
+        lines = [f"### {tag}", str(contract.get("problem_summary") or "等待 Scout 提交分析。"), ""]
+    lines += [
         "#### Train / Valid / Test 三集定量对账表",
         f"| 数据集切分 | `{cid}` 原始 `{m_name}` | `{cid}` 学术 dB | `M000` 基线 dB | 相对 `M000` 增益 |",
         "|---|---:|---:|---:|---:|",
@@ -2714,10 +2653,19 @@ def _node_markdown_card(
     if refs:
         lines.extend(["", "#### 参考文献与理论来源", *[f"- {r}" for r in refs[:8]]])
 
+    if is_m0 and state.get("baseline_anatomy"):
+        lines.extend(["", "#### Scout 对参考模型的分析", state["baseline_anatomy"]])
+    elif cand.get("mechanisms"):
+        tags = st.canonical_tags(state, cand["mechanisms"])
+        lines.extend(["", "#### Verifier 确认的机理", "、".join(tags)])
+
     diag_parts = [
         f"**{lbl}**: `{cand[key]}`"
         for key, lbl in (
             ("hypothesis", "派发假设"),
+            ("proposed_mechanisms", "Explorer 提出的机理"),
+            ("outcome", "探索结论"),
+            ("selected_trial", "Explorer 选用的试验"),
             ("leads", "后续线索"),
             ("verification_reason", "独立核验依据"),
             ("checklist", "五项核验"),
@@ -2733,7 +2681,7 @@ def _node_markdown_card(
     return {
         "id": f"node-detail-{cid}",
         "type": "markdown",
-        "title": f"{cid} 闭式数学方程 · 物理常数释义与核验档案",
+        "title": "参考模型与误差分析" if is_m0 else f"{cid} 闭式数学方程 · 物理常数释义与核验档案",
         "span": 2,
         "data": {"text": "\n".join(lines)},
     }
@@ -2747,15 +2695,9 @@ def build_node_panels(state: Mapping[str, Any], cid: str) -> list[dict[str, Any]
     cand = cands.get(cid) or {"id": cid, "mode": "baseline" if cid == "M000" else "genesis", "stage": "pending"}
 
     split_grp = _node_split_grouped(cid, cand, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
-    op_bars = _node_operator_bars(cid, cand)
-    if split_grp is None:
-        op_bars = {**op_bars, "span": 2}
-
     panels: list[dict[str, Any]] = [_node_stats_card(cid, cand, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale)]
-    if cid != "M000" or cand.get("operator_profile"):
-        panels.append(op_bars)
     if split_grp is not None:
-        panels.append(split_grp)
+        panels.append({**split_grp, "span": 2})
     panels.append(_node_markdown_card(cid, cand, state, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale))
     return panels
 
@@ -2779,7 +2721,7 @@ def build_panels(ctx: ContextProtocol) -> list[dict[str, Any]]:
         _split_generalization_panel(state),
         _pareto_novelty_panel(state),
         _attribution_panel(state),
-        _operator_heatmap_panel(state),
+        _score_heatmap_panel(state),
     )
     panels.extend(opt_p for opt_p in opt_candidates if opt_p is not None)
     panels.extend([_directions_table_panel(state), _candidates_table_panel(state)])

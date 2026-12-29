@@ -24,15 +24,15 @@ CHARTER_HEADER = """=== XAI FIRST-PRINCIPLES WHITE-BOX DISCOVERY CHARTER ===
      neural weights at inference are forbidden.
    - **Principle 2 · Agent-Driven Paradigm Excavation & Anti-Micro-Tweak Checklist**:
      Assess marginal gains using branch history. Controlled incremental changes with credible high returns are
-     welcome. Report them honestly. Repeated tweaks require stronger Train evidence. The verifier decides whether
-     the branch merits further work. Follow the assigned exploration mode and any stopping condition.
+     welcome. Report them honestly. Repeated tweaks require stronger Train evidence. The explorer decides when to
+     hand off. Trial reviews are advisory. The verifier advises on further work and the critic can revisit a
+     branch with new evidence. Respect the assigned hypothesis, global budget and user finish requests.
    - **Principle 3 · Data-First Zero-Anchoring + Open Search**:
      Derive models from actual repository code, forward signal physics, and `train` tensor diagnostics FIRST. Never get
      boxed into a few preset templates — use open `WebSearch` freely whenever hitting a mathematical bottleneck.
    - **Principle 4 · `Train / Valid / Test` Transparency & Calibration Discipline**:
-     `Train`, `Valid`, and `Test` scores are all reported so you can monitor generalization and OOD extrapolation
-     directly (`Test` is the ultimate benchmark!). However, all data probing and physical constant calibration MUST run
-     strictly on `Train` data — NEVER fit parameters on `Valid` or `Test`!
+     Explorers use only Train and validation feedback. Formal evaluation handles Test after verification.
+     All probing and physical constant calibration must use Train only, excluding reserved holdouts.
    - **Principle 5 · Compounding Verified Mathematical Primitives**:
      Reuse and contribute clean, tested white-box operators in `<work_dir>/commons/whitebox_ops.py`.
 === END OF CHARTER ==="""
@@ -52,10 +52,12 @@ def fmt_db(val: Any) -> str:
     return f"{float(val):.2f} dB"
 
 
-def fmt_splits_inline(cand: Mapping[str, Any], m_scale: str) -> str:
+def fmt_splits_inline(cand: Mapping[str, Any], m_scale: str, *, include_test: bool = True) -> str:
     """Format separated Train / Valid / Test scores concisely on one line."""
     parts: list[str] = []
     for sp, lbl in (("train", "Train"), ("valid", "Valid"), ("test", "Test")):
+        if sp == "test" and not include_test:
+            continue
         raw = st.cand_split_raw(cand, sp)
         if raw is None:
             continue
@@ -157,17 +159,27 @@ def render_situation(
     method_dir: Path,
     work_dir: Path,
     show_references: bool = True,
+    explorer: bool = False,
 ) -> str:
     """Render live Train / Valid / Test empirical digest, direction portfolio, and knowledge pointers."""
     done_n = len(st.evaluated_whitebox_cands(state))
     total_n = len([cid for cid in (state.get("cand_order") or ()) if cid != "M000"])
-    lines = [
-        "## Live Empirical Situation (`Train / Valid / Test` — Final Verdict by `Test`)",
-        f"- Progress: {done_n} pure white-box algorithms evaluated ({total_n} proposed total).",
-        *_baseline_lines(state),
-        "",
-        *_direction_lines(state),
-    ]
+    if explorer:
+        _, _, scale = st.resolved_metric_info(state)
+        lines = ["## Explorer feedback (Train and validation only)"]
+        lines.extend(
+            f"- {cand['id']}: {fmt_splits_inline(cand, scale, include_test=False)}"
+            for cand in (st.baseline_cand(state), st.best_whitebox_cand(state, by_split="valid"))
+            if cand
+        )
+    else:
+        lines = [
+            "## Live Empirical Situation (`Train / Valid / Test` — Final Verdict by `Test`)",
+            f"- Progress: {done_n} pure white-box algorithms evaluated ({total_n} proposed total).",
+            *_baseline_lines(state),
+            "",
+            *_direction_lines(state),
+        ]
     t_lines = _taboo_lines(state)
     if t_lines:
         lines.extend(["", *t_lines])
@@ -180,11 +192,11 @@ def render_situation(
             "",
             "## Shared Run Commons",
             f"- Problem & Reference Model Anatomy: `{work_dir / 'commons' / 'problem_anatomy.md'}`",
-            f"- Critic Strategic Review & Anti-Stagnation Audit: `{work_dir / 'commons' / 'strategic_review.md'}`",
             f"- Verified Shared White-Box Operators: `{work_dir / 'commons' / 'whitebox_ops.py'}`",
-            f"- Cross-Direction Empirical Bulletin: `{work_dir / 'commons' / 'bulletin.md'}`",
         ]
     )
+    if not explorer:
+        lines.append(f"- Critic review and bulletin: `{work_dir / 'commons'}`")
     if show_references and state["cfg"].get("references_policy") != "off":
         lines.append(
             f"- Optional Diagnostic Methodology Lenses (`references/`, NOT a closed menu — pair with `WebSearch`!): "

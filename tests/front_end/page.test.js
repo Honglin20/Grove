@@ -1133,3 +1133,20 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
     assert.match(allHtml, /data-kind="all"/);
   });
 });
+
+test("a node with no script task revalidates its custom panels while the agent works", async () => {
+  const { G } = loadPage();
+  G.store.runKey = "run@demo";
+  G.route.current = { view: "node", nodeId: "C001", get: () => null };
+  G.store.run = { nodes: [{ id: "C001", has_node_panels: true }], all_tasks: [] };
+  let reply = { found: true, panels: [] };
+  G.api.nodePanels = async () => reply;
+  await G.detail.ensureNodePanels("C001", G.store.loadSeq);
+  assert.equal(await G.detail.refresh(), false);
+  reply = { found: true, panels: [{ html: "trial 2" }] };
+  assert.equal(await G.detail.refresh(), true);
+  assert.equal(G.detail.nodePanelsOf("C001").panels[0].html, "trial 2");
+  G.api.nodePanels = async () => { throw new Error("temporarily offline"); };
+  assert.equal(await G.detail.refresh(), false);
+  assert.equal(G.detail.nodePanelsOf("C001").panels[0].html, "trial 2");
+});

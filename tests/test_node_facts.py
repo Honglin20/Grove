@@ -639,6 +639,35 @@ def test_the_run_is_sent_again_when_a_running_job_prints(server: tuple[str, Path
     assert node["activity"].endswith("epoch 2/2 test acc=99.01%") and node["progress"]["done"] == 1
 
 
+def test_live_trials_invalidate_both_overview_and_node_without_a_task_event(server: tuple[str, Path]) -> None:
+    base, project = server
+    run = project / ".grove/runs/r-1"
+    trials = run / "work/trials"
+    trials.mkdir(parents=True)
+    panels = run / "views/nodes"
+    panels.mkdir(parents=True, exist_ok=True)
+    (panels / "a0001.json").write_text("[]", encoding="utf-8")
+    overview = f"{base}/api/run?run_id=r-1"
+    detail = f"{base}/api/node-panels?run_id=r-1&node_id=a0001"
+    rows = []
+    for n, score in enumerate((1.25, 1.75), 1):
+        before, panel_before = _etag_of(overview), _etag_of(detail)
+        assert _ask(overview, before)[0] == _ask(detail, panel_before)[0] == 304
+        rows.append({"score": score, "best": 1.25, "change": f"step {n}"})
+        data = {"direction": "min", "metric": "loss", "split": "valid", "rows": rows, "best": 1.25}
+        tmp = trials / "a0001.tmp"
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(trials / "a0001.json")
+        status, payload = _ask(overview, before)
+        assert status == 200
+        summary = next(node for node in payload["nodes"] if node["id"] == "a0001")["trials"]
+        assert (summary["count"], summary["latest"], summary["best"]) == (n, score, 1.25)
+        status, node = _ask(detail, panel_before)
+        assert status == 200 and not node["issues"]
+        assert [p["id"] for p in node["panels"]] == ["trial-curve", "trial-history"]
+        assert f"step {n}" in json.dumps(node)
+
+
 def _etag_of(url: str) -> str:
     with urllib.request.urlopen(url, timeout=5.0) as resp:
         return str(resp.headers["ETag"])

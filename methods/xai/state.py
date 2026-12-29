@@ -8,26 +8,6 @@ from typing import Any
 
 from . import scoring
 
-OPERATOR_AXES: tuple[str, ...] = (
-    "spectral_basis",
-    "subspace_svd",
-    "cov_shrinkage",
-    "bayesian_mixture",
-    "iterative_loop",
-    "robust_stat",
-    "analytic_nonlinear",
-)
-
-OPERATOR_LABELS: dict[str, str] = {
-    "spectral_basis": "频谱/正交基变换",
-    "subspace_svd": "精确子空间/矩阵分解",
-    "cov_shrinkage": "统计协方差与收缩滤波",
-    "bayesian_mixture": "多假设贝叶斯/核混合",
-    "iterative_loop": "闭环反馈与不动点迭代",
-    "robust_stat": "非高斯鲁棒重加权",
-    "analytic_nonlinear": "解析非线性与后验映射",
-}
-
 MODE_LABELS: dict[str, str] = {
     "baseline": "参考神经网络基线",
     "genesis": "开宗立派(Genesis)",
@@ -77,6 +57,7 @@ def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "stagnation_patience": max(2, int(inputs.get("stagnation_patience") or 3)),
         "max_deepen_streak": max(1, int(inputs.get("max_deepen_streak") or 100)),
         "min_significant_gain_db": max(0.01, float(inputs.get("min_significant_gain_db") or 0.15)),
+        "trial_review_every": max(1, int(inputs.get("trial_review_every") or 6)),
         "critic_every": max(2, int(inputs.get("critic_every") or 5)),
         "eval_timeout": str(inputs.get("eval_timeout") or "30m").strip() or "30m",
         "max_repair": max(0, int(inputs.get("max_repair") if inputs.get("max_repair") is not None else 2)),
@@ -104,13 +85,7 @@ def verification_result(raw: Any) -> dict[str, Any]:
         raise ValueError("Independently assess remaining potential in boolean allow_deepen")
     if type(raw.get("is_micro_tweak")) is not bool or raw["is_micro_tweak"] == checks["not_micro_tweak"]:
         raise ValueError("is_micro_tweak must be the inverse of not_micro_tweak")
-    profile = raw.get("operator_profile")
-    if (
-        not isinstance(profile, dict)
-        or set(profile) != set(OPERATOR_AXES)
-        or not all(scoring.is_num(v) and 0 <= v <= 1 for v in profile.values())
-    ):
-        raise ValueError("Supply all seven operator_profile scores in [0,1]")
+    tags = labels(raw.get("mechanisms", []))
     constants = raw.get("physical_constants")
     if not isinstance(constants, list) or not all(
         isinstance(c, dict) and c.get("name") and c.get("meaning") and scoring.is_num(c.get("value")) for c in constants
@@ -125,7 +100,7 @@ def verification_result(raw: Any) -> dict[str, Any]:
         "checklist_passed": sum(checks[k] for k in CHECKLIST),
         "is_micro_tweak": raw["is_micro_tweak"],
         "allow_deepen": raw["allow_deepen"],
-        "operator_profile": profile,
+        "mechanisms": tags,
         "physical_constants": constants,
         "n_white_params": len(constants),
         "equation_summary": raw["equation_summary"],
@@ -155,6 +130,8 @@ def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "pending_branch_reviews": [],
         "recommendations": [],
         "map_elites": {},
+        "mechanisms": [],
+        "mechanism_aliases": {},
         "notes": [],
         "last_critic_eval_seq": 0,
         "global_stagnant_evals": 0,
@@ -325,18 +302,51 @@ def register_direction(
     return entry
 
 
+def labels(raw: Any) -> list[str]:
+    """A missing label is unknown. A zero is never a mechanism."""
+    if not isinstance(raw, list) or not all(isinstance(t, str) and t.strip() for t in raw):
+        raise ValueError("mechanisms must be a list of nonempty names")
+    return list(dict.fromkeys(t.strip() for t in raw))
+
+
+def canonical_tags(state: Mapping[str, Any], tags: list[str]) -> list[str]:
+    aliases = state.get("mechanism_aliases", {})
+    return list(dict.fromkeys(aliases.get(t, t) for t in tags))
+
+
+def register_tags(state: dict[str, Any], tags: list[str], aliases: Any = None) -> None:
+    """Keep raw annotations for audit. Only the critic can merge names, never directions."""
+    merged = dict(state.get("mechanism_aliases", {}))
+    if aliases is not None:
+        if not isinstance(aliases, dict):
+            raise ValueError("mechanism_aliases must map names to names")
+        for key, value in aliases.items():
+            pair = labels([key, value])
+            if len(pair) == 2:
+                merged[pair[0]] = pair[1]
+        for key in merged:
+            seen = {key}
+            target = merged[key]
+            while target in merged:
+                if target in seen:
+                    raise ValueError("Cyclic mechanism_aliases")
+                seen.add(target)
+                target = merged[target]
+            merged[key] = target
+    state["mechanism_aliases"] = merged
+    state["mechanisms"] = canonical_tags(state, [*state.get("mechanisms", []), *tags, *merged.values()])
+    if aliases:
+        state["map_elites"] = {}
+        for cand in evaluated_whitebox_cands(state):
+            update_map_elites(state, cand)
+
+
 def update_map_elites(state: dict[str, Any], cand: Mapping[str, Any]) -> str:
     """Insert candidate into 2D (Parsimony Tier x Dominant Operator Signature) MAP-Elites grid (ranked on valid!)."""
     n_p = int(cand.get("n_white_params") or 0)
     p_bin = "p0_closed" if n_p == 0 else ("p1_compact" if n_p <= 8 else ("p2_medium" if n_p <= 24 else "p3_rich"))
-    prof = cand.get("operator_profile") if isinstance(cand.get("operator_profile"), Mapping) else {}
-    ranked_ops = sorted(
-        OPERATOR_AXES,
-        key=lambda ax: float(prof.get(ax, 0.0)) if scoring.is_num(prof.get(ax)) else 0.0,
-        reverse=True,
-    )
-    top_ops = [ax for ax in ranked_ops[:2] if scoring.is_num(prof.get(ax)) and float(prof.get(ax, 0.0)) > 0.15]
-    op_sig = "+".join(top_ops) if top_ops else str(cand.get("paradigm_family") or "general")[:24]
+    tags = canonical_tags(state, cand.get("mechanisms", []))
+    op_sig = "+".join(sorted(tags)) or str(cand.get("paradigm_family") or "general")
     cell_key = f"{p_bin}::{op_sig}"
 
     _, m_dir, _ = resolved_metric_info(state)

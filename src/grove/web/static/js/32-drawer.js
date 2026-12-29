@@ -231,6 +231,13 @@
             <div class="dr-badges">${badges}</div>
             ${brief && brief !== nodeTitle(node) ? `<p class="dr-brief">${esc(brief)}</p>` : ""}
           </div>
+          ${
+            node.trials
+              ? `<section class="dr-sec" data-key="drawer:trials"><h3 class="dr-sec-t">内部验证 · ${esc(node.trials.label)}</h3>
+            <p>Train ${esc(node.trials.train_count)} 次 · 验证 ${esc(node.trials.valid_count)} 次 · 验证最优 ${fmtScore(node.trials.best) || "—"} ${esc(node.trials.unit)}</p>
+            <p>${esc(node.trials.change)}</p></section>`
+              : ""
+          }
           ${lineageNavHTML(node)}
           <section class="dr-sec" data-key="drawer:metrics"><h3 class="dr-sec-t">核心指标</h3>${metricsTableHTML(node)}</section>
           ${deliverablesHTML(node)}

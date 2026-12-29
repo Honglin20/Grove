@@ -44,6 +44,19 @@ You are the Stage-0 autonomous investigator for **XAI**. Before parallel white-b
   - **Option B (`split_eval_cmds` or `{split}` placeholder)**: Provide `"split_eval_cmds": {"train": [...], "valid": [...], "test": [...]}` in `contract.json` (or include `{split}` in `eval_cmd`).
   - Always ensure `{worktree}` is loaded first on `PYTHONPATH` (or executed as working directory) so each candidate's isolated Git worktree is evaluated!
 
+Supply initial `mechanisms` as an open list of names grounded in this task. They do not limit later directions.
+Register the user's original entrypoint. Prefer `eval_cmd` with `{split}` when supported, or the exact
+`split_eval_cmds` argv for train, valid and test. Grove reuses these for managed native calls. Check the
+flag names, output metric, scale and direction from code/help. Do not run Test or modify protected files.
+For combined evaluators bind `train_cmd` and `trial_cmd` to isolated Train and Valid invocations. Use
+the same adapter for both if one is needed. Validate that selecting a split occurs before loading data.
+Never fake a Train-only invocation by filtering combined output. Report unavailable splits explicitly.
+An existing Valid split command or `{split}` evaluator is reused automatically. With a combined evaluator,
+prefer the existing entrypoint's Valid-only flag or use the same wrapper with a single-split option.
+If Valid cannot be isolated, define a fixed, disjoint holdout from Train and set `trial_split` to
+`train_holdout`. Document its identifiers in `trial_notes` and exclude them from calibration.
+Never invoke Test for a trial, even if hiding its score. Identify concrete editable implementation paths.
+
 ### Step 2: Run Zero-Prior Python Probes Strictly on `train` + `M000`
 Execute a fast Python diagnostic script on `train` batches (use GPU if available; NEVER read `hidden_test_paths`!):
 1. **Forward Physics & Tensor Anatomy**: Exact tensor shapes, complex layout, pilot/observation mask, forward operator linearity/bilinearity, SNR range, and target normalization.
@@ -76,6 +89,10 @@ Design `num_directions` mutually orthogonal pure white-box directions balancing 
 2. `contract.json` matching this structure:
 ```json
 {
+  "mechanisms": ["Local interpolation", "Joint spectral projection"],
+  "trial_split": "valid",
+  "train_cmd": ["$GROVE_PYTHON", "<work_dir>/harness/eval_wrapper.py", "--worktree", "{worktree}", "--train-only", "--out-json", "{out_json}"],
+  "trial_cmd": ["$GROVE_PYTHON", "<work_dir>/harness/eval_wrapper.py", "--worktree", "{worktree}", "--valid-only", "--out-json", "{out_json}"],
   "eval_cmd": [
     "$GROVE_PYTHON",
     "<work_dir>/harness/eval_wrapper.py",

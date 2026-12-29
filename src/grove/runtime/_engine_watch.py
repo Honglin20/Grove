@@ -21,7 +21,7 @@ from grove.runtime._contracts import (
     WatchSpec,
 )
 from grove.runtime._engine_context import WAITER_IDLE_RECONCILE_SECONDS, _run_condition
-from grove.runtime.loader import render_env_templates
+from grove.runtime.loader import LoadedMethod, render_env_templates
 from grove.runtime.locks import HeldLock, run_lock
 from grove.runtime.schedule import SUBAGENT_WATCH_ORIGIN, WAITER_HEARTBEAT_TTL_SECONDS
 from grove.runtime.store import SQLiteStore
@@ -289,6 +289,7 @@ def _build_watched_child_env(
     out_str: str,
     resource_env: Mapping[str, str],
     custom_env: Mapping[str, str] | None,
+    loaded_method: LoadedMethod,
 ) -> dict[str, str]:
     """Assemble environment variables for a ``grove_watch`` child process."""
     run_cfg = scope.cfg.get("run") or {}
@@ -301,7 +302,6 @@ def _build_watched_child_env(
     method_dir_path = Path(scope.run.method_dir) if scope.run.method_dir else scope.engine.project_dir
 
     try:
-        loaded_method = scope.engine._load_run_method(scope.run)
         method_dir_path = loaded_method.method_dir
         method_env = loaded_method.resolve_env(
             inputs=inputs,
@@ -368,6 +368,14 @@ def _spawn_watched_job(scope: _WatchStoreScope, req: WatchRequest, watch_spec: W
 
     new_jid = scope.store.next_job_id(req.run_id, req.task_id)
     exec_cwd = _resolve_watch_cwd(scope, req.cwd)
+    loaded = scope.engine._load_run_method(scope.run)
+    argv = loaded.instance.adapt_watch_argv(
+        list(req.argv),
+        task_name=scope.task.name,
+        meta=json.loads(scope.task.meta_json),
+        work_dir=scope.rdir / "work",
+        cwd=exec_cwd,
+    )
     jobs_dir = scope.rdir / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     (scope.rdir / "tasks" / req.task_id).mkdir(parents=True, exist_ok=True)
@@ -382,7 +390,7 @@ def _spawn_watched_job(scope: _WatchStoreScope, req: WatchRequest, watch_spec: W
         .replace("$GROVE_OUTPUT_JSON", out_str)
         .replace("$OUTPUT_JSON", out_str)
         .replace("$GROVE_PYTHON", sys.executable)
-        for a in req.argv
+        for a in argv
     ]
 
     resource_env: dict[str, str] = {}
@@ -415,7 +423,7 @@ def _spawn_watched_job(scope: _WatchStoreScope, req: WatchRequest, watch_spec: W
             )
         )
 
-    child_env = _build_watched_child_env(scope, exec_cwd, out_str, resource_env, req.env)
+    child_env = _build_watched_child_env(scope, exec_cwd, out_str, resource_env, req.env, loaded)
     spawn_watch = replace(watch_spec, until_regex=()) if watch_spec is not None else None
     try:
         spawned = scope.engine.supervisor.spawn_job(
