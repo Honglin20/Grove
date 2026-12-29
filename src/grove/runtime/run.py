@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import secrets
 import time
 from collections.abc import Mapping, Sequence
@@ -89,7 +90,7 @@ from grove.runtime._wiring import (
     refresh_method_agents,
 )
 from grove.runtime.budget import BudgetTracker
-from grove.runtime.engine_mark import note_engine
+from grove.runtime.engine_mark import engine_of, note_engine, read_engine_mark, restore_engine_mark
 from grove.runtime.guard import WorkspaceGuard
 from grove.runtime.jobs import ProcessSupervisor
 from grove.runtime.loader import (
@@ -105,7 +106,6 @@ from grove.runtime.resources import ResourcePool
 from grove.runtime.store import SQLiteStore, write_text_atomic
 from grove.runtime.workspace import WorkspaceManager
 from grove.spec import (
-    DEFAULT_WAIT_SECONDS,
     DEFAULT_WATCH_TIMEOUT_SECONDS,
     GUARD_SENTINEL_NAME,
     RESUMABLE_RUN_STATUSES,
@@ -489,11 +489,20 @@ class RuntimeEngine:
     ) -> dict[str, Any]:
         return complete_task_locked(self, run_id, task_id, dispatch, status=status, summary=summary)
 
-    def wait_for_change(self, run_id: str, *, seconds: int | float = DEFAULT_WAIT_SECONDS) -> dict[str, Any]:
+    def wait_for_change(self, run_id: str, *, seconds: int | float | None = None) -> dict[str, Any]:
         rdir = self.run_dir(run_id)
         with run_lock(rdir):
+            prev_mark = read_engine_mark(rdir)
+            prev_alive = engine_of(rdir)["alive"] is True
             note_engine(rdir)
-        return wait_for_change(self, run_id, seconds=seconds)
+        try:
+            return wait_for_change(self, run_id, seconds=seconds)
+        finally:
+            if prev_alive and prev_mark is not None and prev_mark.get("pid") != os.getpid():
+                with run_lock(rdir):
+                    cur_mark = read_engine_mark(rdir)
+                    if cur_mark is not None and cur_mark.get("pid") == os.getpid():
+                        restore_engine_mark(rdir, prev_mark)
 
     def watch_subprocess(self, run_id: str, task_id: str, **kwargs: Any) -> dict[str, Any]:
         rdir = self.run_dir(run_id)

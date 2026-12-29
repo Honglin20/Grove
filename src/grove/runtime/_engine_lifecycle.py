@@ -284,6 +284,10 @@ def _refresh_runtime_knobs_from_project(
         run_cfg["max_parallel"] = int(proj_cfg.max_parallel)
         if proj_cfg.agent_idle_timeout is not None:
             run_cfg["agent_idle_timeout"] = proj_cfg.agent_idle_timeout
+        if proj_cfg.patrol_interval is not None:
+            run_cfg["patrol_interval"] = proj_cfg.patrol_interval
+        else:
+            run_cfg.pop("patrol_interval", None)
         if proj_cfg.output:
             cfg["output"] = proj_cfg.to_dict()["output"]
     return True

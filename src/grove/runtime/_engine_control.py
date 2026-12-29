@@ -40,8 +40,13 @@ from grove.runtime.schedule import (
     validate_and_record_done,
 )
 from grove.runtime.store import SQLiteStore, write_json_atomic
+from grove.runtime.waiter import (
+    build_wait_command,
+    clear_waiter_heartbeat,
+    is_waiter_alive,
+    resolve_patrol_seconds,
+)
 from grove.spec import (
-    DEFAULT_WAIT_SECONDS,
     TERMINAL_RUN_STATUSES,
     DispatchStatus,
     FailReason,
@@ -58,6 +63,9 @@ def _build_next_step_instruction(
     dispatches: Sequence[Mapping[str, Any]],
     *,
     wait_needed: bool,
+    waiter_alive: bool,
+    wait_command: str,
+    patrol_seconds: int,
     has_attention: bool,
 ) -> str:
     """In-band continuation directive placed at the end of ``grove_next`` responses."""
@@ -68,19 +76,25 @@ def _build_next_step_instruction(
         )
     if status is RunStatus.ATTENTION or has_attention:
         return f"Run {run_id!r} needs user attention. Report the attention message to the user and pause."
+    patrol_clause = (
+        f"background patrol is already active (seconds={patrol_seconds}); end your response immediately "
+        "so the main session stays idle for user chat."
+        if waiter_alive
+        else (
+            f"launch background patrol via Bash(`{wait_command}`, run_in_background: true) "
+            f"(patrol window seconds={patrol_seconds}; NEVER block the main session on foreground grove_wait), "
+            "then end your response immediately so the main session stays idle for user chat."
+        )
+    )
     if dispatches:
         return (
-            f"Briefly report the semantic progress update (headline / display_title, never raw t-xxxx IDs), launch "
-            f"all {len(dispatches)} dispatched task(s) in parallel in the background, then DO NOT end your response "
-            f"or go idle — immediately call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}) and "
-            f"summarize progress whenever grove_wait returns before calling grove_wait / grove_next."
+            "Briefly report the semantic progress update (headline / display_title, never raw t-xxxx IDs), launch "
+            f"all {len(dispatches)} dispatched task(s) in parallel in the background, then {patrol_clause}"
         )
     if wait_needed:
         return (
             f"Run {run_id!r} is active ({status}). Briefly report current progress from headline / active_summary "
-            f"(using semantic titles, never raw t-xxxx IDs), then DO NOT end your response or go idle — immediately "
-            f"call grove_wait(run_id={run_id!r}, seconds={DEFAULT_WAIT_SECONDS}), summarize progress on each return, "
-            f"and call grove_next(run_id={run_id!r}) once terminal == true."
+            f"(using semantic titles, never raw t-xxxx IDs), then {patrol_clause}"
         )
     return f"Call grove_next(run_id={run_id!r}) again to check for newly ready work or terminal status."
 
@@ -151,6 +165,9 @@ def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ())
             or bool(active_jobs)
             or latest_run.status is RunStatus.STALLED
         )
+        patrol_seconds = resolve_patrol_seconds(cfg, project_dir=engine.project_dir)
+        wait_cmd = build_wait_command(engine.project_dir, target_id, patrol_seconds)
+        waiter_alive = is_waiter_alive(rdir)
 
         result: dict[str, Any] = {
             "run_id": target_id,
@@ -158,7 +175,11 @@ def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ())
             "dispatch": dispatches,
             "spawn_waiter": spawn_waiter,
             "wait_needed": wait_needed,
+            "waiter_alive": waiter_alive,
+            "patrol_seconds": patrol_seconds,
         }
+        if wait_needed:
+            result["wait_command"] = wait_cmd
         if emitted_headline:
             result["headline"] = emitted_headline
         if summary_lines:
@@ -182,6 +203,9 @@ def next_step_locked(engine: Any, target_id: str, *, exited: Sequence[str] = ())
             latest_run.status,
             dispatches,
             wait_needed=wait_needed,
+            waiter_alive=waiter_alive,
+            wait_command=wait_cmd,
+            patrol_seconds=patrol_seconds,
             has_attention=bool(latest_run.attention_message),
         )
         return result
@@ -313,6 +337,7 @@ def get_status_locked(engine: Any, target_id: str) -> dict[str, Any]:
             now=eval_now,
         )
 
+        run_cfg_dict = json.loads(run.config_json or "{}")
         return {
             "run_id": run.run_id,
             "method": run.method_name,
@@ -321,6 +346,8 @@ def get_status_locked(engine: Any, target_id: str) -> dict[str, Any]:
             "headline": run.headline,
             "dashboard_url": run.dashboard_url,
             "event_cursor": run.event_cursor,
+            "patrol_seconds": resolve_patrol_seconds(run_cfg_dict, project_dir=engine.project_dir),
+            "waiter_alive": is_waiter_alive(rdir),
             "finish_reason": run.finish_reason,
             "finish_summary": run.finish_summary,
             "finish_task_id": run.finish_task_id,
@@ -430,6 +457,7 @@ def control_run_locked(engine: Any, run_id: str, *, action: str = "stop", jobs: 
                 for task in store.list_tasks(run_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING)):
                     store.update_task(replace(task, status=TaskStatus.CANCELLED, finished_at=now))
                 prune_worktrees_safely(engine.workspace, engine.project_dir, store, run_id)
+            clear_waiter_heartbeat(rdir)
             return {"run_id": run_id, "status": str(run.status), "jobs_policy": jobs}
 
         if jobs == "kill":
@@ -480,6 +508,7 @@ def control_run_locked(engine: Any, run_id: str, *, action: str = "stop", jobs: 
     if pending_logs:
         append_run_logs(rdir, cursor_seq, pending_logs)
 
+    clear_waiter_heartbeat(rdir)
     engine._drop_hook_bindings(run_id=run_id)
     engine._release_guard_sentinel()
     engine.exporter.export_run_archive(rdir)

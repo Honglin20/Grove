@@ -505,12 +505,13 @@ class WaitOutcome:
                 from grove.spec import DEFAULT_WAIT_SECONDS
 
                 default_instruction = (
-                    "RUN STILL ACTIVE (wait window expired without a terminal state change). "
-                    "First output a concise 1-2 sentence human-readable progress summary to the user based on "
-                    "active_summary / headline (use semantic titles only; NEVER mention raw task IDs like t-0001). "
-                    "Then DO NOT end your response or go idle — immediately call "
-                    f"grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
-                    "again to continue monitoring until terminal == true."
+                    "RUN STILL ACTIVE (patrol window expired without a state change). "
+                    "Inspect active_summary / headline to verify tasks are progressing normally and output a concise "
+                    "1-sentence semantic progress summary to the user (never raw task IDs like t-0001). "
+                    "In a main session, re-arm the background patrol command (`grove wait ...` with "
+                    "run_in_background: true) and immediately end your turn so the session stays idle for user chat; "
+                    "inside a grove-waiter subagent or fallback host without background commands, call "
+                    f"grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) again."
                 )
                 object.__setattr__(self, "instruction", default_instruction)
         else:

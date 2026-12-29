@@ -153,7 +153,13 @@ def test_cli_install_defaults_to_user_scope_and_names_no_project(
     assert (home / ".claude" / "agents" / "grove-waiter.md").is_file()
     settings = _user_settings()
     assert settings["theme"] == "solarized"
-    assert settings["permissions"]["allow"] == ["mcp__grove__*", "Skill(grove)", "Agent(grove-*)"]
+    assert settings["permissions"]["allow"] == [
+        "mcp__grove__*",
+        "Skill(grove)",
+        "Agent(grove-*)",
+        "Bash(* -m grove wait *)",
+        "Bash(grove wait *)",
+    ]
     assert list(settings["hooks"]) == ["PreToolUse", "Stop", "SubagentStop"]
     entry = settings["hooks"]["PreToolUse"][0]
     assert entry["matcher"] == ""

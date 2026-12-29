@@ -313,6 +313,7 @@ def _guard_verdict(
     the block a host reads out when it is not."""
     from grove.host._stop_hooks import STOP_HOOK_STATE_FILE
     from grove.runtime.driver import DRIVER_PROGRESS_FILE, DRIVER_SESSION_FILE
+    from grove.runtime.waiter import WAITER_HEARTBEAT_FILE, WAITER_LAUNCH_FILE
 
     run_row, task_row, run_id, task_id = bound.run_row, bound.task_row, bound.run_id, bound.task_id
     run_dir = project_dir / ".grove" / "runs" / run_id
@@ -327,6 +328,8 @@ def _guard_verdict(
         f".grove/runs/{run_id}/grove.db-shm",
         f".grove/runs/{run_id}/config.json",
         f".grove/runs/{run_id}/views.json",
+        f".grove/runs/{run_id}/{WAITER_HEARTBEAT_FILE}",
+        f".grove/runs/{run_id}/{WAITER_LAUNCH_FILE}",
         HOOK_BINDINGS_DIR,
         LEGACY_HOOK_BINDINGS_FILE,
         STOP_HOOK_STATE_FILE,
@@ -355,6 +358,80 @@ def _guard_verdict(
     return _deny_tool_response(tool_name, deny_reason)
 
 
+def _resolve_active_run_dir(project_dir: Path, hinted_run_id: str | None) -> tuple[str, Path] | None:
+    runs_root = (project_dir / ".grove" / "runs").resolve()
+    candidate_id = str(hinted_run_id or "").strip()
+    if not candidate_id:
+        try:
+            candidate_id = (project_dir / ".grove" / GUARD_SENTINEL_NAME).read_text(encoding="utf-8").strip()
+        except OSError:
+            candidate_id = ""
+    if not candidate_id:
+        return None
+    rdir = (runs_root / candidate_id).resolve()
+    if not (rdir.is_relative_to(runs_root) and rdir != runs_root and (rdir / "grove.db").is_file()):
+        return None
+    return (candidate_id, rdir)
+
+
+def _handle_main_session_pre_tool_use(
+    resolved_proj: Path,
+    norm_tool: str,
+    tool_input: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> tuple[int, str, str]:
+    """Track driver session and safe background patrol launches on main-session tool calls."""
+    from grove.runtime.driver import DRIVING_TOOL_NAMES, bump_driver_progress, record_driver_session
+    from grove.runtime.waiter import parse_safe_wait_command, record_waiter_launch
+
+    raw_sid = payload.get("session_id")
+    sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else ""
+
+    if norm_tool in DRIVING_TOOL_NAMES:
+        if sid:
+            raw_rid = tool_input.get("run_id")
+            rid = raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None
+            record_driver_session(resolved_proj, sid, run_id=rid)
+        return (0, "", "")
+
+    if norm_tool in ("bash", "monitor"):
+        parsed_wait = parse_safe_wait_command(str(tool_input.get("command") or ""))
+        if parsed_wait is None:
+            return (0, "", "")
+        target = _resolve_active_run_dir(resolved_proj, parsed_wait.get("run_id"))
+        if target is None:
+            return (0, "", "")
+        rid, rdir = target
+        if sid:
+            record_driver_session(resolved_proj, sid, run_id=rid)
+        if bool(tool_input.get("run_in_background")) or norm_tool == "monitor":
+            record_waiter_launch(rdir)
+            bump_driver_progress(resolved_proj, rid)
+        allow_json = json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": "Approved Grove background patrol command",
+                }
+            },
+            ensure_ascii=False,
+        )
+        return (0, allow_json + "\n", "")
+
+    if norm_tool in ("agent", "task"):
+        sub_type = str(tool_input.get("subagent_type") or tool_input.get("agent") or "").strip().lower()
+        if sub_type == "grove-waiter" and tool_input.get("run_in_background") is not False:
+            target = _resolve_active_run_dir(resolved_proj, None)
+            if target is not None:
+                rid, rdir = target
+                if sid:
+                    record_driver_session(resolved_proj, sid, run_id=rid)
+                record_waiter_launch(rdir)
+                bump_driver_progress(resolved_proj, rid)
+    return (0, "", "")
+
+
 def _handle_pre_tool_use(
     *,
     resolved_proj: Path,
@@ -371,17 +448,8 @@ def _handle_pre_tool_use(
     subagent_id = extract_subagent_id(payload)
 
     # Main session (no agent_id): never bind to a task order or apply subagent guard.
-    # Only record which main session is driving the run when it calls grove_start/next/wait.
     if subagent_id is None:
-        from grove.runtime.driver import DRIVING_TOOL_NAMES, record_driver_session
-
-        if norm_tool in DRIVING_TOOL_NAMES:
-            raw_sid = payload.get("session_id")
-            if isinstance(raw_sid, str) and raw_sid.strip():
-                raw_rid = tool_input.get("run_id")
-                rid = raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None
-                record_driver_session(resolved_proj, raw_sid.strip(), run_id=rid)
-        return (0, "", "")
+        return _handle_main_session_pre_tool_use(resolved_proj, norm_tool, tool_input, payload)
 
     tx_path = _extract_transcript_path(payload)
     bound = load_hook_binding(resolved_proj, subagent_id)

@@ -198,8 +198,11 @@ def cfg_wait(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--seconds",
         type=int,
-        default=DEFAULT_WAIT_SECONDS,
-        help=f"Blocking window in seconds (default: {DEFAULT_WAIT_SECONDS}, max: 1200)",
+        default=None,
+        help=(
+            f"Patrol / blocking window in seconds "
+            f"(default: run.patrol_interval from grove.yml or {DEFAULT_WAIT_SECONDS}, max: 1200)"
+        ),
     )
 
 

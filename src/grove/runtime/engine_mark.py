@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,20 @@ def note_engine(run_dir: Path | str) -> None:
         return
     with contextlib.suppress(OSError):
         write_json_atomic(run_dir / ENGINE_FILE, {"pid": pid, "create_time": created, "since": time.time()})
+
+
+def restore_engine_mark(run_dir: Path | str, mark: Mapping[str, Any]) -> None:
+    """Restore an earlier driving process mark when that process is still alive."""
+    run_dir = Path(run_dir)
+    raw_pid = mark.get("pid")
+    if not isinstance(raw_pid, int) or raw_pid <= 0 or not (run_dir / "grove.db").is_file():
+        return
+    created = mark.get("create_time")
+    expected = float(created) if isinstance(created, (int, float)) else None
+    if not _is_alive_cross_platform(raw_pid, expected):
+        return
+    with contextlib.suppress(OSError):
+        write_json_atomic(run_dir / ENGINE_FILE, dict(mark))
 
 
 def engine_of(run_dir: Path | str) -> dict[str, Any]:
