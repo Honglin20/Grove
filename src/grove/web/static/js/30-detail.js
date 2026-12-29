@@ -132,14 +132,14 @@
     if (doc) store.docs.set(k(docId), doc);
     return doc;
   }
-  async function ensureNodePanels(nodeId, seq) {
+  async function ensureNodePanels(nodeId, seq, refresh = false) {
     const key = k(nodeId);
-    if (store.nodePanels.has(key)) return store.nodePanels.get(key);
+    if (!refresh && store.nodePanels.has(key)) return store.nodePanels.get(key);
     let data = null;
     try {
       data = await api.nodePanels(nodeId);
     } catch {
-      data = null;
+      return null;
     }
     if (store.loadSeq !== seq) return null;
     store.nodePanels.set(key, data || { node_id: nodeId, found: false, panels: [], issues: [] });
@@ -280,6 +280,15 @@
   detail.refresh = async function refresh() {
     const r = route.current;
     const taskId = taskRead(r);
+    const seq = store.loadSeq;
+    if (r.view === "node" && nodeData(r.nodeId)?.has_node_panels && api.nodePanels) {
+      const previous = store.nodePanels.get(k(r.nodeId));
+      const [fresh, taskChanged] = await Promise.all([
+        ensureNodePanels(r.nodeId, seq, true),
+        taskId ? refreshTask(taskId) : false,
+      ]);
+      return store.loadSeq === seq && (taskChanged || Boolean(fresh && fresh !== previous));
+    }
     if (!taskId) return false;
     const changed = await refreshTask(taskId);
     if (r.view !== "task") return changed;

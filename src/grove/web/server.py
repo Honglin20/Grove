@@ -48,7 +48,7 @@ from grove.web.media import (
     read_run_structured_preview,
     resolve_run_media_bytes,
 )
-from grove.web.node_panels import load_node_panels, safe_node_panel_file
+from grove.web.node_panels import load_node_panels, node_trial_file, safe_node_panel_file
 from grove.web.payload import build_run_payload, build_run_summary, run_config
 from grove.web.registry import ProjectRegistryReader
 
@@ -356,6 +356,7 @@ def _api_node_panels(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     panel_file = safe_node_panel_file(run_dir, node_id)
     if panel_file is None:
         return _Reply.json({"node_id": node_id, "found": False, "panels": [], "issues": []})
+    trial_file = node_trial_file(run_dir, node_id)
     etag = _etag_of(
         (
             "node-panels",
@@ -363,6 +364,7 @@ def _api_node_panels(reg: ProjectRegistryReader, request: _Request) -> _Reply:
             full_width,
             half_width,
             file_stamp(panel_file),
+            file_stamp(trial_file) if trial_file else (0, 0),
             file_stamp(run_dir / "baseline.json"),
         )
     )

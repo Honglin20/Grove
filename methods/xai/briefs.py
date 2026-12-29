@@ -85,6 +85,8 @@ def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
         f"Configured hints: eval_cmd={json.dumps(cfg['eval_cmd'])}, primary_metric={json.dumps(cfg['primary_metric'])},"
         f" editable_paths={json.dumps(cfg['editable_paths'])}, fixed_paths={json.dumps(cfg['fixed_paths'])},"
         f" hidden_test_paths={json.dumps(cfg['hidden_test_paths'])}.\n"
+        "Include open-ended `mechanisms`. Supply an isolated `trial_cmd` for Valid or a fixed train_holdout "
+        "unless split_eval_cmds.valid or {split} is available. Never run Test inside a trial.\n"
         "Deliver `contract.json` and `problem_anatomy.md` in your task directory, then call `grove_done`."
     )
 
@@ -157,11 +159,31 @@ def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any], *, allow_
     p_c = cands.get(p_id) or {}
     rem = max(0, int(state["cfg"]["max_deepen_streak"]) - int(p_c.get("deepen_children") or 0))
     return (
-        f"### Mode: `deepen` (Principled Mechanism Deepening on `{p_id}`, remaining branch quota={rem})\n"
+        f"### Mode: `deepen` (Parent `{p_id}`, routine child slots={rem}, unlimited local trials)\n"
         f"- Parent `{p_id}` (`{p_c.get('change_tag')}`): {charter.fmt_splits_inline(p_c, m_scale)}, "
         f"eq=`{str(p_c.get('equation_summary') or '')[:105]}`.\n"
         "- Diagnose the specific error term remaining in Parent's `train` residuals or `Valid -> Test` gap and add a "
         "principled mathematical upgrade (a focused adjustment is welcome with strong Train evidence)."
+    )
+
+
+def _trial_instructions(ctx: ContextProtocol, cid: str) -> str:
+    s = ctx.state
+    contract = s.get("contract") or {}
+    args = ["$GROVE_PYTHON", str(ctx.paths.method_dir / "scripts" / "run_eval.py")]
+    trial = json.dumps([*args, "--trial", cid, "--change", "<change>", "--reason", "<evidence>"])
+    restore = json.dumps([*args, "--restore-best", cid])
+    return (
+        f"## Local trials for {cid} ({contract.get('trial_split', 'valid')})\n"
+        f"Open mechanism names: {s.get('mechanisms', [])}. New names welcome.\n"
+        f"Holdout contract: {contract.get('trial_notes', 'Use the assigned split only.')}\n"
+        "Use grove_watch in the assigned worktree (omit cwd, supply run_id and task_id from this order). "
+        f"Pass resources={json.dumps(s['cfg']['eval_resources'])} and argv={trial}. "
+        f"To restore this task's best editable code use argv={restore}. Wait for each job to exit.\n"
+        f"Review every {s['cfg'].get('trial_review_every', 6)} trials and on diminishing returns. "
+        "These are reminders only. Continue whenever justified, as many times as needed. "
+        "Finish with a reproducible candidate or a well-supported negative result, even below M000. "
+        "Include mechanisms, outcome, evidence, selected trial and leads.\n"
     )
 
 
@@ -193,6 +215,7 @@ def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_erro
         f"- Dispatch Rationale: {cand.get('rationale', '')}\n"
         f"{_epistemology_guidance(ctx, allow_refs=allow_refs, epistemology=epist)}\n\n"
         f"{directive}\n\n"
+        f"{_trial_instructions(ctx, cand['id'])}\n"
         f"{SELF_AUDIT_CHECKLIST_BLOCK}\n\n"
         "## Implement and validate the assigned hypothesis on `Train`\n"
         "1. Read `<work_dir>/commons/problem_anatomy.md` and `<work_dir>/commons/strategic_review.md`.\n"
@@ -252,6 +275,9 @@ def verifier_brief(ctx: ContextProtocol, cand: Mapping[str, Any], error: str = "
         f"Project: `{ctx.paths.project_dir}`. Read the complete snapshot diff from the project root:\n"
         f"`git diff {cand['base_commit']} {cand['head_commit']} --`\n"
         f"Read full files with `git show {cand['head_commit']}:<path>`. Latest patch: `{cand['patch_path']}`.\n"
+        f"Mechanism names so far: {s.get('mechanisms', [])}. Identify independently, extend as needed.\n"
+        f"Trial summary: {cand.get('trial_summary', {})}. Full log: "
+        f"`{ctx.paths.work_dir / 'trials' / (cand['id'] + '.json')}` if present.\n"
         f"Proposal: `{cand['proposal_path']}`\nDerivation: `{cand['derivation_path']}`\n"
         f"{_contract_scope_block(s)}\n"
         f"Maximum named scalar constants: {s['cfg']['max_whitebox_params']}.\n"
@@ -294,9 +320,10 @@ def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
         f"- Project Read-Only Root: `{ctx.paths.project_dir}`\n"
         f"- Target Active Orthogonal Directions Quota: `{cfg['num_directions']}`\n\n"
         f"Read `{ctx.paths.work_dir / 'commons' / 'ledger.json'}` for ALL nodes, scores, in-flight work and leads. "
-        f"Plan up to two waves of {cfg['max_concurrent_explorers']} concurrent explorers when budget remains. "
+        "For a refill, plan a few independent experiments. For a strategic review, investigate new mechanisms. "
         "Return non-overlapping `recommendations` with direction_id, hypothesis, reason and optional parent_id "
-        "and inspired_by. Include independent M000 alternatives. Respect the already assigned work.\n"
+        "and inspired_by. To override a plateau or child limit supply an explicit parent_id and continue_reason "
+        "with new evidence. Include independent M000 alternatives. Respect the already assigned work.\n"
         "## Top Evaluated Pure White-Box Candidates (`Train / Valid / Test`)\n"
         + ("\n".join(cand_lines) or "  * (None evaluated yet)")
         + "\n\n## Your Critic & Horizon-Excavation Checklist Assignment\n"

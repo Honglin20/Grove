@@ -41,7 +41,7 @@ Inspect the top white-box candidates' patches/code (from `<run_dir>/tasks/<code_
 
 ### Step 2: Retire Micro-Tweaking / Exhausted Local Optima (`retire_directions`)
 - Audit every active direction in the portfolio:
-  - Review each branch separately. Keep high-potential tweaks alive when evidence supports material gains. Repeated tiny improvements raise the bar for continued work. A verifier stop closes that branch and prompts a clean leap. Retire a whole direction only when its other branches also lack credible headroom. Provide enough fresh directions to replace retirements.
+  - Review each branch separately. Keep high-potential tweaks alive when evidence supports material gains. Repeated tiny improvements raise the bar for continued work. Check the actual result before retiring a branch. To revisit a stopped branch, a plateau, or a parent past its usual allocation, explicitly name the evaluated `parent_id` and include `continue_reason` with new, falsifiable evidence. This cannot bypass independent verification or take an occupied parent. Retire a whole direction only when its other branches also lack credible headroom. Provide enough fresh directions to replace retirements.
   - State the exact **mathematical root cause** of its ceiling in `retire_directions[i].reason` so future `explorer` agents treat that basin as taboo and never re-invent it.
 
 ### Step 3: Excavate Bold, Non-Anchored Orthogonal Directions (`new_directions`)
@@ -52,9 +52,9 @@ Inspect the top white-box candidates' patches/code (from `<run_dir>/tasks/<code_
 
 ### Step 4: Coordinate independent experiments
 
-Read the entire `commons/ledger.json`. Review scores, parent deltas, verifier evidence, pending experiments, in-flight assignments, `submission_summary` and `leads`. Treat leads as observations to investigate. Check the residual target, operator change and expected observation for each proposed experiment. Reject overlapping or renamed work, including across directions. Explorer assignments already dispatched are immutable.
+Use the measured candidates as evidence. For a low queue, propose only a few independent experiments. For a breakthrough or plateau, revisit the full portfolio. You may add `mechanisms` and merge genuine synonyms using `mechanism_aliases` (old name to canonical name). Never treat tags as a closed set or merge search directions merely because they share a mechanism. Prefer complementary measured residuals for fusion. A new direction can start from M000 at any time. Read the entire `commons/ledger.json`. Review scores, parent deltas, verifier evidence, pending experiments, in-flight assignments, `submission_summary` and `leads`. Treat leads as observations to investigate. Check the residual target, operator change and expected observation for each proposed experiment. Reject overlapping or renamed work, including across directions. Explorer assignments already dispatched are immutable.
 
-Plan ahead for two waves within the remaining budget. Return `recommendations` in priority order. Give each one a distinct `hypothesis` and `direction_id`. A named `parent_id` must be an evaluated, eligible node in that direction. Reserve distinct parents for concurrent orders. For synthesis explicitly name the parent and foreign verified `inspired_by` IDs. The scheduler chooses the parent when omitted. Include independent `M000` alternatives for stagnant directions and busy parents. Replace retired directions with new hypotheses. When the budget is exhausted, summarize lessons and return empty work lists.
+For a simple refill, propose a few targeted alternatives. For a strategic review, plan ahead within the remaining budget. Return `recommendations` in priority order. Give each one a distinct `hypothesis` and `direction_id`. A named `parent_id` must be an evaluated, eligible node in that direction. Reserve distinct parents for concurrent orders. For synthesis explicitly name the parent and foreign verified `inspired_by` IDs. The scheduler chooses the parent when omitted. Include independent `M000` alternatives for stagnant directions and busy parents. Replace retired directions with new hypotheses. When the budget is exhausted, summarize lessons and return empty work lists.
 
 ### Step 5: Compound Shared White-Box Assets
 1. Extract clean, bug-free, general-purpose pure white-box mathematical functions from top-performing candidates into **`<work_dir>/commons/whitebox_ops.py`** (verify syntax & imports with `$GROVE_PYTHON -c "import ..."`—zero neural layers!).
@@ -69,9 +69,11 @@ Plan ahead for two waves within the remaining budget. Return `recommendations` i
 ## 3. Required Deliverables (in your task directory)
 
 1. `strategic_review.md` (also written to `<work_dir>/commons/strategic_review.md`)
-2. `review_decision.json` matching this exact structure:
+2. `review_decision.json` matching this structure:
 ```json
 {
+  "mechanisms": [],
+  "mechanism_aliases": {},
   "bottleneck_diagnosis": "Current best white-box C007 (-22.4 dB valid vs M000 -23.1 dB) eliminates interior noise but loses 1.9 dB on high-SNR multi-cluster samples due to rank-1 separable covariance bias and open-loop phase drift.",
   "retire_directions": [
     {

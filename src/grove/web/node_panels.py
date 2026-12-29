@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any, Final
 
 from grove.plot import PanelValidator, render_panel
+from grove.spec import MAX_PANEL_POINTS
 from grove.web.baseline import enrich_panels_with_baseline
+from grove.web.trend import finite
 
 _SAFE_NODE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -38,6 +40,125 @@ def safe_node_panel_file(run_dir: Path, node_id: str) -> Path | None:
     if not resolved_target.is_relative_to(resolved_nodes):
         return None
     return target
+
+
+def node_trial_file(run_dir: Path, node_id: str) -> Path | None:
+    """Optional per-node readings, written atomically while a task is still running."""
+    if not _SAFE_NODE_ID_RE.fullmatch(node_id) or ".." in node_id:
+        return None
+    work = run_dir / "work"
+    directory = work / "trials"
+    path = directory / f"{node_id}.json"
+    if work.is_symlink() or directory.is_symlink() or path.is_symlink():
+        return None
+    return path if path.resolve().is_relative_to(run_dir.resolve()) else None
+
+
+def _trial_rows(path: Path | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not path or not path.is_file():
+        return {}, []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}, []
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        return {}, []
+    if data.get("direction") not in ("min", "max"):
+        return {}, []
+    rows = [row for row in data["rows"] if isinstance(row, dict)]
+    return data, rows
+
+
+def trial_summary(path: Path | None) -> dict[str, Any] | None:
+    """Keep trial readings separate from official metrics, ranking and selection."""
+    data, rows = _trial_rows(path)
+    if not rows:
+        return None
+    last = rows[-1]
+    return {
+        "count": len(rows),
+        "measured": sum(finite(row.get("score")) is not None for row in rows),
+        "label": " · ".join(str(data.get(k) or "")[:60] for k in ("split", "metric")),
+        "unit": str(data.get("unit") or "")[:20],
+        "best": finite(data.get("best")),
+        "best_trial": finite(data.get("best_trial")),
+        "latest": finite(last.get("score")),
+        "gain": finite(last.get("gain")),
+        "change": str(last.get("change") or "")[:120],
+        "seconds": sum(finite(r.get("seconds")) or 0 for r in rows),
+        "review": bool(last.get("review")),
+        "error": bool(last.get("error")),
+    }
+
+
+def _trial_panels(path: Path | None) -> list[dict[str, Any]]:
+    data, rows = _trial_rows(path)
+    if not rows:
+        return []
+    label = f"{str(data.get('split', ''))[:48]} · {str(data.get('metric', ''))[:48]}"
+    if data.get("unit"):
+        label += f" ({str(data['unit'])[:16]})"
+    panels = []
+    # Only limit the display, never the number of experiments the task may perform.
+    pairs = [
+        (i, r)
+        for i, r in enumerate(rows, 1)
+        if finite(r.get("score")) is not None and finite(r.get("best")) is not None
+    ]
+    limit = MAX_PANEL_POINTS // 2
+    if pairs:
+        sample = pairs if len(pairs) <= limit else [pairs[i * (len(pairs) - 1) // (limit - 1)] for i in range(limit)]
+        panels.append(
+            {
+                "id": "trial-curve",
+                "type": "progress",
+                "span": 2,
+                "title": f"节点内部验证 · {label}" + ("（抽样显示）" if len(pairs) > limit else ""),
+                "data": {
+                    "x": {"kind": "index", "label": "试验序号"},
+                    "y": {"label": label, "direction": data["direction"]},
+                    "series": [
+                        {
+                            "id": "actual",
+                            "name": "本次实测",
+                            "role": "blue",
+                            "draw": "line",
+                            "points": [[i, r["score"]] for i, r in sample],
+                        },
+                        {
+                            "id": "best",
+                            "name": "历史最优",
+                            "role": "teal",
+                            "draw": "step",
+                            "points": [[i, r["best"]] for i, r in sample],
+                        },
+                    ],
+                },
+            }
+        )
+    table = []
+    for i, row in reversed(list(enumerate(rows, 1))[-100:]):
+        table.append(
+            [
+                i,
+                str(row.get("change", ""))[:300],
+                finite(row.get("score")),
+                finite(row.get("best")),
+                finite(row.get("gain")),
+                finite(row.get("seconds")),
+                str(row.get("error") or row.get("reason") or "")[:800],
+            ]
+        )
+    panels.append(
+        {
+            "id": "trial-history",
+            "type": "table",
+            "span": 2,
+            "title": f"节点试验记录 · 最近 {len(table)} 次",
+            "data": {"columns": ["序号", "改动", label, "最优值", "相对前最佳改善", "秒", "依据或错误"], "rows": table},
+        }
+    )
+    return panels
 
 
 def _extract_raw_panels(raw_payload: Any) -> tuple[Any, list[dict[str, Any]]] | None:
@@ -105,6 +226,8 @@ def load_node_panels(
         }
 
     raw_panels, pre_issues = extracted
+    if isinstance(raw_panels, list):
+        raw_panels = [*_trial_panels(node_trial_file(run_dir, node_id)), *raw_panels]
     valid, val_issues = PanelValidator().validate_panels(raw_panels)
     combined_issues = pre_issues + [iss.to_dict() for iss in val_issues]
     enriched = enrich_panels_with_baseline(valid, baseline)
@@ -171,5 +294,7 @@ def load_all_node_panels(
 __all__ = [
     "load_all_node_panels",
     "load_node_panels",
+    "node_trial_file",
     "safe_node_panel_file",
+    "trial_summary",
 ]

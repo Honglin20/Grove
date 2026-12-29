@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -380,6 +381,7 @@ def _collect_aux_metrics(metrics_map: Mapping[str, float], excluded_keys: set[st
 def _execute_multi_split(
     split_cmds: Mapping[str, list[str]],
     *,
+    split_tag: str = "",
     worktree: Path,
     out_dir: Path,
     grove_python: str,
@@ -401,7 +403,9 @@ def _execute_multi_split(
             grove_python=grove_python,
             split=sp,
         )
-        rc, out_txt, err_txt = _run_one_subprocess(argv, worktree=worktree, out_json=sp_out_json, split_tag=sp)
+        rc, out_txt, err_txt = _run_one_subprocess(
+            argv, worktree=worktree, out_json=sp_out_json, split_tag=split_tag or sp
+        )
         combined = f"=== [split={sp}] cmd={argv} rc={rc} ===\n{out_txt}\n{err_txt}".strip()
         log_chunks.append(combined)
         if rc != 0:
@@ -411,6 +415,8 @@ def _execute_multi_split(
             return f"Split '{sp}' eval_cmd exited with code {rc}: {snippet}", split_vals, merged_aux, full_text
 
         json_objs, m_map = _harvest_run_outputs(sp_out_json, out_dir, out_txt)
+        if split_tag and any("test" in re.split(r"[_./]", key.lower()) for key in m_map):
+            raise ValueError("Trial command returned Test data. Fix the single-split contract.")
         nested = _extract_nested_splits(json_objs, primary_metric, base_pm)
         val = nested.get(sp)
         if val is None:
@@ -640,11 +646,175 @@ def _load_spec(raw_spec: str) -> tuple[dict[str, Any], str]:
     return {}, f"Missing eval_spec.json at '{spath}'."
 
 
+def _git(*args: str, index: Path | None = None, patch: bytes | None = None) -> bytes:
+    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1"}
+    if index:
+        env["GIT_INDEX_FILE"] = str(index)
+    proc = subprocess.run(["git", *args], env=env, input=patch, capture_output=True, check=False)
+    if proc.returncode:
+        raise ValueError(proc.stderr.decode(errors="replace")[-500:])
+    return proc.stdout
+
+
+def _snapshot(paths: list[str]) -> str:
+    """Save the editable tree without touching the agent's index or changing HEAD."""
+    if not paths or any(not (Path.cwd() / rel).resolve().is_relative_to(Path.cwd()) for rel in paths):
+        raise ValueError("Scout must declare project-relative editable_paths for trial snapshots")
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "index"
+        _git("read-tree", "HEAD", index=index)
+        for rel in paths:
+            if Path(rel).exists() or _git("ls-files", "--", rel, index=index):
+                _git("add", "-A", "--", rel, index=index)
+        return _git("write-tree", index=index).decode().strip()
+
+
+def _restore(history: dict[str, Any], paths: list[str]) -> dict[str, Any]:
+    if not history["best_trial"]:
+        raise ValueError("This task has no successful trial yet")
+    before = _snapshot(paths)
+    best = history["rows"][history["best_trial"] - 1]["tree"]
+    if before != best:
+        if before != history["rows"][-1]["tree"]:
+            raise ValueError("Unmeasured edits present. Save or measure them before restoring.")
+        if not re.fullmatch("[a-f0-9]{40,64}", best):
+            raise ValueError("Invalid snapshot")
+        patch = _git("diff", "--no-ext-diff", "--binary", "--no-renames", before, best, "--", *paths)
+        _git("apply", "--whitespace=nowarn", "-", patch=patch)
+        if _snapshot(paths) != best:
+            raise ValueError("Could not reproduce the best editable tree")
+    return {"ok": True, "restored": history["best_trial"], "best": history["best"]}
+
+
+def _measure_trial(spec: dict[str, Any], directory: Path) -> float:
+    # Never substitute the combined evaluation command here, even if it emits a Valid key.
+    metric = spec["primary_metric"]
+    cmd = [arg.replace("{split}", spec["trial_split"]) for arg in spec["trial_cmd"]]
+    error, values, _, _ = _execute_multi_split(
+        {"valid": cmd},
+        split_tag=spec["trial_split"],
+        worktree=Path.cwd(),
+        out_dir=directory,
+        grove_python=sys.executable,
+        primary_metric=metric,
+        base_pm=_base_metric_name(metric),
+    )
+    if error or values["valid"] is None:
+        raise ValueError(error or "No trial metric returned")
+    return values["valid"]
+
+
+def _record_score(history: dict[str, Any], row: dict[str, Any], value: float, spec: dict[str, Any]) -> None:
+    scale = history.get("scale") or _detect_metric_scale(spec["primary_metric"], spec["metric_scale"], value)
+    history["scale"] = scale
+    score = value if scale == "generic" else _to_db(value, scale)
+    history["unit"] = "" if scale == "generic" else "dB"
+    prior = history["best"]
+    sign = 1 if history["direction"] == "max" else -1
+    gain = None if prior is None else sign * (score - prior)
+    # The displayed dB value is rounded. Select the checkpoint using unrounded measurements.
+    prior_raw = history["rows"][history["best_trial"] - 1]["raw"] if history["best_trial"] else None
+    if prior_raw is None or sign * (value - prior_raw) > 0:
+        history.update(best=score, best_trial=row["trial"])
+    stagnant = gain is not None and (gain <= 0 if scale == "generic" else gain < spec["min_gain_db"])
+    history["stagnant"] = history.get("stagnant", 0) + 1 if stagnant else 0
+    row.update(raw=value, score=score, gain=gain, best=history["best"])
+    row["review"] = history["stagnant"] >= 2 or row["trial"] % spec["review_every"] == 0
+
+
+def _run_trial(args: argparse.Namespace, work: Path, task: Path, cid: str) -> dict[str, Any]:
+    spec = json.loads((work / "commons/trial_spec.json").read_text(encoding="utf-8"))
+    path = work / "trials" / f"{cid}.json"
+    local = task / "trials.json"
+    history = json.loads(local.read_text(encoding="utf-8")) if local.is_file() else {}
+    if history.get("task_id") != task.name:
+        history = {
+            "task_id": task.name,
+            "split": spec["trial_split"],
+            "metric": spec["primary_metric"],
+            "direction": spec["primary_direction"],
+            "best_trial": None,
+            "best": None,
+            "rows": [],
+        }
+    paths = spec["editable_paths"]
+    if args.restore_best:
+        return _restore(history, paths)
+    if not args.change.strip():
+        raise ValueError("Describe the experiment with --change")
+    start = time.monotonic()
+    number = len(history["rows"]) + 1
+    row = {"trial": number, "change": args.change[:300], "reason": args.reason[:800], "tree": _snapshot(paths)}
+    try:
+        with tempfile.TemporaryDirectory(dir=task) as tmp:
+            value = _measure_trial(spec, Path(tmp))
+        if row["tree"] != _snapshot(paths):
+            raise ValueError("Editable code changed during measurement")
+        _record_score(history, row, value, spec)
+    except (ValueError, OSError) as exc:
+        row["error"] = str(exc)[:500]
+    row["seconds"] = round(time.monotonic() - start, 3)
+    history["rows"].append(row)
+    history["count"] = number
+    payload = json.dumps(history, ensure_ascii=False, allow_nan=False)
+    for dest in (local, path):
+        tmp_path = dest.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="utf-8")
+        tmp_path.replace(dest)
+    result = {k: v for k, v in history.items() if k != "rows"}
+    result.update(row, ok="error" not in row)
+    if row.get("review"):
+        result["advice"] = "Review remaining potential. Continue as often as justified or submit the best version."
+    if json.loads((work / "commons/ledger.json").read_text(encoding="utf-8")).get("finish_requested"):
+        result["advice"] = "User requested finish. Submit the best available version now."
+    return result
+
+
+def _trial(args: argparse.Namespace) -> dict[str, Any]:
+    cid = args.trial or args.restore_best
+    if not re.fullmatch(r"C[0-9]+", cid):
+        raise ValueError("Invalid candidate")
+    task = Path(os.environ["GROVE_TASK_DIR"])
+    work = Path(os.environ["GROVE_WORK_DIR"])
+    if Path.cwd() != Path(os.environ["GROVE_WORK_TREE"]).resolve() or not Path(".git").is_file():
+        raise ValueError("Run via grove_watch in the assigned isolated worktree")
+    assignment = f"## Your Candidate Assignment: `{cid}`"
+    if assignment not in (task / "order.md").read_text(encoding="utf-8"):
+        raise ValueError("Candidate does not match the current order")
+    directory = work / "trials"
+    directory.mkdir(exist_ok=True)
+    lock = directory / f"{cid}.lock"
+    with lock.open("a+b") as fd:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _run_trial(args, work, task, cid)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run objective XAI 3-split evaluation.")
-    ap.add_argument("--spec", required=True, help="Path to eval_spec.json")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--spec", help="Path to a formal three-split eval_spec.json")
+    mode.add_argument("--trial", metavar="CANDIDATE")
+    mode.add_argument("--restore-best", metavar="CANDIDATE")
+    ap.add_argument("--change", default="")
+    ap.add_argument("--reason", default="")
     ap.add_argument("--out", default="", help="Path to write evaluation output JSON")
     args = ap.parse_args()
+
+    if not args.spec:
+        try:
+            result = _trial(args)
+        except (KeyError, OSError, ValueError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        _emit_output(result, args.out)
+        return 0 if result["ok"] else 1
 
     spec, spec_err = _load_spec(args.spec)
     if spec_err:

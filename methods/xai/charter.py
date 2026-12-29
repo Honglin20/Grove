@@ -24,8 +24,9 @@ CHARTER_HEADER = """=== XAI FIRST-PRINCIPLES WHITE-BOX DISCOVERY CHARTER ===
      neural weights at inference are forbidden.
    - **Principle 2 · Agent-Driven Paradigm Excavation & Anti-Micro-Tweak Checklist**:
      Assess marginal gains using branch history. Controlled incremental changes with credible high returns are
-     welcome. Report them honestly. Repeated tweaks require stronger Train evidence. The verifier decides whether
-     the branch merits further work. Follow the assigned exploration mode and any stopping condition.
+     welcome. Report them honestly. Repeated tweaks require stronger Train evidence. The explorer decides when to
+     hand off. Trial reviews are advisory. The verifier advises on further work and the critic can revisit a
+     branch with new evidence. Respect the assigned hypothesis, global budget and user finish requests.
    - **Principle 3 · Data-First Zero-Anchoring + Open Search**:
      Derive models from actual repository code, forward signal physics, and `train` tensor diagnostics FIRST. Never get
      boxed into a few preset templates — use open `WebSearch` freely whenever hitting a mathematical bottleneck.

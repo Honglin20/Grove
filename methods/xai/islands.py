@@ -46,18 +46,16 @@ def direction_inflight_count(state: Mapping[str, Any], direction_id: str) -> int
 
 def needs_critic_intervention(state: Mapping[str, Any]) -> tuple[bool, str]:
     """Check if periodic review or multi-direction stagnation requires Critic strategic intervention."""
-    flagged = state.get("pending_branch_reviews")
-    if flagged:
-        details = [
-            f"{cid} ({state['candidates'][cid]['direction_id']}): {state['candidates'][cid]['verification_reason']}"
-            for cid in flagged
-        ]
-        reason = "verifier 判定分支剩余潜力低，已封锁深化并要求从 M000 跳框。请复盘并提出替代机理。"
-        return True, "\n".join([reason, *details])
-    eval_n = int((state.get("seq") or {}).get("eval") or 0)
+    eval_n = state["seq"]["eval"]
+    last_c = state["last_critic_eval_seq"]
     if eval_n == 0:
         return False, ""
-    last_c = int(state.get("last_critic_eval_seq") or 0)
+    flagged = state.get("pending_branch_reviews")
+    if flagged:
+        details = [f"{cid}: {state['candidates'][cid]['verification_reason']}" for cid in flagged]
+        return True, "\n".join(["分支已完成正式评测，请复盘剩余潜力并给出替代机理。", *details])
+    if last_c == 0:
+        return True, "首个白盒候选已完成实测，请根据结果规划下一步。"
     every = int(state["cfg"]["critic_every"])
     patience = int(state["cfg"]["stagnation_patience"])
 
@@ -78,7 +76,7 @@ def needs_assignment_refill(state: Mapping[str, Any]) -> tuple[bool, str]:
     issued = state["seq"]["cand"]
     width = cfg["max_concurrent_explorers"]
     remaining = cfg["max_candidates"] - issued if cfg["max_candidates"] else width
-    if issued == state.get("last_planning_cand"):
+    if not state["seq"]["eval"] or issued == state.get("last_planning_cand"):
         return False, ""
     coding = sum(c["stage"] == "coding" for c in state["candidates"].values())
     if coding < width or len(state["recommendations"]) < min(remaining, width):
@@ -86,8 +84,10 @@ def needs_assignment_refill(state: Mapping[str, Any]) -> tuple[bool, str]:
     return False, ""
 
 
-def _eligible_deepen_parents(state: Mapping[str, Any], direction_id: str) -> list[dict[str, Any]]:
-    """Return evaluated candidates in ``direction_id`` that still have remaining ``deepen`` quota."""
+def _eligible_deepen_parents(
+    state: Mapping[str, Any], direction_id: str, *, reconsider: bool = False
+) -> list[dict[str, Any]]:
+    """Only an explicit critic argument can reopen a low-priority or exhausted parent."""
     max_streak = int(state["cfg"]["max_deepen_streak"])
     cands = direction_candidates(state, direction_id)
     busy = {c.get("git_parent") for c in state["candidates"].values() if c.get("stage") in _ACTIVE_STAGES}
@@ -97,10 +97,15 @@ def _eligible_deepen_parents(state: Mapping[str, Any], direction_id: str) -> lis
         if c.get("stage") == "done"
         and c.get("is_pure_whitebox") is True
         and scoring.is_num(c.get("raw_metric"))
-        and int(c.get("deepen_children") or 0) < max_streak
-        and c.get("allow_deepen") is True
         and c["id"] not in busy
-        and not c.get("basin_exhausted", False)
+        and (
+            reconsider
+            or (
+                int(c.get("deepen_children") or 0) < max_streak
+                and c.get("allow_deepen") is True
+                and not c.get("basin_exhausted", False)
+            )
+        )
     ]
 
 
@@ -147,34 +152,6 @@ def _pick_boltzmann_parent(
     return pool[-1]
 
 
-def _pick_orthogonal_synthesis_pair(
-    state: Mapping[str, Any],
-    target_dir_id: str,
-    local_done: list[dict[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Find a top candidate in ``target_dir_id`` and the most structurally complementary foreign elite."""
-    _, m_dir, _ = st.resolved_metric_info(state)
-    foreign_done = [c for c in st.evaluated_whitebox_cands(state) if c.get("direction_id") != target_dir_id]
-    if not local_done or not foreign_done:
-        return None
-
-    anchor = max(local_done, key=lambda c: scoring.orient(float(c["raw_metric"]), m_dir))
-    foreign_sorted = sorted(foreign_done, key=lambda c: scoring.orient(float(c["raw_metric"]), m_dir), reverse=True)[:6]
-    a_prof = anchor.get("operator_profile") if isinstance(anchor.get("operator_profile"), Mapping) else {}
-    partner = max(
-        foreign_sorted,
-        key=lambda f: (
-            1.0
-            - scoring.cosine_similarity(
-                a_prof,
-                f.get("operator_profile") if isinstance(f.get("operator_profile"), Mapping) else {},
-                st.OPERATOR_AXES,
-            )
-        ),
-    )
-    return anchor, partner
-
-
 def hypothesis_key(text: str) -> str:
     """Mechanical duplicate check. Scout and critic judge mathematical overlap."""
     return " ".join(text.casefold().split())
@@ -215,6 +192,11 @@ def enqueue(state: dict[str, Any], recommendations: list[Any], *, source: str) -
                 "inspired_by": list(dict.fromkeys(partners)),
                 "source": source,
                 "reason": str(item.get("reason") or ""),
+                "continue_reason": (
+                    item["continue_reason"].strip()
+                    if source == "critic" and isinstance(item.get("continue_reason"), str)
+                    else ""
+                ),
             }
         )
     if source == "critic":
@@ -233,11 +215,17 @@ def _direction_plan(
     forced = bool(flagged) or direction["stagnant_streak"] >= state["cfg"]["stagnation_patience"]
     pool = [] if forced else _eligible_deepen_parents(state, did)
     eligible = {c["id"] for c in pool}
+    reconsider = {c["id"] for c in _eligible_deepen_parents(state, did, reconsider=True)}
     order = next(
         (
             item
             for item in state["recommendations"]
-            if item["direction_id"] == did and (item["parent_id"] in ("", "M000") or item["parent_id"] in eligible)
+            if item["direction_id"] == did
+            and (
+                item["parent_id"] in ("", "M000")
+                or item["parent_id"] in eligible
+                or (item.get("continue_reason") and item["parent_id"] in reconsider)
+            )
         ),
         None,
     )
@@ -247,11 +235,7 @@ def _direction_plan(
     partners = order["inspired_by"]
     if not parent and pool:
         promising = [c for c in pool if c.get("is_micro_tweak") and not c.get("deepen_children")]
-        pair = None if promising else _pick_orthogonal_synthesis_pair(state, did, pool)
-        if pair and rng.random() < 0.28:
-            parent, partners = pair[0]["id"], [pair[1]["id"]]
-        else:
-            parent = _pick_boltzmann_parent(state, promising or pool, rng)["id"]
+        parent = _pick_boltzmann_parent(state, promising or pool, rng)["id"]
     parent = parent or "M000"
     avoid = []
     if parent == "M000":
@@ -262,8 +246,10 @@ def _direction_plan(
     else:
         mode = "synthesis" if partners else "deepen"
     reason = order["reason"] or f"{order['source']} 分配的独立假设，代码父节点 {parent}"
-    if forced:
-        reason = "分支潜力不足或方向停滞，强制从 M000 跳框。" + reason
+    if order.get("continue_reason") and parent != "M000":
+        reason = f"Critic 继续投入依据：{order['continue_reason']}。{reason}"
+    elif forced:
+        reason = "分支潜力不足或方向停滞，从 M000 重新探索。" + reason
     elif parent != "M000":
         reason += " " + state["candidates"][parent].get("verification_reason", "")
     return {

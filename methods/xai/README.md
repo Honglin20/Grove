@@ -1,4 +1,4 @@
-# XAI v2 多方向白盒算法搜索
+# XAI 多方向白盒算法搜索
 
 `xai` 面向无线接收机和科学信号处理等已有参考网络、数据和离线评测入口的项目。目标是在同一评测协议下找到可解释的数学算法，报告它与参考网络 M000 的实测差距。最终按 Test 选出白盒冠军，未超过 M000 时如实报告。
 
@@ -18,7 +18,8 @@ inputs:
   primary_direction: min
   references_policy: gated
   num_directions: 4
-  max_concurrent_explorers: 6
+  max_concurrent_explorers: 8
+  trial_review_every: 6
   max_candidates: 48
   eval_slots: 0
   max_deepen_streak: 100
@@ -28,20 +29,25 @@ inputs:
   max_repair: 2
 ```
 
-`max_parallel` 是宿主总并发上限。六个 explorer 同时编码时，给 verifier、critic 和评测留出额外槽位。`eval_slots: 0` 表示方法不另外限制候选评测数。实际吞吐取决于宿主与硬件。`max_candidates: 0` 表示不设候选总数上限。
+`max_concurrent_explorers` 限制同时编码的 Explorer，`run.max_parallel` 限制全部 Agent。示例里最多 8 个 Explorer、12 个 Agent，余下的容量可供 Verifier 和 Critic 使用。`eval_slots` 单独约束候选正式评测并发，0 表示方法不另设上限。内部试验和正式评测都应申请 `eval_resources` 中指定的硬件资源。
 
-## 谁决定做什么
+## 从第一批假设到首次复盘
 
-1. **scout** 先读代码和 Train 数据，分析 M000 残差，在 `contract.json` 中绑定三集评测。`seed_directions` 中的每个 `hypothesis` 是一项实验，`subhypotheses` 是额外的独立实验列表。四个方向同时派六单时，至少要提供六项不同的假设。建议预备两轮，并让一半方向按第一性原理推导，另一半结合文献。
-2. **调度器** 按在途任务数、已派数量和方向顺序补位。每个假设只用一次，优先处理可执行的 critic 推荐。派单时固定代码父节点、方向、单项假设及融合来源。非基线父节点在编码、审核、候评和评测期间独占。首批建树、独立备选实验与强制跳框可共享干净 M000，分别使用独立工作树。
-3. **explorer** 只验证分到的一个假设。在 `proposal.json` 自检五项，提交 `derivation.md`。在 `leads` 字符串数组中记录额外线索、Train 证据与可验证的下一步。无需自行选父、协商或挂牌。交稿即释放编码槽，审核和评测独立进行。返修保留原假设与提交快照。
-4. **verifier** 读取完整 Git 差异、推导、父链、同方向公式及历史得分，在 `verification.json` 中逐项核验推理是否透明、是否更换机理、是否针对残差、是否跳出平台、是否仅用 Train 标定。列出每个物理常数及七维算子强度。明确违规才交回 explorer 返修。审核材料格式错误则重派 verifier。
-5. **critic** 在候选储备不足、分支潜力耗尽、方向停滞或每满 `critic_every` 次评测时复盘。读取 `commons/ledger.json` 的全部节点和线索，比较各实验的误差来源、数学算子和预期观测，排除实质重复，补充新方向或点名下一批任务。调度器只做确定性去重、配额与资格检查。
-6. **reporter** 读取 `flow.py` 从内存导出的 `reports/final_digest.json`，分列 Valid 最佳与 Test 冠军，在 `milestone.md` 说明三集结果、完整公式、每个常数的物理含义及证据局限。Grove 将报告保存为 `work/FINAL_WHITEBOX_ALGORITHM.md`，最终交付指向 Test 冠军代码快照。
+1. **Scout** 读仓库和 Train 数据，在 `contract.json` 绑定评测、划定 `editable_paths`，根据任务提出初始方向和 `mechanisms`。每个方向的 `hypothesis` 和各条 `subhypotheses` 都是独立实验。要并行 8 个 Explorer，首批至少需要 8 条可执行假设。M000 展示参考模型分析和实测结果。
+2. **Explorer** 在独立工作树验证一项假设，自主决定继续、交稿或证伪。可提出新机理，额外发现写入 `proposal.json` 的 `leads`。交稿用 `grove_done`，空出的编码位可以直接接下一条已有假设。
+3. **Verifier** 在交稿后独立检查代码、推导、常数来源和实际机理，给出深化建议。通过后由 `run_eval.py` 正式评测 Train、Valid、Test。明确违规或运行失败才返修，受 `max_repair` 限制。
+4. **Critic** 在首个白盒候选拿到正式成绩且仍有候选预算时即可启动，无需等另外 7 人。单次试验、审核通过、M000 出分都不能单独触发首次复盘。之后按储备不足、分支反馈、方向停滞或累计 `critic_every` 个新结果复盘，同一时间至多一个 Critic。可新增方向、跨方向融合、用 `mechanism_aliases` 合并同义机理，保留原始核验记录。所有方向均被证伪时可以直接报告负结果。全是执行失败且无可派假设时会请求干预。
+5. **Reporter** 在候选总预算 `max_candidates` 用尽或收到 `[finish]`，且在途工作完成后汇总结果。0 表示不限制候选总数。报告给出 Valid 最佳、Test 冠军和相对 M000 的差距。
+
+## 在同一节点里多次试验
+
+Explorer 工单直接给出 `grove_watch` 的参数。每次改动后用 `run_eval.py --trial C001 --change "改动" --reason "依据"` 做可比验证。只在 Train 上分析原始数据和标定常数。每隔 `trial_review_every` 次（默认 6 次）或收益走低时复盘。只要能提出可验证的新判断，就可以继续任意多轮。收益饱和时交付最佳可复现版本，假设被推翻时写明 `outcome: disproved` 和 `mechanism_rationale`，可提前结束。
+
+系统记录每轮实测值、历史最佳和可编辑文件快照。可用工单里的 `--restore-best C001` 主动恢复当前工单的最佳版本，未评测的修改需先处理。返修另开一段试验记录。Web 总览按节点显示试验进度，节点页显示实测和历史最佳两条曲线、改动与依据。只统计通过该入口执行的试验，私有 Train 探针不计数。正式排名只使用独立复测结果。
 
 ## 推荐与跨方向融合
 
-以下是 `review_decision.json` 中的示例。`C007` 是 D02 已测且允许深化的节点，`C004` 是另一方向的已测白盒候选。调度器从 C007 的快照派单，C004 只作融合参考。
+以下是 `review_decision.json` 中的示例。`C007` 是 D02 已测且空闲的节点，`C004` 是另一方向的已测白盒候选。调度器从 C007 的快照派单，C004 只作融合参考。
 
 ```json
 {
@@ -57,17 +63,9 @@ inputs:
 }
 ```
 
-省略 `parent_id` 时由调度器在本方向选择可用父节点，并可按七维算子画像选择互补来源。指定 `M000` 可从头尝试新机理。停滞时强制回到 M000，提供 `avoid_ids`。已占用、已封锁或来源不合法的推荐不能绕过约束。critic 应同时储备独立的干净起点方案。
+省略 `parent_id` 时由调度器选择可用父节点。跨方向融合由 Critic 显式指定父节点与 `inspired_by`。指定 `M000` 可从头建树。同义标签用 `"mechanism_aliases": {"旧称": "统一名称"}` 表示，后续随时可以提出新机理。
 
-## 微调与继续投入
-
-| verifier 结论 | 后续行为 |
-| --- | --- |
-| 明确违规 | 给出文件、公式或数据来源证据，最多返修 `max_repair` 次。返修后重新审核完整差异。 |
-| 合法微调且 `allow_deepen=true` | 照常评测。存在可信的高收益空间时保留深化资格，结合历史收益安排后续验证。 |
-| 合法但 `allow_deepen=false` | 照常评测并参与排名，停止沿该分支深化，通知 critic 并安排干净跳框。 |
-
-`is_micro_tweak` 只描述机理变化。`allow_deepen` 回答再投入一个探索槽是否值得。连续多次微调仍有小幅提升时，verifier 应要求更强的 Train 消融、稳定性或剩余误差证据。`max_deepen_streak` 是每个父节点的兜底次数，默认 100。`min_significant_gain_db` 用于统计方向停滞，单次增益较小不会单独封锁分支。
+`allow_deepen` 是 Verifier 的投入建议。合法候选照常评测和排名。反对继续的建议会结合相对父节点的正式 Valid 增益复核。连续停滞、收益低或已达到常规子节点数 `max_deepen_streak` 时，默认从 M000 换机理。若有新证据，Critic 可以在推荐中点名已测父节点，并写出 `continue_reason` 继续一次。可反复提出，但须遵守父节点独占、全局候选预算和用户收尾指令。
 
 允许有明确推导的 `torch.fft`、`torch.linalg.solve` 和无权重的 `nn.Module` 接口。禁止暗藏神经网络推理、无物理依据的高维权重连乘或经验查表、篡改评测，以及探测隐藏数据。verifier 做语义审查。对必须禁止写入的文件，请同时配置 `run.workspace.protected_paths`。
 
@@ -75,8 +73,8 @@ inputs:
 
 - **Train** 用于数据探测、残差分析和物理常数标定。`gated` 模式下，第一性原理方向从仓库与训练数据出发，开放文献方向和跳框任务可结合 WebSearch 与 `references/`。`off` 禁用内置参考资料。
 - **Valid** 用于选父、方向排名与停滞统计。**Test** 用于最终排名与相对 M000 的结论。三集汇总分数在搜索期间可见，原始 Valid、Test 数据不得用于探测或标定。由于 Test 分数参与了诊断和最终选优，报告应披露这一点。
-- `scripts/run_eval.py` 是唯一的子进程脚本。支持一次返回三集的 `eval_cmd`、含 `{split}` 的命令或 `split_eval_cmds`。缺少任一集会报错。基线固定实测。子进程默认 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`，保留显式设置。
-- `panels.py` 用实测分数和独立审核结果生成三集轨迹、泛化对比、精度与物理常数个数的 Pareto 前沿、七维算子热力图和方向泳道。
+- `scripts/run_eval.py` 是唯一的子进程脚本。支持一次返回三集的 `eval_cmd`、含 `{split}` 的命令或 `split_eval_cmds`。缺少任一集会报错。若使用一次返回三集的接口，Scout 还需提供独立的 `trial_cmd`，例如 `["$GROVE_PYTHON", "evaluate.py", "--valid-only"]`。也可显式配置 `trial_split: train_holdout`、专用 `trial_cmd` 和 `trial_notes`，固定留出一部分 Train 并从标定中排除。无安全单集命令时须补全契约，禁止回退到三集。基线固定实测。子进程默认 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`，保留显式设置。
+- `panels.py` 用实测分数和独立审核结果生成三集轨迹、泛化对比、精度与物理常数个数的 Pareto 前沿、开放机理标签和方向泳道。
 
 运行目录位于 `.grove/runs/<run_id>/`。
 
@@ -85,6 +83,7 @@ inputs:
 | `work/commons/problem_anatomy.md` | 仓库、训练数据与参考模型分析 |
 | `work/commons/ledger.json` | 全量节点、三集分数与增益、审核结论、谱系、提交线索、待派假设及历次复盘 |
 | `work/commons/strategic_review.md` | 最近一次 critic 复盘与规划 |
+| `tasks/<id>/trials.json`、`work/trials/<候选>.json` | 本工单的试验历史及节点最新一轮工单的看板数据 |
 | `tasks/<id>/verification.json` | 独立审核证据和分支潜力判断 |
 | `work/evals/<id>/eval_result.json` | 实测的三集原始指标与 dB |
 | `work/reports/final_digest.json` | 统计、比较表、最终冠军与 Pareto 前沿 |

@@ -324,6 +324,28 @@
       </div>`;
   }
 
+  function trialTable(run) {
+    const nodes = (run.nodes || []).filter((n) => n.trials);
+    if (!nodes.length) return "";
+    nodes.sort((a, b) => Number(b.state === "running") - Number(a.state === "running"));
+    const rows = nodes.map((n) => {
+      const t = n.trials;
+      const unit = esc(t.unit);
+      const mark = (v) => (v == null ? "—" : `${fmtScore(v)} ${unit}`);
+      const note = t.error ? "验证失败" : t.review && n.state === "running" ? "建议复盘" : "";
+      return `<tr data-key="trial:${esc(n.id)}">
+        <td><a href="${esc(detail.nodeHref(n.id))}" data-open-node="${esc(n.id)}">${esc(n.id)}</a> ${chip(n.state)}</td>
+        <td>${esc(t.label)}</td><td>${esc(t.measured)} / ${esc(t.count)}</td>
+        <td>${mark(t.latest)}</td><td>${mark(t.best)}${t.best_trial ? ` · #${esc(t.best_trial)}` : ""}</td>
+        <td>${mark(t.gain)}</td><td>${esc(fmtShortDuration(t.seconds))}</td>
+        <td>${note ? `${note} · ` : ""}${esc(t.change)}</td></tr>`;
+    });
+    return `<section class="page-sec" data-key="node-trials"><h2 class="sec-title">节点内部验证</h2>
+      <div class="tbl-scroll"><table class="bt"><thead><tr><th>节点</th><th>验证指标</th><th>成功 / 尝试</th>
+      <th>最近</th><th>历史最优</th><th>相对前最佳改善</th><th>验证用时</th><th>最近改动</th></tr></thead>
+      <tbody>${rows.join("")}</tbody></table></div></section>`;
+  }
+
   function overviewTab(run) {
     const project = route.current.project || run.project_id || null;
     return `<div class="container" data-key="tab:overview">
@@ -331,6 +353,7 @@
       ${baseKpis(run)}
       ${progressCard(run)}
       ${processStripCard(run, project)}
+      ${trialTable(run)}
       ${(run.nodes || []).length ? cardsOfNodes(run, project) : cardsOfTasks(run, project)}
       ${(run.overview_markdown || []).join("")}
     </div>`;

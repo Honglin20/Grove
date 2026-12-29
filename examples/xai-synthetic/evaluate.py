@@ -101,13 +101,18 @@ def _eval_split(samples: list[dict[str, Any]]) -> tuple[float, dict[str, float]]
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate wireless channel estimator across Train, Valid, and Test.")
     parser.add_argument("--out", default="", help="Optional output JSON file path.")
+    parser.add_argument("--valid-only", action="store_true", help="Internal trial, no Test access.")
     args = parser.parse_args()
+    valid_set = _generate_split_dataset(
+        seed=22, n_samples=48, snr_db_range=(5.0, 22.0), max_delay_taps=4.5, doppler_rate=0.22, impulse_prob=0.02
+    )
+    if args.valid_only:
+        value, _ = _eval_split(valid_set)
+        print(json.dumps({"nmse": value}))
+        return
 
     train_set = _generate_split_dataset(
         seed=11, n_samples=48, snr_db_range=(5.0, 22.0), max_delay_taps=4.5, doppler_rate=0.22, impulse_prob=0.02
-    )
-    valid_set = _generate_split_dataset(
-        seed=22, n_samples=48, snr_db_range=(5.0, 22.0), max_delay_taps=4.5, doppler_rate=0.22, impulse_prob=0.02
     )
     # Held-out Test split includes OOD high-SNR (up to 32 dB) & slightly wider Doppler/delay to test extrapolation!
     test_set = _generate_split_dataset(

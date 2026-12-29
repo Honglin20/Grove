@@ -136,19 +136,3 @@ def pareto_front_ids(
         if not dominated:
             front.add(str(a["id"]))
     return front
-
-
-def cosine_similarity(vec_a: Mapping[str, Any], vec_b: Mapping[str, Any], keys: Sequence[str]) -> float:
-    """Compute cosine similarity between two operator profile dicts across ``keys``."""
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for k in keys:
-        va = float(vec_a.get(k, 0.0)) if is_num(vec_a.get(k)) else 0.0
-        vb = float(vec_b.get(k, 0.0)) if is_num(vec_b.get(k)) else 0.0
-        dot += va * vb
-        na += va * va
-        nb += vb * vb
-    if na <= 1e-12 or nb <= 1e-12:
-        return 0.0
-    return max(0.0, min(1.0, dot / (math.sqrt(na) * math.sqrt(nb))))
