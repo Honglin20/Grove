@@ -3,7 +3,7 @@
    drawn at unless the person asks otherwise, and what the pointer lights up. A node is pressed to open its page. */
 (function (G) {
   "use strict";
-  const { esc, route, store, icon, STATUS_LABEL, TEXT_SCALE } = G;
+  const { esc, route, store, icon, STATUS_LABEL, TEXT_SCALE, TONE } = G;
   const views = G.views;
 
   // How large the drawing is shown. ``fit`` would put its whole width in view. Nothing asked for, it is shown
@@ -39,12 +39,30 @@
     return picked ? lanes.find((ln) => ln.id === picked) || null : null;
   }
 
+  function milestoneBar(cv) {
+    const items = cv.milestones || [];
+    if (!items.length) return "";
+    const pills = items
+      .map((ms) => {
+        const tone = (TONE && TONE[ms.state]) || "neutral";
+        const refJson = esc(JSON.stringify(ms.ref || { name: ms.id }));
+        const det = ms.detail ? `<span class="cv-ms-det">${esc(ms.detail)}</span>` : "";
+        return `<button type="button" class="cv-ms-pill" data-canvas-ref="${refJson}" data-node-state="${esc(ms.state || "done")}" data-node-name="${esc(ms.label)}" title="${esc(ms.title || ms.label)}"><i class="dot" data-tone="${tone}"></i><span class="cv-ms-lbl">${esc(ms.label)}</span>${det}</button>`;
+      })
+      .join("");
+    return `<div class="cv-milestones" role="group" aria-label="编排里程碑"><span class="cv-ms-k">里程碑</span>${pills}</div>`;
+  }
+
   function laneBar(cv, activeId) {
     const lanes = cv.lane_views || [];
-    if (lanes.length < 2) return "";
+    const msHtml = milestoneBar(cv);
+    if (lanes.length < 2) {
+      return msHtml ? `<div class="cv-lanes cv-lanes-ms">${msHtml}</div>` : "";
+    }
     const total = lanes.reduce((acc, ln) => acc + Number(ln.count || 0), 0);
     const allOn = !activeId;
-    const allBtn = `<button type="button" class="cv-lane-btn${allOn ? " on" : ""}" data-canvas-lane="" aria-pressed="${allOn}"><span>全部泳道</span><span class="cv-lane-cnt">${total}</span></button>`;
+    const allText = cv.all_lanes_label || (cv.kind === "lineage" ? "全部方向" : "全部泳道");
+    const allBtn = `<button type="button" class="cv-lane-btn${allOn ? " on" : ""}" data-canvas-lane="" aria-pressed="${allOn}"><span>${esc(allText)}</span><span class="cv-lane-cnt">${total}</span></button>`;
     const items = lanes
       .map((ln) => {
         const on = ln.id === activeId;
@@ -52,7 +70,7 @@
         return `<button type="button" class="cv-lane-btn${on ? " on" : ""}" data-canvas-lane="${esc(ln.id)}" aria-pressed="${on}" title="${esc(ln.label)}">${dot}<span>${esc(ln.label)}</span><span class="cv-lane-cnt">${Number(ln.count || 0)}</span></button>`;
       })
       .join("");
-    return `<div class="cv-lanes" role="group" aria-label="泳道视图切换">${allBtn}${items}</div>`;
+    return `<div class="cv-lanes" role="group" aria-label="泳道视图切换">${allBtn}${items}${msHtml}</div>`;
   }
 
   function processTab(run) {

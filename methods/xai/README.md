@@ -74,7 +74,7 @@ Explorer 工单直接给出 `grove_watch` 的参数。每次改动后用 `run_ev
 - **Train** 用于数据探测、残差分析和物理常数标定。`gated` 模式下，第一性原理方向从仓库与训练数据出发，开放文献方向和跳框任务可结合 WebSearch 与 `references/`。`off` 禁用内置参考资料。
 - **Valid** 用于选父、方向排名与停滞统计。**Test** 用于最终排名与相对 M000 的结论。三集汇总分数在搜索期间可见，原始 Valid、Test 数据不得用于探测或标定。由于 Test 分数参与了诊断和最终选优，报告应披露这一点。
 - `scripts/run_eval.py` 是唯一的子进程脚本。支持一次返回三集的 `eval_cmd`、含 `{split}` 的命令或 `split_eval_cmds`。缺少任一集会报错。若使用一次返回三集的接口，Scout 还需提供独立的 `trial_cmd`，例如 `["$GROVE_PYTHON", "evaluate.py", "--valid-only"]`。也可显式配置 `trial_split: train_holdout`、专用 `trial_cmd` 和 `trial_notes`，固定留出一部分 Train 并从标定中排除。无安全单集命令时须补全契约，禁止回退到三集。基线固定实测。子进程默认 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`，保留显式设置。
-- `panels.py` 用实测分数和独立审核结果生成三集轨迹、泛化对比、精度与物理常数个数的 Pareto 前沿、开放机理标签和方向泳道。
+- `panels.py` 用实测分数和独立审核结果生成三集轨迹、泛化对比、精度与物理常数个数的 Pareto 前沿、开放机理标签和单根多方向白盒演化树。
 
 运行目录位于 `.grove/runs/<run_id>/`。
 

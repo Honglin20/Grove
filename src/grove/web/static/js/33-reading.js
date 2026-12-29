@@ -152,7 +152,10 @@
   }
 
   function toolUseItem(m, id, dur, open) {
-    return `<details class="ag-item ag-tool"${id}${open ? " open" : ""}><summary>${icon("box", 14)}<b>${esc(m.tool || "工具")}</b><code>${esc(m.brief || "")}</code>${dur}</summary><pre class="ag-pre">${esc(formatToolInput(m.input))}</pre></details>`;
+    const tool = m.tool || "工具";
+    const brief = m.brief || "";
+    const codeHtml = brief ? `<code title="${esc(brief)}">${esc(brief)}</code>` : "";
+    return `<details class="ag-item ag-tool"${id}${open ? " open" : ""}><summary>${icon("box", 14)}<b title="${esc(tool)}">${esc(tool)}</b>${codeHtml}${dur}</summary><pre class="ag-pre">${esc(formatToolInput(m.input))}</pre></details>`;
   }
 
   function toolResultItem(m, id, dur, open) {

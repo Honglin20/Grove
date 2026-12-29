@@ -268,7 +268,7 @@
       .slice(0, 6)
       .map(
         (f) =>
-          `<div class="nd-item"><div class="nd-item-head"><span class="mono">${esc(f.path)}</span><span class="add-num">+${esc(f.additions)}</span><span class="del-num">−${esc(f.deletions)}</span><button type="button" class="btn-ctl nd-act" data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}">全屏查看</button></div></div>`,
+          `<div class="nd-item"><div class="nd-item-head"><span class="mono nd-diff-path" title="${esc(f.path)}">${esc(f.path)}</span><span class="add-num">+${esc(f.additions)}</span><span class="del-num">−${esc(f.deletions)}</span><button type="button" class="btn-ctl nd-act" data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}">全屏查看</button></div></div>`,
       )
       .join("");
   }

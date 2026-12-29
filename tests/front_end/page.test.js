@@ -1132,6 +1132,59 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
     assert.match(allHtml, /data-canvas-lane="" aria-pressed="true"/);
     assert.match(allHtml, /data-kind="all"/);
   });
+
+  test("22-process uses 全部方向 for lineage trees and renders clickable orchestration milestone capsules", () => {
+    const { G } = loadPage({ hash: "#/run/r-1/process?project=p-1" });
+    G.route.current = G.route.parse();
+    const run = {
+      run_id: "r-1",
+      process_canvas: {
+        kind: "lineage",
+        title: "XAI 单根多方向白盒演化树",
+        now_label: "已完成 4 个节点",
+        all_lanes_label: "全部方向",
+        svg_html: '<svg data-kind="tree"></svg>',
+        legend_html: "",
+        size: [900, 460],
+        lane_views: [
+          { id: "D01", label: "D01 · 频域解耦", role: "blue", count: 2, svg_html: "<svg></svg>", legend_html: "", size: [600, 220] },
+          { id: "D02", label: "D02 · 子空间", role: "teal", count: 2, svg_html: "<svg></svg>", legend_html: "", size: [600, 220] },
+        ],
+        milestones: [
+          { id: "scout", label: "Stage-0 勘察", detail: "辟2向", state: "done", title: "Stage-0 勘察详情", ref: { name: "scout" } },
+          { id: "R01", label: "R01 审视", detail: "Eval#4 · 汰1/辟1", state: "running", title: "Critic R01", ref: { meta: { critic: "R01" } } },
+        ],
+      },
+    };
+    const html = G.views.runTab.process(run);
+    assert.match(html, /<span>全部方向<\/span>/);
+    assert.match(html, /class="cv-milestones"/);
+    assert.match(html, /Stage-0 勘察/);
+    assert.match(html, /R01 审视/);
+    assert.match(html, /data-canvas-ref=/);
+  });
+
+  test("33-reading pins tool names like bash on a single line with hover titles and CSS flex-shrink protection", async () => {
+    const fs = await import("node:fs");
+    const url = await import("node:url");
+    const path = await import("node:path");
+    const { G } = loadPage({ hash: "#/run/r-1/overview?project=p-1" });
+    const longCmd = "python3 -c " + "x".repeat(240);
+    const docHtml = G.detail.transcriptDoc({
+      messages: [
+        { kind: "tool_use", tool: "bash", brief: longCmd, input: JSON.stringify({ command: longCmd }), dur: 1.4 },
+        { kind: "tool_use", tool: "Read", brief: "", input: "{}", dur: 0.2 },
+      ],
+    });
+    assert.match(docHtml, /<b title="bash">bash<\/b><code title="python3 -c /);
+    assert.match(docHtml, /<b title="Read">Read<\/b><span class="ag-dur"/);
+
+    const here = path.dirname(url.fileURLToPath(import.meta.url));
+    const css = fs.readFileSync(path.join(here, "../../src/grove/web/static/styles.css"), "utf8");
+    assert.match(css, /\.ag-item>summary b\{[^}]*flex:none;[^}]*white-space:nowrap/);
+    assert.match(css, /\.ag-item>summary code\{[^}]*overflow:hidden;[^}]*text-overflow:ellipsis;[^}]*white-space:nowrap/);
+    assert.match(css, /\.cv-now-k\{[^}]*flex:none;[^}]*white-space:nowrap/);
+  });
 });
 
 test("a node with no script task revalidates its custom panels while the agent works", async () => {
