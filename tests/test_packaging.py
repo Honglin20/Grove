@@ -92,6 +92,7 @@ class TestWheelCarriesTheMethods:
             "mcts",
             "nas_agent",
             "simbridge",
+            "xai",
         ]
         # find_packages() only picks up directories with __init__.py, so each method must be a package.
         for name in on_disk:

@@ -1,0 +1,772 @@
+"""Comprehensive unit, anti-stagnation, advisory-checklist, 3-split panel, and E2E tests for XAI (methods/xai)."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import yaml
+
+from grove.api import TaskDone, TaskView
+from grove.host.registry import get_host_adapter
+from grove.host.templates import split_agent_frontmatter
+from grove.plot.validator import PanelValidator
+from grove.runtime.loader import load_method
+from grove.runtime.orders import parse_order_header
+from grove.runtime.run import RuntimeEngine
+from grove.spec import HostName
+from grove.web.canvas import place_panels
+from grove.web.export import WebExporter
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+XAI_DIR = REPO_ROOT / "methods" / "xai"
+EXAMPLE_DIR = REPO_ROOT / "examples" / "xai-synthetic"
+
+
+def _load_xai_sub(name: str) -> Any:
+    loaded = load_method(REPO_ROOT, "xai")
+    pkg = loaded.method_cls.__module__.rsplit(".", 1)[0]
+    full = f"{pkg}.{name}"
+    if full in sys.modules:
+        return sys.modules[full]
+    spec = importlib.util.spec_from_file_location(full, XAI_DIR / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    mod.__package__ = pkg
+    sys.modules[full] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git_commit_all(repo: Path, msg: str) -> None:
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", msg], cwd=repo, check=True, capture_output=True)
+
+
+# Pure white-box estimators for xai-synthetic progression:
+# 1) Local-optimum 1D linear interpolator (~ -8 dB Test)
+LOCAL_OPT_1D_CODE = '''"""Simple 1D separable pilot interpolator (local optimum trap)."""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+def estimate_channel(y_obs: np.ndarray, pilot_mask: np.ndarray, x_pilot: np.ndarray, noise_var: float) -> np.ndarray:
+    ls = np.where(pilot_mask > 0.5, y_obs / (x_pilot + 1e-12), 0.0)
+    f_idx = np.arange(y_obs.shape[0], dtype=np.float64)
+    t_idx = np.arange(y_obs.shape[1], dtype=np.float64)
+    kf = np.exp(-0.18 * np.abs(f_idx[:, None] - f_idx[None, :]))
+    kt = np.exp(-0.22 * np.abs(t_idx[:, None] - t_idx[None, :]))
+    return (kf @ (ls * pilot_mask) @ kt) / ((kf @ pilot_mask @ kt) + max(noise_var, 1e-4))
+'''
+
+# 2) Illegal black-box neural attempt (should be rejected by the independent verifier and repaired!)
+ILLEGAL_NN_CODE = '''"""Illegal black-box neural network candidate."""
+
+import torch.nn as nn
+
+
+class FakeNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(32, 32)
+'''
+
+# 3) Winning 2D Bandlimited Subspace LMMSE + 4-Round Soft-Virtual-Pilot Closed-Loop Pure White-Box Algorithm!
+WINNING_WHITEBOX_CODE = '''"""Pure White-Box 2D Bandlimited Subspace LMMSE + Closed-Loop Virtual-Pilot Estimator."""
+
+from __future__ import annotations
+
+import numpy as np
+
+QPSK = np.array([1 + 1j, 1 - 1j, -1 + 1j, -1 - 1j], dtype=np.complex128) / np.sqrt(2.0)
+
+
+def _bandlimited_2d_basis(
+    n_f: int, n_t: int, max_tau: float = 5.6, max_dop: float = 0.36
+) -> tuple[np.ndarray, np.ndarray]:
+    """Construct exact 2D bandlimited delay-Doppler covariance prior via continuous sinc integration."""
+    df = np.arange(n_f, dtype=np.float64)[:, None] - np.arange(n_f, dtype=np.float64)[None, :]
+    dt = np.arange(n_t, dtype=np.float64)[:, None] - np.arange(n_t, dtype=np.float64)[None, :]
+    # Bandlimited asymmetric delay [0, max_tau] and symmetric Doppler [-max_dop, +max_dop]
+    r_f = np.where(
+        np.abs(df) < 1e-9,
+        1.0 + 0j,
+        (1.0 - np.exp(-2j * np.pi * max_tau * df / float(n_f))) / (2j * np.pi * max_tau * df / float(n_f)),
+    )
+    r_t = np.sinc(2.0 * max_dop * dt / float(n_t)).astype(np.complex128)
+    return r_f, r_t
+
+
+_RF, _RT = _bandlimited_2d_basis(32, 8)
+_R_FULL = np.kron(_RF, _RT)  # (256, 256) exact joint 2D prior covariance
+
+
+def _weighted_2d_mmse(z_obs: np.ndarray, prec_weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact 2D joint LMMSE with per-element reliability precision weights and posterior error variance."""
+    n_f, n_t = z_obs.shape
+    w_vec = prec_weights.reshape(-1)
+    z_vec = z_obs.reshape(-1)
+    # Woodbury / posterior precision form: C_post = R - R W^{1/2} (I + W^{1/2} R W^{1/2})^{-1} W^{1/2} R
+    sqrt_w = np.sqrt(np.maximum(w_vec, 0.0))
+    rw = _R_FULL * sqrt_w[None, :]
+    gram = (sqrt_w[:, None] * rw) + np.eye(n_f * n_t, dtype=np.complex128)
+    inv_term = np.linalg.solve(gram, sqrt_w * z_vec)
+    h_vec = rw @ inv_term
+    # Diagonal posterior channel estimation error variance sigma_h^2
+    k_mat = np.linalg.solve(gram, (sqrt_w[:, None] * _R_FULL.conj().T))
+    post_var = np.maximum(1e-6, np.real(np.diag(_R_FULL) - np.sum(rw * k_mat.T, axis=1)))
+    return h_vec.reshape(n_f, n_t), post_var.reshape(n_f, n_t)
+
+
+def estimate_channel(y_obs: np.ndarray, pilot_mask: np.ndarray, x_pilot: np.ndarray, noise_var: float) -> np.ndarray:
+    """4-iteration closed-loop soft-virtual-pilot + robust Huber-gated 2D joint MMSE white-box estimator."""
+    sigma2 = max(float(noise_var), 1e-5)
+    z_p = np.where(pilot_mask > 0.5, y_obs / (x_pilot + 1e-15), 0.0)
+    w_p = np.where(pilot_mask > 0.5, 1.0 / sigma2, 0.0)
+    h_hat, sig_h2 = _weighted_2d_mmse(z_p, w_p)
+
+    # Closed-loop data-aided refinement using exact QPSK MMSE posterior soft virtual pilots & outlier downweighting
+    for it in range(4):
+        eff_var = sigma2 + sig_h2
+        # Soft symbol posterior over QPSK constellation: P(s | y, h_hat) propto exp(-|y - h_hat * s|^2 / eff_var)
+        diff2 = np.abs(y_obs[:, :, None] - h_hat[:, :, None] * QPSK[None, None, :]) ** 2
+        logits = -diff2 / np.maximum(eff_var[:, :, None], 1e-6)
+        logits -= np.max(logits, axis=2, keepdims=True)
+        probs = np.exp(logits)
+        probs /= np.sum(probs, axis=2, keepdims=True)
+
+        x_soft = np.sum(probs * QPSK[None, None, :], axis=2)
+        v_x = np.maximum(0.0, 1.0 - np.abs(x_soft) ** 2)
+
+        # Robust Student-t / Huber outlier precision gating against impulsive noise
+        resid2 = np.abs(y_obs - h_hat * x_soft) ** 2
+        robust_w = 4.0 / (3.0 + resid2 / np.maximum(eff_var, 1e-6))
+
+        abs_x2 = np.abs(x_soft) ** 2
+        z_virt = np.where(pilot_mask > 0.5, y_obs / (x_pilot + 1e-15), (y_obs * np.conj(x_soft)) / (abs_x2 + 1e-6))
+        var_virt = (sigma2 + (np.abs(h_hat) ** 2 + sig_h2) * v_x) / np.maximum(abs_x2, 0.15)
+        damp = 0.45 + 0.15 * it
+        w_all = np.where(pilot_mask > 0.5, robust_w / sigma2, damp * robust_w * (abs_x2 > 0.25) / var_virt)
+        h_hat, sig_h2 = _weighted_2d_mmse(z_virt, w_all)
+
+    return h_hat
+'''
+
+
+def test_xai_manifest_purity_references_and_host_compilation() -> None:
+    loaded = load_method(REPO_ROOT, "xai")
+    assert loaded.name == "xai"
+    assert loaded.spec == "3.2"
+    assert "references_policy" in loaded.inputs_schema
+    assert loaded.inputs_schema["references_policy"]["default"] == "gated"
+
+    # Method root Python files must strictly import only Python stdlib, grove.api, and relative modules
+    allowed_roots = set(sys.stdlib_module_names) | {"__future__", "grove"}
+    violations: list[str] = []
+    for py_path in sorted(XAI_DIR.glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top not in allowed_roots or (top == "grove" and alias.name != "grove.api"):
+                        violations.append(f"{py_path.name}:{node.lineno} forbidden import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top = node.module.split(".", 1)[0]
+                if top not in allowed_roots or (top == "grove" and node.module != "grove.api"):
+                    violations.append(f"{py_path.name}:{node.lineno} forbidden from-import {node.module}")
+    assert not violations, "\n".join(violations)
+
+    # Verify all 5 references files carry anti-anchoring banner
+    ref_files = sorted((XAI_DIR / "references").glob("*.md"))
+    assert len(ref_files) == 5
+    for rf in ref_files:
+        txt = rf.read_text(encoding="utf-8")
+        assert "ANTI-ANCHORING" in txt, rf.name
+
+    assert {p.name for p in (XAI_DIR / "scripts").glob("*.py")} == {"run_eval.py"}
+    assert len(loaded.agent_files) == 5
+    for host in (HostName.CLAUDE, HostName.CODEX, HostName.OPENCODE):
+        adapter = get_host_adapter(host)
+        roles = loaded.agent_files
+        for role_name, src in roles.items() if isinstance(roles, dict) else [(p.stem, p) for p in roles]:
+            parsed = split_agent_frontmatter(src.read_text(encoding="utf-8"), fallback_name=role_name)
+            assert parsed.raw_frontmatter.get("inherit_claude_tools") is True
+            if role_name != "verifier":
+                assert "WebSearch" in parsed.neutral_tools
+            compiled = adapter.compile_agent_markdown("xai", parsed)
+            assert parsed.role_name in compiled
+
+
+def _review(*, micro: bool = False, equation: str = "h = Ry") -> dict[str, Any]:
+    st = _load_xai_sub("state")
+    return {
+        "ok": True,
+        "reason": "same operator, updated noise floor" if micro else "analytic estimator verified",
+        "is_micro_tweak": micro,
+        "allow_deepen": not micro,
+        "equation_summary": equation,
+        "operator_profile": {key: float(key == "cov_shrinkage") for key in st.OPERATOR_AXES},
+        "physical_constants": [{"name": "sigma", "value": 0.1, "meaning": "noise"}],
+        "checklist": {k: not micro or k not in ("not_micro_tweak", "escaped_plateau") for k in st.CHECKLIST},
+    }
+
+
+def test_verification_format_does_not_default_to_success() -> None:
+    st = _load_xai_sub("state")
+    accepted = st.verification_result(_review(micro=True))
+    assert accepted["checklist_passed"] == 3 and accepted["n_white_params"] == 1
+    for invalid in (
+        None,
+        {},
+        {"ok": "false"},
+        {"ok": False},
+        _review() | {"is_micro_tweak": True},
+        _review() | {"operator_profile": {}},
+        _review() | {"physical_constants": [42]},
+    ):
+        with pytest.raises(ValueError):
+            st.verification_result(invalid)
+    for field in ("pure_whitebox", "train_only_calibrated"):
+        review = _review()
+        review["checklist"][field] = False
+        with pytest.raises(ValueError):
+            st.verification_result(review)
+
+
+def test_scout_contract_preserves_boundaries_and_split_argv(tmp_path: Path) -> None:
+    flow = _load_xai_sub("flow")
+    cfg = flow.st.normalize_cfg({"num_directions": 2, "max_concurrent_explorers": 2, "fixed_paths": ["evaluate.py"]})
+    raw = {
+        "split_eval_cmds": {key: ["score", key] for key in ("train", "val", "test")},
+        "seed_directions": [{"title": key, "hypothesis": key} for key in ("A", "B")],
+        "fixed_paths": ["loader.py"],
+    }
+    normalized = flow._scout_contract(raw, cfg, tmp_path)
+    assert normalized["split_eval_cmds"]["valid"] == ["score", "val"]
+    assert normalized["fixed_paths"] == ["evaluate.py", "loader.py"]
+    for bad in (
+        {"editable_paths": ["evaluate.py"]},
+        {"editable_paths": ["../other"]},
+        {"editable_paths": [".grove/data"]},
+        {"primary_direction": "wrong"},
+        {"eval_cmd": "shell"},
+        {"split_eval_cmds": {"train": ["score"]}},
+        {"seed_directions": []},
+    ):
+        with pytest.raises(ValueError):
+            flow._scout_contract(raw | bad, cfg, tmp_path)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_eval_child_thread_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool) -> None:
+    for key, value in (("OPENBLAS_NUM_THREADS", "3"), ("OMP_NUM_THREADS", "2")):
+        if explicit:
+            monkeypatch.setenv(key, value)
+        else:
+            monkeypatch.delenv(key, raising=False)
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import json, os, sys\n"
+        "a,b = (int(os.environ[k]) for k in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS'))\n"
+        "print(json.dumps({'nmse': {'train': a, 'valid': b, 'test': 7}[sys.argv[1]]}))\n",
+        encoding="utf-8",
+    )
+    spec = tmp_path / "spec.json"
+    out = tmp_path / "out.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "worktree": str(tmp_path),
+                "out_dir": str(tmp_path / "metrics"),
+                "eval_cmd": ["$GROVE_PYTHON", "probe.py", "{split}"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, str(XAI_DIR / "scripts/run_eval.py"), "--spec", str(spec), "--out", str(out)],
+        check=True,
+        timeout=20,
+    )
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["ok"], report
+    assert (report["train_metric"], report["valid_metric"], report["test_metric"]) == (
+        (3, 2, 7) if explicit else (1, 1, 7)
+    )
+
+
+def _portfolio(tmp_path: Path, directions: int = 4) -> tuple[Any, Any]:
+    flow = _load_xai_sub("flow")
+    state = flow.st.new_state({"num_directions": directions})
+    flow._register_m000_slot(state)
+    state["phase"] = "search"
+    for i in range(directions):
+        flow._add_direction(
+            state,
+            {
+                "title": f"Direction {i}",
+                "hypothesis": f"Primary {i}",
+                "subhypotheses": [f"Alternative {i}", f"Reserve {i}"],
+            },
+        )
+    ctx = SimpleNamespace(
+        state=state,
+        rng=random.Random(1),
+        paths=SimpleNamespace(work_dir=tmp_path, project_dir=tmp_path, method_dir=XAI_DIR),
+    )
+    return flow, ctx
+
+
+def _mark_done(cand: dict[str, Any], *, valid: float = 0.1, test: float = 0.2) -> None:
+    cand.update(
+        stage="done",
+        code_task=f"task-{cand['id']}",
+        is_pure_whitebox=True,
+        allow_deepen=True,
+        raw_metric=valid,
+        valid_metric=valid,
+        train_metric=0.05,
+        test_metric=test,
+        equation_summary=f"formula {cand['id']}",
+    )
+
+
+def test_six_parallel_orders_are_unique_and_refill_while_verifying(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path)
+    method = flow.Xai()
+    state = ctx.state
+    assert state["cfg"]["max_deepen_streak"] == 100
+    first = method._schedule_explorers(ctx)
+    assert len(first) == 6
+    assert len({t.meta["direction"] for t in first[:4]}) == 4
+    assert len({t.meta["hypothesis"] for t in first}) == 6
+    assert all(t.workdir["from"] == "HEAD" and t.meta["hypothesis"] in t.brief for t in first)
+    assert method._schedule_explorers(ctx) == []
+    assert flow.islands.enqueue(state, [{"direction_id": "D01", "hypothesis": " PRIMARY   0 "}], source="critic") == 0
+    state["candidates"]["C001"]["stage"] = "verifying"
+    refill = method._schedule_explorers(ctx)
+    assert len(refill) == 1 and refill[0].meta["hypothesis"] not in {t.meta["hypothesis"] for t in first}
+    assert sum(c["stage"] == "coding" for c in state["candidates"].values()) == 6
+
+
+def test_critic_named_fusion_reserves_distinct_parents_and_stagnation_overrides(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=6)
+    method = flow.Xai()
+    state = ctx.state
+    first = method._schedule_explorers(ctx)
+    for task in first:
+        _mark_done(state["candidates"][task.meta["cand"]])
+    recs = [
+        {
+            "direction_id": f"D{i:02d}",
+            "parent_id": f"C{i:03d}",
+            "hypothesis": f"Controlled test {i}",
+            "inspired_by": ["C002"] if i == 1 else [],
+        }
+        for i in range(1, 7)
+    ]
+    (tmp_path / "review_decision.json").write_text(json.dumps({"recommendations": recs}), encoding="utf-8")
+    review = TaskDone(
+        TaskView(
+            id="r",
+            name="critic",
+            kind="agent",
+            status="done",
+            dir=tmp_path,
+            meta={"eval_seq": 6, "stopped_branches": []},
+        )
+    )
+    method._handle_critic(ctx, review)
+    second = method._schedule_explorers(ctx)
+    assert len(second) == 6 and len({t.workdir["from"] for t in second}) == 6
+    assert {t.workdir["from"] for t in second} == {f"task:task-C{i:03d}" for i in range(1, 7)}
+    assert all(t.meta["hypothesis"].startswith("Controlled test") for t in second)
+    assert second[0].meta["mode"] == "synthesis"
+    assert state["candidates"]["C007"]["inspired_by"] == ["C002"]
+    assert not flow.islands._eligible_deepen_parents(state, "D01")
+    for task in second:
+        _mark_done(state["candidates"][task.meta["cand"]])
+    state["directions"]["D01"]["stagnant_streak"] = state["cfg"]["stagnation_patience"]
+    assert flow.islands.enqueue(state, [recs[0] | {"hypothesis": "tempting but stale"}], source="critic") == 1
+    reset = method._schedule_explorers(ctx)[0]
+    assert reset.meta["mode"] == "paradigm_leap" and reset.workdir["from"] == "HEAD"
+    assert reset.meta["hypothesis"] != "tempting but stale"
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_micro_tweak_potential_is_independent_of_the_checklist(tmp_path: Path, allow: bool) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=2)
+    state = ctx.state
+    state["cfg"]["max_concurrent_explorers"] = 2
+    method = flow.Xai()
+    method._schedule_explorers(ctx)
+    root = state["candidates"]["C001"]
+    _mark_done(root)
+    state["candidates"]["C002"]["stage"] = "evaluating"
+    state["cfg"]["max_concurrent_explorers"] = 1
+    task = method._schedule_explorers(ctx)[0]
+    assert task.meta["parent"] == "C001"
+    cand = state["candidates"]["C003"]
+    cand.update(stage="verifying", code_task="work", verification_retries=0)
+    verdict = _review(micro=True) | {"allow_deepen": allow}
+    (tmp_path / "verification.json").write_text(json.dumps(verdict), encoding="utf-8")
+    ev = TaskDone(
+        TaskView(
+            id="v",
+            name="verifier",
+            kind="agent",
+            status="done",
+            dir=tmp_path,
+            meta={"cand": "C003", "code_task": "work"},
+        )
+    )
+    method._handle_verifier(ctx, ev)
+    assert cand["stage"] == "ready_eval" and cand["is_micro_tweak"]
+    assert cand["basin_exhausted"] is not allow and root["basin_exhausted"] is not allow
+    assert flow.islands.needs_critic_intervention(state)[0] is not allow
+    cand.update(stage="done", raw_metric=0.09, parent_delta_db=0.04)
+    next_order = method._schedule_explorers(ctx)[0]
+    if allow:
+        assert next_order.workdir["from"] == "task:work"
+        history = flow.briefs._review_history(state, state["candidates"]["C004"])
+        assert "M000 -> C001 -> C003 -> C004" in history
+        assert "Consecutive prior micro-tweaks on this path: 1" in history and "0.04 dB" in history
+    else:
+        assert next_order.workdir["from"] == "HEAD" and next_order.meta["mode"] == "paradigm_leap"
+        assert {"C001", "C003"} <= set(state["candidates"]["C004"]["avoid_ids"])
+
+
+def test_report_distinguishes_valid_and_test_winners(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path)
+    flow.Xai()._schedule_explorers(ctx)
+    _mark_done(ctx.state["candidates"]["C001"], valid=0.01, test=0.1)
+    _mark_done(ctx.state["candidates"]["C002"], valid=0.1, test=0.01)
+    digest = flow._final_digest(ctx.state)
+    assert digest["global_best_whitebox"]["id"] == "C001"
+    assert digest["champion_id"] == digest["best_on_test_whitebox"]["id"] == "C002"
+
+
+def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_panels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
+    proj = tmp_path / "xai_wireless_proj"
+    shutil.copytree(EXAMPLE_DIR, proj)
+
+    cfg = yaml.safe_load((proj / "grove.yml").read_text(encoding="utf-8"))
+    cfg["inputs"]["num_directions"] = 2
+    cfg["inputs"]["max_concurrent_explorers"] = 2
+    cfg["inputs"]["max_candidates"] = 4
+    cfg["inputs"]["stagnation_patience"] = 2
+    cfg["inputs"]["max_deepen_streak"] = 1
+    cfg["inputs"]["critic_every"] = 2
+    (proj / "grove.yml").write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+    subprocess.run(["git", "init"], cwd=proj, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "xai@grove.local"], cwd=proj, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "XAI Test"], cwd=proj, check=True, capture_output=True)
+    _git_commit_all(proj, "initial wireless synthetic baseline with train/valid/test splits")
+
+    eval_bytes_before = (proj / "evaluate.py").read_bytes()
+
+    engine = RuntimeEngine(proj)
+    started = engine.start_or_resume()
+    run_id = started["run_id"]
+    run_dir = proj / ".grove" / "runs" / run_id
+
+    injected_blackbox_once = False
+    seen_first_principles_no_refs = False
+    seen_open_lit_with_refs = False
+    seen_test_visible_in_brief = False
+    rejected = False
+    retry_verification = True
+    seen_micro_review = False
+    reviewed = set()
+
+    deadline = time.monotonic() + 90.0
+    while time.monotonic() < deadline:
+        nxt = engine.next_step(run_id)
+        if nxt.get("finished") or nxt.get("status") == "finished":
+            break
+        assert "attention" not in str(nxt.get("status", "")).lower(), (nxt, engine.get_status(run_id))
+        if not nxt.get("dispatch"):
+            engine.wait_for_change(run_id, seconds=0.4)
+            continue
+
+        for disp in nxt["dispatch"]:
+            tid = disp["task_id"]
+            order_path = proj / disp["order_path"]
+            order_md = order_path.read_text(encoding="utf-8")
+            header = parse_order_header(order_md)
+            assert header is not None
+            dispatch_n = int(header["dispatch"])
+            role = str(header["role"])
+            tdir = order_path.parent
+            cand_wt = proj / ".grove" / "wt" / run_id / tid
+            wdir = cand_wt if cand_wt.is_dir() else proj
+
+            if role == "scout":
+                (tdir / "problem_anatomy.md").write_text(
+                    "# 2D OFDM 时频网格信道恢复机理剖析\n\n"
+                    "- 导频呈 `[::4, ::2]` 稀疏采样，多径时延限带且存在非高斯脉冲干扰；\n"
+                    "- 参考网络 `M000` 在高信噪比 Test 集存在固定偏置饱和平台。\n",
+                    encoding="utf-8",
+                )
+                (tdir / "contract.json").write_text(
+                    json.dumps(
+                        {
+                            "eval_cmd": ["$GROVE_PYTHON", "evaluate.py", "--out", "{out_json}"],
+                            "primary_metric": "nmse",
+                            "primary_direction": "min",
+                            "metric_scale": "linear_nmse",
+                            "editable_paths": ["model.py"],
+                            "fixed_paths": ["evaluate.py"],
+                            "baseline_neural_params": 1056,
+                            "baseline_metric": 0.00000001,  # Never substitute a scout estimate for real M000 scores.
+                            "problem_summary": "2D fractional-delay OFDM grid with Train/Valid/OOD-Test",
+                            "seed_directions": [
+                                {
+                                    "title": "第一性原理局部核平滑",
+                                    "short": "局部核平滑",
+                                    "family": "local_kernel_interp",
+                                    "subhypotheses": ["Boundary correction using mirrored pilots"],
+                                    "epistemology": "first_principles",
+                                    "hypothesis": "1D separable exponential kernel smoothing from train correlations.",
+                                },
+                                {
+                                    "title": "2D限带子空间与软虚拟导频闭环",
+                                    "short": "子空间闭环",
+                                    "family": "bandlimited_closed_loop_mmse",
+                                    "subhypotheses": ["Robust mixture precision control"],
+                                    "epistemology": "open_literature",
+                                    "hypothesis": (
+                                        "Joint 2D bandlimited prior LMMSE + 4-round QPSK soft virtual pilots."
+                                    ),
+                                },
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary="Scout contract ready")["ok"]
+
+            elif role == "explorer":
+                assert "Your only hypothesis" in order_md and "Fixed code parent" in order_md
+                if "Epistemology Track: `first_principles`" in order_md and "### Mode: `paradigm_leap`" not in order_md:
+                    assert "Diagnostic Methodology Lenses (`references/`" not in order_md
+                    seen_first_principles_no_refs = True
+                if "Epistemology Track: `open_literature`" in order_md or "### Mode: `paradigm_leap`" in order_md:
+                    assert "references" in order_md
+                    seen_open_lit_with_refs = True
+                if "Test=" in order_md:
+                    seen_test_visible_in_brief = True
+
+                # Submit an illegal implementation once to exercise repair and a fresh review.
+                if not injected_blackbox_once:
+                    injected_blackbox_once = True
+                    (wdir / "model.py").write_text(ILLEGAL_NN_CODE, encoding="utf-8")
+                    (tdir / "derivation.md").write_text("# Illegal NN test\n", encoding="utf-8")
+                    (tdir / "proposal.json").write_text(
+                        json.dumps(
+                            {
+                                "change_tag": "违规神经网络测试",
+                                "paradigm_family": "bad_nn",
+                                "equation_summary": "nn.Linear",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    res = engine.complete_task(run_id, tid, dispatch_n, status="ok", summary="Submitted illegal NN")
+                    assert res["ok"]
+                    continue
+
+                if "Fix Issue on This Worktree Snapshot" in order_md:
+                    assert "hidden network" in order_md
+                    assert (wdir / "model.py").read_text(encoding="utf-8") == ILLEGAL_NN_CODE
+                is_winning_dir = "Direction `D01`" not in order_md or "### Mode: `paradigm_leap`" in order_md
+                code_to_write = WINNING_WHITEBOX_CODE if is_winning_dir else LOCAL_OPT_1D_CODE
+                tag = "2D限带子空间+4轮软导频闭环" if is_winning_dir else "1D可分离核平滑"
+                eq = (
+                    "H^(t) = R W^{1/2}(I + W^{1/2} R W^{1/2})^{-1} W^{1/2} z_virt^(t), 4-iter QPSK soft virtual pilots"
+                    if is_winning_dir
+                    else "H = (K_f (Y_p/X_p) K_t) / (K_f M_p K_t + sigma^2)"
+                )
+                (wdir / "model.py").write_text(code_to_write, encoding="utf-8")
+                (tdir / "derivation.md").write_text(f"# 白盒数学推导：{tag}\n\n`{eq}`\n", encoding="utf-8")
+                (tdir / "proposal.json").write_text(
+                    json.dumps(
+                        {
+                            "change_tag": tag,
+                            "leads": ["Residual energy at frame edges"],
+                            "parent_id": "C999",  # Explorer cannot change the assigned lineage.
+                            "paradigm_family": "joint_2d_closed_loop" if is_winning_dir else "separable_1d",
+                            "equation_summary": eq,
+                            "mechanism_rationale": "Exact 2D bandlimited prior + closed-loop QPSK virtual pilots",
+                            "physical_constants": [
+                                {"name": "max_tau", "value": 5.6, "meaning": "Delay support taps"},
+                                {"name": "max_dop", "value": 0.36, "meaning": "Normalized Doppler passband"},
+                            ],
+                            "checklist": {
+                                "pure_whitebox": True,
+                                "not_micro_tweak": True,
+                                "residual_targeted": True,
+                                "escaped_plateau": True,
+                                "train_only_calibrated": True,
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary=f"Delivered {tag}")["ok"]
+
+            elif role == "verifier":
+                assert "git diff " in order_md and "derivation.md" in order_md and "evaluate.py" in order_md
+                assert "Parent, sibling and related formulas" in order_md
+                match = re.search(r"Proposal: `([^`]+)`", order_md)
+                assert match
+                proposal_path = Path(match.group(1))
+                proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
+                diff_cmd = re.search(r"`(git diff [a-f0-9]+ [a-f0-9]+ --)`", order_md)
+                assert diff_cmd
+                patch = subprocess.check_output(diff_cmd.group(1).split(), cwd=proj)
+                cid = re.search(r"Independent review of `(C\d+)`", order_md)[1]
+                if proposal["paradigm_family"] == "bad_nn":
+                    assert b"nn.Linear" in patch and not rejected
+                    rejected = True
+                    result = {"ok": False, "reason": "hidden network in model.py"}
+                elif retry_verification:
+                    retry_verification = False
+                    result = {"ok": True}  # Must retry verifier, never explorer or evaluation.
+                else:
+                    assert b"nn.Linear" not in patch
+                    assert cid not in reviewed
+                    reviewed.add(cid)
+                    result = _review(micro=cid == "C003", equation=proposal["equation_summary"])
+                (tdir / "verification.json").write_text(json.dumps(result), encoding="utf-8")
+                assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary="Checked equations")["ok"]
+
+            elif role == "critic":
+                assert "ledger.json" in order_md
+                if "same operator, updated noise floor" in order_md:
+                    assert "C003" in order_md
+                    seen_micro_review = True
+                if "Test=" in order_md:
+                    seen_test_visible_in_brief = True
+                (tdir / "strategic_review.md").write_text(
+                    "# 瓶颈审视与新方向挖掘\n\n- 淘汰 1D 可分离局部核方向 D01，转向多秩联合子空间与闭环残差重估。\n",
+                    encoding="utf-8",
+                )
+                (tdir / "review_decision.json").write_text(
+                    json.dumps(
+                        {
+                            "bottleneck_diagnosis": "1D separable kernel saturates on OOD high-SNR Test split.",
+                            "retire_directions": [{"direction_id": "D01", "reason": "1D separability ceiling hit"}],
+                            "new_directions": [
+                                {
+                                    "title": "鲁棒重加权2D联合子空间闭环",
+                                    "short": "鲁棒联合闭环",
+                                    "family": "robust_2d_subspace_loop",
+                                    "epistemology": "first_principles",
+                                    "hypothesis": "Combine Huber outlier precision gating with 2D joint MMSE.",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                assert engine.complete_task(
+                    run_id, tid, dispatch_n, status="ok", summary="Critic retired D01 & minted D03"
+                )["ok"]
+
+            elif role == "reporter":
+                digest = json.loads((run_dir / "work" / "reports" / "final_digest.json").read_text(encoding="utf-8"))
+                assert digest["champion_id"] == digest["best_on_test_whitebox"]["id"]
+                assert digest["counts"]["evaluated_pure_whitebox"] == 4
+                assert digest["counts"]["micro_tweaks"] == 1
+                assert digest["beats_m000_on_test"]
+                assert len(digest["three_split_benchmark_verdict"]["comparison_table"]) == 5
+                (tdir / "digest.json").write_text(json.dumps(digest, ensure_ascii=False, indent=2), encoding="utf-8")
+                (tdir / "milestone.md").write_text(
+                    "# 最终纯白盒超越神经网络验收报告（以 Test 为准）\n\n纯白盒算法在 Test 集超越基线 > +10 dB。\n",
+                    encoding="utf-8",
+                )
+                assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary="Final report delivered")[
+                    "ok"
+                ]
+
+    status = engine.get_status(run_id)
+    assert status["status"] == "finished", status
+    assert (proj / "evaluate.py").read_bytes() == eval_bytes_before, "Protected evaluate.py must never be modified!"
+    assert seen_first_principles_no_refs is True
+    assert seen_open_lit_with_refs is True
+    assert seen_test_visible_in_brief is True
+
+    with engine._open_store(run_id) as store:
+        row = store.get_run(run_id)
+        assert row is not None
+        state = json.loads(row.state_json)
+    st_mod = _load_xai_sub("state")
+    m0 = state["candidates"]["M000"]
+    champ = st_mod.authoritative_champion_cand(state)
+    ledger = json.loads((run_dir / "work/commons/ledger.json").read_text(encoding="utf-8"))
+    assert ledger["nodes"] == state["candidates"]
+    assert (run_dir / "work/FINAL_WHITEBOX_ALGORITHM.md").read_text(encoding="utf-8").startswith("# 最终纯白盒")
+    assert all(c["parent"] != "C999" for c in ledger["nodes"].values())
+    assert ledger["nodes"]["C002"]["leads"] == ["Residual energy at frame edges"]
+    assert rejected and seen_micro_review and len(reviewed) == 4
+    assert state["candidates"]["C001"]["repairs"] == 1
+    micro = state["candidates"]["C003"]
+    assert micro["stage"] == "done" and micro["is_micro_tweak"] and micro["basin_exhausted"]
+    assert micro["checklist_passed"] == 3 and micro["n_white_params"] == 1
+    assert micro["operator_profile"] == _review()["operator_profile"]
+    assert m0["stage"] == "done" and all(m0["splits"][sp]["raw"] is not None for sp in st_mod.SPLIT_NAMES)
+    assert champ is not None and champ["is_pure_whitebox"] is True
+    assert champ["test_metric"] < m0["test_metric"] * 0.15  # > +8 dB improvement on authoritative Test split!
+    assert champ["test_gain_db_vs_m000"] > 8.0
+    assert state["directions"]["D01"]["status"] == "retired"
+    assert "D03" in state["directions"]
+
+    # Validate every published panel and HTML static dashboard export!
+    views_payload = json.loads((run_dir / "views.json").read_text(encoding="utf-8"))
+    assert views_payload["issues"] == [], views_payload["issues"]
+    panels_list = views_payload["panels"]
+    panel_ids = {p["id"] for p in panels_list}
+    assert {
+        "xai-stats",
+        "xai-graph",
+        "xai-nmse-progress",
+        "xai-split-generalization",
+        "xai-pareto-novelty",
+        "xai-attribution",
+        "xai-operator-heatmap",
+        "xai-directions-table",
+        "xai-candidates-table",
+    } <= panel_ids
+
+    _, issues = PanelValidator().validate_panels(panels_list)
+    assert not issues, issues
+
+    placed = place_panels(panels_list, 920, 452)
+    assert placed.process is not None and placed.process["id"] == "xai-graph"
+
+    WebExporter().export_run_archive(run_dir)
+    html = (run_dir / "run-page.html").read_text(encoding="utf-8")
+    assert "xai-nmse-progress" in html
+    assert "Test" in html and "Valid" in html and "Train" in html
