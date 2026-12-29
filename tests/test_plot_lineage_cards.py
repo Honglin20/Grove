@@ -351,3 +351,102 @@ def test_an_unclickable_node_has_no_ref_and_no_hand_in_both_renderers() -> None:
     assert circle_groups["start"].attrib["style"] == "cursor:default"
     assert "data-ref" in circle_groups["a"].attrib
     assert circle_groups["a"].attrib["style"] == "cursor:pointer"
+
+
+def test_cluster_lanes_groups_directions_under_headers_and_centers_single_root() -> None:
+    lanes = [
+        {"id": "boot", "label": "M000 参考基线", "role": "baseline"},
+        {
+            "id": "D01",
+            "label": "D01 · 频域解耦",
+            "header": "D01 · 频域解析维纳滤波",
+            "meta": "第一性原理",
+            "role": "blue",
+        },
+        {
+            "id": "D02",
+            "label": "D02 · 子空间投影 [淘汰]",
+            "header": "D02 · 低秩子空间投影",
+            "meta": "已淘汰局部最优",
+            "role": "teal",
+        },
+    ]
+    nodes = [
+        _node(
+            "M000",
+            lane="boot",
+            gen=0,
+            parent=None,
+            name="M000 · 参考神经网络",
+            summary="Test=-12.30 dB",
+            badges=["基线"],
+        ),
+        _node(
+            "M001",
+            lane="D01",
+            gen=1,
+            parent="M000",
+            order=1,
+            name="M001 · 频域维纳",
+            summary="Test=-15.10 dB",
+            badges=["D01", "开宗"],
+        ),
+        _node(
+            "M003",
+            lane="D01",
+            gen=2,
+            parent="M001",
+            order=1,
+            name="M003 · 边界镜像精修",
+            summary="Test=-16.40 dB",
+            badges=["D01", "深化"],
+        ),
+        _node(
+            "M004",
+            lane="D01",
+            gen=1,
+            parent="M000",
+            order=2,
+            name="M004 · 干净跳框重构",
+            summary="Test=-15.80 dB",
+            badges=["D01", "跳框"],
+        ),
+        _node(
+            "M002",
+            lane="D02",
+            gen=1,
+            parent="M000",
+            order=3,
+            name="M002 · SVD 截断",
+            summary="Test=-13.20 dB",
+            badges=["D02", "开宗"],
+        ),
+    ]
+    panel = {
+        "id": "xai-graph",
+        "type": "lineage",
+        "title": "XAI 单根多方向白盒演化树",
+        "data": {"lanes": lanes, "nodes": nodes, "best": "M003", "cluster_lanes": True},
+    }
+    svg, _ = render_panel_svg(panel, width=960)
+    cards = _cards(svg)
+    assert len(cards) == 5
+    _boxes_do_not_overlap(cards)
+    _text_stays_inside(cards)
+
+    by_id = {c["id"]: c for c in cards}
+    root_cy = by_id["M000"]["y"] + by_id["M000"]["h"] / 2.0
+    g1_cys = [by_id[k]["y"] + by_id[k]["h"] / 2.0 for k in ("M001", "M004", "M002")]
+    assert abs(root_cy - (min(g1_cys) + max(g1_cys)) / 2.0) < 1.0
+
+    xml_root = ET.fromstring(svg)
+    clusters = [g for g in xml_root.iter(f"{SVG_NS}g") if g.attrib.get("class") == "lin-cluster"]
+    assert [g.attrib.get("data-lane-id") for g in clusters] == ["D01", "D02"]
+    d1_text = "".join(clusters[0].itertext())
+    d2_text = "".join(clusters[1].itertext())
+    assert "D01 · 频域解析维纳滤波" in d1_text and "3 节点" in d1_text
+    assert "D02 · 低秩子空间投影" in d2_text and "1 节点" in d2_text
+    # Inter-cluster divider separates D02 cleanly below D01's bottom card
+    d1_bot = max(by_id["M003"]["y"] + by_id["M003"]["h"], by_id["M004"]["y"] + by_id["M004"]["h"])
+    assert by_id["M002"]["y"] > d1_bot + 30.0
+

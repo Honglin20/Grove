@@ -217,6 +217,105 @@ def _lineage_now_label(candidates: Sequence[Mapping[str, Any]], best: Any, nodes
     return " · ".join(parts)
 
 
+def _canvas_milestones(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract optional lightweight orchestration milestones (e.g. Scout, Critic) for the process canvas bar."""
+    raw = data.get("milestones")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        lbl = str(item.get("label") or mid).strip()
+        ref = dict(item["ref"]) if isinstance(item.get("ref"), Mapping) else {"name": mid}
+        out.append(
+            {
+                "id": mid,
+                "label": lbl,
+                "detail": str(item.get("detail") or "").strip(),
+                "state": str(item.get("state") or "done"),
+                "kind": str(item.get("kind") or "step"),
+                "title": str(item.get("title") or lbl),
+                "ref": ref,
+            }
+        )
+    return out
+
+
+def _lineage_lane_views(panel: Mapping[str, Any], width: int) -> list[dict[str, Any]]:
+    """Pre-render focused solo-direction subtree views for clustered ``lineage`` trees with 2..12 directions."""
+    data = panel.get("data")
+    if not isinstance(data, Mapping) or not data.get("cluster_lanes"):
+        return []
+    raw_lanes = [dict(ln) for ln in (data.get("lanes") or ()) if isinstance(ln, Mapping) and ln.get("id")]
+    raw_nodes = [dict(n) for n in (data.get("nodes") or ()) if isinstance(n, Mapping) and n.get("id")]
+    if len(raw_nodes) > 240:
+        return []
+
+    by_id = {str(n["id"]): n for n in raw_nodes}
+    origin_lane_ids: set[str] = set()
+    for ln in raw_lanes:
+        lid = str(ln["id"])
+        ln_nodes = [n for n in raw_nodes if str(n.get("lane") or "") == lid]
+        if ln_nodes and all(n.get("parent") is None and int(n.get("gen") or 0) == 0 for n in ln_nodes):
+            origin_lane_ids.add(lid)
+
+    dir_lanes = [ln for ln in raw_lanes if str(ln["id"]) not in origin_lane_ids]
+    if not (2 <= len(dir_lanes) <= 12):
+        return []
+
+    best = data.get("best")
+    out: list[dict[str, Any]] = []
+    for ln in dir_lanes:
+        lid = str(ln["id"])
+        own = [n for n in raw_nodes if str(n.get("lane") or "") == lid]
+        if not own:
+            continue
+        keep_ids = {str(n["id"]) for n in own}
+        for n in own:
+            cur = str(n.get("parent") or "")
+            seen_anc: set[str] = set()
+            while cur and cur in by_id and cur not in seen_anc:
+                seen_anc.add(cur)
+                keep_ids.add(cur)
+                cur = str(by_id[cur].get("parent") or "")
+
+        sub_nodes: list[dict[str, Any]] = []
+        for n in raw_nodes:
+            nid = str(n["id"])
+            if nid not in keep_ids:
+                continue
+            copy_n = dict(n)
+            if copy_n.get("insp"):
+                copy_n["insp"] = [x for x in copy_n["insp"] if str(x) in keep_ids]
+            sub_nodes.append(copy_n)
+
+        used_lids = {str(n.get("lane") or "") for n in sub_nodes}
+        sub_lanes = [dict(x) for x in raw_lanes if str(x["id"]) in used_lids]
+        sub_data: dict[str, Any] = {"lanes": sub_lanes, "nodes": sub_nodes, "cluster_lanes": True}
+        if best and str(best) in keep_ids:
+            sub_data["best"] = best
+        if data.get("col_label") is not None:
+            sub_data["col_label"] = data["col_label"]
+        sub_panel = {"id": f"{panel.get('id', 'lineage')}:lane:{lid}", "type": PanelType.LINEAGE, "data": sub_data}
+        svg_html, legend_html = process_drawing(sub_panel, width)
+        out.append(
+            {
+                "id": lid,
+                "label": str(ln.get("label") or lid),
+                "role": str(ln.get("role") or ""),
+                "count": len(own),
+                "svg_html": svg_html,
+                "size": _svg_units(svg_html),
+                "legend_html": legend_html,
+            }
+        )
+    return out if len(out) >= 2 else []
+
+
 def _lineage_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """The canvas and the overview strip for a ``lineage`` panel: the candidates tried so far."""
     data = panel["data"]
@@ -224,13 +323,21 @@ def _lineage_canvas(panel: Mapping[str, Any], width: int) -> tuple[dict[str, Any
     # A node a method marks ``clickable: false`` is no candidate (the start node of a tree): not counted
     candidates = [n for n in nodes if n.get("clickable") is not False]
     best = data.get("best")
+    lane_views = _lineage_lane_views(panel, width)
+    milestones = _canvas_milestones(data)
+    extra: dict[str, Any] = {"best": best}
+    if lane_views:
+        extra["lane_views"] = lane_views
+        extra["all_lanes_label"] = str(data.get("all_lanes_label") or "全部方向")
+    if milestones:
+        extra["milestones"] = milestones
     canvas = _canvas(
         "lineage",
         str(panel.get("title") or "候选树"),
         _lineage_now_label(candidates, best, nodes),
         process_drawing(panel, width),
         [_canvas_node(n) for n in nodes],
-        best=best,
+        **extra,
     )
     # A node's name says what it set out to do; the bare id is only the fallback
     strip = [

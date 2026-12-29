@@ -507,37 +507,18 @@ def _cand_node_metrics(
     return out[:8]
 
 
-def _cand_badges(
-    cand: Mapping[str, Any],
-    m0: Mapping[str, Any] | None,
-    *,
-    m_dir: str,
-    m_scale: str,
-) -> list[str]:
+def _cand_badges(cand: Mapping[str, Any], *, direction_id: str = "") -> list[str]:
     mode = str(cand.get("mode") or "genesis")
-    badges: list[str] = [_MODE_SHORT.get(mode, "白盒")]
-    if cand.get("is_micro_tweak"):
-        badges.append("微调 · 停止深化" if cand.get("basin_exhausted") else "微调 · 可深化")
-    is_db = _is_db_scale(m_scale)
-    has_te = _split_raw(cand, "test") is not None
-    sp = "test" if has_te else "valid"
-    prefix = "T:" if has_te else "V:"
-
-    if is_db:
-        db_v = _split_db(cand, sp, m_scale)
-        if db_v is not None:
-            badges.append(f"{prefix}{db_v:.2f}dB")
-    else:
-        rv = _split_raw(cand, sp)
-        if rv is not None:
-            badges.append(f"{prefix}{_fmt_num(rv, 3)}")
-
-    g_v = _split_gain_vs_m0(cand, m0, sp, m_dir=m_dir, m_scale=m_scale)
-    if g_v is not None:
-        badges.append(f"{g_v:+.2f}dB" if is_db else f"Δ{g_v:+.3g}")
-
+    badges: list[str] = []
+    if direction_id and direction_id != "boot":
+        badges.append(direction_id)
+    badges.append(_MODE_SHORT.get(mode, "白盒"))
     if cand.get("n_white_params") is not None:
         badges.append(f"{int(cand['n_white_params'])}常数")
+    if cand.get("is_breakthrough"):
+        badges.append("突破")
+    elif cand.get("is_micro_tweak"):
+        badges.append("微调止深" if cand.get("basin_exhausted") else "微调可深")
     return badges[:4]
 
 
@@ -554,6 +535,8 @@ def _cand_summary_line(
         err = cand.get("error_hint") or "未通过核验或评测"
         return _clip(f"已拦截: {err}", 84)
     if n_state != "done" or not scoring.is_num(cand.get("raw_metric")):
+        if str(cand.get("id") or "") == "M000":
+            return "参考神经网络三集基线评测中…"
         stg = _cand_stage_info(str(cand.get("stage") or "proposed"))["label"]
         eq = str(cand.get("equation_summary") or cand.get("rationale") or "")
         return _clip(f"{stg} · {eq}" if eq else stg, 84)
@@ -572,82 +555,40 @@ def _cand_summary_line(
     return _clip(f"Valid {val_s}{g_txt}", 88)
 
 
-def _boot_group_nodes_edges(
+def _orchestration_milestones(
     state: Mapping[str, Any],
     *,
     m_name: str,
     m_dir: str,
     m_scale: str,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    grp = {
-        "id": "grp_boot",
-        "label": "Stage-0 机理勘察 · 参考神经网络基线 M000 · Critic 审视里程碑",
-        "kind": "phase",
-        "layout": "flow",
-    }
+) -> list[dict[str, Any]]:
+    """Build lightweight header milestone capsules for Stage-0 Scout and Critic reviews (R01, R02...)."""
     has_contract = bool(state.get("contract"))
     phase = str(state.get("phase") or "boot")
     scout_state = "done" if (has_contract or phase not in ("boot", "scout")) else "running"
     n_dirs = len(state.get("direction_order") or ())
     repairs = int((state.get("seq") or {}).get("scout_repairs") or 0)
-
-    scout_node: dict[str, Any] = {
-        "id": "scout",
-        "group": "grp_boot",
-        "kind": "step",
-        "state": scout_state,
-        "label": "Stage-0 勘察",
-        "name": "Stage-0 仓库契约与神经网络误差解剖",
-        "summary": (
-            f"指标 {m_name} ({m_dir}, {m_scale}) · 开辟 {n_dirs} 条正交方向"
-            if scout_state == "done"
-            else "正在勘察评测契约、训练集物理统计特征与神经网络残差…"
-        ),
-        "badges": ["契约解剖", f"{m_name}({m_dir})"] + ([f"自愈×{repairs}"] if repairs > 0 else []),
-        "ref": {"name": "scout"},
-    }
-
-    m0 = st.baseline_cand(state)
-    is_db = _is_db_scale(m_scale)
-    if isinstance(m0, Mapping):
-        m0_stg = str(m0.get("stage") or "running")
-        m0_state = "done" if scoring.is_num(m0.get("raw_metric")) else _cand_node_state(m0_stg)
-    else:
-        m0_state = "running" if has_contract else "pending"
-
-    m0_te = _split_db(m0, "test", m_scale) if is_db else _split_raw(m0, "test")
-    m0_va = _split_db(m0, "valid", m_scale) if is_db else _split_raw(m0, "valid")
-    if m0_te is not None:
-        te_s = _fmt_db(m0_te) if is_db else _fmt_num(m0_te)
-        va_s = _fmt_db(m0_va) if is_db else _fmt_num(m0_va)
-        m0_sum = f"Test={te_s} · Valid={va_s}"
-        m0_b = [f"T:{m0_te:.2f}dB" if is_db else f"T:{_fmt_num(m0_te, 3)}"]
-    elif m0_va is not None:
-        m0_sum = f"Valid={_fmt_db(m0_va) if is_db else _fmt_num(m0_va)}"
-        m0_b = [f"V:{m0_va:.2f}dB" if is_db else f"V:{_fmt_num(m0_va, 3)}"]
-    else:
-        m0_sum = "参考神经网络三集基线评测中…" if has_contract else "等待 Scout 确认评测入口"
-        m0_b = []
-
-    m0_node: dict[str, Any] = {
-        "id": "M000",
-        "group": "grp_boot",
-        "kind": "start",
-        "state": m0_state,
-        "clickable": True,
-        "label": "M000 神经网络",
-        "name": "M000 · 参考神经网络基线 (Reference NN)",
-        "summary": m0_sum,
-        "badges": ["神经网络基线", *m0_b],
-        "ref": {"meta": {"cand": "M000"}},
-    }
-    m0_metrics = _cand_node_metrics(m0 or {"id": "M000"}, None, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
-    if m0_metrics:
-        m0_node["metrics"] = m0_metrics
-
-    nodes: list[dict[str, Any]] = [scout_node, m0_node]
-    edges: list[dict[str, Any]] = [{"from": "scout", "to": "M000", "kind": "flow"}]
-    tail_id = "M000"
+    scout_det_parts: list[str] = []
+    if scout_state == "done" and n_dirs > 0:
+        scout_det_parts.append(f"辟{n_dirs}向")
+    if repairs > 0:
+        scout_det_parts.append(f"自愈×{repairs}")
+    scout_title = (
+        f"Stage-0 仓库契约与神经网络误差解剖 · 指标 {m_name} ({m_dir}, {m_scale}) · 开辟 {n_dirs} 条正交方向"
+        if scout_state == "done"
+        else "Stage-0 正在勘察评测契约、训练集物理统计特征与神经网络残差…"
+    )
+    milestones: list[dict[str, Any]] = [
+        {
+            "id": "scout",
+            "label": "Stage-0 勘察",
+            "detail": " · ".join(scout_det_parts),
+            "state": scout_state,
+            "kind": "scout",
+            "title": scout_title,
+            "ref": {"name": "scout"},
+        }
+    ]
 
     for idx, cr in enumerate(state.get("critic_runs") or (), start=1):
         cr_map = cr if isinstance(cr, Mapping) else {"summary": str(cr)}
@@ -659,34 +600,29 @@ def _boot_group_nodes_edges(
         ev_at = cr_map.get("eval_seq") or cr_map.get("at_eval")
         ret_n = len(cr_map.get("retired_directions") or cr_map.get("retired") or ())
         new_n = len(cr_map.get("new_directions") or cr_map.get("spawned") or ())
-        c_badges = ["Critic审视"]
+        det_parts: list[str] = []
         if ev_at is not None:
-            c_badges.append(f"Eval#{ev_at}")
+            det_parts.append(f"Eval#{ev_at}")
         if ret_n or new_n:
-            c_badges.append(f"汰{ret_n}/辟{new_n}")
+            det_parts.append(f"汰{ret_n}/辟{new_n}")
         cr_txt = (
             cr_map.get("summary")
             or cr_map.get("reason")
             or cr_map.get("trigger_reason")
             or "审计停滞盆地并挖掘正交新方向"
         )
-        nodes.append(
+        milestones.append(
             {
                 "id": rid,
-                "group": "grp_boot",
-                "kind": "gate",
+                "label": f"{rid} 审视",
+                "detail": " · ".join(det_parts),
                 "state": cr_state,
-                "label": f"{rid} 瓶颈审视",
-                "name": f"{rid} · Critic 残差审计与方向重塑",
-                "summary": _clip(cr_txt, 84),
-                "badges": c_badges[:4],
+                "kind": "critic",
+                "title": f"{rid} · Critic 残差审计与方向重塑：{_clip(cr_txt, 96)}",
                 "ref": {"meta": {"critic": rid}},
             }
         )
-        edges.append({"from": tail_id, "to": rid, "kind": "flow"})
-        tail_id = rid
-
-    return grp, nodes, edges
+    return milestones
 
 
 def _cand_quality_map(done_wb: Sequence[Mapping[str, Any]], *, champ_id: str, m_dir: str) -> dict[str, float]:
@@ -719,148 +655,84 @@ def _cand_outcome(cand: Mapping[str, Any], cid: str, *, n_state: str, champ_id: 
     return ""
 
 
-def _init_search_lane_groups(
-    state: Mapping[str, Any],
-    dir_order: Sequence[str],
-) -> tuple[list[dict[str, Any]], set[str]]:
+_TREE_COL_LABELS: Final[list[str]] = [
+    "G0 基线根节点",
+    "G1 创生 / 跳框",
+    "G2 深化 / 融合",
+    "G3 二阶深化",
+    "G4 三阶深化",
+    "G5 四阶深化",
+]
+
+
+def _tree_direction_lanes(state: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     dirs = state.get("directions") or {}
-    groups: list[dict[str, Any]] = []
-    lane_ids: set[str] = set()
-    if not dir_order:
-        return groups, lane_ids
-    groups.append(
-        {
-            "id": "grp_search",
-            "label": "多方向正交纯白盒演化泳道（单节点精修配额锁 + 干净基线跳框重构）",
-            "kind": "phase",
-            "layout": "lanes",
-        }
-    )
+    dir_order = [did for did in (state.get("direction_order") or ()) if did in dirs]
+    lanes: list[dict[str, Any]] = [{"id": "boot", "label": "M000 参考神经网络", "role": "baseline"}]
     for did in dir_order:
         d = dirs[did]
         retired = d.get("status") == "retired"
+        short_lbl = _clip(d.get("short") or d.get("title") or did, 14)
+        full_title = _clip(d.get("title") or d.get("short") or did, 26)
         epist = _EPIST_SHORT.get(str(d.get("epistemology") or ""), "正交探索")
-        status_tag = " [已淘汰局部最优]" if retired else f" [{epist} · {d.get('family', 'whitebox')}]"
-        lid = f"lane_{did}"
-        lane_ids.add(lid)
-        groups.append(
+        fam = str(d.get("family") or "").strip()
+        meta = "已淘汰局部最优" if retired else (f"{epist} · {fam}" if fam and fam != "whitebox" else epist)
+        lanes.append(
             {
-                "id": lid,
-                "parent": "grp_search",
-                "label": f"{did} · {d.get('title') or d.get('short') or did}{status_tag}",
-                "kind": "lane",
-                "layout": "generations",
+                "id": did,
+                "label": f"{did} · {short_lbl}{' [淘汰]' if retired else ''}",
+                "header": f"{did} · {full_title}",
+                "meta": meta,
                 "role": _direction_role(state, did),
             }
         )
-    return groups, lane_ids
+    return lanes, dir_order
 
 
-def _search_lanes_nodes_edges(
+def _m000_tree_node(
     state: Mapping[str, Any],
+    m0: Mapping[str, Any] | None,
     *,
-    champ_id: str,
     m_name: str,
     m_dir: str,
     m_scale: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    dirs = state.get("directions") or {}
-    dir_order = [did for did in (state.get("direction_order") or ()) if did in dirs]
-    cands = state.get("candidates") or {}
-    m0 = st.baseline_cand(state)
-    done_wb = st.evaluated_whitebox_cands(state)
-    qual_map = _cand_quality_map(done_wb, champ_id=champ_id, m_dir=m_dir)
-    elite_ids = {str(v) for v in (state.get("map_elites") or {}).values() if v}
-
-    groups, lane_ids = _init_search_lane_groups(state, dir_order)
-    nodes: list[dict[str, Any]] = []
-    edges: list[dict[str, Any]] = []
-    gens: dict[str, int] = {}
-    sib_counts: dict[tuple[str, str], int] = {}
-
-    for raw_cid in state.get("cand_order") or ():
-        cid = str(raw_cid)
-        if cid == "M000" or cid not in cands:
-            continue
-        c = cands[cid]
-        did = str(c.get("direction_id") or (dir_order[0] if dir_order else ""))
-        lid = f"lane_{did}"
-        if lid not in lane_ids:
-            if not groups:
-                groups.append({"id": "grp_search", "label": "多方向纯白盒探索泳道", "kind": "phase", "layout": "lanes"})
-            lane_ids.add(lid)
-            groups.append(
-                {
-                    "id": lid,
-                    "parent": "grp_search",
-                    "label": f"{did or 'D00'} · 正交白盒探索方向",
-                    "kind": "lane",
-                    "layout": "generations",
-                    "role": _direction_role(state, did),
-                }
-            )
-
-        mode = str(c.get("mode") or "genesis")
-        p_id = str(c.get("parent") or c.get("git_parent") or c.get("logical_parent") or "M000")
-        same_lane_parent = (
-            mode in ("deepen", "synthesis")
-            and p_id != "M000"
-            and p_id in cands
-            and str(cands[p_id].get("direction_id") or "") == did
-        )
-        gen = (gens.get(p_id, 0) + 1) if same_lane_parent else 0
-        gens[cid] = gen
-        sib_key = (lid, p_id if same_lane_parent else "ROOT")
-        sib_counts[sib_key] = sib_counts.get(sib_key, 0) + 1
-
-        stage_str = str(c.get("stage") or "proposed")
-        n_state = _cand_node_state(stage_str)
-        stg_info = _cand_stage_info(stage_str)
-        outcome = _cand_outcome(c, cid, n_state=n_state, champ_id=champ_id, elite_ids=elite_ids)
-        tag = st.clean_tag(c.get("change_tag") or c.get("paradigm_family"), fallback=cid, max_len=20)
-
-        node: dict[str, Any] = {
-            "id": cid,
-            "group": lid,
-            "kind": "candidate",
-            "state": n_state,
-            "gen": gen,
-            "order": sib_counts[sib_key],
-            "quality": qual_map.get(cid),
-            "label": cid,
-            "name": f"{cid} · {tag}",
-            "summary": _cand_summary_line(c, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale),
-            "badges": _cand_badges(c, m0, m_dir=m_dir, m_scale=m_scale),
-            "stage": stg_info,
-            "ref": {"meta": {"cand": cid}},
-        }
-        if outcome:
-            node["outcome"] = outcome
-        if n_state == "running":
-            node["activity"] = stg_info["label"]
-        metrics = _cand_node_metrics(c, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
-        if metrics:
-            node["metrics"] = metrics
-        nodes.append(node)
-
-        if mode in ("genesis", "paradigm_leap") or p_id == "M000":
-            edges.append({"from": "M000", "to": cid, "kind": "spawn"})
-            log_p = str(c.get("logical_parent") or "")
-            if mode == "paradigm_leap" and log_p and log_p not in ("M000", cid):
-                edges.append({"from": log_p, "to": cid, "kind": "ref"})
-        elif p_id != cid:
-            edges.append({"from": p_id, "to": cid, "kind": "parent"})
-
-        edge_k = "merge" if mode == "synthesis" else "ref"
-        for insp in c.get("inspired_by") or ():
-            iid = str(insp)
-            if iid and iid not in (cid, p_id):
-                edges.append({"from": iid, "to": cid, "kind": edge_k})
-
-    return groups, nodes, edges
+) -> dict[str, Any]:
+    has_contract = bool(state.get("contract"))
+    m0_state = (
+        ("done" if scoring.is_num(m0.get("raw_metric")) else _cand_node_state(str(m0.get("stage") or "running")))
+        if isinstance(m0, Mapping)
+        else ("running" if has_contract else "pending")
+    )
+    m0_badges = ["神经网络基线"]
+    if isinstance(m0, Mapping) and m0.get("n_neural_params"):
+        m0_badges.append(f"{int(m0['n_neural_params'])}参数")
+    m0_sum = (
+        _cand_summary_line(m0, None, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
+        if isinstance(m0, Mapping) and scoring.is_num(m0.get("raw_metric"))
+        else ("参考神经网络三集基线评测中…" if has_contract else "等待 Scout 确认评测入口")
+    )
+    m0_entry: dict[str, Any] = {
+        "id": "M000",
+        "label": "M000",
+        "name": "M000 · 参考神经网络",
+        "summary": m0_sum,
+        "gen": 0,
+        "lane": "boot",
+        "parent": None,
+        "order": 1,
+        "quality": None,
+        "state": m0_state,
+        "badges": m0_badges,
+        "insp": [],
+        "ref": {"meta": {"cand": "M000"}},
+    }
+    m0_metrics = _cand_node_metrics(m0 or {"id": "M000"}, None, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
+    if m0_metrics:
+        m0_entry["metrics"] = m0_metrics
+    return m0_entry
 
 
-def _lineage_view_data(
+def _tree_view_data(
     state: Mapping[str, Any],
     *,
     champ_id: str,
@@ -868,40 +740,9 @@ def _lineage_view_data(
     m_dir: str,
     m_scale: str,
 ) -> dict[str, Any]:
-    dirs = state.get("directions") or {}
-    dir_order = [did for did in (state.get("direction_order") or ()) if did in dirs]
-    lanes: list[dict[str, Any]] = [{"id": "boot", "label": "M000 参考神经网络", "role": "baseline"}]
-    for did in dir_order:
-        d = dirs[did]
-        ret = " [淘汰]" if d.get("status") == "retired" else ""
-        lanes.append({"id": did, "label": f"{did} · {d.get('short') or did}{ret}", "role": _direction_role(state, did)})
-
+    lanes, dir_order = _tree_direction_lanes(state)
     m0 = st.baseline_cand(state)
-    has_contract = bool(state.get("contract"))
-    m0_state = (
-        ("done" if scoring.is_num(m0.get("raw_metric")) else _cand_node_state(str(m0.get("stage") or "running")))
-        if isinstance(m0, Mapping)
-        else ("running" if has_contract else "pending")
-    )
-    nodes: list[dict[str, Any]] = [
-        {
-            "id": "M000",
-            "label": "M000",
-            "name": "M000 · 参考神经网络基线",
-            "summary": _cand_summary_line(
-                m0 or {"id": "M000", "stage": m0_state}, None, m_name=m_name, m_dir=m_dir, m_scale=m_scale
-            ),
-            "gen": 0,
-            "lane": "boot",
-            "parent": None,
-            "order": 1,
-            "quality": None,
-            "state": m0_state,
-            "badges": ["神经网络基线"],
-            "insp": [],
-            "ref": {"meta": {"cand": "M000"}},
-        }
-    ]
+    nodes: list[dict[str, Any]] = [_m000_tree_node(state, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale)]
 
     cands = state.get("candidates") or {}
     done_wb = st.evaluated_whitebox_cands(state)
@@ -916,9 +757,17 @@ def _lineage_view_data(
         if cid == "M000" or cid not in cands or cid in seen_ids:
             continue
         c = cands[cid]
-        did = str(c.get("direction_id") or "boot")
+        did = str(c.get("direction_id") or (dir_order[0] if dir_order else "D01"))
         if not any(ln["id"] == did for ln in lanes):
-            lanes.append({"id": did, "label": did, "role": _direction_role(state, did)})
+            lanes.append(
+                {
+                    "id": did,
+                    "label": f"{did} · 正交探索",
+                    "header": f"{did} · 正交白盒探索方向",
+                    "meta": "正交探索",
+                    "role": _direction_role(state, did),
+                }
+            )
         mode = str(c.get("mode") or "genesis")
         raw_p = str(c.get("parent") or c.get("git_parent") or c.get("logical_parent") or "M000")
         parent_id = "M000" if (mode in ("genesis", "paradigm_leap") or raw_p not in seen_ids) else raw_p
@@ -929,6 +778,7 @@ def _lineage_view_data(
 
         stage_str = str(c.get("stage") or "proposed")
         n_state = _cand_node_state(stage_str)
+        stg_info = _cand_stage_info(stage_str)
         outcome = _cand_outcome(c, cid, n_state=n_state, champ_id=champ_id, elite_ids=elite_ids)
         tag = st.clean_tag(c.get("change_tag") or c.get("paradigm_family"), fallback=cid, max_len=20)
         insp = [str(x) for x in (c.get("inspired_by") or ()) if str(x) in cands and str(x) != cid]
@@ -943,62 +793,46 @@ def _lineage_view_data(
             "order": order_by_parent[parent_id],
             "quality": qual_map.get(cid),
             "state": n_state,
-            "badges": _cand_badges(c, m0, m_dir=m_dir, m_scale=m_scale),
+            "badges": _cand_badges(c, direction_id=did),
             "insp": insp,
-            "stage": _cand_stage_info(stage_str),
+            "stage": stg_info,
             "ref": {"meta": {"cand": cid}},
         }
         if outcome:
             entry["outcome"] = outcome
+        if n_state == "running":
+            entry["activity"] = stg_info["label"]
         metrics = _cand_node_metrics(c, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
         if metrics:
             entry["metrics"] = metrics
         nodes.append(entry)
 
-    data: dict[str, Any] = {"lanes": lanes, "nodes": nodes, "col_label": "演化第 {g} 代"}
+    data: dict[str, Any] = {
+        "lanes": lanes,
+        "nodes": nodes,
+        "cluster_lanes": True,
+        "all_lanes_label": "全部方向",
+        "milestones": _orchestration_milestones(state, m_name=m_name, m_dir=m_dir, m_scale=m_scale),
+        "col_label": _TREE_COL_LABELS,
+    }
     if champ_id and champ_id in seen_ids:
         data["best"] = champ_id
     return data
 
 
 def _graph_panel(state: Mapping[str, Any]) -> dict[str, Any]:
-    """Build interactive swimlane ``graph`` (no ``place`` -> mounts as ``process_canvas``) + ``lineage`` tab."""
+    """Build single-root direction-clustered evolutionary ``lineage`` tree (mounts as ``process_canvas``)."""
     m_name, m_dir, m_scale = st.resolved_metric_info(state)
     champ = st.authoritative_champion_cand(state)
     champ_id = str(champ["id"]) if champ else ""
-
-    boot_grp, boot_nodes, boot_edges = _boot_group_nodes_edges(state, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
-    s_groups, s_nodes, s_edges = _search_lanes_nodes_edges(
-        state, champ_id=champ_id, m_name=m_name, m_dir=m_dir, m_scale=m_scale
-    )
-
-    groups = [boot_grp, *s_groups]
-    nodes = [*boot_nodes, *s_nodes]
-    valid_ep = {str(g["id"]) for g in groups} | {str(n["id"]) for n in nodes}
-    seen_e: set[tuple[str, str, str]] = set()
-    clean_edges: list[dict[str, Any]] = []
-    for edge in (*boot_edges, *s_edges):
-        u, v, k = str(edge["from"]), str(edge["to"]), str(edge["kind"])
-        if u in valid_ep and v in valid_ep and u != v and (u, v, k) not in seen_e:
-            seen_e.add((u, v, k))
-            clean_edges.append(edge)
-
-    graph_data: dict[str, Any] = {"groups": groups, "nodes": nodes, "edges": clean_edges}
-    if champ_id and any(n["id"] == champ_id for n in nodes):
-        graph_data["best"] = champ_id
-
-    lineage_data = _lineage_view_data(state, champ_id=champ_id, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
+    tree_data = _tree_view_data(state, champ_id=champ_id, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
     return {
         "id": "xai-graph",
-        "type": "graph",
-        "title": "XAI 多方向正交白盒发散与跳框演化拓扑",
+        "type": "lineage",
+        "title": "XAI 单根多方向白盒演化树",
         "span": 2,
         "height": 420,
-        "data": graph_data,
-        "views": [
-            {"label": "分方向发散演化泳道", "type": "graph", "data": graph_data},
-            {"label": "多谱系演化树 (Lineage)", "type": "lineage", "data": lineage_data},
-        ],
+        "data": tree_data,
     }
 
 

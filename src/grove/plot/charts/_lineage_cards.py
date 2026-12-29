@@ -8,7 +8,7 @@ from typing import Any, Final, NamedTuple
 
 from grove.plot.charts._card import column_label, render_legend
 from grove.plot.charts._numbers import text_px_width
-from grove.plot.charts._svg import esc, svg_circle, svg_open, svg_path, svg_rect, svg_text
+from grove.plot.charts._svg import esc, svg_circle, svg_open, svg_path, svg_rect, svg_text, text_role
 from grove.plot.charts._text import fit_text, wrap_text
 from grove.plot.tokens import token_color
 
@@ -29,8 +29,23 @@ _CARD_NAME_X: float = 30.0  # where a card's name starts, right of its dot
 _CARD_DOT_X: float = 18.0
 _CARD_TOP: float = 14.0
 
+# Extra vertical room (in row units) reserved for direction cluster headers and inter-cluster dividers
+_CLUSTER_HEAD_ROWS: Final[float] = 0.42
+_CLUSTER_GAP_ROWS: Final[float] = 0.24
+
 # Beyond this many nodes a card per node is no longer readable or cheap to draw; the circles stay.
 CARD_NODE_CAP: int = 240
+
+
+class _ClusterBand(NamedTuple):
+    """Vertical span and column start of a direction cluster in a single-root clustered tree."""
+
+    lane: dict[str, Any]
+    first_row: float
+    last_row: float
+    min_gen: int
+    count: int
+    divider_row: float | None
 
 
 def node_text(node: Mapping[str, Any], key: str) -> str:
@@ -114,6 +129,97 @@ def _assign_rows(
             for key in list(rows.keys()):
                 rows[key] -= min_row
     return rows
+
+
+def _origin_lane_ids(nodes: list[dict[str, Any]], raw_lanes: list[dict[str, Any]]) -> tuple[set[str], bool]:
+    """Identify pure single-origin root lanes (gen 0, no parent) and whether any non-origin lane has nodes."""
+    origins: set[str] = set()
+    has_non_origin = False
+    for lane in raw_lanes:
+        lid = str(lane["id"])
+        ln_nodes = [n for n in nodes if str(n.get("lane")) == lid]
+        if not ln_nodes:
+            continue
+        if all(n.get("parent") is None and int(n.get("gen") or 0) == 0 for n in ln_nodes):
+            origins.add(lid)
+        else:
+            has_non_origin = True
+    return origins, has_non_origin
+
+
+def _place_lane_subtree(
+    node: dict[str, Any],
+    lane_id: str,
+    kids: dict[str, list[dict[str, Any]]],
+    rows: dict[str, float],
+    counter: list[float],
+) -> None:
+    """Recursively assign bottom-up rows to ``node``'s subtree within ``lane_id``."""
+    nid = str(node["id"])
+    children = [c for c in kids.get(nid, ()) if str(c.get("lane")) == lane_id]
+    if not children:
+        rows[nid] = counter[0]
+        counter[0] += 1.0
+        return
+    for child in children:
+        _place_lane_subtree(child, lane_id, kids, rows, counter)
+    rows[nid] = (rows[str(children[0]["id"])] + rows[str(children[-1]["id"])]) / 2.0
+
+
+def _assign_clustered_rows(
+    nodes: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    raw_lanes: list[dict[str, Any]],
+    kids: dict[str, list[dict[str, Any]]],
+) -> tuple[dict[str, float], list[_ClusterBand]]:
+    """Assign card rows with vertical breathing room and section bands for each non-root direction lane."""
+    origin_ids, has_non_origin = _origin_lane_ids(nodes, raw_lanes)
+    if not has_non_origin:
+        return _assign_rows(nodes, by_id, raw_lanes, kids), []
+
+    rows: dict[str, float] = {}
+    clusters: list[_ClusterBand] = []
+    counter = [0.0]
+
+    for lane in raw_lanes:
+        lid = str(lane["id"])
+        if lid in origin_ids:
+            continue
+        roots = [
+            n
+            for n in nodes
+            if str(n.get("lane")) == lid and by_id.get(str(n.get("parent") or ""), {}).get("lane") != lid
+        ]
+        if not roots:
+            continue
+        div_row: float | None = (counter[0] + _CLUSTER_GAP_ROWS * 0.45) if clusters else None
+        if clusters:
+            counter[0] += _CLUSTER_GAP_ROWS
+        counter[0] += _CLUSTER_HEAD_ROWS
+        for root in roots:
+            _place_lane_subtree(root, lid, kids, rows, counter)
+        placed = [n for n in nodes if str(n.get("lane")) == lid and str(n["id"]) in rows]
+        if placed:
+            lane_r = [rows[str(n["id"])] for n in placed]
+            min_g = min(int(n.get("gen") or 0) for n in placed)
+            clusters.append(_ClusterBand(lane, min(lane_r), max(lane_r), min_g, len(placed), div_row))
+
+    unplaced_non_origin = (q for q in nodes if str(q["id"]) not in rows and str(q.get("lane")) not in origin_ids)
+    for node in sorted(unplaced_non_origin, key=lambda q: -int(q.get("gen") or 0)):
+        rows[str(node["id"])] = counter[0]
+        counter[0] += 1.0
+
+    for node in nodes:
+        nid = str(node["id"])
+        if nid not in rows:
+            child_rows = [rows[str(c["id"])] for c in kids.get(nid, ()) if str(c["id"]) in rows]
+            if child_rows:
+                rows[nid] = (min(child_rows) + max(child_rows)) / 2.0
+            else:
+                rows[nid] = counter[0]
+                counter[0] += 1.0
+
+    return rows, clusters
 
 
 class _CardContent(NamedTuple):
@@ -391,6 +497,58 @@ def _render_insp_edges(
     return edges, has_insp
 
 
+def _render_cluster_bands(
+    clusters: list[_ClusterBand],
+    lane_tone: Mapping[str, str],
+    *,
+    col_x: Any,
+    row_y: Any,
+    total_w: float,
+) -> list[str]:
+    """Draw lightweight non-boxy direction headers and hair-thin cluster dividers."""
+    out: list[str] = []
+    right_x = total_w - _CARD_MARGIN
+    for band in clusters:
+        lid = str(band.lane["id"])
+        hx = col_x(band.min_gen)
+        tone = lane_tone.get(lid, "dim")
+        t_role = "dim" if tone in ("dim", "faint", "neutral", "baseline") else text_role(tone)
+        out.append(f'<g class="lin-cluster" data-lane-id="{esc(lid)}">')
+        if band.divider_row is not None:
+            dy = row_y(band.divider_row)
+            out.append(
+                svg_path(f"M{hx:.1f},{dy:.1f} H{right_x:.1f}", "ln", role="line-2", sw=1.0, op=0.65, dash="4 4")
+            )
+        hy = row_y(band.first_row) - 11.0
+        out.append(svg_circle(hx + 5.0, hy - 4.0, 3.8, "dot", role=tone, op=0.88))
+
+        raw_head = str(band.lane.get("header") or band.lane.get("label") or lid).strip()
+        raw_meta = str(band.lane.get("meta") or "").strip()
+        count_tag = f"{band.count} 节点"
+        full_suf = f" · {raw_meta} · {count_tag}" if raw_meta else f" · {count_tag}"
+        short_suf = f" · {count_tag}"
+        avail = max(120.0, right_x - (hx + 15.0))
+
+        if text_px_width(raw_head + full_suf, font_px=12.0) <= avail:
+            head_txt, suf_txt = raw_head, full_suf
+        elif text_px_width(raw_head + short_suf, font_px=12.0) <= avail:
+            head_txt, suf_txt = raw_head, short_suf
+        else:
+            suf_txt = short_suf
+            suf_w = text_px_width(suf_txt, font_px=11.5)
+            head_txt = fit_text(raw_head, max(56.0, avail - suf_w - 6.0), font_px=12.0)
+
+        out.append(
+            f'<text x="{hx + 15.0:.1f}" y="{hy:.1f}" class="smeta" text-anchor="start"'
+            f' style="fill:{token_color(t_role)};font-weight:600;font-size:12px">'
+            f"{esc(head_txt)}"
+            f'<tspan style="fill:{token_color("dim")};font-weight:400;font-size:11px">{esc(suf_txt)}</tspan>'
+            f"</text>"
+        )
+        out.append("</g>")
+    return out
+
+
 def render_lineage_cards(
     nodes: list[dict[str, Any]],
     by_id: dict[str, dict[str, Any]],
@@ -405,7 +563,10 @@ def render_lineage_cards(
     card in the drawing.
     """
     best_id = str(data.get("best")) if data.get("best") is not None else None
-    rows = _assign_rows(nodes, by_id, raw_lanes, kids)
+    if data.get("cluster_lanes"):
+        rows, clusters = _assign_clustered_rows(nodes, by_id, raw_lanes, kids)
+    else:
+        rows, clusters = _assign_rows(nodes, by_id, raw_lanes, kids), []
     content_of = {str(node["id"]): _card_content(node, best_id) for node in nodes}
     row_pitch = max(_CARD_ROW, *(_card_height(content.lines) + 10.0 for content in content_of.values()))
     max_gen = max(int(node.get("gen") or 0) for node in nodes)
@@ -425,6 +586,8 @@ def render_lineage_cards(
     out.extend(
         svg_text(col_x(gen) + _CARD_W / 2.0, h - 10.0, column_label(data, gen), "tk") for gen in range(max_gen + 1)
     )
+    if clusters:
+        out.extend(_render_cluster_bands(clusters, lane_tone, col_x=col_x, row_y=row_y, total_w=w))
     insp_edges, has_insp = _render_insp_edges(nodes, by_id, card_box)
     out.extend(insp_edges)
 

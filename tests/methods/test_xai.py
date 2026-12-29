@@ -832,6 +832,22 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
 
     placed = place_panels(panels_list, 920, 452)
     assert placed.process is not None and placed.process["id"] == "xai-graph"
+    assert placed.process["type"] == "lineage"
+    assert placed.process["data"]["cluster_lanes"] is True
+    tree_node_ids = {n["id"] for n in placed.process["data"]["nodes"]}
+    assert "M000" in tree_node_ids and "scout" not in tree_node_ids
+    milestone_ids = [m["id"] for m in placed.process["data"]["milestones"]]
+    assert "scout" in milestone_ids
+
+    from grove.web.canvas import canvas_of_run
+
+    proc_canvas, _ = canvas_of_run(placed, [], width=920, status="finished", status_sentence="已完成")
+    assert proc_canvas["kind"] == "lineage"
+    assert proc_canvas["all_lanes_label"] == "全部方向"
+    assert len(proc_canvas.get("lane_views") or []) >= 2
+    for lv in proc_canvas["lane_views"]:
+        assert 'data-node-id="M000"' in lv["svg_html"]
+    assert any(m["id"] == "scout" for m in proc_canvas.get("milestones") or [])
 
     WebExporter().export_run_archive(run_dir)
     html = (run_dir / "run-page.html").read_text(encoding="utf-8")
@@ -1078,3 +1094,4 @@ def test_scout_registered_commands_are_scoped_to_the_entrypoint(tmp_path):
     for opts in (["--split=test"], ["--split", "test"], [], ["--invalid"]):
         with pytest.raises(ValueError, match="Test"):
             route(["python", str(tmp_path / "score.py"), *opts])
+

@@ -439,7 +439,7 @@
   function tasksUnder(el) {
     let ref = {};
     try {
-      ref = JSON.parse(el.getAttribute("data-ref") || "{}");
+      ref = JSON.parse(el.getAttribute("data-ref") || el.getAttribute("data-canvas-ref") || "{}");
     } catch {
       /* not JSON: there is nothing to match */
     }
@@ -487,7 +487,7 @@
   }
 
   for (const [selector, action] of [
-    [".cv-scale [data-ref]", openCanvasItem],
+    [".cv-scale [data-ref], [data-canvas-ref]", openCanvasItem],
     ["[data-open-node]", openNodeLink],
     ["[data-open-task]", openTaskRow],
     ["[data-back]", () => detail.back()],
