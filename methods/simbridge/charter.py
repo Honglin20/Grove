@@ -8,42 +8,34 @@ from typing import Any
 from . import islands, scoring
 from . import state as st
 
-CHARTER_TEMPLATE = """=== SIMBRIDGE FIRST-PRINCIPLES CHARTER (Resource Maximization · Novelty First) ===
-1. Ultimate Mission (Results Only):
-   Co-evolve **7 Heterogeneous Paradigm Islands** + **Shared Proxy Lab** across `project_dir` and downstream simulation
-   (`sim_dir`: `{sim_dir}` or external simulation Skill):
-   (a) **Pareto Frontier & Unbounded Gain Ceiling**:
-       - Build a rich **Gain-vs-Latency Pareto Frontier** moving toward `{sim_metric}` superiority{case_rule}{lat_rule}.
-         Intermediate latency points are valuable Pareto stepping stones — NEVER block novel structures for not hitting
-         the final latency target in a single step!
-       - `whitebox_algo` & `unconstrained` push the absolute simulation gain ceiling with NO artificial cap!
-   (b) **Trusted Universal Offline Proxy**: Build an offline `Script` or `LLM Skill` Proxy ranking any candidate bundle.
-   (c) **Shared Domain Map & Empirical Archive**: Evolve `{work_dir}/commons/domain_background.md` and `bulletin.md`.
-   Cases and simulation definitions are immutable. Analyze code, data and scenarios freely. Use authorized tools.
-   Do not change Grove state, launch subagents, edit cases, stop unrelated jobs or power off machines.
-   User Goal: {goal}
-   Execution / Skills / Cluster / MCP Directives: {exec_notes}
+CHARTER_TEMPLATE = """=== SIMBRIDGE RESEARCH CHARTER ===
+User goal — {goal}
+Execution, skills and MCP — {exec_notes}
+The simulation at {sim_dir}, its scenarios and all cases are read-only. Analyze code, data and results freely.
+Use authorized tools. Never modify Grove state, spawn subagents, touch unrelated jobs or power off machines.
 
-2. Five First-Principles Operating Laws (Principle-Driven Autonomy, NOT Rigid Scripts):
-   - **Law 1 · Bottleneck Zero-Idleness (Simulation 100% Fed)**: Launch at `T=0` with ONLY baseline structure & latency
-     (never wait for `M000` accuracy/sim to start coding!). While neural models train, continuously iterate zero-train
-     `whitebox_algo` & `skip_train` `graybox_hybrid` so precious simulation slots NEVER sit idle; once full-trained
-     neural models arrive, pivot simulation slots to starved neural islands!
-   - **Law 2 · Novelty-First Exploration -> Breakthrough-Gated Refinement**: On structural/algorithmic islands
-     (especially `arch_nas`, `block_fit`, `unconstrained`, `whitebox_algo`, `graybox_hybrid`), **FORBID trivial
-     hyperparameter micro-tweaks** (`lr`, `wd`, `dropout`, minor width nudges) during exploration! Every proposal MUST
-     test a genuinely **novel structural/topological/operator/physical hypothesis**. Micro-refinement / hyperparameter
-     polishing is unlocked ONLY on proven breakthrough parent architectures already on the winning Pareto frontier!
-   - **Law 3 · Live Shared-Cluster Awareness & Elastic Shifting**: Multi-server GPUs/NPUs/`TRAINMCP` are shared and
-     dynamic. Coordinate via `{work_dir}/commons/cluster_status.json` (`cluster_claim.py`): probe before launch, never
-     double-book or crowd colleagues' cards, yield cleanly (`deferred_no_resource`) when full, burst wide speculative
-     trees when cards free up, and shift effort to 0-GPU white-box/Proxy work whenever GPUs are tight!
-   - **Law 4 · GAP-Aware Full-Train & Mid-Run Early-Stop**: Every neural model entering simulation MUST finish 100%
-     Full Train, while `train_runner` kills hopeless collapses early (protecting modified-loss/physical regularizers
-     from Train-to-Sim inversion false-kills, and probing intermediate checkpoints with fast offline Proxies!).
-   - **Law 5 · Opportunity-Cost Adaptive Funnel**: Measure `latency_ms` once (e.g. `mfu-bottlenect`) in `proposal.json`;
-     scale Stage-1 Sentinel -> Stage-2 Full-Sim strictness dynamically with live simulation queue congestion.
-   - Record concise tags (`change_tag`, `delta_vs_base` <= 16 chars, NO '复现 W0003' fluff!) and call `grove_done`.
+Research goals
+- Pursue the highest measured {sim_metric}{case_rule}. White-box algorithms and unconstrained models can
+  independently set the record. Map the gain–latency Pareto frontier{lat_rule}. Latency guides exploration
+  and never vetoes a high-gain design. Use the user's measurement procedure and report latency_ms once.
+- Develop any offline proxy that can shortlist high-gain candidates. Use {train_metric}, data, model behavior
+  or other available offline evidence. Freeze predictions before any simulation, including sentinels.
+  Prioritize prospective top-K recall. Top-1 regret and global rank agreement are diagnostics.
+- Each island advances its own tree. Compare the closest previous or pending idea before every design.
+  Start with a distinct mechanism. When evidence refutes it or progress stalls without a discriminating
+  next test, change the mechanism. Continue a promising line with a reason. No cosmetic parameter sweeps.
+  Refinement requires an unlocked parent. A repair preserves the original experiment.
+
+Execution
+- Return promptly after a submission. While work runs, design independent branches, inspect jobs, repair
+  failures or plan the next useful test. Never wait for another island, M000 or a proxy to finish.
+- Use any compatible authorized GPU, NPU or remote training MCP. Check {work_dir}/commons/cluster_status.json
+  and claim devices without double-booking. Defer cleanly when none are available. Only fully trained neural
+  candidates enter simulation. Consider stage, loss changes and evidence of train-to-sim inversions before
+  early stopping. Confirm a requested cancellation before treating the resource as free.
+- Spend scarce simulation slots on credible gain, frontier coverage or decisive evidence. Record every result.
+  Read {work_dir}/commons/domain_background.md, bulletin.md and the simulation archive at your discretion.
+  Transfer successes or failures across islands only when useful. Keep tags concise and call `grove_done`.
 === END OF CHARTER ==="""
 
 
@@ -55,7 +47,7 @@ def fmt_num(val: Any, digits: int = 4) -> str:
 
 
 def charter_text(state: Mapping[str, Any], work_dir: str) -> str:
-    """Render the top-of-order First-Principles Charter with live metric names, skills/MCP notes, and targets."""
+    """Render the shared research goals and execution boundaries for this run."""
     cfg = state["cfg"]
     plumb = state.get("plumb") or {}
     t_met = plumb.get("train_metric") or cfg.get("train_metric") or "train_metric"
@@ -67,9 +59,9 @@ def charter_text(state: Mapping[str, Any], work_dir: str) -> str:
     lat_rule = ""
     if lat_red > 0.0:
         lt_s = f" (anchor <= {fmt_num(lt)} ms)" if lt is not None else ""
-        lat_rule = f" and target >={lat_red * 100:.0f}% latency drop{lt_s} along the Pareto curve"
+        lat_rule = f" with a {lat_red * 100:.0f}% latency reduction guide{lt_s}"
     case_rule = (
-        " with ALL simulation scenarios/cases >= baseline M000" if cfg.get("require_all_cases_non_regression") else ""
+        " with no case regression against M000" if cfg.get("require_all_cases_non_regression") else ""
     )
     return CHARTER_TEMPLATE.format(
         sim_dir=plumb.get("sim_dir") or cfg.get("sim_dir") or "(via simulation skill / execution_notes)",
@@ -109,14 +101,15 @@ def _proxy_lines(state: dict[str, Any]) -> list[str]:
     board = st.refresh_proxy_leaderboard(state)
     if not board:
         return ["Active Proxies: 0 registered so far (register under `<work_dir>/lab/proxies/<id>/manifest.json`)."]
-    lines = [f"Active Universal Offline Proxies ({len(board)} registered, ranked by prospective blind accuracy):"]
+    lines = [f"Active offline proxies ({len(board)} registered, prospective high-gain recall first):"]
     for p in board[:6]:
         ps = p.get("stats") or {}
         p_acc = fmt_num(ps.get("prospective_pair_acc"), 3)
         p_pairs = ps.get("prospective_pairs") or [0, 0]
         lines.append(
             f"  * {p['id']} [{p.get('kind', 'script')} · tier={ps.get('tier', 'calibrating')}] {p.get('name', '')}: "
-            f"prospective_n={ps.get('prospective_n', 0)}, blind_win_rate={p_acc} ({p_pairs[0]}/{p_pairs[1]}), "
+            f"prospective_n={ps.get('prospective_n', 0)}, top3_recall={fmt_num(ps.get('top3_recall'), 3)}, "
+            f"top1_regret={fmt_num(ps.get('top1_regret'))}, mixed_pair_acc={p_acc} ({p_pairs[0]}/{p_pairs[1]}), "
             f"prospective_tau={fmt_num(ps.get('prospective_tau'), 3)}, hist_tau={fmt_num(ps.get('hist_tau'), 3)}"
         )
     return lines
@@ -221,7 +214,7 @@ def situation_text(state: dict[str, Any]) -> str:
     clus = state.get("cluster") or {}
     obs_free = clus.get("observed_free_slots")
     sat_txt = (
-        "SATURATED by shared jobs (shift focus to 0-GPU whitebox_algo / skip_train graybox / Proxy Lab!)"
+        "last placement deferred, continue independent work while probing other compatible resources"
         if clus.get("saturated")
         else (
             f"~{obs_free} free accelerator devices observed"
@@ -230,16 +223,12 @@ def situation_text(state: dict[str, Any]) -> str:
         )
     )
     sim_state_txt = (
-        "IDLE (0 jobs in simulation! Immediately feed zero-train whitebox_algo / graybox_hybrid or ready models!)"
+        "IDLE (consider the most informative ready experiment)"
         if not in_sim and not state.get("wb_sim_busy")
         else f"ACTIVE ({len(in_sim)} in gate/sim/analysis: {in_sim})"
     )
     bt_models = [m["id"] for m in st.breakthrough_models(state)]
-    nov_txt = (
-        f"Breakthrough parents unlocked for refinement: {bt_models} (other branches MUST explore NOVEL structures!)"
-        if bt_models
-        else "STRICT NOVELTY PHASE — zero breakthrough parents yet; pure hyperparameter/minor tweaks are FORBIDDEN!"
-    )
+    nov_txt = f"Parents eligible for refinement by evidence: {bt_models or 'none'}. Check whether refinement is useful."
     lines.append(f"Live Resource & Novelty Regime: SimPipe={sim_state_txt} | TrainCluster={sat_txt} | {nov_txt}")
 
     dom = state.get("domain_bg") or {}

@@ -93,6 +93,15 @@ def pairwise_concordance(xs: Sequence[float], ys: Sequence[float]) -> tuple[floa
     return ((conc / total) if total > 0 else None), conc, total
 
 
+def _top_weights(values: Sequence[float], k: int) -> list[float]:
+    """Selection probability for each item when ties at the cutoff are broken uniformly."""
+    cutoff = sorted(values, reverse=True)[k - 1]
+    above = sum(v > cutoff + 1e-12 for v in values)
+    tied = sum(abs(v - cutoff) <= 1e-12 for v in values)
+    share = (k - above) / tied
+    return [share if abs(v - cutoff) <= 1e-12 else float(v > cutoff) for v in values]
+
+
 def top_k_recall(
     proxy_oriented: Sequence[float],
     sim_oriented: Sequence[float],
@@ -104,9 +113,9 @@ def top_k_recall(
     if n != len(sim_oriented) or n < 2:
         return None
     k_eff = min(max(1, k), max(1, (n + 1) // 2))
-    true_top = {idx for idx, _ in sorted(enumerate(sim_oriented), key=lambda x: (-x[1], x[0]))[:k_eff]}
-    pred_top = {idx for idx, _ in sorted(enumerate(proxy_oriented), key=lambda x: (-x[1], x[0]))[:k_eff]}
-    return len(true_top & pred_top) / float(k_eff)
+    true_top = _top_weights(sim_oriented, k_eff)
+    pred_top = _top_weights(proxy_oriented, k_eff)
+    return sum(t * p for t, p in zip(true_top, pred_top, strict=True)) / k_eff
 
 
 def top_1_regret(
@@ -119,50 +128,25 @@ def top_1_regret(
     if len(proxy_oriented) != len(sim_raw) or not sim_raw:
         return None
     sim_or = [orient(v, sim_direction) for v in sim_raw]
-    best_idx = max(range(len(proxy_oriented)), key=lambda i: (proxy_oriented[i], -i))
-    return max(0.0, max(sim_or) - sim_or[best_idx])
+    best = max(sim_or)
+    weights = _top_weights(proxy_oriented, 1)
+    return sum(w * (best - v) for w, v in zip(weights, sim_or, strict=True))
 
 
 def _prospective_pair_stats(
-    pid: str,
-    p_dir: str,
-    sim_dir: str,
-    sim_models: Sequence[Mapping[str, Any]],
-    scores: Mapping[str, Any],
-) -> tuple[int, float | None, int, int, float | None]:
-    """Evaluate strictly pre-registered prospective blind predictions against prior & subsequent models."""
-    prosp_mids: list[str] = []
+    px: Sequence[float], sy: Sequence[float], preregistered: Sequence[int]
+) -> tuple[float | None, int, int]:
+    """Diagnostic only. An earlier comparison point can have a retrospective score."""
     conc = total = 0
-    prior_mids: list[str] = []
-    by_id = {str(m["id"]): m for m in sim_models}
-    for m in sim_models:
-        mid = str(m["id"])
-        prereg_map = m.get("prereg") or {}
-        has_prereg = isinstance(prereg_map, Mapping) and is_num(prereg_map.get(pid))
-        if has_prereg:
-            prosp_mids.append(mid)
-            p_new = orient(float(prereg_map[pid]), p_dir)
-            s_new = orient(float(m["sim_gain"]), sim_dir)
-            for ref_id in prior_mids:
-                ref_raw = (by_id[ref_id].get("prereg") or {}).get(pid, scores.get(ref_id))
-                if not is_num(ref_raw):
-                    continue
-                dp = p_new - orient(float(ref_raw), p_dir)
-                ds = s_new - orient(float(by_id[ref_id]["sim_gain"]), sim_dir)
-                if abs(dp) > 1e-12 and abs(ds) > 1e-12:
-                    total += 1
-                    if dp * ds > 0.0:
-                        conc += 1
-        if is_num(scores.get(mid)) or has_prereg:
-            prior_mids.append(mid)
-
-    prosp_tau: float | None = None
-    if len(prosp_mids) >= 2:
-        px = [orient(float(by_id[i]["prereg"][pid]), p_dir) for i in prosp_mids]
-        sy = [orient(float(by_id[i]["sim_gain"]), sim_dir) for i in prosp_mids]
-        prosp_tau = kendall_tau(px, sy)
+    for i in preregistered:
+        for j in range(i):
+            dp, ds = px[i] - px[j], sy[i] - sy[j]
+            if abs(dp) > 1e-12 and abs(ds) > 1e-12:
+                total += 1
+                if dp * ds > 0.0:
+                    conc += 1
     pair_acc = (conc / total) if total > 0 else None
-    return len(prosp_mids), pair_acc, conc, total, prosp_tau
+    return pair_acc, conc, total
 
 
 def evaluate_proxy_stats(
@@ -172,38 +156,48 @@ def evaluate_proxy_stats(
     sim_direction: str,
     min_prospective: int = 4,
 ) -> dict[str, Any]:
-    """Compute both retrospective full-pool and strictly prospective pre-registered rank accuracy."""
+    """Use the preregistered shortlist for promotion. Report whole-pool ranks as diagnostics."""
     pid = str(proxy["id"])
     p_dir = str(proxy.get("direction") or "max")
     scores = proxy.get("scores") or {}
-    paired = [
-        (m, float(scores.get(m["id"], (m.get("prereg") or {}).get(pid))))
-        for m in sim_models
-        if is_num(m.get("sim_gain")) and (is_num(scores.get(m["id"])) or is_num((m.get("prereg") or {}).get(pid)))
-    ]
-    px = [orient(sc, p_dir) for _, sc in paired]
-    sy_raw = [float(m["sim_gain"]) for m, _ in paired]
+    px: list[float] = []
+    sy_raw: list[float] = []
+    preregistered: list[int] = []
+    for m in sim_models:
+        if not is_num(m.get("sim_gain")):
+            continue
+        score = (m.get("prereg") or {}).get(pid)
+        if is_num(score):
+            preregistered.append(len(px))
+        else:
+            score = scores.get(m["id"])
+            if not is_num(score):
+                continue
+        px.append(orient(score, p_dir))
+        sy_raw.append(float(m["sim_gain"]))
     sy = [orient(v, sim_direction) for v in sy_raw]
 
     hist_tau = kendall_tau(px, sy)
     hist_rho = spearman_rho(px, sy)
     hist_pair, h_conc, h_tot = pairwise_concordance(px, sy)
-    recall3 = top_k_recall(px, sy, k=3)
-    regret1 = top_1_regret(px, sy_raw, sim_direction=sim_direction)
-    p_n, p_pair, p_conc, p_tot, p_tau = _prospective_pair_stats(pid, p_dir, sim_direction, sim_models, scores)
+    p_n = len(preregistered)
+    p_x = [px[i] for i in preregistered]
+    p_y = [sy[i] for i in preregistered]
+    recall3 = top_k_recall(p_x, p_y, k=3)
+    regret1 = top_1_regret(p_x, p_y, sim_direction="max") if p_n >= 2 else None
+    p_tau = kendall_tau(p_x, p_y)
+    p_pair, p_conc, p_tot = _prospective_pair_stats(px, sy, preregistered)
 
     eff_corr = p_tau if (p_tau is not None and p_n >= 3) else hist_tau
-    if p_n >= max(1, min_prospective) and (
-        (p_tau is not None and p_tau >= 0.65) or (p_pair is not None and p_pair >= 0.8)
-    ):
+    if p_n >= min_prospective and recall3 is not None and recall3 >= 0.8:
         tier = "verified"
-    elif (p_pair is not None and p_pair >= 0.7 and p_n >= 1) or (hist_tau is not None and hist_tau >= 0.6):
+    elif recall3 is not None and recall3 > min(3, (p_n + 1) // 2) / p_n:
         tier = "promising"
     else:
         tier = "calibrating"
 
     return {
-        "evaluated_n": len(paired),
+        "evaluated_n": len(px),
         "hist_tau": hist_tau,
         "hist_spearman": hist_rho,
         "hist_pair_acc": hist_pair,

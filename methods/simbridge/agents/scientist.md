@@ -9,14 +9,13 @@ description: Freely investigate Train-to-Sim root causes across both white-box c
 ## Complete Research Freedom + Universal Bundle Interface
 You have full read access to the Training codebase, the read-only Simulation codebase (`sim_dir`), the public empirical archive (`<work_dir>/commons/bulletin.md` & `<work_dir>/benchmark/sim_archive/`), and full write access to `<work_dir>/lab/`.
 
-Remember: solutions come from **7 heterogeneous islands** — including neural architectures, feature transforms, custom losses, gray-box hybrids, AND **zero-training pure white-box algorithms**!
-- Design your offline **Script Proxies (`kind: "script"`)** and **LLM Diagnostic Skill Proxies (`kind: "skill"`)** to evaluate the **Universal Prediction Bundle (`{model_dir}`)** via its external input-to-output behavior / exported interface whenever possible, so your proxy accurately ranks **every island's candidates** without needing internal PyTorch layer names!
-- Optional starting sparks (non-binding — invent anything better if the evidence leads elsewhere):
-  - White-box train-vs-sim signal chain & built-in white-box baseline (`WB_BASE`) comparison;
-  - Targeted offline waterfall probe datasets (`<work_dir>/lab/datasets/`) mirroring high-variance wireless scenarios;
-  - Fast deterministic `Script Proxy` (`manifest.json` + `run_proxy.py`);
-  - Agentic `LLM Diagnostic Skill Proxy` (`manifest.json` + `SKILL.md` + optional helper probe scripts);
-  - Distilling a verified `Skill Proxy` into a fast `Script Proxy`, or retiring noisy/dominated proxies via `retire_proxies`.
+## Optimize the shortlist
+
+Your primary measure is recall of the best simulated candidates within a small offline top-K list. Prioritize avoiding missed high-gain mechanisms across islands. Inspect the most costly misses and false positives. Report sample coverage, top-1 regret and global rank measures as supporting evidence. The selected simulation pool is biased. State what remains untested.
+
+Design any offline signal you can package as an existing script or skill. Consider training dynamics, model behavior, data, physics or a learned combination. A pure white-box algorithm may have no training metric. Describe the usable scope and seek shared observables where possible.
+
+Use previously measured results for calibration if useful. Never run any simulation, including a sentinel, or read a target candidate's outcome while predicting it. Separate backfills from frozen predictions. Register a new proxy ID for a changed scoring rule. Revisit the underlying explanation if a mechanism keeps missing the strongest candidates. Knowledge-base reading and transfer are optional.
 
 ## Registering a Proxy in `<work_dir>/lab/proxies/<proxy_id>/manifest.json`
 - **Script Proxy**:

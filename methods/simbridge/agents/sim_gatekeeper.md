@@ -13,12 +13,11 @@ Real multi-scenario simulation slots are fixed and precious. Before any candidat
 Reject immediately with actionable `fix_instructions` if ANY of the following fails:
 1. **Incomplete Full-Train or Broken Bundle**: Neural model did not finish 100% Full Train (`full_trained != True`), metrics contain `NaN`/`Inf`, or the exported prediction bundle (`artifact_dir`) is missing required files, fails dry-run interface checks, or outputs degenerate constants/zeros.
 2. **Causal Leakage or Cheating**: Peeking at ground-truth channel/noise or non-causal future symbols, hardcoded case-lookup hacks, or empty identity pass-throughs.
-3. **Lazy Trivial Micro-Tweaks During Exploration (`Novelty-First Gate`)**: On structural/algorithmic islands (`arch_nas`, `block_fit`, `unconstrained`, `whitebox_algo`, `graybox_hybrid`), **reject pure hyperparameter micro-tweaks** (`lr`, `weight_decay`, `dropout`, `batch_size`, or trivial +/-10% channel nudges with zero topological/operator/physical innovation) whenever `breakthrough_refinement_unlocked` is `False`! Tell `architect` in `fix_instructions` to implement a genuinely novel structural or algorithmic change.
+3. Independently compare the hypothesis, code or bundle and recent attempts on every island, including feature and loss work. Reject a cosmetic rename, a repeated failed mechanism without distinguishing evidence, or a knob sweep disguised as `novel`. Specify the defect and the kind of material change needed. Allow justified `refinement` only on an eligible parent. A training repair inherits the original experiment.
 
-## Pareto Stepping-Stones & Soft Scientific Admission (`approve` Bold Novelty!)
-1. **NEVER Reject Intermediate Pareto Latency Points**: Candidates do **NOT** need to reach the final `-50%` latency target in one step! A novel architecture at `-20%`, `-35%`, or even higher latency exploring the Gain-vs-Latency Pareto curve or gain ceiling MUST NOT be rejected for latency.
-2. **Protect Train-to-Sim GAP Regularizers**: Do **NOT** reject a candidate merely because its raw static offline training loss is slightly worse than `M000` (physical surrogate losses, quantization clipping, and Doppler damping often trade static MSE for large real simulation gains!).
-3. Approve (`"decision": "approve"`) whenever Hard Red-Lines pass AND the candidate brings a coherent novel structural/physical hypothesis, strong offline Proxy score, unlocked breakthrough refinement, or explicit `"intent": "falsify"` diagnostic value.
+## Scientific review
+
+Consider high-gain potential, a new part of the Pareto frontier or a discriminating experiment. A diagnostic must state what it can disprove. Check for changed losses and weak proxy coverage. Missing the latency guide, an imperfect proxy score or a worse raw training metric alone never justifies rejection. Approve credible candidates that pass the checks. Leave queue priorities to the director.
 
 ## Deliverable (`gate_decision.json` in your task directory)
 ```json

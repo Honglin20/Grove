@@ -485,6 +485,7 @@ def test_scoring_correlations_inversions_and_prospective_tiers() -> None:
     st_retro = scoring.evaluate_proxy_stats(p_retro, sim_models, sim_direction="max", min_prospective=2)
     assert st_retro["hist_tau"] == pytest.approx(1.0)
     assert st_retro["prospective_n"] == 0
+    assert st_retro["top3_recall"] is None and st_retro["top1_regret"] is None
     assert st_retro["tier"] != "verified"
 
     p_true = {
@@ -499,7 +500,55 @@ def test_scoring_correlations_inversions_and_prospective_tiers() -> None:
     assert st_true["tier"] == "verified"
 
 
-def test_islands_tree_search_speculative_branching_and_fair_sim_scheduling() -> None:
+def test_proxy_shortlist_uses_only_frozen_predictions_and_handles_ties() -> None:
+    scoring = _load_sub("scoring")
+    sims = [{"id": str(i), "sim_gain": i} for i in range(6)]
+    sims.extend({"id": str(i), "sim_gain": i, "prereg": {"P": 23 - i}} for i in range(10, 14))
+    # Backfill looks perfect and all 24 old-vs-new pairs agree, but every new-vs-new pair is wrong.
+    p = {"id": "P", "scores": {m["id"]: m["sim_gain"] for m in sims}}
+    stats = scoring.evaluate_proxy_stats(p, sims, sim_direction="max")
+    assert stats["prospective_pair_acc"] == pytest.approx(24 / 30)
+    assert stats["prospective_tau"] == -1
+    assert stats["top3_recall"] == 0 and stats["top1_regret"] == 3
+    assert stats["tier"] == "calibrating"
+
+    # A constant predictor cannot get a perfect shortlist through input order.
+    tied = [{"id": str(i), "sim_gain": i, "prereg": {"P": 0}} for i in range(4)]
+    for batch in (tied, tied[::-1]):
+        stats = scoring.evaluate_proxy_stats(p, batch, sim_direction="min")
+        assert stats["top3_recall"] == pytest.approx(0.5)
+        assert stats["top1_regret"] == pytest.approx(1.5)
+        assert stats["tier"] != "verified"
+    assert scoring.top_k_recall([4, 3, 2, 1], [4, 3, 3, 1]) == pytest.approx(0.75)
+
+
+def test_proxy_shortlist_beats_global_correlation_without_overriding_explicit_stop_target() -> None:
+    st = _load_sub("state")
+    sims = [
+        {
+            "id": str(i),
+            "stage": "simulated",
+            "sim_gain": i,
+            "prereg": {"head": head, "rank": rank},
+        }
+        for i, (head, rank) in enumerate(zip([2, 1, 0, 7, 6, 5, 4, 3], [0, 1, 3, 2, 4, 5, 6, 7], strict=True))
+    ]
+    state = {
+        "cfg": {"sim_direction": "min", "min_prospective_trials": 4, "target_rank_corr": 0.8, "min_verified_models": 4},
+        "models": {m["id"]: m for m in sims},
+        "model_order": [m["id"] for m in sims],
+        "proxies": {pid: {"id": pid, "direction": "min"} for pid in ("rank", "head")},
+        "proxy_order": ["rank", "head"],
+    }
+    best, other = st.refresh_proxy_leaderboard(state)
+    assert best["id"] == "head" and best["stats"]["tier"] == "verified"
+    assert best["stats"]["top3_recall"] == 1
+    assert best["stats"]["prospective_tau"] < other["stats"]["prospective_tau"]
+    assert other["stats"]["top3_recall"] == pytest.approx(2 / 3)
+    assert not st.convergence_reached(state)
+
+
+def test_islands_tree_search_speculative_branching_and_agent_sim_scheduling() -> None:
     islands = _load_sub("islands")
 
     assert len(islands.resolve_enabled_islands(())) == 7
@@ -555,14 +604,17 @@ def test_islands_tree_search_speculative_branching_and_fair_sim_scheduling() -> 
     assert islands.select_island_parent(mock_state, "block_fit", rng=None) == "M000"
     assert islands.select_island_parent(mock_state, "unconstrained", rng=None) == "M005"
 
-    # Fair cross-island queue schedules starved GPU island (arch_nas, 0 sims) AHEAD of fast whitebox_algo's 3rd sim!
+    # Neither historic counts, a sentinel pass, a falsification quota nor a proxy can overrule the director.
     proxy_obj = {"id": "P01", "direction": "max"}
-    ordered = islands.fair_sim_schedule_order(
-        mock_state,
-        [mock_state["models"]["M003"], mock_state["models"]["M004"]],
-        best_proxy_obj=proxy_obj,
-    )
-    assert [m["id"] for m in ordered] == ["M004", "M003"]
+    m3, m4 = (mock_state["models"][i] for i in ("M003", "M004"))
+    m4.update(intent="falsify", fast_sim_gain=2.3, prereg={"P01": 99})
+    ready = [m4, m3]
+    assert islands.fair_sim_schedule_order(mock_state, ready, best_proxy_obj=proxy_obj) == [m3, m4]
+    mock_state["island_weights"]["arch_nas"] = 2
+    assert islands.fair_sim_schedule_order(mock_state, ready, best_proxy_obj=proxy_obj) == [m4, m3]
+    mock_state["island_weights"]["whitebox_algo"] = 3
+    m0 = mock_state["models"]["M000"]
+    assert islands.fair_sim_schedule_order(mock_state, [*ready, m0], best_proxy_obj=proxy_obj) == [m0, m3, m4]
 
 
 # ---------------------------------------------------------------------------
@@ -807,6 +859,8 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
             "proposal.json": {
                 "change_tag": "复现 W0003: 多普勒阻尼LMMSE",
                 "delta_vs_base": "纯白盒多普勒阻尼+预限幅",
+                "novelty_tier": "novel",
+                "hypothesis": "Doppler damping should reduce high-speed errors relative to static LMMSE.",
                 "latency_ms": 1.05,
             }
         },
@@ -862,6 +916,8 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
             "proposal.json": {
                 "change_tag": "多普勒阻尼LMMSE",
                 "delta_vs_base": "多普勒阻尼+2.45量化限幅",
+                "novelty_tier": "novel",
+                "hypothesis": "Doppler damping should reduce high-speed errors relative to static LMMSE.",
                 "latency_ms": 1.05,
             }
         },
@@ -1011,7 +1067,15 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
     prop2_tv = next(tv for tv in prop_running if tv.meta.get("model_id") == "M002")
     drv.done(
         prop2_tv.id,
-        files={"proposal.json": {"change_tag": "灰盒LLR温度校准", "skip_train": True, "borrowed_bundles": ["M001"]}},
+        files={
+            "proposal.json": {
+                "change_tag": "灰盒LLR温度校准",
+                "novelty_tier": "novel",
+                "hypothesis": "Calibrating the LLR after clipping should recover errors in saturation.",
+                "skip_train": True,
+                "borrowed_bundles": ["M001"],
+            }
+        },
     )
     assert drv.state["models"]["M002"]["borrowed_bundles"] == ["M001"]
     assert drv.state["models"]["M002"]["skip_train"] is True
@@ -1049,15 +1113,19 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
     assert any("M001[白盒]" in ms["label"] and "多普勒阻尼+2.45量化限幅" in ms["label"] for ms in gain_ms)
     assert len(first_progress["views"]) == 2
 
-    # Unified Proxy alignment panel: monotonic best-so-far curve + switchable scatter/bars views
+    # Prospective recall comes first. Keep the historical curve and scatter available for diagnosis.
     proxy_panel = panel_by_id["simbridge-proxy-progress"]
     assert proxy_panel["span"] == 2
-    assert proxy_panel["type"] == "progress"
-    assert proxy_panel["data"]["series"][0]["id"] == "proxy_best_so_far"
-    assert proxy_panel["data"]["series"][0]["draw"] == "step"
-    proxy_view_types = [v["type"] for v in proxy_panel["views"]]
-    assert proxy_view_types[0] == "progress"
-    assert "scatter" in proxy_view_types and "bars" in proxy_view_types
+    assert proxy_panel["type"] == "bars"
+    assert proxy_panel["data"]["rows"][0]["value"] == 1.0
+    assert "N=2" in proxy_panel["data"]["rows"][0]["label"]
+    views = {v["type"]: v["data"] for v in proxy_panel["views"]}
+    assert views["progress"]["series"][0]["id"] == "proxy_best_so_far"
+    assert views["progress"]["series"][0]["draw"] == "step"
+    assert "scatter" in views
+    table = panel_by_id["simbridge-proxies-table"]["data"]
+    assert table["columns"][table["direction_col"]] == "高增益召回率"
+    assert table["rows"][1][5:7] == [1.0, 0.0]
 
     # Pareto frontier is a proper scatter panel (pairs in Overview split right pane) labeling frontier point M001
     pareto_panel = panel_by_id["simbridge-pareto-front"]
@@ -1263,6 +1331,8 @@ def test_user_prompt_skill_mcp_mid_train_early_stop_and_speculative_concurrency(
                 "proposal.json": {
                     "change_tag": drv.state["models"][mid]["change_tag"],
                     "delta_vs_base": drv.state["models"][mid]["delta_vs_base"],
+                    "novelty_tier": "novel",
+                    "hypothesis": f"Compare {mid} against baseline on fast fading.",
                     "latency_ms": lat,
                     "hw_info": "mfu-bottlenect NPU FP16",
                 }
@@ -1664,6 +1734,7 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
                             {
                                 "change_tag": "复现 W0001: 静态尖锐MSE反例",
                                 "delta_vs_base": "无阻尼高频增强(证伪探针)",
+                                "novelty_tier": "novel",
                                 "latency_ms": 2.35,
                                 "hypothesis": "Falsify raw static val_mse",
                             },
@@ -1700,6 +1771,7 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
                             {
                                 "change_tag": "纯白盒多普勒LMMSE",
                                 "delta_vs_base": f"免训白盒多普勒LMMSE+限幅{clip_val}",
+                                "novelty_tier": "novel",
                                 "latency_ms": 0.85,
                                 "hypothesis": "Analytical Wiener-LMMSE taps + Doppler damping without neural training",
                             },
@@ -1725,6 +1797,7 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
                             {
                                 "change_tag": "灰盒限幅+LLR温度校准",
                                 "delta_vs_base": "融合白盒限幅+LLR校准+降时延54%",
+                                "novelty_tier": "novel",
                                 "latency_ms": 1.10,
                                 "hypothesis": "Compose M002 white-box clipping/aging prior with learned LLR temp=1.0",
                                 "borrowed_bundles": ["M002"],
@@ -1802,16 +1875,17 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
                 bul_str = order_md.split("- Public Voluntary Reading Room: `", 1)[1].split("`", 1)[0]
                 tag = "DROP" if mid == "M001" else "GAIN"
                 md_report = f"# Six-Dimension Attribution for {mid} [{tag}]\nVerified across 4 wireless scenarios.\n"
-                Path(arch_str).mkdir(parents=True, exist_ok=True)
-                (Path(arch_str) / "attribution.md").write_text(md_report, encoding="utf-8")
-                with Path(bul_str).open("a", encoding="utf-8") as bf:
-                    bf.write(f"\n## [{tag}] {mid}\n- Archived empirical takeaway from real wireless simulation.\n")
+                # Routine results stay off the bulletin. Grove must still archive every task's report.
+                assert Path(arch_str).name == mid
+                if mid in ("M001", "M003"):
+                    with Path(bul_str).open("a", encoding="utf-8") as bf:
+                        bf.write(f"\n## [{tag}] {mid}\n- Wireless simulation finding.\n")
                 (tdir / "attribution.md").write_text(md_report, encoding="utf-8")
                 (tdir / "attribution.json").write_text(
                     json.dumps(
                         {
                             "verdict_tag": tag,
-                            "summary": f"{mid} classified as {tag} and archived to commons/bulletin.md",
+                            "summary": f"{mid} classified as {tag} across four cases",
                             "island_next_hint": "Exploit 2.45 pre-clipping + LLR temp=1.0",
                             "proxy_feedback": "Both Script and Skill proxies ranked candidate accurately",
                         }
@@ -1824,6 +1898,7 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
 
             elif role == "reporter":
                 latest_md = (work_dir / "reports" / "LATEST_REPORT.md").read_text(encoding="utf-8")
+                assert "高增益召回率" in latest_md and "混合配对准确率" in latest_md
                 (tdir / "milestone.md").write_text(latest_md, encoding="utf-8")
                 (tdir / "digest.json").write_text(
                     json.dumps(
@@ -1847,7 +1922,13 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
     assert status["status"] == "finished"
     for mid in ("M001", "M002", "M003"):
         assert len(status["state"]["models"][mid]["fast_sim_cases"]) == 1
-        assert (work_dir / "benchmark" / "sim_archive" / mid / "sim_record.json").exists()
+        archive = work_dir / "benchmark" / "sim_archive" / mid
+        assert (archive / "sim_record.json").exists()
+        assert mid in (archive / "attribution.md").read_text(encoding="utf-8")
+        record = json.loads((archive / "attribution.json").read_text(encoding="utf-8"))
+        assert all(record[k] for k in ("analysis_summary", "proxy_feedback", "island_next_hint"))
+    bulletin = (work_dir / "commons" / "bulletin.md").read_text(encoding="utf-8")
+    assert "M001" in bulletin and "M003" in bulletin and "M002" not in bulletin
     st_data = status["state"]
 
     # 1. Simulation repo remained 100% untouched
@@ -1876,6 +1957,7 @@ def test_simbridge_end_to_end_runtime_on_synthetic_wireless_repo(
     assert web_payload["dropped_panel_issues"] == []
     assert web_payload["process_canvas"]["kind"] == "graph"
     assert web_payload["process_canvas"]["best"] == "M003"
+    assert "高增益召回率" in json.dumps(web_payload, ensure_ascii=False)
 
     expected_nodes = {
         "plumb",
@@ -2056,7 +2138,7 @@ def test_first_principles_zero_idle_sim_cluster_coordination_and_pareto_novelty(
     # At T=0, wb_sim, M000 train_runner, domain_survey, scientist explore, AND director ALL launch in parallel!
     assert {"wb_sim", "train_runner", "domain_survey", "explore", "direct"}.issubset(w0_names)
 
-    # Director Turn 1 attempts premature "refinement" off M000 -> clamped to "novel"!
+    # Director asks for premature refinement. The architect must change the mechanism before training.
     # Also dispatches an intermediate Pareto stepping-stone (1.65ms, -31% vs 2.40ms) + whitebox_algo Gen-1
     dir1 = next(tv for tv in drv.tasks.list(status="running", name="direct"))
     drv.done(
@@ -2085,7 +2167,16 @@ def test_first_principles_zero_idle_sim_cluster_coordination_and_pareto_novelty(
             }
         },
     )
-    assert drv.state["models"]["M001"]["novelty_tier"] == "novel", "Refinement must stay locked before breakthrough!"
+    m1 = drv.state["models"]["M001"]
+    assert m1["novelty_tier"] == "refinement"
+    first = _tid(drv, "propose", "M001")
+    rejected = drv.done(
+        first, files={"proposal.json": {"novelty_tier": "refinement", "hypothesis": "Adjust width only"}}
+    )
+    assert m1["novelty_tier"] == "refinement" and m1["stage"] == "proposed"
+    retry = next(t for t in rejected if isinstance(t, Task) and t.name == "propose")
+    assert retry.workdir["from"] == f"task:{first}" and "refinement" in retry.brief
+    assert not any(t.meta.get("model_id") == "M001" for t in drv.tasks.list(name="cand_check"))
 
     # Intermediate Pareto latency 1.65ms (> 1.20ms -50% target) passes cand_check without premature latency blocking!
     for p_tv in list(drv.tasks.list(status="running", name="propose")):
@@ -2096,6 +2187,9 @@ def test_first_principles_zero_idle_sim_cluster_coordination_and_pareto_novelty(
                 "proposal.json": {
                     "change_tag": drv.state["models"][mid]["change_tag"],
                     "latency_ms": 1.65 if mid == "M001" else 0.80,
+                    "novelty_tier": "novel",
+                    "novelty_axis": "factorization" if mid == "M001" else "physics_prior",
+                    "hypothesis": "Separate time and frequency" if mid == "M001" else "Correct Doppler drift",
                 }
             },
         )
@@ -2111,6 +2205,7 @@ def test_first_principles_zero_idle_sim_cluster_coordination_and_pareto_novelty(
             },
         )
     assert drv.state["models"]["M001"]["stage"] in ("ready_train", "training")
+    assert m1["novelty_tier"] == "novel" and m1["novelty_axis"] == "factorization"
 
     # Shared GPU cluster gets temporarily saturated by colleagues -> M001 yields `deferred_no_resource` cleanly!
     tr_m1 = next(
@@ -2172,6 +2267,7 @@ def test_first_principles_zero_idle_sim_cluster_coordination_and_pareto_novelty(
     # to keep iterating zero-train whitebox_algo so precious simulation slots never sit idle!
     assert any(isinstance(a, Task) and a.name == "direct" for a in wake_acts)
 
+    assert not st_mod.breakthrough_models(drv.state), "A pending baseline cannot establish a breakthrough"
     # 3. Congestion- & Pareto-Aware Fast-Sim Funnel check
     drv.state["models"]["M000"].update(
         {
@@ -2252,9 +2348,43 @@ def _nas(d: _Driver) -> str:
         },
     )
     code = _tid(d, "propose")
-    d.done(code, files={"proposal.json": {"change_tag": "attention", "latency_ms": 1.2}})
+    d.done(
+        code,
+        files={
+            "proposal.json": {
+                "change_tag": "attention",
+                "latency_ms": 1.2,
+                "novelty_tier": "novel",
+                "novelty_axis": "long_context",
+                "hypothesis": "Attention should reduce burst errors under long delay spread.",
+            }
+        },
+    )
     d.done(_tid(d, "cand_check"), output_json={"ok": True, "changed_files": ["model.py"]})
     return code
+
+
+@pytest.mark.parametrize(
+    "proposal",
+    [
+        {"novelty_tier": "refinement", "hypothesis": "Only change learning rate"},
+        {"novelty_tier": "unknown", "hypothesis": "Test a new mechanism"},
+        {"novelty_tier": "novel", "hypothesis": "  "},
+        {},
+    ],
+)
+def test_unsupported_novelty_never_reaches_training(tmp_path: Path, proposal: dict[str, str]) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": [], "agentic_train": True})
+    _remote(d)
+    act = {"type": "propose_model", "island": "arch_nas"}
+    d.done(_tid(d, "direct"), files={"decision.json": {"actions": [act]}})
+    model = d.state["models"]["M001"]
+    assert not model.get("novelty_tier")
+    for _ in range(d.state["cfg"]["max_repair"]):
+        d.done(_tid(d, "propose", "M001"), files={"proposal.json": proposal})
+    assert model["stage"] == "failed"
+    assert not any(t.meta.get("model_id") == "M001" for t in d.tasks.list(name="cand_check"))
+    assert not any(t.meta.get("model_id") == "M001" for t in d.tasks.list(name="train_runner"))
 
 
 def test_queued_training_single_poll_resume_cancel_and_repair(tmp_path: Path) -> None:
@@ -2303,9 +2433,47 @@ def test_queued_training_single_poll_resume_cancel_and_repair(tmp_path: Path) ->
     repair = next(t for t in actions if isinstance(t, Task) and t.name == "propose")
     assert repair.workdir["from"] == f"task:{code}" and "shape mismatch" in repair.brief
     assert d.state["models"]["M002"]["parent"] == "M001"
+    for key in ("novelty_tier", "novelty_axis", "hypothesis"):
+        assert d.state["models"]["M002"][key] == d.state["models"]["M001"][key]
     assert d.state["models"]["M001"]["stage"] == "failed"
     assert not d.state["jobs"]
     assert _tid(d, "prereg_eval", "M000")
+
+
+def test_deferred_training_rotates_the_single_probe_without_busy_retry(tmp_path: Path) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": [], "train_slots": 1, "poll_seconds": 7})
+    _remote(d)
+    _nas(d)
+    assert d.state["models"]["M001"]["stage"] == "ready_train"
+    for blocked, next_mid in (("M000", "M001"), ("M001", "M000")):
+        d.done(
+            _tid(d, "train_runner", blocked),
+            files={"train_result.json": {"status": "deferred_no_resource", "reason": "No compatible device"}},
+        )
+        assert not list(d.tasks.list(name="train_runner", status="running"))
+        d.done(_tid(d, "watch_tick"))
+        (probe,) = d.tasks.list(name="train_runner", status="running")
+        assert probe.meta["model_id"] == next_mid
+
+
+def test_refinement_of_measured_breakthrough_is_allowed_and_survives_repair(tmp_path: Path) -> None:
+    d = _Driver(tmp_path, {"train_cmd": [], "sim_cmd": []})
+    _remote(d)
+    _nas(d)
+    for i, mid in enumerate(("M000", "M001")):
+        d.state["models"][mid].update(stage="simulated", sim_seq=i + 1, sim_gain=i + 1.0)
+    request = {"island": "arch_nas", "parent": "M001", "novelty_tier": "refinement"}
+    mid, _ = d.method._enqueue_model_proposal(d._ctx(), request)
+    m = d.state["models"][mid]
+    proposal = {**request, "novelty_axis": "width", "hypothesis": "Test width sensitivity of the verified block."}
+    assert not d.method._apply_proposal_tags_and_novelty(d.state, m, proposal)
+    assert m["novelty_tier"] == "refinement"
+    actions = d.method._training_failure(d._ctx(), m, "bad shape")
+    repair = next(a for a in actions if isinstance(a, Task) and a.name == "propose")
+    child = d.state["models"][repair.meta["model_id"]]
+    assert not d.method._apply_proposal_tags_and_novelty(d.state, child, proposal)
+    assert child["novelty_tier"] == "refinement" and child["hypothesis"] == proposal["hypothesis"]
+    assert d.method._apply_proposal_tags_and_novelty(d.state, child, {"novelty_tier": "novel"})
 
 
 def test_backoff_no_busy_loop_and_invalid_receipt_blocks_sim(tmp_path: Path) -> None:

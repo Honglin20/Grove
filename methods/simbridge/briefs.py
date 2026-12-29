@@ -85,6 +85,24 @@ def domain_analyst_brief(ctx: ContextProtocol, focus: str = "") -> str:
     )
 
 
+def _recent_directions(state: Mapping[str, Any], island: str, exclude: str = "") -> str:
+    """Show recent branches plus the last measured result even during a burst of parallel designs."""
+    attempts = [m for m in reversed(islands.island_models(state, island)) if m["id"] != exclude]
+    recent = attempts[:3]
+    latest = next((m for m in attempts if m.get("sim_gain") is not None), None)
+    if latest and latest not in recent:
+        recent.append(latest)
+    lines = []
+    for m in recent:
+        idea = m.get("hypothesis") or m.get("brief") or m.get("change_tag") or ""
+        evidence = m.get("analysis_summary") or m.get("early_stop_reason") or m.get("last_gate_rejection") or ""
+        lines.append(
+            f"- {m['id']} [{island}, {m['stage']}, {m.get('novelty_axis') or 'unspecified'}] "
+            f"{idea[:120]} | gain={charter.fmt_num(m.get('sim_gain'))} {evidence[:120]}"
+        )
+    return "\n".join(lines)
+
+
 def director_brief(
     ctx: ContextProtocol,
     *,
@@ -94,7 +112,7 @@ def director_brief(
     sim_hungry: bool,
     active_explorations: list[str],
 ) -> str:
-    """Build brief for ``director`` coordinating first-principles 7-island resource maximization & novelty search."""
+    """Show the director the ready queue and evidence for independent proposals."""
     s = ctx.state
     inbox_lines = [f"  - [{m['kind']}] {m['summary']}" for m in s.get("inbox") or ()]
     notes_lines = [f"  - {n}" for n in (s.get("notes") or ())[-5:]]
@@ -102,11 +120,12 @@ def director_brief(
     unseeded = [iid for iid in enabled if not islands.island_models(s, iid)]
     clus = s.get("cluster") or {}
     bt_ids = [m["id"] for m in st.breakthrough_models(s)]
+    history = "\n".join(filter(None, (_recent_directions(s, iid) for iid in enabled)))
+    ready = [f"{m['id']} ({m['island']})" for m in st.schedule_ready_sims(
+        s, [m for m in s["models"].values() if m["stage"] in ("ready_sim", "ready_fast_sim")]
+    )]
     if clus.get("saturated"):
-        cap_txt = (
-            "0 free GPUs/NPUs right now (shared cluster saturated — focus on 0-GPU whitebox_algo / "
-            "skip_train graybox_hybrid & Proxy Lab!)"
-        )
+        cap_txt = "last placement deferred, keep inspecting live work and prepare independent tests"
     elif unlimited_train:
         cap_txt = (
             f"ELASTIC MULTI-SERVER (recommended wave: up to {free_train_slots} parallel neural proposals; "
@@ -115,9 +134,8 @@ def director_brief(
     else:
         cap_txt = str(free_train_slots)
     sim_alert = (
-        "\n- **CRITICAL — SIMULATION PIPE IS IDLE (`sim_hungry=True`)**: Immediately dispatch at least one zero-train "
-        "`whitebox_algo` (or `skip_train` `graybox_hybrid`) iteration so precious simulation slots NEVER sit idle "
-        "while neural models are training!\n"
+        "\n- Simulation is idle. Consider a useful ready candidate or a meaningful no-train experiment. "
+        "Do not fill a slot with a duplicate.\n"
         if sim_hungry
         else "\n"
     )
@@ -131,8 +149,11 @@ def director_brief(
         f"- Open Proxy-Lab Scientist Slots (`explore`): **{free_scientists}** "
         f"(active: {active_explorations or 'none'})\n"
         f"- Open Neural Training Capacity (`propose_model`): **{cap_txt}**\n"
-        f"- Breakthrough Parents Unlocked for Micro-Refinement: `{bt_ids or 'NONE — STRICT NOVELTY ONLY!'}`"
+        f"- Eligible refinement parents: `{bt_ids or 'none'}`\n"
+        f"- Current island_weights: {s['island_weights']}\n"
+        f"- Ready simulation queue: {ready or 'empty'}"
         f"{sim_alert}\n"
+        f"## Recent attempts and pending branches\n{history or 'No prior island attempts.'}\n\n"
         "## New Events Since Last Director Turn\n"
         + (
             "\n".join(inbox_lines)
@@ -141,20 +162,14 @@ def director_brief(
         )
         + ("\n\n## User Runtime Guidance (`grove_note`)\n" + "\n".join(notes_lines) if notes_lines else "")
         + "\n\n## Your Decision Task (`decision.json`)\n"
-        "Limit each design to one testable hypothesis. When busy, repair, review historical evidence and plan "
-        "useful offline work. Avoid duplicate proposals and give each enabled island turns. "
-        "Never reserve a worker for waiting.\n"
-        "1. **Maximize Resource Utilization**: Launch parallel novel island proposals right from `T=0` (only baseline "
-        "structure & latency are needed!). Whenever simulation is idle and neural models are still training, keep "
-        "iterating `whitebox_algo` / `skip_train` `graybox_hybrid`; once neural models arrive, prioritize starved "
-        "neural islands.\n"
-        '2. **Enforce Novelty First, Refinement Later**: Every `propose_model` MUST specify `"novelty_tier": '
-        '"novel"` (with a bold topological/operator/physical/loss hypothesis — **NEVER** waste cards on pure '
-        "`lr`/`wd`/minor channel hyperparameter tweaks!) UNLESS branching from an unlocked breakthrough parent in "
-        f'`{bt_ids}` (`"novelty_tier": "refinement"`). Explore the full Gain-vs-Latency Pareto curve (intermediate '
-        "latency points are valuable stepping stones!).\n"
-        '3. Dispatch `explore` tracks in `proxy_lab` and `{"type": "refine_domain"}` as needed. Keep every '
-        "`change_tag` / `delta_vs_base` <= 16 chars with ZERO `'复现 Mxxx'` boilerplate."
+        "1. Advance independent branches without waiting. Review live work, failures and resource compatibility. "
+        "Start with genuinely different mechanisms. On each propose_model, write the nearest prior attempt, "
+        "its limitation, the mechanism change and a falsifiable prediction in brief. State novelty_tier and "
+        "novelty_axis. Pivot when stalled unless a decisive test or an implementation repair remains.\n"
+        "2. Choose priorities using likely gain, information value, missing frontier points, cost and neglected "
+        "directions. Update island_weights (0.2 to 5, larger first, persistent until changed). Equal weights use "
+        "proposal order, so list high-priority actions first. No fixed shares or automatic proxy veto.\n"
+        "3. Use explore or refine_domain when useful. Keep change_tag and delta_vs_base descriptive and concise."
     )
 
 
@@ -170,8 +185,9 @@ def scientist_brief(ctx: ContextProtocol, exp: Mapping[str, Any]) -> str:
         f"{parent_note}\n"
         f"Focus / Assignment:\n{exp.get('focus', '')}\n\n"
         "## Open Research Freedom & Universal Proxy Packaging\n"
-        "Consult `<work_dir>/commons/domain_background.md` and `<work_dir>/commons/bulletin.md`, and freely invent "
-        "probes, synthetic datasets, or universal bundle-level proxies under `<work_dir>/lab/proxies/<proxy_id>/`:\n"
+        "Optionally consult the domain background, bulletin or archived results. Find high-gain candidates "
+        "with a short offline list. Audit missed winners, ties, sample coverage and contradictions between islands. "
+        "Never simulate a candidate to score it. Package any approach under `<work_dir>/lab/proxies/<proxy_id>/`.\n"
         '1. **Script Proxy (`kind: "script"`)**: `entry: ["$GROVE_PYTHON", "run_proxy.py", "--model-dir", '
         '"{model_dir}", "--out", "{out_json}"]` writing `{"proxy_score": <float>, "diagnostics": {...}}`.\n'
         '2. **LLM Diagnostic Skill Proxy (`kind: "skill"`)**: `skill_file: "SKILL.md"` (+ optional probe tools).\n\n'
@@ -211,7 +227,7 @@ def architect_brief(
                 if lt
                 else ""
             )
-            lat_note = f"- **Latency Target**: Reduce model/block latency by **>={red * 100:.0f}%**{lt_s}.\n"
+            lat_note = f"- Latency guide of {red * 100:.0f}% reduction{lt_s}. Higher-gain points remain welcome.\n"
     parent_id = model.get("parent")
     parent_m = (s["models"].get(parent_id) if parent_id else None) or {}
     parent_note = (
@@ -235,7 +251,22 @@ def architect_brief(
         if not spec.get("needs_train", True)
         else ""
     )
-    fix_err = f"\n## Static Check Failure to Repair\n```\n{error_hint}\n```\n" if error_hint else ""
+    unlocked = any(p["id"] == parent_id for p in st.breakthrough_models(s))
+    recent = _recent_directions(s, isl_id, str(model["id"]))
+    if model.get("repair_of"):
+        review = (
+            f"Repair {model['repair_of']} only. Preserve its declared tier and hypothesis "
+            f"({model.get('hypothesis') or 'see prior proposal'}). Fix the fault without redesigning the experiment."
+        )
+    else:
+        review = (
+            "Compare the closest existing attempt. What failed, or is still uncertain? What mechanism changes? "
+            "Which case or offline observation distinguishes it, and what outcome would falsify it? "
+            "If the mechanism is exhausted, change it substantially. If continuing, justify the decisive new test."
+        )
+        if not unlocked:
+            review += " Refinement is locked. Redesign a requested micro-tweak before coding. Never just relabel it."
+    fix_err = f"\n## Required revision\n```\n{error_hint}\n```\n" if error_hint else ""
     fix_gate = (
         f"\n## SIMULATION GATEKEEPER REJECTION — FIX REQUIRED\n```\n{gate_rejection_hint}\n```\n"
         if gate_rejection_hint
@@ -246,23 +277,22 @@ def architect_brief(
         f"{charter.situation_text(s)}\n"
         f"{fix_err}{fix_gate}\n"
         f"## Candidate `{model['id']}` — **{spec['title']}** "
-        f"(`{isl_id}` · `novelty_tier={model.get('novelty_tier', 'novel')}`)\n"
+        f"(`{isl_id}` · planned tier={model.get('novelty_tier') or 'judge independently'})\n"
         f"- Paradigm: {spec['paradigm']}\n"
         f"- {scope_txt}\n"
         f"{lat_note}{parent_note}"
         f"- Assignment: {model.get('brief', '')}\n"
-        "- **Pareto & Novelty Rule**: Intermediate latency reductions are valuable Pareto stepping stones (you do NOT "
-        "have to hit the final latency target in a single step!). However, pure hyperparameter micro-tweaks (`lr`/`wd`/"
-        "minor width nudges) are **FORBIDDEN** unless refining an already-verified breakthrough parent!\n"
+        f"- Review before submission. {review}\n"
+        f"## Recent same-island attempts\n{recent or 'First branch. Identify a baseline limitation.'}\n"
         f"- Shared Business & Multi-Block Background: `{ctx.paths.work_dir / 'commons' / 'domain_background.md'}`\n"
         f"- Voluntary Empirical Bulletin: `{ctx.paths.work_dir / 'commons' / 'bulletin.md'}`\n"
         f"{cross_bundle_note}{no_train_note}\n"
         "## Deliverables (`proposal.json`)\n"
-        "1. Measure latency ONCE (using `mfu-bottlenect` or profiling tool in `execution_notes` if applicable) and "
-        'report `"latency_ms"` directly in `proposal.json` (no duplicate measurement will run).\n'
-        '2. Provide ultra-concise `"change_tag"` (6~16 chars), `"delta_vs_base"` (net change vs M000, 6~18 chars, NO '
-        '`\'复现 Mxxx\'` fluff!), `"novelty_tier"` (`"novel"` or `"refinement"`), and `"novelty_axis"` (e.g. '
-        '`"topology"`, `"operator"`, `"physics_prior"`, `"representation"`, `"loss_mechanism"`, `"refinement"`).\n'
+        "1. Report latency_ms once using the user's measurement procedure where provided.\n"
+        "2. Give concise change_tag and delta_vs_base. Independently judge the implemented change. "
+        "Write novelty_tier (novel or refinement), a descriptive novelty_axis and a nonempty hypothesis "
+        "summarizing your review in at most 240 characters. Missing judgments or locked refinements are "
+        "returned before training. A new label alone is insufficient.\n"
         "Write `proposal.json` and call `grove_done`."
     )
 
@@ -307,7 +337,7 @@ def train_runner_brief(
         f"{charter.charter_text(s, work_str)}\n\n"
         f"## Full-Training, Live Cluster Claim & GAP-Aware Early-Stop for `{model['id']}` (`{model.get('island')}`)\n"
         f"- Change Tag: `{model.get('change_tag') or model.get('title')}` "
-        f"(`novelty_axis={model.get('novelty_axis', 'novel')}`)\n"
+        f"(`novelty_axis={model.get('novelty_axis') or 'unspecified'}`)\n"
         f"- Reported Latency (ms): `{charter.fmt_num(model.get('latency_ms'))}`\n"
         f"- Baseline M000 Train Metric: `{charter.fmt_num(base.get('train_val'))}`\n"
         f"- Execution / Hardware / MCP Notes: {exec_notes}\n"
@@ -348,7 +378,7 @@ def blind_assessor_brief(
         f"2. Target prediction bundle directory to evaluate offline: `{anon_artifact_dir}`.\n"
         f"3. Reference anchor pack for calibration / pairwise comparison: `{blind_pack_path}`.\n"
         f"4. Score direction: `{dir_way}`.\n\n"
-        "Never invoke real simulation. Write `prediction.json` "
+        "Never invoke simulation, including sentinels, or read results for this candidate. Write `prediction.json` "
         '(`{"proxy_score": <finite float>, "confidence": <0..1>, "rationale": "..."}`) and call `grove_done`.'
     )
 
@@ -363,14 +393,16 @@ def sim_gatekeeper_brief(ctx: ContextProtocol, model: Mapping[str, Any]) -> str:
     lt = st.target_latency_ms(s)
     bt_ids = {m["id"] for m in st.breakthrough_models(s)}
     parent_id = str(model.get("parent") or "")
-    refinement_allowed = parent_id in bt_ids
+    refinement_allowed = parent_id in bt_ids or bool(model.get("repair_of") and model.get("novelty_tier") == "refinement")
     return (
         f"{charter.charter_text(s, str(ctx.paths.work_dir))}\n\n"
         f"## Simulation Admission Review for `{model['id']}` ({spec['title']})\n"
         f"- Change Tag: `{model.get('change_tag') or model.get('title')}` "
         f"· Delta vs M000: `{model.get('delta_vs_base')}`\n"
-        f"- Novelty Tier / Axis: `{model.get('novelty_tier', 'novel')}` / `{model.get('novelty_axis', 'novel')}` "
-        f"(Parent `{parent_id or 'M000'}` breakthrough_refinement_unlocked=`{refinement_allowed}`)\n"
+        f"- Novelty declaration: {model.get('novelty_tier') or 'undeclared'} / {model.get('novelty_axis') or 'n/a'} "
+        f"(parent {parent_id or 'M000'}, breakthrough_refinement_unlocked={refinement_allowed})\n"
+        f"- Hypothesis: {model.get('hypothesis') or 'missing'}\n"
+        f"{_recent_directions(s, isl_id, str(model['id']))}\n"
         f"- Island: `{isl_id}` (`needs_train={spec.get('needs_train')}`, `full_trained={model.get('full_trained')}`)\n"
         f"- Intent: `{model.get('intent', 'gain')}` · Prior Gate Rejections: `{model.get('gate_rejections', 0)}`\n"
         f"- Offline Training Metric: `{charter.fmt_num(model.get('train_val'))}` "
@@ -382,14 +414,11 @@ def sim_gatekeeper_brief(ctx: ContextProtocol, model: Mapping[str, Any]) -> str:
         f"WB_BASE=`{charter.fmt_num(wb.get('sim_gain') if wb else None)}`\n"
         f"- Exported Universal Prediction Bundle Directory: `{model.get('artifact_dir')}`\n\n"
         "## Review Instructions\n"
-        "1. Hard Red-Lines: neural candidates MUST be `full_trained=True`; bundle files intact & causal (no leakage); "
-        "on structural/algorithmic islands (`arch_nas`, `block_fit`, `unconstrained`, `whitebox_algo`, "
-        "`graybox_hybrid`), reject lazy pure-hyperparameter micro-tweaks (`lr`/`wd`/minor channel nudges) when "
-        f"`breakthrough_refinement_unlocked` is `False`!\n"
-        "2. **Pareto Stepping-Stones Welcome**: NEVER reject a novel structural candidate merely because its "
-        "`latency_ms` has not reached the final latency anchor in one step — intermediate Pareto points are vital!\n"
-        '3. Approve (`"decision": "approve"`) whenever Hard Red-Lines pass and the candidate has coherent '
-        'structural/physical/proxy rationale or `falsify` value; otherwise `"reject"` with `"fix_instructions"`.\n'
+        "Check full training when required, bundle integrity and causality. Independently compare the claimed "
+        "mechanism to the actual change and recent attempts. Reject disguised knob sweeps on any island. "
+        "Check that a control tests a specific competing explanation. A repair inherits its experiment. "
+        "Never veto high gain for missing a latency guide or a weak proxy alone. "
+        "Return approve or reject with evidence and actionable fix_instructions.\n"
         "Write `gate_decision.json` and call `grove_done`."
     )
 
@@ -473,6 +502,7 @@ def sim_analyst_brief(ctx: ContextProtocol, model: Mapping[str, Any]) -> str:
         f"{charter.situation_text(s)}\n\n"
         f"## Post-Simulation Deep Attribution for `{mid}` (Island: `{model.get('island') or 'baseline'}`)\n"
         f"- Change Tag: `{model.get('change_tag')}` · Delta vs M000: `{model.get('delta_vs_base')}`\n"
+        f"- Prediction to test: {model.get('hypothesis') or model.get('brief') or 'baseline reference'}\n"
         f"- Offline Train Metric: `{charter.fmt_num(model.get('train_val'))}` · "
         f"Latency (ms): `{charter.fmt_num(model.get('latency_ms'))}`\n"
         f"- Locked Pre-Sim Proxy Scores: `{json.dumps(model.get('prereg') or {}, ensure_ascii=False)}`\n"
@@ -485,12 +515,13 @@ def sim_analyst_brief(ctx: ContextProtocol, model: Mapping[str, Any]) -> str:
         f"- Candidate Prediction Bundle: `{model.get('artifact_dir')}`\n"
         f"- Permanent Archive Directory: `{arch_dir}`\n"
         f"- Public Voluntary Reading Room: `{bulletin_path}`\n\n"
-        "## Multi-Dimensional Analysis & Mandatory Archival\n"
-        "Analyze across Algorithm/Physics, Data/Scenario Regimes, Interface/Quantization/Aging/Calibration, "
-        "Dual Baselines & Per-Case Non-Regression, Offline Proxy Error Attribution, and Latency ROI.\n"
-        f"1. Save full report to `{arch_dir / 'attribution.md'}`;\n"
-        f"2. Append a concise factual digest (`[GAIN]` / `[NEUTRAL]` / `[DROP]`) to `{bulletin_path}`;\n"
-        "3. Deliver `attribution.md` and `attribution.json` in your task directory, then call `grove_done`."
+        "## Archive every result\n"
+        "In summary, compare the prediction to measured gains, affected cases and baselines. Separate evidence "
+        "from speculation. In island_next_hint, explain whether to continue, run a decisive control, fix a defect "
+        "or switch mechanisms. In proxy_feedback, identify missed winners and false alarms where observable.\n"
+        "Deliver attribution.md and attribution.json in your task directory for permanent archival. "
+        "Append to the voluntary bulletin only for an important gain, transferable failure, contradiction "
+        "or other reusable finding. Cite the candidate and cases. Then call `grove_done`."
     )
 
 
@@ -515,7 +546,7 @@ def reporter_brief(
         "Write a clear, decision-ready report covering FIVE mandatory sections:\n"
         "1. **Dual-Baseline, Multi-Tier Simulation Funnel & Per-Case Non-Regression Status**;\n"
         "2. **7-Island Progress, Latency-Reduction Pareto Frontier & Unconstrained/White-Box Ceiling**;\n"
-        "3. **Universal Offline Proxy Methods & Prospective Blind Accuracy**;\n"
+        "3. **Prospective high-gain recall, coverage and top-1 regret, with rank diagnostics**\n"
         "4. **Root-Cause Map & Shared Business Background Evolution**;\n"
         "5. **Explicit Judgment on Next Steps (对下一步方向的判断)**.\n\n"
         f"Save Markdown to `{ms_file}` and `{latest_file}`, and in your task directory deliver `milestone.md` plus "

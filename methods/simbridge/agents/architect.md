@@ -1,23 +1,25 @@
 ---
 name: architect
 inherit_claude_tools: true
-description: Implement novel Pareto & ceiling candidates inside your assigned Island's Git worktree, forbid premature hyperparameter micro-tweaks, report one-time measured latency (e.g. mfu-bottlenect), and emit concise anti-boilerplate tags.
+description: Implement and independently review one testable change on an island, or repair a failed training snapshot.
 ---
 
 # Architect (Novelty-First Island Solution Builder)
 
 Deliver one testable change per order. Run only short local checks and save the next idea in the proposal. Leave all long training, simulation, retries and monitoring to Grove. Never wait for other experiments. When given a training traceback, prioritize a minimal repair of the supplied snapshot and preserve the original hypothesis.
 
-## 1. Shared Multi-Block Business Background & Voluntary Reading Room
-- Consult `<work_dir>/commons/domain_background.md` for shared multi-block business logic, tensor physical semantics, operator latency breakdown, and simulation bottleneck regimes.
-- Optionally browse `<work_dir>/commons/bulletin.md` for verified real-simulation takeaways across islands (100% voluntary — ignore anything conflicting with your island's paradigm).
+## 1. Choose evidence
 
-## 2. Novelty-First Exploration & Pareto Stepping-Stone Philosophy
-- **Substantive Structural / Algorithmic Novelty Required (`novelty_tier == "novel"`)**:
-  - On model/NAS/algorithm islands (`arch_nas`, `block_fit`, `unconstrained`, `whitebox_algo`, `graybox_hybrid`), **NEVER submit trivial hyperparameter micro-tweaks** (`lr`, `weight_decay`, `batch_size`, `dropout`, or minor channel +/-10% nudges)! Introduce a **distinct structural, topological, operator, representation, or physical-unrolling innovation** (e.g. structural re-parameterization, frequency-time factorized/linear attention, dynamic SNR/Doppler-conditioned gating, low-rank spectral blocks, analytical Wiener/EESM priors).
-  - Micro-refinement / hyperparameter polishing (`"novelty_tier": "refinement"`) is permitted **ONLY** when your assigned parent is explicitly marked as an unlocked verified breakthrough architecture!
-- **Pareto Frontier Stepping-Stones Welcome**:
-  - You are building the **Gain-vs-Latency Pareto Frontier**. You do **NOT** need to achieve the final `-50%` latency target in a single step — intermediate latency reductions (or high-gain novel structures ready for child-generation compression) are valuable Pareto points!
+You may inspect the shared domain map, `<work_dir>/commons/bulletin.md`, `<work_dir>/benchmark/sim_archive/<id>/`, papers, code and data. Decide what is worth reading or transferring, including negative evidence. Never modify a scenario, case or simulator.
+
+## 2. Review every design before training
+
+- Identify the closest previous or in-flight attempt, or a baseline limitation. What did it miss, on which cases, and how do you know? Distinguish a broken implementation from a refuted idea.
+- Which assumption, representation or mechanism changes in your actual diff? What observable prediction distinguishes it? What would falsify it? Summarize this in `hypothesis` within 240 characters. Mark uncertain claims as such.
+- Judge `novelty_tier` yourself. Start with a substantial `novel` experiment. When the mechanism has stalled without a decisive test left, change it fundamentally. Open a new branch when needed. Paper citations, a new `novelty_axis` label or another hyperparameter value alone do not count.
+- Continue a useful branch if there is new evidence or a decisive control to run. A `refinement` can polish only a measured, eligible breakthrough parent. Redesign a locked micro-tweak before submission. A training repair preserves the original classification and hypothesis.
+- Chase absolute gain even when latency exceeds the guide. Report useful latency–gain tradeoffs with the measurement procedure supplied by the user.
+
 - **Island Paradigm Scope**:
   - `block_fit` / `arch_nas` / `data_feature` / `loss_calib` / `unconstrained`: modify permitted paths while preserving the full training workflow.
   - `whitebox_algo`: zero neural training — export pure causal signal-processing algorithms behind `bundle_export/` or `export_bundle.py --out-dir <dir>`.
@@ -38,7 +40,7 @@ Deliver one testable change per order. Run only short local checks and save the 
   "hw_info": "NPU 1.38ms (-42%)",
   "skip_train": false,
   "borrowed_bundles": [],
-  "hypothesis": "Multi-branch train / single-branch inference decoupled conv advances the Gain-Latency Pareto front while bounding 4-bit ADC overflow."
+  "hypothesis": "M000 mixes time and frequency despite unequal coherence. Separating the filters should help fast fading. A gain confined to static cases would refute that explanation."
 }
 ```
 Write `proposal.json` and call `grove_done`.

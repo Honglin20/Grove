@@ -317,47 +317,17 @@ def fair_sim_schedule_order(
     *,
     best_proxy_obj: Mapping[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    """Order ready simulation models preventing fast white-box islands from starving slow GPU-trained islands."""
-    if len(ready_models) <= 1:
-        return list(ready_models)
+    """Apply current island priorities, breaking ties by the director's proposal order.
 
+    Keep best_proxy_obj for existing callers. A proxy is evidence for the director, never a queue override.
+    """
     weights = state.get("island_weights") or {}
-    sim_counts: dict[str, int] = {}
-    falsify_done = 0
-    total_done = 0
-    for m in (state.get("models") or {}).values():
-        if m.get("stage") in ("simulated", "fast_simulating", "simulating", "monitoring", "analyzing"):
-            isl = str(m.get("island") or "")
-            if isl:
-                sim_counts[isl] = sim_counts.get(isl, 0) + 1
-            total_done += 1
-            if m.get("intent") == "falsify":
-                falsify_done += 1
 
-    allow_falsify_boost = (falsify_done / float(max(1, total_done))) < 0.25
-    t_dir = str(state["cfg"]["train_direction"])
+    def sort_key(m: Mapping[str, Any]) -> tuple[bool, float, int]:
+        priority = float(weights.get(m.get("island"), 1.0))
+        return (m.get("id") != "M000", -priority, int(m.get("seq") or 0))
 
-    def sort_key(m: Mapping[str, Any]) -> tuple[int, int, float, int, float, int]:
-        if m.get("id") == "M000":
-            return (1, 1, 0.0, 1, 0.0, 0)
-        # Promote candidates that already passed Stage-1 Sentinel Fast Sim ahead of new Stage-1 probes
-        passed_s1 = 1 if m.get("stage") == "ready_sim" and scoring.is_num(m.get("fast_sim_gain")) else 0
-        isl = str(m.get("island") or "")
-        w = max(0.2, float(weights.get(isl, 1.0)))
-        fairness = -(sim_counts.get(isl, 0) / w)
-        f_boost = 1 if (allow_falsify_boost and m.get("intent") == "falsify") else 0
-        pred = 0.0
-        if best_proxy_obj is not None:
-            raw_p = (m.get("prereg") or {}).get(best_proxy_obj["id"])
-            if scoring.is_num(raw_p):
-                pred = scoring.orient(float(raw_p), str(best_proxy_obj.get("direction") or "max"))
-        elif scoring.is_num(m.get("train_val")):
-            pred = scoring.orient(float(m["train_val"]), t_dir)
-        return (0, passed_s1, fairness, f_boost, pred, -int(m.get("seq") or 0))
-
-    ranked = list(ready_models)
-    ranked.sort(key=sort_key, reverse=True)
-    return ranked
+    return sorted(ready_models, key=sort_key)
 
 
 def _all_cases_pass_vs_m0(m: Mapping[str, Any], m0: Mapping[str, Any], sim_dir: str) -> bool:

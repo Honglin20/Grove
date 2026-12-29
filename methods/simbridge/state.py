@@ -398,6 +398,8 @@ def pick_sentinel_cases(state: Mapping[str, Any], max_cases: int = 1) -> list[st
 
 def breakthrough_models(state: Mapping[str, Any], island_id: str | None = None) -> list[dict[str, Any]]:
     """Return verified full-sim candidates that unlocked breakthrough status (eligible for micro-refinement)."""
+    if not scoring.is_num((baseline_model(state) or {}).get("sim_gain")):
+        return []
     sims = [m for m in simulated_models(state) if m["id"] != "M000"]
     if island_id:
         sims = [m for m in sims if m.get("island") == island_id]
@@ -535,7 +537,9 @@ def refresh_proxy_leaderboard(state: dict[str, Any]) -> list[dict[str, Any]]:
     ranked.sort(
         key=lambda p: (
             tier_rank.get(str(p["stats"]["tier"]), 0),
-            float(p["stats"]["prospective_pair_acc"]) if p["stats"]["prospective_pair_acc"] is not None else -2.0,
+            p["stats"]["top3_recall"] if p["stats"]["top3_recall"] is not None else -1.0,
+            p["stats"]["prospective_n"],
+            -p["stats"]["top1_regret"] if p["stats"]["top1_regret"] is not None else -float("inf"),
             float(p["stats"]["effective_corr"]) if p["stats"]["effective_corr"] is not None else -2.0,
             1 if p.get("kind") == "script" else 0,
         ),
@@ -545,15 +549,14 @@ def refresh_proxy_leaderboard(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def best_proxy(state: dict[str, Any]) -> dict[str, Any] | None:
-    """Return highest-ranked active proxy, preferring verified prospective performance and script speed on ties."""
+    """Prefer verified high-gain recall, coverage and low regret before considering global ranks."""
     board = refresh_proxy_leaderboard(state)
     return board[0] if board else None
 
 
 def schedule_ready_sims(state: dict[str, Any], ready_models: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return ready simulation candidates ordered by Cross-Island Fair Round-Robin + Falsify + Top Proxy."""
-    champ = best_proxy(state)
-    return islands.fair_sim_schedule_order(state, ready_models, best_proxy_obj=champ)
+    """Use the director's current preferences without tying dispatch to proxy calibration."""
+    return islands.fair_sim_schedule_order(state, ready_models, best_proxy_obj=None)
 
 
 def should_trigger_milestone(state: Mapping[str, Any], wall_seconds: float) -> bool:
@@ -579,12 +582,7 @@ def convergence_reached(state: dict[str, Any]) -> bool:
     if champ is None or champ["stats"].get("tier") != "verified":
         return False
     pst = champ["stats"]
-    corr_ok = (pst.get("prospective_tau") is not None and float(pst["prospective_tau"]) >= target_corr) or (
-        pst.get("hist_tau") is not None
-        and float(pst["hist_tau"]) >= target_corr
-        and pst.get("prospective_pair_acc") is not None
-        and float(pst["prospective_pair_acc"]) >= target_corr
-    )
+    corr_ok = pst.get("prospective_tau") is not None and float(pst["prospective_tau"]) >= target_corr
     best_m = best_sim_model(state)
     if not corr_ok or not beats_wb_baseline(state, best_m):
         return False

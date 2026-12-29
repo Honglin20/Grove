@@ -28,113 +28,45 @@ def _scan_lab_assets(work_dir: Path) -> dict[str, list[str]]:
     return out
 
 
-def _leading_islands_summary(islands_board: list[dict[str, Any]]) -> tuple[str, list[str]]:
-    with_sim = [r for r in islands_board if isinstance(r.get("best_sim_gain"), (int, float))]
-    untested = [r["short"] for r in islands_board if int(r.get("simulated_n") or 0) == 0]
-    if not with_sim:
-        return "", untested
-    with_sim.sort(
-        key=lambda r: (
-            float(r["improvement_vs_m000"])
-            if isinstance(r.get("improvement_vs_m000"), (int, float))
-            else float(r["best_sim_gain"])
-        ),
-        reverse=True,
-    )
-    top = with_sim[0]
-    return f"{top['short']} (`{top['id']}`, 冠军 `{top['best_model_id']}`={_fmt(top['best_sim_gain'])})", untested
-
-
 def _derive_next_judgment(snap: dict[str, Any]) -> tuple[str, list[str]]:
+    """Provide evidence for the next decision without allocating the simulation budget."""
     sim_n = int(snap.get("simulated_count") or 0)
+    best = snap.get("best_model") or {}
     proxies = snap.get("proxies") or []
     cases = snap.get("case_shares") or []
     invs = snap.get("inversions") or []
-    islands_board = snap.get("islands") or []
     wb = snap.get("wb_baseline") or {}
-    wb_ready = bool(wb.get("ready") and isinstance(wb.get("sim_gain"), (int, float)))
-    beats_wb = bool(snap.get("beats_wb_baseline", True))
-    top_case = cases[0]["case"] if cases else "高方差恶化无线场景"
-    champ = proxies[0] if proxies else None
-    lead_isl_txt, untested_isls = _leading_islands_summary(islands_board)
-
-    if snap.get("is_final"):
-        champ_txt = f"最优离线 Proxy 为 `{champ['id']}`" if champ else "已完成多轮根因挖掘与全量仿真归档"
-        wb_txt = "并成功超越仿真内置白盒基线" if (wb_ready and beats_wb) else ""
-        return (
-            f"多岛协同战役已完成收口归档（累计实测 {sim_n} 个方案{wb_txt}，{champ_txt}）。",
-            [
-                "将验证通过的离线 Proxy 与守门冒烟机制固化至日常发版前离线筛选门禁；",
-                f"基于 `commons/bulletin.md` 与 `sim_archive/` 中各岛优胜方案"
-                f"（领跑岛：{lead_isl_txt or '基线'}）推进工程落地。",
-            ],
+    notes = [f"已完成 {sim_n} 个方案的全量仿真。"]
+    suggestions: list[str] = []
+    if best:
+        notes.append(f"当前实测最优为 `{best['id']}`，增益 {_fmt(best.get('sim_gain'))}。")
+    if wb.get("ready") and not snap.get("beats_wb_baseline", True):
+        suggestions.append(f"对照白盒基线 `{wb.get('name')}` 的分场景结果，定位增益差距来自哪种机制。")
+    if proxies:
+        champ = proxies[0]
+        ps = champ.get("stats") or {}
+        n = int(ps.get("prospective_n") or 0)
+        notes.append(
+            f"榜首 Proxy `{champ['id']}` 处于 `{ps.get('tier', 'calibrating')}`，"
+            f"前瞻样本 {n} 个，高增益召回率 {_fmt(ps.get('top3_recall'), 3)}，"
+            f"首选损失 {_fmt(ps.get('top1_regret'), 4)}。"
         )
-
-    priorities: list[str] = []
-    if wb_ready and not beats_wb:
-        priorities.append(
-            f"硬指标攻坚：当前最优方案尚未超越仿真内置白盒基线 `{wb.get('name')}` (`{_fmt(wb.get('sim_gain'))}`)，"
-            "优先在纯白盒岛 (`whitebox_algo`)、物理Loss校准岛 (`loss_calib`) "
-            "与灰盒跨岛融合岛 (`graybox_hybrid`) 针对性突破。"
-        )
-    if untested_isls:
-        priorities.append(f"补齐多岛覆盖：优先推进尚未取得首个真实仿真锚点的岛（{'、'.join(untested_isls[:4])}）。")
-
-    if sim_n < 3:
-        priorities.append(
-            f"围绕 `{top_case}` 等关键无线场景构造跨岛多样性候选，"
-            "并并行锻造基于统一预测接口的 `Script` / `LLM Skill` Proxy。"
-        )
-        return (
-            f"当前处于多岛冷启动定标期（已实测 N={sim_n}），首要任务是在各异构岛铺开首代锚点并对齐双基线差距。",
-            priorities[:4],
-        )
-
-    if champ is None:
-        priorities.append(
-            "从公共阅览室已归档的成败案例切入，"
-            f"构建通吃神经网络与白盒算法的交界面行为 Proxy 及 `{top_case}` 离线探针集。"
-        )
-        return (
-            f"已有 N={sim_n} 个跨岛实测样本但尚无有效离线 Proxy 入榜，亟需把仿真复盘归因转化为可量化离线 Proxy。",
-            priorities[:4],
-        )
-
-    ps = champ.get("stats") or {}
-    tier = str(ps.get("tier") or "calibrating")
-    p_n = int(ps.get("prospective_n") or 0)
-    p_acc = ps.get("prospective_pair_acc")
-    kind = str(champ.get("kind") or "script")
-
-    if tier != "verified":
-        priorities.append(
-            f"向 `{champ['id']}` (`{kind}` · `{tier}`, 盲猜胜率 {_fmt(p_acc, 3)}, N={p_n}) "
-            "投喂跨岛高分歧 `falsify` 样本验证泛化力；"
-        )
-        priorities.append(f"在当前领跑方向（{lead_isl_txt or top_case}）深化岛内树搜索并允许灰盒岛融合各岛优胜产物。")
-        return (
-            f"榜首离线 Proxy `{champ['id']}` 处于 `{tier}` 阶段，"
-            "需通过跨岛异构样本验证事前盲猜稳定性，同时倾斜资源冲击双基线。",
-            priorities[:4],
-        )
-
-    priorities.append(
-        f"以已验证 `verified` 的 `{champ['id']}` 为离线粗筛漏斗，"
-        f"将主力仿真配额向高产出岛（{lead_isl_txt or '领跑岛'}）与灰盒跨岛融合倾斜；"
-    )
-    if kind == "skill":
-        priorities.append(f"将高准度 `LLM Skill` (`{champ['id']}`) 的诊断规则蒸馏为高速确定性 `Script Proxy`。")
+        if n < 2:
+            suggestions.append("积累仿真前已登记预测且完成全量仿真的样本，历史回填仅用于诊断。")
+        elif ps.get("tier") != "verified":
+            suggestions.append("检查漏掉的高增益候选和预测分歧，判断是否需要不同的离线信号。")
+        else:
+            suggestions.append("检查新机制的覆盖和漏选风险，保留有明确证据但预测偏低的候选。")
+    else:
+        suggestions.append("从训练指标、离线行为或物理机制提出能召回高增益候选的 Proxy。")
+    if cases:
+        suggestions.append(f"检查 `{cases[0]['case']}` 的差异是否能区分相互竞争的假设。")
     if invs:
-        iv0 = invs[0]
-        priorities.append(
-            f"利用排序反转对 `{iv0['train_winner']}` vs `{iv0['sim_winner']}` 的归因结论，"
-            "在 `loss_calib` 岛把有效 Proxy 转化为可微训练损失。"
-        )
-    return (
-        f"全局离线 Proxy `{champ['id']}` 已晋升 `verified`（盲猜胜率 {_fmt(p_acc, 3)}），"
-        "重心全面转向多岛深层树搜索与跨岛灰盒融合，持续扩大真实仿真增益。",
-        priorities[:4],
-    )
+        iv = invs[0]
+        suggestions.append(f"对比 `{iv['train_winner']}` 与 `{iv['sim_winner']}` 的排序反转及对应场景。")
+    if not snap.get("is_final"):
+        suggestions.append("根据已知缺陷和在途实验判断是否换机制，同时考虑增益上限和时延前沿。")
+    return "".join(notes), suggestions
 
 
 def _render_islands_table(islands_board: list[dict[str, Any]]) -> list[str]:
@@ -246,21 +178,24 @@ def _render_auto_markdown(
 
     lines.extend(_render_islands_table(islands_board))
 
-    lines.extend(["", "## 3. 统一离线 Proxy 预测准确率成绩单（通吃神经与白盒产物）", ""])
-    lines.append("| 评估器 | 形态 | 可信等级 | 历史 Kendall τ | 历史 Spearman ρ | 事前军令状盲猜胜率 | Top-1 遗憾值 |")
-    lines.append("|---|---|---|---|---|---|---|")
+    lines.extend(["", "## 3. 离线 Proxy 的高增益召回与排序诊断", ""])
+    lines.append("召回率与首选损失仅统计仿真前已登记预测的全量结果。混合配对可包含历史回填。")
+    lines.append("短名单取前 K 名，K 为 3 与前瞻样本数一半向上取整两者中的较小值。并列按等概率计分。")
+    lines.append("")
+    lines.append("| 评估器 | 形态 | 等级 | 前瞻数 | 高增益召回率 | 首选损失 | 前瞻 τ | 历史 τ | 历史 ρ | 混合配对准确率 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|")
     lines.append(
-        f"| `RAW_TRAIN` (原训练指标) | baseline | — | {_fmt(gap.get('tau'), 3)} | "
-        f"{_fmt(gap.get('spearman'), 3)} | — | {_fmt(gap.get('top1_regret'), 4)} |"
+        f"| `RAW_TRAIN` | 基线 | — | — | — | — | — | {_fmt(gap.get('tau'), 3)} | "
+        f"{_fmt(gap.get('spearman'), 3)} | — |"
     )
     for p in proxies:
         ps = p.get("stats") or {}
         pp = ps.get("prospective_pairs") or [0, 0]
         lines.append(
             f"| `{p['id']}` {p.get('name', '')} | `{p.get('kind', 'script')}` | `{ps.get('tier', 'calibrating')}` | "
-            f"{_fmt(ps.get('hist_tau'), 3)} | {_fmt(ps.get('hist_spearman'), 3)} | "
-            f"{_fmt(ps.get('prospective_pair_acc'), 3)} ({pp[0]}/{pp[1]}, N={ps.get('prospective_n', 0)}) | "
-            f"{_fmt(ps.get('top1_regret'), 4)} |"
+            f"{ps.get('prospective_n', 0)} | {_fmt(ps.get('top3_recall'), 3)} | {_fmt(ps.get('top1_regret'), 4)} | "
+            f"{_fmt(ps.get('prospective_tau'), 3)} | {_fmt(ps.get('hist_tau'), 3)} | {_fmt(ps.get('hist_spearman'), 3)} | "
+            f"{_fmt(ps.get('prospective_pair_acc'), 3)} ({pp[0]}/{pp[1]}) |"
         )
 
     lines.extend(["", "## 4. 训练-仿真排序反转与根因探索地图"])
@@ -278,7 +213,7 @@ def _render_auto_markdown(
             for h in hyps
         )
     elif not invs:
-        lines.append("- 各岛与分析官归因证据持续沉淀中（详见 `commons/bulletin.md`）。")
+        lines.append("- 可按需查阅 `benchmark/sim_archive/` 中的逐项复盘和 `commons/bulletin.md` 中的重点发现。")
 
     lines.extend(
         ["", "## 5. 对下一步各岛策略与探索方向的判断（Next-Step Judgment）", f"- **阶段综合判断**：{next_judgment}"]

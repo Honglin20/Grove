@@ -200,11 +200,13 @@ class JobLifecycle:
                 "parent": mid,
                 "intent": m["intent"],
                 "seed": m["seed"],
+                "novelty_tier": m.get("novelty_tier"),
+                "novelty_axis": m.get("novelty_axis"),
                 "change_tag": f"训练返修 {m['change_tag']}",
                 "brief": m["brief"],
             },
         )
         repair = s["models"][child]
-        repair.update(training_repairs=count, repair_of=mid)
+        repair.update(training_repairs=count, repair_of=mid, hypothesis=m.get("hypothesis", ""))
         actions.append(self._make_propose_task(ctx, repair, error_hint=f"Training failure on {mid}: {reason}"))
         return actions

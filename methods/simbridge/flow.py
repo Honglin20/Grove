@@ -1262,10 +1262,7 @@ class SimBridge(JobLifecycle, Method):
         raw_title = str(act.get("change_tag") or act.get("title") or f"{spec['short']}方案")
         c_tag = st.clean_change_tag(raw_title, fallback=f"{spec['short']}改动", max_len=18)
         d_tag = st.clean_change_tag(act.get("delta_vs_base") or raw_title, fallback=c_tag, max_len=20)
-        bt_ids = {m["id"] for m in st.breakthrough_models(state)}
-        req_tier = str(act.get("novelty_tier") or "novel").strip().lower()
-        nov_tier = "refinement" if (req_tier == "refinement" and parent in bt_ids) else "novel"
-        nov_axis = str(act.get("novelty_axis") or ("refinement" if nov_tier == "refinement" else "architecture"))[:32]
+        req_tier = str(act.get("novelty_tier") or "").strip().lower()
 
         state["models"][mid] = {
             "id": mid,
@@ -1274,8 +1271,8 @@ class SimBridge(JobLifecycle, Method):
             "needs_train": bool(spec.get("needs_train", True)),
             "skip_train": False,
             "full_trained": not bool(spec.get("needs_train", True)),
-            "novelty_tier": nov_tier,
-            "novelty_axis": nov_axis,
+            "novelty_tier": req_tier if req_tier in ("novel", "refinement") else "",
+            "novelty_axis": str(act.get("novelty_axis") or "")[:32],
             "change_tag": c_tag,
             "delta_vs_base": d_tag,
             "title": c_tag,
@@ -1295,7 +1292,8 @@ class SimBridge(JobLifecycle, Method):
         return mid, isl_id
 
     @staticmethod
-    def _apply_proposal_tags_and_novelty(s: dict[str, Any], m: dict[str, Any], prop: Mapping[str, Any]) -> None:
+    def _apply_proposal_tags_and_novelty(s: dict[str, Any], m: dict[str, Any], prop: Mapping[str, Any]) -> str:
+        """Agents judge the mechanism. Check their declaration before spending training or simulation slots."""
         raw_c = prop.get("change_tag") or prop.get("title")
         if raw_c:
             m["change_tag"] = st.clean_change_tag(raw_c, fallback=m.get("change_tag", ""), max_len=18)
@@ -1303,14 +1301,26 @@ class SimBridge(JobLifecycle, Method):
         raw_d = prop.get("delta_vs_base") or raw_c
         if raw_d:
             m["delta_vs_base"] = st.clean_change_tag(raw_d, fallback=m["change_tag"], max_len=22)
-        if prop.get("novelty_tier") in ("novel", "refinement"):
-            bt_ids = {bm["id"] for bm in st.breakthrough_models(s)}
-            is_unlocked = prop["novelty_tier"] == "refinement" and str(m.get("parent") or "") in bt_ids
-            m["novelty_tier"] = "refinement" if is_unlocked else "novel"
+        tier = str(prop.get("novelty_tier") or "").strip().lower()
+        if m.get("repair_of") and m.get("novelty_tier") and m.get("hypothesis"):
+            if tier and tier != m["novelty_tier"]:
+                return "Repair the training fault only. Preserve the original novelty_tier and hypothesis."
+            return ""
+        if tier not in ("novel", "refinement"):
+            return "Judge the implemented mechanism and declare novelty_tier as novel or refinement in proposal.json."
+        m["novelty_tier"] = tier
         if prop.get("novelty_axis"):
             m["novelty_axis"] = str(prop["novelty_axis"])[:32]
-        if prop.get("hypothesis"):
-            m["hypothesis"] = str(prop["hypothesis"])[:240]
+        hypothesis = prop.get("hypothesis")
+        m["hypothesis"] = hypothesis.strip()[:240] if isinstance(hypothesis, str) else ""
+        if tier == "refinement" and not any(p["id"] == m.get("parent") for p in st.breakthrough_models(s)):
+            return (
+                f"Parent {m.get('parent')} is locked for refinement. Redesign the mechanism, explain the prior "
+                "limitation and give a falsifiable prediction in hypothesis. Changing the label alone is insufficient."
+            )
+        if not m["hypothesis"]:
+            return "Write a short hypothesis explaining the evidence, mechanism and falsifiable prediction."
+        return ""
 
     def _done_propose(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
         s = ctx.state
@@ -1318,30 +1328,33 @@ class SimBridge(JobLifecycle, Method):
         m = s["models"][mid]
         m["code_task"] = ev.task.id
         prop = ev.json("proposal.json", default={})
-        if isinstance(prop, Mapping):
-            self._apply_proposal_tags_and_novelty(s, m, prop)
-            if scoring.is_num(prop.get("latency_ms")) and float(prop["latency_ms"]) > 0.0:
-                m["latency_ms"] = float(prop["latency_ms"])
-            if prop.get("hw_info"):
-                m["hw_info"] = str(prop["hw_info"])[:40]
-            if scoring.is_num(prop.get("baseline_latency_ms")) and float(prop["baseline_latency_ms"]) > 0.0:
-                m0 = s["models"].get("M000")
-                if m0 is not None and not scoring.is_num(m0.get("latency_ms")):
-                    m0["latency_ms"] = float(prop["baseline_latency_ms"])
-            spec = islands.get_island_spec(str(m.get("island") or ""))
-            if spec.get("allow_skip_train") and isinstance(prop.get("skip_train"), bool):
-                m["skip_train"] = bool(prop["skip_train"])
-                if m["skip_train"]:
-                    m["full_trained"] = True
-            b_raw = prop.get("borrowed_bundles")
-            if isinstance(b_raw, (list, tuple)) and spec.get("allow_cross_bundles"):
-                borrowed = [str(x).strip() for x in b_raw if str(x).strip()]
-                m["borrowed_bundles"] = borrowed
-                insp = list(m.get("inspired_by") or ())
-                for bid in borrowed:
-                    if bid not in insp:
-                        insp.append(bid)
-                m["inspired_by"] = insp
+        if not isinstance(prop, Mapping):
+            return self._repair_or_fail_model(ctx, m, "Expected an object in proposal.json.")
+        error = self._apply_proposal_tags_and_novelty(s, m, prop)
+        if error:
+            return self._repair_or_fail_model(ctx, m, error)
+        if scoring.is_num(prop.get("latency_ms")) and float(prop["latency_ms"]) > 0.0:
+            m["latency_ms"] = float(prop["latency_ms"])
+        if prop.get("hw_info"):
+            m["hw_info"] = str(prop["hw_info"])[:40]
+        if scoring.is_num(prop.get("baseline_latency_ms")) and float(prop["baseline_latency_ms"]) > 0.0:
+            m0 = s["models"].get("M000")
+            if m0 is not None and not scoring.is_num(m0.get("latency_ms")):
+                m0["latency_ms"] = float(prop["baseline_latency_ms"])
+        spec = islands.get_island_spec(str(m.get("island") or ""))
+        if spec.get("allow_skip_train") and isinstance(prop.get("skip_train"), bool):
+            m["skip_train"] = bool(prop["skip_train"])
+            if m["skip_train"]:
+                m["full_trained"] = True
+        b_raw = prop.get("borrowed_bundles")
+        if isinstance(b_raw, (list, tuple)) and spec.get("allow_cross_bundles"):
+            borrowed = [str(x).strip() for x in b_raw if str(x).strip()]
+            m["borrowed_bundles"] = borrowed
+            insp = list(m.get("inspired_by") or ())
+            for bid in borrowed:
+                if bid not in insp:
+                    insp.append(bid)
+            m["inspired_by"] = insp
         return [self._make_cand_check_task(ctx, m)]
 
     def _done_cand_check(self, ctx: ContextProtocol, ev: TaskDone) -> list[Action]:
@@ -1430,8 +1443,8 @@ class SimBridge(JobLifecycle, Method):
             st.push_notice(
                 s,
                 "cluster_deferred",
-                f"{mid} [{m.get('island')}] deferred (0 free shared accelerators): {reason} — "
-                "prioritize 0-GPU whitebox_algo / skip_train graybox_hybrid & Proxy Lab until cards free up!",
+                f"{mid} [{m.get('island')}] deferred for lack of compatible resources: {reason}. "
+                "Continue monitoring jobs, repairing failures or preparing independent experiments.",
             )
             return []
 
@@ -1919,13 +1932,12 @@ class SimBridge(JobLifecycle, Method):
 
         # Keep the design queue short. Live experiments do not reserve a design turn.
         designing = {m["island"] for m in s["models"].values() if m["stage"] == "proposed"}
-        isl_cap = int(cfg["per_island_sim_queue_cap"])
         for mid in s["model_order"]:
             m = s["models"][mid]
             if m["stage"] != "need_code":
                 continue
             isl = str(m.get("island") or "")
-            if isl in designing or (isl_cap > 0 and isl and islands.island_sim_inflight_count(s, isl) >= isl_cap):
+            if isl in designing:
                 continue
             designing.add(isl)
             out.append(self._make_propose_task(ctx, m))
@@ -1933,17 +1945,18 @@ class SimBridge(JobLifecycle, Method):
         # 2. Fill GPU/NPU Training Pool (train_slots == 0 means UNLIMITED elastic parallel launches!)
         train_cap = int(cfg["train_slots"])
         running_train = sum(1 for m in s["models"].values() if m["stage"] == "training")
-        cluster_sat = bool((s.get("cluster") or {}).get("saturated"))
-        for mid in s["model_order"]:
-            if cluster_sat and not s["cluster"].get("probe"):
-                break
+        cluster = s["cluster"]
+        ready = [s["models"][mid] for mid in s["model_order"] if s["models"][mid]["stage"] == "ready_train"]
+        if cluster["saturated"] and ready:
+            # A candidate may need a different backend. Rotate the one probe allowed by each watch tick.
+            index = cluster["defer_count"] % len(ready)
+            ready = [ready[index]] if cluster.get("probe") else []
+        for m in ready:
             if train_cap > 0 and running_train >= train_cap:
                 break
-            m = s["models"][mid]
-            if m["stage"] == "ready_train":
-                s["cluster"]["probe"] = False
-                out.append(self._make_train_task(ctx, m))
-                running_train += 1
+            cluster["probe"] = False
+            out.append(self._make_train_task(ctx, m))
+            running_train += 1
 
         out.extend(self._schedule_sims(ctx))
 

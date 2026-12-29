@@ -194,10 +194,9 @@ def _stats_panel(state: dict[str, Any]) -> dict[str, Any]:
     champ_cmp = "尚无候选 Proxy"
     if champ is not None:
         cst = champ.get("stats") or {}
-        if scoring.is_num(cst.get("effective_corr")):
-            champ_val = round(float(cst["effective_corr"]), 4)
-        pp = cst.get("prospective_pairs") or [0, 0]
-        champ_cmp = f"{champ['id']} [{cst.get('tier', 'calibrating')}] 盲猜 {pp[0]}/{pp[1]}"
+        if scoring.is_num(cst.get("top3_recall")):
+            champ_val = round(float(cst["top3_recall"]), 4)
+        champ_cmp = f"{champ['id']} [{cst.get('tier', 'calibrating')}] 前瞻样本 {cst.get('prospective_n', 0)}"
 
     base_s = f"基线={charter.fmt_num(base.get('sim_gain'))}" if scoring.is_num(base.get("sim_gain")) else "基线待测"
     wb_s = f" · 白盒={charter.fmt_num(wb['sim_gain'])}" if wb else ""
@@ -253,7 +252,7 @@ def _stats_panel(state: dict[str, Any]) -> dict[str, Any]:
                 },
                 {
                     "id": "best_proxy_corr",
-                    "caption": "最优 Proxy 排序一致性 (τ)",
+                    "caption": "榜首 Proxy 高增益召回率",
                     "value": champ_val,
                     "pin": True,
                     "compare": champ_cmp,
@@ -489,42 +488,26 @@ def _proxy_scatter_view(
 
 def _proxy_bars_view(state: dict[str, Any]) -> dict[str, Any] | None:
     board = st.refresh_proxy_leaderboard(state)
-    gap = st.raw_train_gap_stats(state)
-    raw_tau = float(gap["tau"]) if scoring.is_num(gap.get("tau")) else None
-    rows: list[dict[str, Any]] = []
-    if raw_tau is not None:
-        rows.append({"label": "RAW_TRAIN (原训练)", "value": round(raw_tau, 4), "role": "amber"})
-    for idx, p in enumerate(board[:10]):
-        ps = p.get("stats") or {}
-        if not scoring.is_num(ps.get("effective_corr")):
+    rows = []
+    for p in board[:10]:
+        ps = p["stats"]
+        if not scoring.is_num(ps.get("top3_recall")):
             continue
-        pp = ps.get("prospective_pairs") or [0, 0]
-        pid = str(p["id"])
-        short_pid = pid.split("_", 1)[0] if len(pid) > 10 else pid
-        p_name = st.clean_change_tag(p.get("name"), fallback=pid, max_len=9)
-        bar_lbl = f"{short_pid} · {p_name}" if p_name and p_name != pid else pid[:16]
-        row: dict[str, Any] = {
-            "label": bar_lbl,
-            "value": round(float(ps["effective_corr"]), 4),
-            "node": pid,
-        }
-        if idx == 0:
-            row["role"] = "primary"
-        if pp[1] > 0:
-            row["delta"] = {"text": f"盲猜 {pp[0]}/{pp[1]}", "role": "good" if pp[0] == pp[1] else "dim"}
-        rows.append(row)
+        rows.append(
+            {
+                "label": f"{p['id']} · N={ps['prospective_n']}",
+                "value": round(float(ps["top3_recall"]), 4),
+                "node": p["id"],
+                "role": "primary" if ps["tier"] == "verified" else "dim",
+            }
+        )
     if not rows:
         return None
-    data: dict[str, Any] = {
+    return {
         "direction": "max",
-        "sort": True,
-        "y": {"label": "综合排序一致性 (Kendall τ)", "direction": "max"},
+        "y": {"label": "前瞻高增益召回率 (Top-K，K ≤ 3)", "direction": "max"},
         "rows": rows,
     }
-    if raw_tau is not None and raw_tau >= 0.0:
-        data["baseline"] = round(raw_tau, 4)
-        data["baseline_label"] = "原训练指标"
-    return data
 
 
 def _proxy_comparison_series(
@@ -647,7 +630,7 @@ def _proxy_best_curve_data(state: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _proxy_alignment_panel(state: dict[str, Any]) -> dict[str, Any] | None:
-    """Unified Proxy alignment center: Best-so-far τ curve + Best Proxy scatter + Proxy bars + Raw GAP scatter."""
+    """Show prospective recall first when available, with rank history and scatter diagnostics."""
     sims = st.simulated_models(state)
     plumb = state.get("plumb") or {}
     s_met = str(plumb.get("sim_metric") or state["cfg"]["sim_metric"] or "sim_gain")
@@ -660,10 +643,9 @@ def _proxy_alignment_panel(state: dict[str, Any]) -> dict[str, Any] | None:
     proxy_scatter: dict[str, Any] | None = None
     if champ is not None:
         p_scores = {
-            str(m["id"]): float((champ.get("scores") or {}).get(m["id"], (m.get("prereg") or {}).get(champ["id"])))
+            str(m["id"]): float((m.get("prereg") or {})[champ["id"]])
             for m in sims
-            if scoring.is_num((champ.get("scores") or {}).get(m["id"]))
-            or scoring.is_num((m.get("prereg") or {}).get(champ["id"]))
+            if scoring.is_num((m.get("prereg") or {}).get(champ["id"]))
         }
         proxy_scatter = _proxy_scatter_view(
             state,
@@ -688,12 +670,12 @@ def _proxy_alignment_panel(state: dict[str, Any]) -> dict[str, Any] | None:
     bars_data = _proxy_bars_view(state)
 
     views: list[dict[str, Any]] = []
+    if bars_data is not None:
+        views.append({"label": "高增益召回率", "type": "bars", "data": bars_data})
     if curve_data is not None:
         views.append({"label": "历史最优一致性曲线", "type": "progress", "data": curve_data})
     if proxy_scatter is not None and champ is not None:
-        views.append({"label": f"最优 Proxy 对账 ({champ['id']})", "type": "scatter", "data": proxy_scatter})
-    if bars_data is not None and len(bars_data["rows"]) >= 2:
-        views.append({"label": "各 Proxy 排行", "type": "bars", "data": bars_data})
+        views.append({"label": f"前瞻对账 ({champ['id']})", "type": "scatter", "data": proxy_scatter})
     if raw_scatter is not None:
         views.append({"label": f"原训练指标 GAP ({t_met})", "type": "scatter", "data": raw_scatter})
 
@@ -703,7 +685,7 @@ def _proxy_alignment_panel(state: dict[str, Any]) -> dict[str, Any] | None:
     panel: dict[str, Any] = {
         "id": "simbridge-proxy-progress",
         "type": primary_view["type"],
-        "title": "离线 Proxy 与真实仿真排序一致性演进及对账",
+        "title": "离线 Proxy 高增益召回与排序诊断",
         "span": 2,
         "height": 340,
         "order": 3,
@@ -1539,7 +1521,8 @@ def _lab_nodes_and_edges(state: dict[str, Any], *, champ_id: str) -> tuple[list[
         disabled = p.get("status") == "disabled"
         p_kind = "Skill" if p.get("kind") == "skill" else "Script"
         tier = str(pst.get("tier") or "calibrating")
-        pp = pst.get("prospective_pairs") or [0, 0]
+        recall = charter.fmt_num(pst.get("top3_recall"), 3)
+        prefix = "已停用 · " if disabled else ("领跑 · " if pid == champ_id else "")
         src_exp = str(p.get("source_exp") or "")
         ref: dict[str, Any] = (
             {"meta": {"proxy_id": pid}}
@@ -1563,10 +1546,10 @@ def _lab_nodes_and_edges(state: dict[str, Any], *, champ_id: str) -> tuple[list[
                 "group": "grp_lab",
                 "kind": "candidate",
                 "state": "failed" if p.get("status") == "error" else "done",
-                "outcome": "rejected" if disabled else ("accepted" if (pid == champ_id or tier == "verified") else ""),
+                "outcome": "rejected" if disabled else ("accepted" if tier == "verified" else ""),
                 "label": f"{pid} [{p_kind}]",
                 "name": f"{pid} · [{p_kind}] {st.clean_change_tag(p.get('name') or pid, max_len=18)}",
-                "summary": f"{'已停用 · ' if disabled else ''}[{tier}] 盲猜 {pp[0]}/{pp[1]}",
+                "summary": f"{prefix}[{tier}] 召回 {recall}，前瞻样本 {pst.get('prospective_n', 0)}",
                 "badges": [p_kind, "已停用" if disabled else tier],
                 "metrics": p_metrics,
                 "ref": ref,
@@ -1724,11 +1707,13 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
             "原训练离线主指标（基线对照）",
             "baseline",
             "—",
-            gap["n"],
+            f"— / {gap['n']}",
+            None,
+            None,
+            None,
             round(float(gap["tau"]), 3) if scoring.is_num(gap.get("tau")) else None,
             round(float(gap["spearman"]), 3) if scoring.is_num(gap.get("spearman")) else None,
             "—",
-            round(float(gap["top1_regret"]), 4) if scoring.is_num(gap.get("top1_regret")) else None,
         ]
     )
     p_nodes.append(None)
@@ -1743,11 +1728,13 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
                 str(p.get("name") or p["id"]),
                 str(p.get("kind") or "script"),
                 str(ps.get("tier") or "calibrating"),
-                int(ps.get("evaluated_n") or 0),
+                f"{p_cnt} / {ps.get('evaluated_n', 0)}",
+                round(float(ps["top3_recall"]), 4) if scoring.is_num(ps.get("top3_recall")) else None,
+                round(float(ps["top1_regret"]), 4) if scoring.is_num(ps.get("top1_regret")) else None,
+                round(float(ps["prospective_tau"]), 3) if scoring.is_num(ps.get("prospective_tau")) else None,
                 round(float(ps["hist_tau"]), 3) if scoring.is_num(ps.get("hist_tau")) else None,
                 round(float(ps["hist_spearman"]), 3) if scoring.is_num(ps.get("hist_spearman")) else None,
-                f"{p_acc_str} ({pp[0]}/{pp[1]}, N={p_cnt})",
-                round(float(ps["top1_regret"]), 4) if scoring.is_num(ps.get("top1_regret")) else None,
+                f"{p_acc_str} ({pp[0]}/{pp[1]})",
             ]
         )
         p_nodes.append(str(p["id"]))
@@ -1822,7 +1809,7 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
         {
             "id": "simbridge-proxies-table",
             "type": "table",
-            "title": "离线 Proxy 赛马与盲猜准确率榜",
+            "title": "离线 Proxy 的高增益候选召回（仅计仿真前登记的预测）",
             "place": "tables",
             "span": 2,
             "order": 11,
@@ -1832,11 +1819,13 @@ def _table_panels(state: dict[str, Any]) -> list[dict[str, Any]]:
                     "名称",
                     "形态",
                     "可信等级",
-                    "评估数",
-                    "Kendall τ",
-                    "Spearman ρ",
-                    "事前盲猜胜率",
-                    "Top-1 遗憾值",
+                    "前瞻数 / 总数",
+                    "高增益召回率",
+                    "首选损失",
+                    "前瞻 τ",
+                    "历史 τ",
+                    "历史 ρ",
+                    "混合配对准确率",
                 ],
                 "rows": p_rows,
                 "row_nodes": p_nodes,
@@ -1925,8 +1914,14 @@ def _build_model_customs_panel(
         f"- **相对基线 M000 累计核心改动**：`{m.get('delta_vs_base') or m.get('change_tag')}`",
         f"- **推理时延**：`{_fmt_lat_badge(m.get('latency_ms'), base_lat) or '未上报'}`"
         + (f"（硬件备注：`{m['hw_info']}`）" if m.get("hw_info") else ""),
-        f"- **核心机理假设**：{m.get('hypothesis') or m.get('brief') or '—'}",
+        f"- **核心机理假设** {m.get('hypothesis') or m.get('brief') or '—'}",
     ]
+    if m.get("novelty_tier"):
+        customs_lines.append(f"- **方案判断** {m['novelty_tier']} · {m.get('novelty_axis') or '未指定方向'}")
+    if m.get("repair_of"):
+        customs_lines.append(f"- **训练返修** 继承 {m['repair_of']} 的实验假设")
+    if m.get("proxy_feedback"):
+        customs_lines.append(f"- **Proxy 复盘** {m['proxy_feedback']}")
     if c_chk["checked_n"]:
         customs_lines.append(
             f"- **全场景不掉点核验**：`{c_chk['passed_n']}/{c_chk['checked_n']}` 个场景 ≥ 基线 M000"
@@ -2180,35 +2175,33 @@ def _milestone_island_bars(rid: str, snap: Mapping[str, Any]) -> dict[str, Any] 
 def _milestone_proxy_bars(rid: str, snap: Mapping[str, Any]) -> dict[str, Any] | None:
     gap = snap.get("raw_gap") if isinstance(snap.get("raw_gap"), Mapping) else {}
     proxies = snap.get("proxies") or []
-    raw_tau = float(gap["tau"]) if scoring.is_num(gap.get("tau")) else 0.0
-    corr_rows: list[dict[str, Any]] = [{"label": "RAW_TRAIN (原训练基线)", "value": round(raw_tau, 4)}]
-    prosp_rows: list[dict[str, Any]] = []
+    corr_rows = []
+    if scoring.is_num(gap.get("tau")):
+        corr_rows.append({"label": "RAW_TRAIN (原训练基线)", "value": round(float(gap["tau"]), 4)})
+    recall_rows = []
     for p in proxies:
-        if not isinstance(p, Mapping):
-            continue
-        ps = p.get("stats") if isinstance(p.get("stats"), Mapping) else {}
-        lbl = f"{p['id']} [{p.get('kind', 'script')}]"
+        ps = p.get("stats") or {}
+        if scoring.is_num(ps.get("top3_recall")):
+            label = f"{p['id']} · N={ps['prospective_n']}"
+            recall_rows.append({"label": label, "value": round(float(ps["top3_recall"]), 4)})
         if scoring.is_num(ps.get("effective_corr")):
-            corr_rows.append({"label": lbl, "value": round(float(ps["effective_corr"]), 4)})
-        if scoring.is_num(ps.get("prospective_pair_acc")):
-            prosp_rows.append({"label": lbl, "value": round(float(ps["prospective_pair_acc"]), 4)})
-    if len(corr_rows) <= 1 and not scoring.is_num(gap.get("tau")):
+            corr_rows.append({"label": p["id"], "value": round(float(ps["effective_corr"]), 4)})
+    views = [
+        {"label": label, "data": {"direction": "max", "rows": rows}}
+        for label, rows in (("高增益召回率", recall_rows), ("排序一致性 (Kendall τ)", corr_rows))
+        if rows
+    ]
+    if not views:
         return None
-    panel: dict[str, Any] = {
+    panel = {
         "id": f"{rid}-proxy-accuracy",
         "type": "bars",
-        "title": "离线 Proxy vs 原训练指标排序一致性对比",
+        "title": "离线 Proxy 高增益召回与排序诊断",
         "span": 1,
-        "data": {"direction": "max", "baseline": round(raw_tau, 4), "rows": corr_rows},
+        "data": views[0]["data"],
     }
-    if prosp_rows:
-        panel["views"] = [
-            {
-                "label": "排序一致性 (Kendall τ)",
-                "data": {"direction": "max", "baseline": round(raw_tau, 4), "rows": corr_rows},
-            },
-            {"label": "事前盲猜胜率", "data": {"direction": "max", "rows": prosp_rows}},
-        ]
+    if len(views) > 1:
+        panel["views"] = views
     return panel
 
 
