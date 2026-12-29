@@ -10,50 +10,7 @@ from typing import Any
 from . import scoring
 from . import state as st
 
-DEFAULT_SEED_DIRECTIONS: tuple[dict[str, str], ...] = (
-    {
-        "title": "第一性原理数据协方差与逆问题闭式求解",
-        "short": "数据逆问题",
-        "family": "first_principles_inverse_solver",
-        "epistemology": "first_principles",
-        "hypothesis": (
-            "Derive the forward signal-generation model directly from repository code and train tensors, "
-            "constructing an exact regularized/shrunk statistical inverse estimator without literature bias."
-        ),
-    },
-    {
-        "title": "实测谱结构与低秩正交子空间去噪投影",
-        "short": "低秩谱子空间",
-        "family": "empirical_subspace_projection",
-        "epistemology": "open_literature",
-        "hypothesis": (
-            "Measure empirical singular-value and frequency/correlation decay on train data to project noisy "
-            "observations onto an optimal low-dimensional basis without boundary leakage."
-        ),
-    },
-    {
-        "title": "多轮闭环残差重估与不确定度传播迭代",
-        "short": "闭环残差迭代",
-        "family": "closed_loop_iterative_refinement",
-        "epistemology": "first_principles",
-        "hypothesis": (
-            "Surpass one-shot feedforward neural architectures via multi-step fixed-point / alternating estimation "
-            "where initial soft estimates refine latent nuisance states and propagate per-element error variance."
-        ),
-    },
-    {
-        "title": "参考网络机理特征解耦与非线性鲁棒估计",
-        "short": "机理解耦鲁棒",
-        "family": "mechanistic_robust_estimator",
-        "epistemology": "open_literature",
-        "hypothesis": (
-            "Probe internal representations and worst-case error slices of M000 on train data to capture non-Gaussian "
-            "outliers, adaptive local regime weighting, or analytical nonlinearities."
-        ),
-    },
-)
-
-_ACTIVE_STAGES = frozenset({"proposed", "coding", "gating", "evaluating"})
+_ACTIVE_STAGES = frozenset({"coding", "repair_pending", "verifying", "ready_eval", "evaluating"})
 
 
 def active_directions(state: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -83,36 +40,20 @@ def direction_candidates(state: Mapping[str, Any], direction_id: str) -> list[di
 
 
 def direction_inflight_count(state: Mapping[str, Any], direction_id: str) -> int:
-    """Count candidates in ``direction_id`` currently coding, gating, or evaluating."""
+    """Count candidates in ``direction_id`` currently coding, under review, queued, or evaluating."""
     return sum(1 for c in direction_candidates(state, direction_id) if c.get("stage") in _ACTIVE_STAGES)
-
-
-def ensure_direction_quota(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """Ensure at least ``cfg['num_directions']`` active directions exist using orthogonal fallback seeds."""
-    target = int(state["cfg"]["num_directions"])
-    act = active_directions(state)
-    created: list[dict[str, Any]] = []
-    used_families = {str(d.get("family") or "") for d in (state.get("directions") or {}).values()}
-    idx = 0
-    while len(act) + len(created) < target:
-        tmpl = DEFAULT_SEED_DIRECTIONS[idx % len(DEFAULT_SEED_DIRECTIONS)]
-        idx += 1
-        fam = tmpl["family"] if tmpl["family"] not in used_families else f"{tmpl['family']}_v{idx}"
-        used_families.add(fam)
-        entry = st.register_direction(
-            state,
-            title=tmpl["title"],
-            short=tmpl["short"],
-            family=fam,
-            epistemology=tmpl.get("epistemology", ""),
-            hypothesis=tmpl["hypothesis"],
-        )
-        created.append(entry)
-    return created
 
 
 def needs_critic_intervention(state: Mapping[str, Any]) -> tuple[bool, str]:
     """Check if periodic review or multi-direction stagnation requires Critic strategic intervention."""
+    flagged = state.get("pending_branch_reviews")
+    if flagged:
+        details = [
+            f"{cid} ({state['candidates'][cid]['direction_id']}): {state['candidates'][cid]['verification_reason']}"
+            for cid in flagged
+        ]
+        reason = "verifier 判定分支剩余潜力低，已封锁深化并要求从 M000 跳框。请复盘并提出替代机理。"
+        return True, "\n".join([reason, *details])
     eval_n = int((state.get("seq") or {}).get("eval") or 0)
     if eval_n == 0:
         return False, ""
@@ -131,17 +72,34 @@ def needs_critic_intervention(state: Mapping[str, Any]) -> tuple[bool, str]:
     return False, ""
 
 
+def needs_assignment_refill(state: Mapping[str, Any]) -> tuple[bool, str]:
+    """Ask for a new batch before coding slots drain, without a planning loop on empty reviews."""
+    cfg = state["cfg"]
+    issued = state["seq"]["cand"]
+    width = cfg["max_concurrent_explorers"]
+    remaining = cfg["max_candidates"] - issued if cfg["max_candidates"] else width
+    if issued == state.get("last_planning_cand"):
+        return False, ""
+    coding = sum(c["stage"] == "coding" for c in state["candidates"].values())
+    if coding < width or len(state["recommendations"]) < min(remaining, width):
+        return True, "请根据完整节点账本与提交线索，提前补充下一批互不重叠的单项实验。"
+    return False, ""
+
+
 def _eligible_deepen_parents(state: Mapping[str, Any], direction_id: str) -> list[dict[str, Any]]:
     """Return evaluated candidates in ``direction_id`` that still have remaining ``deepen`` quota."""
     max_streak = int(state["cfg"]["max_deepen_streak"])
     cands = direction_candidates(state, direction_id)
+    busy = {c.get("git_parent") for c in state["candidates"].values() if c.get("stage") in _ACTIVE_STAGES}
     return [
         c
         for c in cands
         if c.get("stage") == "done"
-        and c.get("is_pure_whitebox", True)
+        and c.get("is_pure_whitebox") is True
         and scoring.is_num(c.get("raw_metric"))
         and int(c.get("deepen_children") or 0) < max_streak
+        and c.get("allow_deepen") is True
+        and c["id"] not in busy
         and not c.get("basin_exhausted", False)
     ]
 
@@ -151,7 +109,7 @@ def _pick_boltzmann_parent(
     pool: list[dict[str, Any]],
     rng: random.Random,
 ) -> dict[str, Any]:
-    """Select an intra-direction parent balancing MDL accuracy, UCB under-exploration, and AST novelty."""
+    """Select an intra-direction parent balancing accuracy, verified constant count, and UCB exploration."""
     if len(pool) == 1:
         return pool[0]
     _, m_dir, m_scale = st.resolved_metric_info(state)
@@ -165,7 +123,6 @@ def _pick_boltzmann_parent(
             direction=m_dir,
             scale=m_scale,
             n_white_params=int(c.get("n_white_params") or 0),
-            ast_nodes=int(c.get("ast_nodes") or 40),
         )
         for c in pool
     ]
@@ -177,8 +134,7 @@ def _pick_boltzmann_parent(
         norm_q = (raw_u[idx] - lo) / span if span > 1e-12 else 1.0
         visits = int(cand.get("deepen_children") or 0)
         ucb = 0.30 * math.sqrt(math.log(total_n + 1.0) / (visits + 1.0))
-        nov_bonus = 0.12 * float(cand.get("ast_novelty") or 0.3)
-        scores.append(norm_q + ucb + nov_bonus)
+        scores.append(norm_q + ucb)
 
     s_max = max(scores)
     weights = [math.exp((sc - s_max) / 0.25) for sc in scores]
@@ -194,19 +150,11 @@ def _pick_boltzmann_parent(
 def _pick_orthogonal_synthesis_pair(
     state: Mapping[str, Any],
     target_dir_id: str,
+    local_done: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Find a top candidate in ``target_dir_id`` and the most structurally complementary foreign elite."""
     _, m_dir, _ = st.resolved_metric_info(state)
-    local_done = [
-        c
-        for c in direction_candidates(state, target_dir_id)
-        if c.get("stage") == "done" and scoring.is_num(c.get("raw_metric"))
-    ]
-    foreign_done = [
-        c
-        for c in st.evaluated_whitebox_cands(state)
-        if c.get("direction_id") != target_dir_id
-    ]
+    foreign_done = [c for c in st.evaluated_whitebox_cands(state) if c.get("direction_id") != target_dir_id]
     if not local_done or not foreign_done:
         return None
 
@@ -227,96 +175,120 @@ def _pick_orthogonal_synthesis_pair(
     return anchor, partner
 
 
-def plan_next_exploration(state: Mapping[str, Any], rng: random.Random) -> dict[str, Any] | None:
-    """Plan the next parallel white-box exploration task enforcing anti-stagnation & clean-slate leaps."""
-    act = active_directions(state)
-    if not act:
-        return None
+def hypothesis_key(text: str) -> str:
+    """Mechanical duplicate check. Scout and critic judge mathematical overlap."""
+    return " ".join(text.casefold().split())
 
-    # 1. Unseeded directions ALWAYS launch a clean-slate Genesis candidate from M000 first!
-    for d in act:
-        if not direction_candidates(state, d["id"]):
-            return {
-                "direction_id": d["id"],
-                "mode": "genesis",
-                "git_parent": "M000",
-                "logical_parent": "M000",
-                "inspired_by": [],
-                "avoid_ids": [],
-                "rationale": f"为新方向 {d['id']} ({d['short']}) 从干净基线建立首个纯白盒原型",
+
+def enqueue(state: dict[str, Any], recommendations: list[Any], *, source: str) -> int:
+    """Admit one-shot hypotheses. A named parent or partner is never silently substituted."""
+    known = {
+        hypothesis_key(item.get("hypothesis", ""))
+        for item in [*state["recommendations"], *state["candidates"].values()]
+    }
+    active = {d["id"] for d in active_directions(state)}
+    done = {c["id"]: c for c in st.evaluated_whitebox_cands(state)}
+    additions = []
+    for item in recommendations:
+        if not isinstance(item, Mapping):
+            continue
+        did = str(item.get("direction_id") or "")
+        text = item.get("hypothesis")
+        if did not in active or not isinstance(text, str) or not text.strip() or hypothesis_key(text) in known:
+            continue
+        parent = str(item.get("parent_id") or "")
+        partners = item.get("inspired_by", [])
+        if parent and parent != "M000" and (parent not in done or done[parent]["direction_id"] != did):
+            continue
+        if not isinstance(partners, list) or any(
+            not isinstance(pid, str) or pid not in done or done[pid]["direction_id"] == did for pid in partners
+        ):
+            continue
+        if partners and parent not in done:
+            continue
+        known.add(hypothesis_key(text))
+        additions.append(
+            {
+                "direction_id": did,
+                "hypothesis": text.strip(),
+                "parent_id": parent,
+                "inspired_by": list(dict.fromkeys(partners)),
+                "source": source,
+                "reason": str(item.get("reason") or ""),
             }
+        )
+    if source == "critic":
+        state["recommendations"][:0] = additions
+    else:
+        state["recommendations"].extend(additions)
+    return len(additions)
 
-    # Pick least-loaded active direction (tie-breaking by fewest total candidates)
-    ranked_dirs = sorted(
-        act,
-        key=lambda d: (direction_inflight_count(state, d["id"]), len(direction_candidates(state, d["id"])), d["index"]),
+
+def _direction_plan(
+    state: Mapping[str, Any], direction: Mapping[str, Any], rng: random.Random
+) -> dict[str, Any] | None:
+    did = direction["id"]
+    history = direction_candidates(state, did)
+    flagged = direction["force_leap_ids"]
+    forced = bool(flagged) or direction["stagnant_streak"] >= state["cfg"]["stagnation_patience"]
+    pool = [] if forced else _eligible_deepen_parents(state, did)
+    eligible = {c["id"] for c in pool}
+    order = next(
+        (
+            item
+            for item in state["recommendations"]
+            if item["direction_id"] == did and (item["parent_id"] in ("", "M000") or item["parent_id"] in eligible)
+        ),
+        None,
     )
-    chosen = ranked_dirs[0]
-    did = str(chosen["id"])
-    patience = int(state["cfg"]["stagnation_patience"])
-    stagnant = int(chosen.get("stagnant_streak") or 0)
-    deepen_pool = _eligible_deepen_parents(state, did)
-    dir_done = [
-        c for c in direction_candidates(state, did) if c.get("stage") == "done" and scoring.is_num(c.get("raw_metric"))
-    ]
-
-    # 2. Mandatory Clean-Slate Paradigm Leap when stagnant or when all existing nodes exhausted deepen quota!
-    if (dir_done and not deepen_pool) or stagnant >= max(2, patience - 1):
-        avoid = [str(c["id"]) for c in dir_done[-4:]]
-        return {
-            "direction_id": did,
-            "mode": "paradigm_leap",
-            "git_parent": "M000",
-            "logical_parent": str(chosen.get("best_cand_id") or "M000"),
-            "inspired_by": [],
-            "avoid_ids": avoid,
-            "rationale": (
-                f"方向 {did} 局部微调配额已耗尽或连续 {stagnant} 轮停滞："
-                "强制回退干净基线快照做跳框重构，严禁复用旧算子结构"
-            ),
-        }
-
-    # 3. Cross-Direction Orthogonal Mechanism Synthesis (~28% chance when foreign elites exist)
-    pair = _pick_orthogonal_synthesis_pair(state, did)
-    if pair is not None and rng.random() < 0.28:
-        anchor, partner = pair
-        return {
-            "direction_id": did,
-            "mode": "synthesis",
-            "git_parent": str(anchor["id"]),
-            "logical_parent": str(anchor["id"]),
-            "inspired_by": [str(partner["id"])],
-            "avoid_ids": [],
-            "rationale": f"跨方向机理正交融合：结合 {anchor['id']} ({did}) 与异构方向精英 {partner['id']} 的互补算子",
-        }
-
-    # 4. Quota-Capped Deepening on a valid breakthrough/unexhausted parent (else clean-slate leap)
-    if deepen_pool:
-        parent = _pick_boltzmann_parent(state, deepen_pool, rng)
-        return {
-            "direction_id": did,
-            "mode": "deepen",
-            "git_parent": str(parent["id"]),
-            "logical_parent": str(parent["id"]),
-            "inspired_by": [],
-            "avoid_ids": [],
-            "rationale": (
-                f"在父节点 {parent['id']} 基础上做受配额约束的机理深化 "
-                f"(剩余配额 {int(state['cfg']['max_deepen_streak']) - int(parent.get('deepen_children') or 0)})"
-            ),
-        }
-
-    # Speculative launch when initial genesis is still running: explore a distinct clean-slate variant in parallel!
-    in_flight_ids = [str(c["id"]) for c in direction_candidates(state, did)]
+    if order is None:
+        return None
+    parent = order["parent_id"]
+    partners = order["inspired_by"]
+    if not parent and pool:
+        promising = [c for c in pool if c.get("is_micro_tweak") and not c.get("deepen_children")]
+        pair = None if promising else _pick_orthogonal_synthesis_pair(state, did, pool)
+        if pair and rng.random() < 0.28:
+            parent, partners = pair[0]["id"], [pair[1]["id"]]
+        else:
+            parent = _pick_boltzmann_parent(state, promising or pool, rng)["id"]
+    parent = parent or "M000"
+    avoid = []
+    if parent == "M000":
+        mode = "paradigm_leap" if history else "genesis"
+        if history:
+            avoid = [*flagged, *(c["id"] for c in history[-4:])]
+            avoid.extend(state["candidates"][cid]["git_parent"] for cid in flagged)
+    else:
+        mode = "synthesis" if partners else "deepen"
+    reason = order["reason"] or f"{order['source']} 分配的独立假设，代码父节点 {parent}"
+    if forced:
+        reason = "分支潜力不足或方向停滞，强制从 M000 跳框。" + reason
+    elif parent != "M000":
+        reason += " " + state["candidates"][parent].get("verification_reason", "")
     return {
         "direction_id": did,
-        "mode": "paradigm_leap" if in_flight_ids else "genesis",
-        "git_parent": "M000",
-        "logical_parent": "M000",
-        "inspired_by": [],
-        "avoid_ids": in_flight_ids,
-        "rationale": f"高并发投机发散探索：在方向 {did} 从干净基线并行验证另一独立数学构造",
+        "mode": mode,
+        "git_parent": parent,
+        "logical_parent": parent,
+        "inspired_by": partners,
+        "avoid_ids": list(dict.fromkeys(cid for cid in avoid if cid != "M000")),
+        "rationale": reason,
+        "order": order,
     }
+
+
+def plan_next_exploration(state: Mapping[str, Any], rng: random.Random) -> dict[str, Any] | None:
+    """Prefer idle directions, then distinct experiments on another free parent."""
+    ranked = sorted(
+        active_directions(state),
+        key=lambda d: (direction_inflight_count(state, d["id"]), len(direction_candidates(state, d["id"])), d["index"]),
+    )
+    for direction in ranked:
+        plan = _direction_plan(state, direction, rng)
+        if plan:
+            return plan
+    return None
 
 
 def direction_leaderboard(state: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -372,9 +344,7 @@ def direction_leaderboard(state: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "best_test_db": t_db,
                 "test_gain_db_vs_m000": t_gain,
                 "beats_m000": bool(
-                    best_raw is not None
-                    and base_v is not None
-                    and scoring.is_better(best_raw, base_v, direction=m_dir)
+                    best_raw is not None and base_v is not None and scoring.is_better(best_raw, base_v, direction=m_dir)
                 ),
             }
         )

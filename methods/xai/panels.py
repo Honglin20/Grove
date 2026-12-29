@@ -43,16 +43,6 @@ _EPIST_SHORT: Final[dict[str, str]] = {
     "open_literature": "文献/症状检索",
 }
 
-_OP_KEYWORDS: Final[dict[str, tuple[str, ...]]] = {
-    "spectral_basis": ("fft", "dft", "dct", "slepian", "dpss", "chebyshev", "fourier", "频谱", "正交基"),
-    "subspace_svd": ("svd", "klt", "cholesky", "eig", "qr", "pinv", "lstsq", "子空间", "分解"),
-    "cov_shrinkage": ("cov", "shrink", "oas", "lmmse", "mmse", "irc", "ledoit", "协方差", "收缩"),
-    "bayesian_mixture": ("gmm", "bayes", "mixture", "wiener", "posterior", "prior", "贝叶斯", "多假设"),
-    "iterative_loop": ("iter", "ep", "oamp", "amp", "jcedd", "loop", "cavity", "feedback", "迭代", "闭环"),
-    "robust_stat": ("irls", "huber", "student", "cauchy", "median", "tukey", "robust", "鲁棒", "重加权"),
-    "analytic_nonlinear": ("bussgang", "constellation", "tanh", "poly", "volterra", "nonlinear", "非线性"),
-}
-
 _AUX_SKIP_KEYS: Final[frozenset[str]] = frozenset(
     {
         "raw_metric",
@@ -64,8 +54,6 @@ _AUX_SKIP_KEYS: Final[frozenset[str]] = frozenset(
         "test_metric",
         "n_white_params",
         "n_neural_params",
-        "ast_nodes",
-        "ast_novelty",
         "eval_seq",
         "seq",
     }
@@ -228,21 +216,9 @@ def _authoritative_split(done_wb: Sequence[Mapping[str, Any]], m0: Mapping[str, 
 
 
 def _operator_vector(cand: Mapping[str, Any]) -> dict[str, float]:
-    """Extract 7-axis operator intensity in ``[0, 1]``, falling back to equation keyword detection."""
-    prof = cand.get("operator_profile")
-    if isinstance(prof, Mapping) and any(scoring.is_num(prof.get(ax)) for ax in st.OPERATOR_AXES):
-        return {
-            ax: round(max(0.0, min(1.0, float(prof[ax]))), 3) if scoring.is_num(prof.get(ax)) else 0.0
-            for ax in st.OPERATOR_AXES
-        }
-    corpus = " ".join(
-        str(cand.get(k) or "") for k in ("paradigm_family", "equation_summary", "change_tag", "mechanism_rationale")
-    ).lower()
-    out: dict[str, float] = {}
-    for ax in st.OPERATOR_AXES:
-        hits = sum(1 for kw in _OP_KEYWORDS.get(ax, ()) if kw in corpus)
-        out[ax] = round(min(1.0, 0.45 * hits), 2) if hits > 0 else 0.0
-    return out
+    """Use only the independent verifier's operator intensities."""
+    prof = cand.get("operator_profile") or {}
+    return {ax: round(float(prof.get(ax, 0.0)), 3) for ax in st.OPERATOR_AXES}
 
 
 def _concise_op_col(axis: str) -> str:
@@ -375,15 +351,14 @@ def _divergence_stat_item(state: Mapping[str, Any], wb_all: Sequence[Mapping[str
     ret_dirs = islands.retired_directions(state)
     leaps = sum(1 for c in wb_all if c.get("mode") == "paradigm_leap")
     syns = sum(1 for c in wb_all if c.get("mode") == "synthesis")
-    novs = [float(c["ast_novelty"]) for c in wb_all if scoring.is_num(c.get("ast_novelty"))]
-    mean_nov = f"{sum(novs) / len(novs):.2f}" if novs else "—"
+    micro = sum(bool(c.get("is_micro_tweak")) for c in wb_all)
     fp_n = sum(1 for d in act_dirs if d.get("epistemology") == "first_principles")
     return {
         "id": "paradigm_divergence",
         "caption": "正交数学方向与局部最优跳框",
         "value": f"{len(act_dirs)} 活跃 / {len(ret_dirs)} 淘汰",
         "pin": True,
-        "compare": f"跳框+融合 {leaps + syns} 次 (跳{leaps}/融{syns}) · 均新颖度 {mean_nov} · 第一性 {fp_n} 岛",
+        "compare": f"跳框+融合 {leaps + syns} 次 (跳{leaps}/融{syns}) · 微调 {micro} 次 · 第一性 {fp_n} 岛",
     }
 
 
@@ -400,7 +375,7 @@ def _parsimony_stat_item(
         cmp_txt = (
             f"M000 含 {int(float(nn_p)):,} 参数 · 白盒上限 ≤{max_p}"
             if (scoring.is_num(nn_p) and float(nn_p) > 0)
-            else f"显式物理常数门禁上限 ≤ {max_p}"
+            else f"显式物理常数核验上限 ≤ {max_p}"
         )
         return {
             "id": "parsimony_champion",
@@ -438,8 +413,8 @@ def _stats_panel(state: Mapping[str, Any]) -> dict[str, Any]:
     cands = state.get("candidates") or {}
     wb_all = [cands[cid] for cid in (state.get("cand_order") or ()) if cid != "M000" and cid in cands]
 
-    inflight_n = sum(1 for c in wb_all if c.get("stage") in ("proposed", "coding", "repairing", "gating", "evaluating"))
-    failed_n = sum(1 for c in wb_all if c.get("stage") in ("failed", "rejected", "gate_failed"))
+    inflight_n = sum(1 for c in wb_all if _cand_node_state(str(c.get("stage"))) == "running")
+    failed_n = sum(1 for c in wb_all if c.get("stage") in ("failed", "rejected"))
     max_cands = int(state["cfg"]["max_candidates"])
 
     prog_item: dict[str, Any] = {
@@ -449,7 +424,7 @@ def _stats_panel(state: Mapping[str, Any]) -> dict[str, Any]:
         "unit": "个白盒方案",
         "pin": True,
         "progress": True,
-        "compare": f"在途探索/评测 {inflight_n} · 门禁拦截/失败 {failed_n}",
+        "compare": f"在途探索/评测 {inflight_n} · 核验拦截/失败 {failed_n}",
     }
     if max_cands > 0:
         prog_item["total"] = max_cands
@@ -457,7 +432,7 @@ def _stats_panel(state: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "id": "xai-stats",
         "type": "stats",
-        "title": "XAI 纯白盒超越神经网络核心指标 (Valid 无偏选优 · Test 最终验收)",
+        "title": "XAI 纯白盒超越神经网络核心指标 (Valid 搜索选优 · Test 最终验收)",
         "place": "overview",
         "span": 2,
         "order": 10,
@@ -482,9 +457,9 @@ def _cand_node_state(stage: str) -> str:
     s_low = stage.strip().lower()
     if s_low in ("done", "evaluated", "completed", "simulated"):
         return "done"
-    if s_low in ("failed", "rejected", "gate_failed", "error", "aborted"):
+    if s_low in ("failed", "rejected", "error", "aborted"):
         return "failed"
-    if s_low in ("coding", "repairing", "gating", "evaluating", "running"):
+    if s_low in ("coding", "repair_pending", "verifying", "ready_eval", "evaluating", "running"):
         return "running"
     return "pending"
 
@@ -495,12 +470,13 @@ def _cand_stage_info(stage: str) -> dict[str, Any]:
         "pending": ("待派发探索", 1, 4),
         "proposed": ("待编码推导", 1, 4),
         "coding": ("白盒推导与编码", 2, 4),
-        "repairing": ("门禁反馈自愈重写", 2, 4),
-        "gating": ("纯白盒与跳框门禁", 3, 4),
+        "repair_pending": ("核验反馈自愈重写", 2, 4),
+        "verifying": ("独立核验白盒机理", 3, 4),
+        "ready_eval": ("等待三集评测", 4, 4),
         "evaluating": ("三集客观评测中", 4, 4),
         "done": ("评测完成", 4, 4),
-        "failed": ("门禁拦截或失败", 3, 4),
-        "rejected": ("新颖度/白盒门禁打回", 3, 4),
+        "failed": ("核验拦截或失败", 3, 4),
+        "rejected": ("白盒审核不通过", 3, 4),
     }
     lbl, idx, tot = table.get(s_low, ("探索处理中", 2, 4))
     return {"label": lbl, "index": idx, "total": tot}
@@ -536,8 +512,8 @@ def _cand_node_metrics(
 
     if cand.get("id") != "M000" and cand.get("n_white_params") is not None:
         out.append(metric_entry("n_white_params", int(cand["n_white_params"]), "min", decimals=0))
-    if scoring.is_num(cand.get("ast_novelty")):
-        out.append(metric_entry("ast_novelty", round(float(cand["ast_novelty"]), 3), "max", decimals=2))
+    if cand.get("checklist_passed") is not None:
+        out.append(metric_entry("checklist_passed", cand["checklist_passed"], "max", decimals=0))
     return out[:8]
 
 
@@ -550,6 +526,8 @@ def _cand_badges(
 ) -> list[str]:
     mode = str(cand.get("mode") or "genesis")
     badges: list[str] = [_MODE_SHORT.get(mode, "白盒")]
+    if cand.get("is_micro_tweak"):
+        badges.append("微调 · 停止深化" if cand.get("basin_exhausted") else "微调 · 可深化")
     is_db = _is_db_scale(m_scale)
     has_te = _split_raw(cand, "test") is not None
     sp = "test" if has_te else "valid"
@@ -583,7 +561,7 @@ def _cand_summary_line(
 ) -> str:
     n_state = _cand_node_state(str(cand.get("stage") or "proposed"))
     if n_state == "failed":
-        err = cand.get("gate_error") or cand.get("last_error") or "未通过纯白盒/跳框门禁"
+        err = cand.get("error_hint") or "未通过核验或评测"
         return _clip(f"已拦截: {err}", 84)
     if n_state != "done" or not scoring.is_num(cand.get("raw_metric")):
         stg = _cand_stage_info(str(cand.get("stage") or "proposed"))["label"]
@@ -744,7 +722,7 @@ def _cand_quality_map(done_wb: Sequence[Mapping[str, Any]], *, champ_id: str, m_
 
 
 def _cand_outcome(cand: Mapping[str, Any], cid: str, *, n_state: str, champ_id: str, elite_ids: set[str]) -> str:
-    if n_state == "failed" or bool(cand.get("gate_rejected")) or cand.get("outcome") == "rejected":
+    if n_state == "failed" or cand.get("outcome") == "rejected":
         return "rejected"
     if n_state == "done" and (bool(cand.get("is_breakthrough")) or cid in elite_ids or cid == champ_id):
         return "accepted"
@@ -1122,7 +1100,7 @@ def _tri_split_trajectory_view(
     m_scale: str,
     use_db: bool,
 ) -> dict[str, Any]:
-    """Build Valid Best-So-Far + synchronized leak-free Champion Test & Train step trajectories."""
+    """Build Valid Best-So-Far + synchronized corresponding champion Test & Train step trajectories."""
     xs = _eval_x_positions(done_wb)
     last_x = xs[-1] if xs else 1
     va_pts: list[list[Any]] = []
@@ -1161,7 +1139,7 @@ def _tri_split_trajectory_view(
     series: list[dict[str, Any]] = [
         {
             "id": "valid_best_wb",
-            "name": "Valid 演化历史最优解线 (无偏选优)",
+            "name": "Valid 演化历史最优解线 (搜索选优)",
             "role": "primary",
             "draw": "step",
             "points": _extend_step_tail(va_pts, last_x),
@@ -1455,7 +1433,7 @@ def _nmse_progress_panel(state: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "id": "xai-nmse-progress",
         "type": "progress",
-        "title": "纯白盒历史最优解演化轨迹（Valid 无偏选优 · Test 最终验收 · 多方向对比）",
+        "title": "纯白盒历史最优解演化轨迹（Valid 搜索选优 · Test 最终验收 · 多方向对比）",
         "place": "charts",
         "span": 2,
         "height": 340,
@@ -1622,7 +1600,7 @@ def _split_generalization_panel(state: Mapping[str, Any]) -> dict[str, Any] | No
 
 
 # ---------------------------------------------------------------------------
-# 5. Occam's Razor Pareto & AST Structural Novelty: xai-pareto-novelty
+# 5. Verified physical constant count vs accuracy: xai-pareto-novelty
 # ---------------------------------------------------------------------------
 
 
@@ -1644,7 +1622,6 @@ def _pareto_novelty_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
     y_lbl = _split_axis_label(sp_lbl, m_name, m_dir, is_db=is_db)
 
     comp_raw: list[dict[str, Any]] = []
-    nov_raw: list[dict[str, Any]] = []
     for c in done_wb:
         cid = str(c["id"])
         yv = _split_plot_val(c, auth_sp, m_scale, use_db=is_db)
@@ -1655,19 +1632,12 @@ def _pareto_novelty_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
         did = str(c.get("direction_id") or "")
         grp = f"{did} · {_direction_short(state, did)}" if did else "纯白盒候选"
         n_wp = int(c.get("n_white_params") or 0)
-        ast_n = int(c.get("ast_nodes") or 40)
-        cx = scoring.complexity_index(n_wp, ast_n)
-        nov = max(0.0, min(1.0, float(c["ast_novelty"]))) if scoring.is_num(c.get("ast_novelty")) else 0.0
-        comp_raw.append({"id": cid, "x": cx, "y": round(yv, 5), "group": grp, "n_wp": n_wp})
-        mode_s = str(c.get("mode") or "")
-        nov_raw.append({"id": cid, "x": round(nov, 4), "y": round(yv, 5), "group": grp, "mode": mode_s})
+        comp_raw.append({"id": cid, "x": n_wp, "y": yv, "group": grp, "n_wp": n_wp})
 
     if not comp_raw:
         return None
 
     comp_front = scoring.pareto_front_ids(comp_raw, x_key="x", y_key="y", x_dir="min", y_dir=m_dir)
-    nov_front = scoring.pareto_front_ids(nov_raw, x_key="x", y_key="y", x_dir="max", y_dir=m_dir)
-
     comp_pts = [
         {
             "id": it["id"],
@@ -1680,57 +1650,27 @@ def _pareto_novelty_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
         }
         for it in comp_raw
     ]
-    nov_pts = [
-        {
-            "id": it["id"],
-            "node": it["id"],
-            "label": (
-                f"{it['id']}[{_MODE_SHORT.get(it['mode'], '白盒')}]"
-                if (it["id"] in nov_front or len(nov_raw) <= 10)
-                else ""
-            ),
-            "x": it["x"],
-            "y": it["y"],
-            "group": it["group"],
-            "front": it["id"] in nov_front,
-        }
-        for it in nov_raw
-    ]
-
     m0_y = _split_plot_val(m0, auth_sp, m_scale, use_db=is_db)
     if m0_y is None:
         m0_y = _split_plot_val(m0, "valid", m_scale, use_db=is_db)
     base_refs = (
         [{"y": round(m0_y, 5), "label": f"神经网络 M000 ({sp_lbl})", "role": "baseline"}] if m0_y is not None else []
     )
-    min_nov = round(float(state["cfg"]["min_leap_novelty"]), 3)
-
     view_comp: dict[str, Any] = {
-        "x": {"label": "白盒奥卡姆复杂度指数 (物理常数 + 0.75·log2 AST)", "direction": "min"},
+        "x": {"label": "经核验的显式物理常数个数", "direction": "min"},
         "y": {"label": y_lbl, "direction": m_dir, **({"unit": "dB"} if is_db else {"metric": m_name})},
         "points": comp_pts,
         **({"refs": base_refs} if base_refs else {}),
     }
-    view_nov: dict[str, Any] = {
-        "x": {"label": "AST 结构跳出新颖度 (0..1)", "direction": "max"},
-        "y": {"label": y_lbl, "direction": m_dir, **({"unit": "dB"} if is_db else {"metric": m_name})},
-        "points": nov_pts,
-        "refs": [*base_refs, {"x": min_nov, "label": f"跳框门禁 ≥{min_nov:.2f}", "role": "amber"}],
-    }
-
     return {
         "id": "xai-pareto-novelty",
         "type": "scatter",
-        "title": "白盒奥卡姆简洁度 Pareto 前沿与 AST 结构跳出度检验",
+        "title": "白盒精度与物理常数个数的 Pareto 前沿",
         "place": "charts",
         "span": 1,
         "height": 330,
         "order": 30,
         "data": view_comp,
-        "views": [
-            {"label": "精度 × 白盒奥卡姆简洁度 Pareto 前沿", "data": view_comp},
-            {"label": "精度 × AST 结构跳出度", "data": view_nov},
-        ],
     }
 
 
@@ -2202,9 +2142,9 @@ def _strategic_fallback_markdown(state: Mapping[str, Any]) -> str:
     lines = [
         "### 防局部最优跳框机制与禁忌盆地台账",
         (
-            f"- **硬防微调门禁**：单节点 `deepen` 上限 `{cfg['max_deepen_streak']}` 代 · "
+            f"- **防微调策略**：单节点 `deepen` 上限 `{cfg['max_deepen_streak']}` 代 · "
             f"方向停滞容忍 `{cfg['stagnation_patience']}` 轮 · "
-            f"跳框最低 AST 新颖度 `≥ {cfg['min_leap_novelty']:.2f}`"
+            "微调照常评测，verifier 根据历史收益及剩余潜力判断能否继续"
         ),
         (
             f"- **生态位发散态势**：活跃正交方向 **{len(act_dirs)}** 个 · "
@@ -2287,7 +2227,7 @@ def _anatomy_fallback_markdown(state: Mapping[str, Any], work_dir: Path) -> str:
         "### 信号物理模型 · 三集隔离契约与参考神经网络误差画像",
         (
             f"- **主评测契约**：`{m_name}` (`direction={m_dir}`, `scale={m_scale}`) "
-            "— **Valid 无偏选优，Test 最终权威验收**"
+            "— **Valid 搜索选优，Test 最终权威验收**"
         ),
         f"- **可编辑白盒实现路径**：`{editable}`",
         f"- **只读保护 / 密封测试路径**：`fixed={fixed}` · `hidden_test={hidden}`",
@@ -2406,7 +2346,7 @@ def _directions_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "id": "xai-directions-table",
         "type": "table",
-        "title": "正交数学方向生态位台账（Valid 无偏选优 · Test 最终验收 · 停滞淘汰追踪）",
+        "title": "正交数学方向生态位台账（Valid 搜索选优 · Test 最终验收 · 停滞淘汰追踪）",
         "place": "tables",
         "span": 2,
         "order": 60,
@@ -2419,6 +2359,14 @@ def _directions_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
             "direction": m_dir,
         },
     }
+
+
+def _review_label(cand: Mapping[str, Any]) -> str:
+    if not cand.get("is_pure_whitebox"):
+        return "—"
+    label = "微调" if cand.get("is_micro_tweak") else "白盒"
+    label += "，停止深化" if cand.get("basin_exhausted") else "，可深化"
+    return f"{label} · {cand.get('checklist_passed', '—')}/5"
 
 
 def _cand_table_row(
@@ -2446,9 +2394,9 @@ def _cand_table_row(
     eq = str(cand.get("equation_summary") or cand.get("change_tag") or cand.get("rationale") or "—")
     eq_cell = _clip(f"[{fam}] {eq}" if (fam and fam not in eq) else eq, 72)
 
-    has_wp = not is_m0 and cand.get("n_white_params") is not None
+    has_wp = not is_m0 and cand.get("is_pure_whitebox")
     n_wp: int | None = int(cand["n_white_params"]) if has_wp else None
-    nov = None if is_m0 else _opt_round(cand.get("ast_novelty"), 3)
+    review = _review_label(cand)
     raw_va = _opt_round(_split_raw(cand, "valid"), 6)
 
     ndig = 3 if is_db else 6
@@ -2464,7 +2412,7 @@ def _cand_table_row(
         d_te = _opt_round(_split_gain_vs_m0(cand, m0, "valid", m_dir=m_dir, m_scale=m_scale), 3 if is_db else 5)
 
     gap_v = _opt_round(_cand_gen_gap(cand, m_scale), 3 if is_db else 5)
-    return [cid, dir_txt, mode_lbl, eq_cell, n_wp, nov, raw_va, tr_v, va_v, te_v, d_te, gap_v]
+    return [cid, dir_txt, mode_lbl, eq_cell, n_wp, review, raw_va, tr_v, va_v, te_v, d_te, gap_v]
 
 
 def _candidates_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -2495,7 +2443,7 @@ def _candidates_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
         "探索模式",
         "数学范式与核心闭式方程摘要",
         "物理常数",
-        "AST 跳出度",
+        "机理核验",
         f"原始指标 ({m_name})",
         f"Train ({unit_s})",
         f"Valid ({unit_s})",
@@ -2586,10 +2534,8 @@ def _node_stats_card(
         comp_sub = "参考深度学习基线 (Reference NN)"
     else:
         n_wp = int(cand.get("n_white_params") or 0)
-        ast_n = int(cand.get("ast_nodes") or 0)
-        nov = f"{float(cand['ast_novelty']):.2f}" if scoring.is_num(cand.get("ast_novelty")) else "—"
-        comp_val = f"{n_wp} 个物理常数"
-        comp_sub = f"AST 跳出度 {nov}" + (f" · AST {ast_n} 节点" if ast_n > 0 else "")
+        comp_val = f"{n_wp} 个物理常数" if cand.get("is_pure_whitebox") else "待核验"
+        comp_sub = _review_label(cand)
 
     return {
         "id": f"node-stats-{cid}",
@@ -2736,7 +2682,7 @@ def _node_markdown_card(
     ]
     split_rows = (
         ("train", "Train (训练集)"),
-        ("valid", "Valid (无偏选优集)"),
+        ("valid", "Valid (搜索选优集)"),
         ("test", "**Test (最终权威验收)**"),
     )
     for sp, sp_zh in split_rows:
@@ -2747,12 +2693,12 @@ def _node_markdown_card(
         g_v = "0.00 dB" if is_m0 else _fmt_signed(raw_g, is_db=is_db)
         lines.append(f"| {sp_zh} | `{r_v}` | `{d_v}` | `{m_v}` | **{g_v}** |")
 
-    if not is_m0:
+    if cand.get("is_pure_whitebox"):
         consts = _parse_physical_constants(cand.get("physical_constants"))
         lines.extend(["", "#### 显式命名物理常数表 (`physical_constants`)"])
         if consts:
             lines.extend(["| 常数名称 / 符号 | 标定数值 (仅由 `train` 拟合) | 物理与统计含义 |", "|---|---:|---|"])
-            for c_name, c_val, c_mean in consts[:32]:
+            for c_name, c_val, c_mean in consts:
                 safe_n = c_name.replace("|", "/")
                 safe_v = c_val.replace("|", "/")
                 safe_m = c_mean.replace("|", "/")
@@ -2771,20 +2717,23 @@ def _node_markdown_card(
     diag_parts = [
         f"**{lbl}**: `{cand[key]}`"
         for key, lbl in (
-            ("gate_error", "门禁拦截诊断"),
-            ("last_error", "最近执行错误"),
-            ("gate_rejections", "门禁打回重写次数"),
+            ("hypothesis", "派发假设"),
+            ("leads", "后续线索"),
+            ("verification_reason", "独立核验依据"),
+            ("checklist", "五项核验"),
+            ("error_hint", "最近错误"),
+            ("repairs", "候选返修次数"),
             ("avoid_ids", "强制规避的旧局部最优节点"),
         )
         if cand.get(key)
     ]
     if diag_parts:
-        lines.extend(["", "#### 门禁审计与自愈诊断记录", *[f"- {p}" for p in diag_parts]])
+        lines.extend(["", "#### 核验审计与自愈诊断记录", *[f"- {p}" for p in diag_parts]])
 
     return {
         "id": f"node-detail-{cid}",
         "type": "markdown",
-        "title": f"{cid} 闭式数学方程 · 物理常数释义与门禁档案",
+        "title": f"{cid} 闭式数学方程 · 物理常数释义与核验档案",
         "span": 2,
         "data": {"text": "\n".join(lines)},
     }

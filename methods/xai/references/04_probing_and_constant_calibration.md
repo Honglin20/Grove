@@ -9,7 +9,7 @@
 XAI enforces a strict **3-Split (`Train` / `Valid` / `Test`)** experimental protocol where **final conclusions are judged authoritatively on the held-out `Test` set**:
 - **`Train` Split (Agent Exploratory & Calibration Sandbox)**: ALL diagnostic probes, `M000` forward hooks, SVD/subspace discovery, and physical constant calibrations (`lstsq`, `L-BFGS`, `scipy.optimize`, 3-subfold CV) **MUST run strictly on `train` ONLY**!
 - **`Valid` Split (Grove Objective Evolutionary Selector)**: Used automatically by Grove's read-only evaluator (`run_eval.py`) to rank candidates, trigger stagnation/leaps, and select the champion candidate—do **NOT** fit or calibrate constants on `valid`!
-- **`Test` Split (`hidden_test_paths` — 100% Sealed Authoritative Judge)**: **NEVER** read, open, inspect statistics of, or evaluate on `hidden_test_paths` inside any agent turn (`scout`, `explorer`, `critic`). Grove's immutable evaluation harness measures `test` objectively so final superiority over `M000` is 100% leak-free and authoritative.
+- **`Test` Split (`hidden_test_paths` — Read-only data)**: **NEVER** read, open, inspect statistics of, or evaluate on `hidden_test_paths` inside any agent turn (`scout`, `explorer`, `critic`). Grove's immutable evaluation harness measures `test` objectively and exposes aggregate scores for diagnostics and final selection.
 - **NEVER** modify `fixed_paths` or evaluation scripts, and clean up any temporary scratch probe scripts before calling `grove_done` so `git diff` touches ONLY `editable_paths`.
 
 ---
@@ -92,11 +92,11 @@ Before baking calibrated constants into your Python code:
 
 ---
 
-## 4. Writing 100% Pure White-Box GPU-Accelerated Code (Passing `cand_gate.py`)
+## 4. Writing 100% Pure White-Box GPU-Accelerated Code
 
-XAI enforces strict static AST and runtime purity checks in `cand_gate.py`. Use full GPU/CPU batch vectorization while keeping zero black-box neural layers:
+The independent verifier checks equations, code and calibration provenance. Use full GPU/CPU batch vectorization while keeping zero black-box neural layers:
 
-| Allowed & Encouraged (100% Pure White-Box) | STRICTLY FORBIDDEN (Rejected by `cand_gate.py`) |
+| Allowed & Encouraged (100% Pure White-Box) | STRICTLY FORBIDDEN |
 | :--- | :--- |
 | • `torch`, `torch.linalg` (`solve`, `cholesky_ex`, `eigh`, `svd`, `lstsq`, `pinv`, `qr`) | • `nn.Linear`, `nn.Bilinear`, `nn.LazyLinear`, `F.linear` with learned dense matrices |
 | • `torch.fft` (`fft`, `ifft`, `fft2`, `ifft2`, `rfft`, `irfft`) | • `nn.Conv1d/2d/3d`, `nn.ConvTranspose*`, `F.conv2d` with black-box learned filter banks |

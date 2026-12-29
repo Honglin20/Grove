@@ -13,7 +13,8 @@ from . import charter, scoring
 from . import state as st
 
 SELF_AUDIT_CHECKLIST_BLOCK = """## Mandatory Self-Audit Checklist (Verify & Record `checklist` in `proposal.json`!)
-Before committing, critically audit your work against these 5 questions (do NOT deceive yourself with micro-tweaks!):
+Answer these five questions honestly. An incremental experiment may be worthwhile. For a micro-tweak set
+`not_micro_tweak=false` and show Train ablations, expected gain, remaining headroom and a stopping condition:
 1. `pure_whitebox`: Is 100% of inference pure, transparent math/signal-processing code (zero black-box neural layers,
    zero loading `M000` neural weights)?
 2. `not_micro_tweak`: Did I introduce a **genuine mathematical/structural change** (new operator, basis, covariance
@@ -57,6 +58,7 @@ def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
     """Build Stage-0 ``scout`` brief for autonomous code/data excavation and 3-split wiring."""
     s = ctx.state
     cfg = s["cfg"]
+    width = min(cfg["max_concurrent_explorers"], cfg["max_candidates"] or cfg["max_concurrent_explorers"])
     err_sec = f"\n## Previous Contract Validation Error to Fix\n```\n{error_hint}\n```\n" if error_hint else ""
     return (
         f"{charter.render_charter(s)}\n\n"
@@ -66,7 +68,7 @@ def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
         "## Stage-0 Zero-Prior Autonomous Scouting Assignment\n"
         "1. **Inspect Code & Wire `Train / Valid / Test` 3-Split Offline Evaluation**:\n"
         "   - Inspect code, data loaders (`train`, `valid`, `test`), reference neural model, and evaluation scripts.\n"
-        "   - Wire `eval_cmd` (and optional `split_eval_cmds: {\"train\": [...], \"valid\": [...], \"test\": [...]}` "
+        '   - Wire `eval_cmd` (and optional `split_eval_cmds: {"train": [...], "valid": [...], "test": [...]}` '
         "or `{split}` placeholder, using `<work_dir>/harness/` wrappers if needed without mutating repo evaluators) "
         "so Grove's objective runner measures **`train`, `valid`, AND `test`** primary metric (`nmse`), with `Test` "
         "as the ultimate benchmark!\n"
@@ -77,8 +79,12 @@ def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
         "3. **Seed Orthogonal Initial White-Box Directions (`seed_directions`)**:\n"
         f"   - Formulate `{cfg['num_directions']}` genuinely orthogonal pure white-box directions grounded in your "
         "actual data measurements (mixing pure `first_principles` derivations with `open_literature` directions).\n"
+        f"   - Supply at least {width} "
+        "distinct experiments in total. Aim for two waves of coding slots. Add subhypotheses (list of strings) "
+        "under seed_directions. Each must test a distinct mechanism that can start independently from M000.\n"
         f"Configured hints: eval_cmd={json.dumps(cfg['eval_cmd'])}, primary_metric={json.dumps(cfg['primary_metric'])},"
-        f" editable_paths={json.dumps(cfg['editable_paths'])}, fixed_paths={json.dumps(cfg['fixed_paths'])}.\n"
+        f" editable_paths={json.dumps(cfg['editable_paths'])}, fixed_paths={json.dumps(cfg['fixed_paths'])},"
+        f" hidden_test_paths={json.dumps(cfg['hidden_test_paths'])}.\n"
         "Deliver `contract.json` and `problem_anatomy.md` in your task directory, then call `grove_done`."
     )
 
@@ -155,21 +161,20 @@ def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any], *, allow_
         f"- Parent `{p_id}` (`{p_c.get('change_tag')}`): {charter.fmt_splits_inline(p_c, m_scale)}, "
         f"eq=`{str(p_c.get('equation_summary') or '')[:105]}`.\n"
         "- Diagnose the specific error term remaining in Parent's `train` residuals or `Valid -> Test` gap and add a "
-        "principled mathematical upgrade (NOT a trivial hyperparameter nudge!)."
+        "principled mathematical upgrade (a focused adjustment is welcome with strong Train evidence)."
     )
 
 
-def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, gate_error: str = "") -> str:
-    """Build high-autonomy brief for ``explorer`` with full 3-split visibility and self-audit checklist."""
+def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_error: str = "") -> str:
+    """Build a single-assignment brief for ``explorer`` with full 3-split visibility and self-audit checklist."""
     s = ctx.state
     did = str(cand.get("direction_id") or "")
     d_obj = (s.get("directions") or {}).get(did) or {}
     epist = str(d_obj.get("epistemology") or "open_literature")
     mode = str(cand.get("mode") or "genesis")
     allow_refs = _allow_references_for(s, epistemology=epist, mode=mode)
-    err_block = (
-        f"\n## Fix Issue on This Worktree Snapshot\n```\n{gate_error}\n```\n" if gate_error else ""
-    )
+    directive = "Repair this snapshot in place." if repair_error else _mode_directive(s, cand, allow_refs=allow_refs)
+    err_block = f"\n## Fix Issue on This Worktree Snapshot\n```\n{repair_error}\n```\n" if repair_error else ""
     sit_txt = charter.render_situation(
         s, method_dir=ctx.paths.method_dir, work_dir=ctx.paths.work_dir, show_references=allow_refs
     )
@@ -180,19 +185,80 @@ def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, gate_error:
         f"{err_block}\n"
         f"## Your Candidate Assignment: `{cand['id']}` · Direction `{did}` ({d_obj.get('title', did)})\n"
         f"- Direction Family: `{d_obj.get('family', 'whitebox')}`\n"
-        f"- Direction Hypothesis: {d_obj.get('hypothesis', '')}\n"
+        f"- Fixed code parent: `{cand['git_parent']}`. Assigned partners: {cand['inspired_by']}.\n"
+        f"- **Your only hypothesis** ({cand['assigned_by']}): {cand['hypothesis']}\n"
+        "Do not select a parent, switch direction, or add another fusion source. Use the supplied worktree. "
+        "Extra observations belong in `proposal.json` as `leads` (list of strings) for the next critic.\n"
+        f"- Max named scalar constants: {s['cfg']['max_whitebox_params']}\n"
         f"- Dispatch Rationale: {cand.get('rationale', '')}\n"
         f"{_epistemology_guidance(ctx, allow_refs=allow_refs, epistemology=epist)}\n\n"
-        f"{_mode_directive(s, cand, allow_refs=allow_refs)}\n\n"
+        f"{directive}\n\n"
         f"{SELF_AUDIT_CHECKLIST_BLOCK}\n\n"
-        "## Execution Protocol (Full Coding Freedom + Fast In-Turn `Train` Verification)\n"
+        "## Implement and validate the assigned hypothesis on `Train`\n"
         "1. Read `<work_dir>/commons/problem_anatomy.md` and `<work_dir>/commons/strategic_review.md`.\n"
         "2. Run fast Python probes & constant calibration on `train` data (GPU/CPU freely; never fit on `test`!).\n"
         "3. Implement clean **100% Pure White-Box** code in `editable_paths`.\n"
         "4. Deliver `proposal.json` (including `change_tag`, `paradigm_family`, `equation_summary`, "
-        "`mechanism_rationale`, `physical_constants`, and `checklist`: `{\"pure_whitebox\": true, "
-        "\"not_micro_tweak\": true, \"residual_targeted\": true, \"escaped_plateau\": true, "
-        "\"train_only_calibrated\": true}`) and `derivation.md`, then call `grove_done`."
+        "`mechanism_rationale`, `physical_constants`, `leads` and five truthful `checklist` booleans) and "
+        "`derivation.md`, then call `grove_done`."
+    )
+
+
+def _review_history(state: Mapping[str, Any], cand: Mapping[str, Any]) -> str:
+    """Separate inherited code ancestry from inspiration edges and concurrent siblings."""
+    nodes = state["candidates"]
+    _, _, scale = st.resolved_metric_info(state)
+    lineage = []
+    parent = cand["git_parent"]
+    while parent in nodes and parent != "M000" and parent not in lineage:
+        lineage.append(parent)
+        parent = nodes[parent]["git_parent"]
+    streak = 0
+    for cid in lineage:
+        if not nodes[cid].get("is_micro_tweak"):
+            break
+        streak += 1
+    refs = {*lineage, cand["parent"], *cand["inspired_by"], *cand["avoid_ids"]}
+    history = [
+        f"Code ancestry (oldest first): {' -> '.join(['M000', *reversed(lineage), cand['id']])}",
+        f"Consecutive prior micro-tweaks on this path: {streak}. Current candidate is unmeasured.",
+        f"Reference for meaningful gain: {state['cfg']['min_significant_gain_db']} dB. Positive Δ means improvement.",
+    ]
+    for cid, other in nodes.items():
+        if cid == cand["id"] or (cid not in refs and other["direction_id"] != cand["direction_id"]):
+            continue
+        if not other.get("equation_summary"):
+            continue
+        delta = other.get("parent_delta_db") if other.get("stage") == "done" else None
+        history.append(
+            f"- {cid} ({other['direction_id']}, {other['mode']}, parent={other.get('parent')}, "
+            f"code_parent={other.get('git_parent')}, {other['stage']}): "
+            f"{charter.fmt_splits_inline(other, scale)}, ΔValid vs parent={charter.fmt_db(delta)}, "
+            f"micro={other.get('is_micro_tweak')}, allow_deepen={other.get('allow_deepen')}, "
+            f"closed={other.get('basin_exhausted')}. {other['equation_summary']} | "
+            f"{other.get('verification_reason', '')[:240]} | {other.get('derivation_path', '')}"
+        )
+    return "\n".join(history)
+
+
+def verifier_brief(ctx: ContextProtocol, cand: Mapping[str, Any], error: str = "") -> str:
+    """Bind each review to one immutable explorer snapshot, even after worktree pruning."""
+    s = ctx.state
+    return (
+        f"## Independent review of `{cand['id']}` / {cand['direction_id']} / {cand['mode']}\n"
+        f"Fixed hypothesis: {cand['hypothesis']}. Check adherence to the assigned parent and sources.\n"
+        f"Full node history (read-only): `{ctx.paths.work_dir / 'commons' / 'ledger.json'}`\n"
+        f"Logical parent: {cand['parent']}. Inspiration: {cand['inspired_by']}. Avoid: {cand['avoid_ids']}.\n"
+        f"Project: `{ctx.paths.project_dir}`. Read the complete snapshot diff from the project root:\n"
+        f"`git diff {cand['base_commit']} {cand['head_commit']} --`\n"
+        f"Read full files with `git show {cand['head_commit']}:<path>`. Latest patch: `{cand['patch_path']}`.\n"
+        f"Proposal: `{cand['proposal_path']}`\nDerivation: `{cand['derivation_path']}`\n"
+        f"{_contract_scope_block(s)}\n"
+        f"Maximum named scalar constants: {s['cfg']['max_whitebox_params']}.\n"
+        f"## Parent, sibling and related formulas\n{_review_history(s, cand)}\n"
+        "Judge is_micro_tweak and allow_deepen separately. Consider marginal gain from one more experiment. "
+        "Repeated small changes need progressively stronger evidence. Return verification.json in your task directory."
+        + (f"\nCorrect the previous review format: {error}" if error else "")
     )
 
 
@@ -213,7 +279,9 @@ def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
     cand_lines = [
         f"  * `{c['id']}` [{c.get('direction_id')} · mode={c.get('mode')} · `{c.get('change_tag')}`]: "
         f"{charter.fmt_splits_inline(c, m_scale)}, ΔTest={charter.fmt_num(c.get('test_gain_db_vs_m000'), 3)}dB, "
-        f"nov={charter.fmt_num(c.get('ast_novelty'), 2)} — eq: `{str(c.get('equation_summary') or '')[:85]}`"
+        f"micro_tweak={c.get('is_micro_tweak')}, allow_deepen={c.get('allow_deepen')}, "
+        f"checklist={c.get('checklist_passed')}/5, "
+        f"eq=`{str(c.get('equation_summary') or '')[:100]}`"
         for c in top_cands
     ]
     sit_txt = charter.render_situation(
@@ -225,13 +293,16 @@ def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
         f"## Strategic Reflection & Anti-Micro-Tweak Checklist Audit\n- Trigger: **{trigger_reason}**\n"
         f"- Project Read-Only Root: `{ctx.paths.project_dir}`\n"
         f"- Target Active Orthogonal Directions Quota: `{cfg['num_directions']}`\n\n"
+        f"Read `{ctx.paths.work_dir / 'commons' / 'ledger.json'}` for ALL nodes, scores, in-flight work and leads. "
+        f"Plan up to two waves of {cfg['max_concurrent_explorers']} concurrent explorers when budget remains. "
+        "Return non-overlapping `recommendations` with direction_id, hypothesis, reason and optional parent_id "
+        "and inspired_by. Include independent M000 alternatives. Respect the already assigned work.\n"
         "## Top Evaluated Pure White-Box Candidates (`Train / Valid / Test`)\n"
         + ("\n".join(cand_lines) or "  * (None evaluated yet)")
         + "\n\n## Your Critic & Horizon-Excavation Checklist Assignment\n"
         "1. **Micro-Tweak & Local-Optimum Audit**:\n"
-        "   - Inspect recent candidates across each direction: are agents merely making cosmetic/constant micro-tweaks "
-        "around the same mathematical skeleton with `< 0.15 dB` gains, or overfitting `Train/Valid` while stalling on "
-        "`Test`? If so, **retire those stagnant directions (`retire_directions`)** immediately!\n"
+        "   - Compare verifier decisions and realized gains. Respect promising micro-tweaks. A closed branch can "
+        "coexist with productive siblings. Retire exhausted directions and provide replacements in new_directions.\n"
         "2. **Residual & Extrapolation Diagnosis**:\n"
         "   - Probe `train` residuals vs `M000` and analyze why `Test` differs from `Train/Valid`.\n"
         "3. **Excavate Bold New Directions (`new_directions`)**:\n"
@@ -246,18 +317,19 @@ def reporter_brief(ctx: ContextProtocol, digest_path: Path, *, is_final: bool) -
     """Build brief for ``reporter`` presenting separated Train/Valid/Test results with Test as final authority."""
     s = ctx.state
     mode_lbl = "FINAL AUTHORITATIVE TEST-BENCHMARK WHITE-BOX SYNTHESIS" if is_final else "ACADEMIC MILESTONE"
-    final_doc = ctx.paths.work_dir / "FINAL_WHITEBOX_ALGORITHM.md"
     return (
         f"{charter.render_charter(s)}\n\n"
         f"## Assignment: {mode_lbl}\n"
         f"- Pre-computed 3-Split (`Train / Valid / Test`) Quantitative Ledger JSON: `{digest_path}`\n"
-        f"- Write/update full academic white-box specification at: `{final_doc}`\n"
+        "Grove publishes your milestone.md as FINAL_WHITEBOX_ALGORITHM.md.\n"
         "CRITICAL REPORTING REQUIREMENTS:\n"
         "1. **Separate `Train`, `Valid`, and `Test` Clearly — Final Experimental Conclusions Are Judged by `Test`!**\n"
         "   Present a complete 3-split table (`Train NMSE`, `Valid NMSE`, `Test NMSE`, `ΔTest vs M000 (dB)`, and "
         "`Valid -> Test Generalization Gap`) comparing `M000` Neural Baseline, classical baselines, and the winning "
         "Pure White-Box algorithm.\n"
+        "Use champion_id (Test), separately identify the Valid winner, and explicitly report any shortfall. "
+        "If there is no champion, describe the failed attempts without inventing formulas.\n"
         "2. Write out the winning Pure White-Box algorithm's complete mathematical equations, physical meaning of "
-        "every constant, why it surpasses the neural network, and cross-direction ablation insights.\n"
+        "every constant, its measured strengths and limitations, and cross-direction ablation insights.\n"
         "Deliver `milestone.md` and `digest.json` in your task directory, then call `grove_done`."
     )

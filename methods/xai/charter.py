@@ -23,9 +23,9 @@ CHARTER_HEADER = """=== XAI FIRST-PRINCIPLES WHITE-BOX DISCOVERY CHARTER ===
      encouraged; opaque black-box neural network layers (`nn.Linear`, `nn.Conv*`, `nn.Transformer*`) and loading `M000`
      neural weights at inference are forbidden.
    - **Principle 2 · Agent-Driven Paradigm Excavation & Anti-Micro-Tweak Checklist**:
-     Use your full reasoning autonomy to judge whether a direction has entered diminishing returns ("小修小补"). When
-     progress slows or `Train/Valid -> Test` gap reveals structural mismatch, BOLDLY abandon the old framework, launch
-     a clean-slate design, and verify the **5-Point Self-Audit Checklist** in `proposal.json`.
+     Assess marginal gains using branch history. Controlled incremental changes with credible high returns are
+     welcome. Report them honestly. Repeated tweaks require stronger Train evidence. The verifier decides whether
+     the branch merits further work. Follow the assigned exploration mode and any stopping condition.
    - **Principle 3 · Data-First Zero-Anchoring + Open Search**:
      Derive models from actual repository code, forward signal physics, and `train` tensor diagnostics FIRST. Never get
      boxed into a few preset templates — use open `WebSearch` freely whenever hitting a mathematical bottleneck.

@@ -32,12 +32,14 @@ from . import state as st
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
 
 
 def _init_workspace(ctx: ContextProtocol) -> None:
     commons = ctx.paths.work_dir / "commons"
-    for sub in ("commons", "gates", "evals", "harness", "reports"):
+    for sub in ("commons", "evals", "harness", "reports"):
         (ctx.paths.work_dir / sub).mkdir(parents=True, exist_ok=True)
     ops_file = commons / "whitebox_ops.py"
     if not ops_file.is_file():
@@ -75,9 +77,6 @@ def _register_m000_slot(state: dict[str, Any]) -> None:
         "is_pure_whitebox": False,
         "n_white_params": 0,
         "n_neural_params": None,
-        "ast_nodes": 0,
-        "ast_novelty": 0.0,
-        "ast_shingles": [],
         "operator_profile": dict.fromkeys(st.OPERATOR_AXES, 0.0),
         "splits": st.empty_splits(),
         "train_metric": None,
@@ -95,7 +94,7 @@ def _register_m000_slot(state: dict[str, Any]) -> None:
         "basin_exhausted": False,
         "is_breakthrough": False,
         "code_task": None,
-        "gate_task": None,
+        "verifier_task": None,
         "eval_task": None,
         "repairs": 0,
         "error_hint": "",
@@ -189,15 +188,177 @@ def _append_bulletin(ctx: ContextProtocol, cand: Mapping[str, Any]) -> None:
     if not scoring.is_num(g_val):
         g_val = cand.get("gain_db_vs_m000")
     g_s = f"{float(g_val):+.2f} dB" if scoring.is_num(g_val) else "n/a"
-    cl_n = cand.get("checklist_passed", 5)
+    cl_n = cand["checklist_passed"]
     line = (
         f"- **[{badge}] `{cand['id']}`** (`{cand.get('direction_id')}` · `{cand.get('mode')}` · "
         f"`{cand.get('change_tag')}`): Train=`{tr_s}`, Valid=`{va_s}`, Test=`{te_s}`, "
         f"Δ_vs_M000=`{g_s}`, checklist=`{cl_n}/5`, constants=`{cand.get('n_white_params', 0)}`, "
+        f"micro_tweak=`{cand['is_micro_tweak']}`, deepen=`{cand['allow_deepen']}`, "
         f"eq=`{cand.get('equation_summary', '')[:105]}`\n"
     )
     with b_path.open("a", encoding="utf-8") as fp:
         fp.write(line)
+
+
+def _scope_paths(raw: Any, project: Path) -> list[str]:
+    if not isinstance(raw, list):
+        raise ValueError("Expected a list of project paths")
+    paths = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"Invalid project path {entry!r}")
+        path = Path(entry.strip().replace("\\", "/"))
+        if ".." in path.parts:
+            raise ValueError(f"Path traversal in {entry}")
+        rel = (project / path).resolve().relative_to(project.resolve())
+        if not rel.parts or rel.parts[0].lower() in (".git", ".grove"):
+            raise ValueError(f"Invalid project scope {entry}")
+        paths.append(rel.as_posix())
+    return list(dict.fromkeys(paths))
+
+
+def _scout_contract(raw: Any, cfg: Mapping[str, Any], project: Path) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("split_eval_cmds", {}), dict):
+        raise ValueError("Expected contract.json object with optional split_eval_cmds mapping")
+    splits = {("valid" if k == "val" else k): v for k, v in raw.get("split_eval_cmds", {}).items()}
+    cmd = raw.get("eval_cmd") or cfg["eval_cmd"] or splits.get("valid")
+    for argv in (cmd, *splits.values()):
+        if not isinstance(argv, list) or not argv or not all(isinstance(t, str) and t.strip() for t in argv):
+            raise ValueError("Expected a nonempty eval_cmd or split_eval_cmds with argv strings")
+    if (
+        splits
+        and set(splits) != set(st.SPLIT_NAMES)
+        and not (set(splits) <= set(st.SPLIT_NAMES) and any("{split}" in t for t in cmd))
+    ):
+        raise ValueError("split_eval_cmds must cover train, valid, test")
+    contract = dict(raw, eval_cmd=cmd, split_eval_cmds=splits)
+    for key in ("primary_metric", "primary_direction", "metric_scale"):
+        val = contract.get(key, cfg[key])
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"Invalid {key}")
+        contract[key] = val.strip()
+    if contract["primary_direction"] not in ("min", "max") or contract["metric_scale"] not in (
+        "auto",
+        "linear_nmse",
+        "db",
+        "generic",
+    ):
+        raise ValueError("Invalid primary_direction or metric_scale")
+    for key in ("editable_paths", "fixed_paths", "hidden_test_paths"):
+        paths = _scope_paths(raw.get(key, []), project)
+        if key == "editable_paths":
+            contract[key] = _scope_paths(cfg[key], project) or paths
+        else:
+            contract[key] = list(dict.fromkeys(_scope_paths(cfg[key], project) + paths))
+    for editable in map(Path, contract["editable_paths"]):
+        for fixed in map(Path, contract["fixed_paths"] + contract["hidden_test_paths"]):
+            if editable.is_relative_to(fixed) or fixed.is_relative_to(editable):
+                raise ValueError(f"Editable path {editable} overlaps protected path {fixed}")
+    n = contract.get("baseline_neural_params")
+    if n is not None and (type(n) is not int or n < 0):
+        raise ValueError("baseline_neural_params must be a nonnegative integer")
+    _check_seeds(raw.get("seed_directions"), cfg)
+    return contract
+
+
+def _check_seeds(seeds: Any, cfg: Mapping[str, Any]) -> None:
+    if not isinstance(seeds, list) or len(seeds) != cfg["num_directions"] or not all(map(_valid_direction, seeds)):
+        raise ValueError(f"Provide {cfg['num_directions']} seed_directions with titles and hypotheses")
+    hypotheses = [h for d in seeds for h in (d["hypothesis"], *d.get("subhypotheses", []))]
+    required = min(cfg["max_concurrent_explorers"], cfg["max_candidates"] or cfg["max_concurrent_explorers"])
+    if len({islands.hypothesis_key(h) for h in hypotheses}) != len(hypotheses) or len(hypotheses) < required:
+        raise ValueError(f"Provide at least {required} distinct hypotheses across directions and subhypotheses")
+
+
+def _valid_direction(d: Any) -> bool:
+    return (
+        isinstance(d, dict)
+        and all(isinstance(d.get(k), str) and d[k].strip() for k in ("title", "hypothesis"))
+        and isinstance(d.get("inspired_refs", []), list)
+        and isinstance(d.get("subhypotheses", []), list)
+        and all(isinstance(h, str) and h.strip() for h in d.get("subhypotheses", []))
+    )
+
+
+def _add_direction(state: dict[str, Any], spec: Mapping[str, Any]) -> str:
+    direction = st.register_direction(
+        state,
+        title=spec["title"],
+        short=spec.get("short") or spec["title"],
+        family=spec.get("family") or "whitebox_paradigm",
+        epistemology=spec.get("epistemology") or "",
+        hypothesis=spec["hypothesis"],
+        inspired_refs=spec.get("inspired_refs", []),
+    )
+    islands.enqueue(
+        state,
+        [
+            {"direction_id": direction["id"], "hypothesis": h}
+            for h in (spec["hypothesis"], *spec.get("subhypotheses", []))
+        ],
+        source="critic" if state["seq"]["cand"] else "scout",
+    )
+    return direction["id"]
+
+
+def _publish(ctx: ContextProtocol) -> None:
+    """Expose all nodes, including failed and pending work, without a second source of truth."""
+    s = ctx.state
+    _write_json(
+        ctx.paths.work_dir / "commons" / "ledger.json",
+        {
+            "metric": dict(zip(("name", "direction", "scale"), st.resolved_metric_info(s), strict=True)),
+            "nodes": s["candidates"],
+            "directions": s["directions"],
+            "max_candidates": s["cfg"]["max_candidates"],
+            "issued": s["seq"]["cand"],
+            "closing": s["closing"],
+            "pending": s["recommendations"],
+            "critic_runs": s["critic_runs"],
+        },
+    )
+    panels.publish_all(ctx)
+
+
+def _final_digest(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Share the same selection and measurements as the dashboard and Finish."""
+    metric, direction, scale = st.resolved_metric_info(state)
+    baseline = st.baseline_cand(state) or {}
+    done = st.evaluated_whitebox_cands(state)
+    valid = st.best_whitebox_cand(state, by_split="valid")
+    champion = st.authoritative_champion_cand(state)
+    test_score = st.cand_split_raw(champion or {}, "test")
+    base_score = st.cand_split_raw(baseline, "test")
+    beats = base_score is not None and scoring.is_better(test_score, base_score, direction=direction)
+    front = scoring.pareto_front_ids(done, x_key="n_white_params", y_key="test_metric", y_dir=direction)
+    return {
+        "metric_info": {"primary_metric": metric, "primary_direction": direction, "resolved_scale": scale},
+        "authoritative_split": "test",
+        "champion_id": champion["id"] if champion else None,
+        "beats_m000_on_test": beats,
+        "baseline_m000": baseline,
+        "classical_wb_baseline": state["wb_baseline"],
+        "global_best_whitebox": valid,
+        "best_on_test_whitebox": champion,
+        "counts": {
+            "total_proposed": state["seq"]["cand"],
+            "evaluated_pure_whitebox": len(done),
+            "micro_tweaks": sum(bool(c.get("is_micro_tweak")) for c in done),
+            "micro_tweaks_allowed": sum(1 for c in done if c["is_micro_tweak"] and c["allow_deepen"]),
+            "rejected": sum(c["stage"] == "rejected" for c in state["candidates"].values()),
+            "failed": sum(c["stage"] == "failed" for c in state["candidates"].values()),
+        },
+        "three_split_benchmark_verdict": {
+            "valid_selected_champion_id": valid["id"] if valid else None,
+            "best_on_test_id": champion["id"] if champion else None,
+            "comparison_table": [baseline, *done],
+        },
+        "pareto_front": [c["id"] for c in done if c["id"] in front],
+        "directions_summary": islands.direction_leaderboard(state),
+        "critic_runs": state["critic_runs"],
+        "retired_local_optima": state["taboo_approaches"],
+        "map_elites_cells": state["map_elites"],
+    }
 
 
 class Xai(Method):
@@ -212,10 +373,7 @@ class Xai(Method):
             _init_workspace(ctx)
             _register_m000_slot(ctx.state)
             actions = [self._make_scout_task(ctx)]
-            panels.publish_all(ctx)
-            return actions
-
-        if isinstance(event, Note):
+        elif isinstance(event, Note):
             txt = event.text.strip()
             if txt:
                 ctx.state["notes"].append(txt)
@@ -223,40 +381,29 @@ class Xai(Method):
                 ctx.state["finish_requested"] = True
                 ctx.state["closing"] = True
             actions = self._pump(ctx)
-            panels.publish_all(ctx)
-            return actions
-
-        if isinstance(event, Resumed):
+        elif isinstance(event, Resumed):
             actions = self._pump(ctx)
-            panels.publish_all(ctx)
-            return actions
-
-        if isinstance(event, (TaskDone, TaskFailed)):
+        elif isinstance(event, (TaskDone, TaskFailed)):
             urgent = self._dispatch_task_event(ctx, event)
-            if urgent is not None:
-                panels.publish_all(ctx)
-                return urgent
-            actions = self._pump(ctx)
-            panels.publish_all(ctx)
-            return actions
-
-        return []
+            actions = urgent if urgent is not None else self._pump(ctx)
+        else:
+            return []
+        _publish(ctx)
+        return actions
 
     def on_finish(self, ctx: ContextProtocol, reason: str) -> None:
         if ctx.state:
-            panels.publish_all(ctx)
+            _publish(ctx)
 
     def _dispatch_task_event(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
         t_name = ev.task.name
         handlers = {
             "scout": self._handle_scout,
-            "contract_check": self._handle_contract_check,
             "eval_baseline": self._handle_eval_baseline,
             "explore": self._handle_explore,
-            "cand_gate": self._handle_cand_gate,
+            "verifier": self._handle_verifier,
             "evaluate": self._handle_evaluate,
             "critic": self._handle_critic,
-            "milestone_digest": self._handle_digest,
             "reporter": self._handle_reporter,
         }
         handler = handlers.get(t_name)
@@ -279,11 +426,15 @@ class Xai(Method):
 
     def _handle_scout(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
         s = ctx.state
-        if isinstance(ev, TaskFailed):
-            if int(s["seq"]["scout_repairs"]) < int(s["cfg"]["max_repair"]):
-                s["seq"]["scout_repairs"] = int(s["seq"]["scout_repairs"]) + 1
-                return [self._make_scout_task(ctx, error_hint=str(ev.error))]
-            return [Attention(f"Stage-0 scout 勘察失败，请检查仓库或配置：{ev.error}")]
+        try:
+            if isinstance(ev, TaskFailed):
+                raise ValueError(str(ev.error))
+            contract = _scout_contract(ev.json("contract.json"), s["cfg"], ctx.paths.project_dir)
+        except (ValueError, OSError, RuntimeError) as exc:
+            if s["seq"]["scout_repairs"] < s["cfg"]["max_repair"]:
+                s["seq"]["scout_repairs"] += 1
+                return [self._make_scout_task(ctx, error_hint=str(exc))]
+            return [Attention(f"Stage-0 勘察或评测契约校验失败：{exc}")]
 
         anat_src = ev.task.dir / "problem_anatomy.md"
         if anat_src.is_file():
@@ -291,42 +442,10 @@ class Xai(Method):
                 anat_src.read_text(encoding="utf-8", errors="ignore"),
                 encoding="utf-8",
             )
-        out_json = ctx.paths.work_dir / "harness" / "contract_checked.json"
-        script = ctx.paths.method_dir / "scripts" / "contract_check.py"
-        return [
-            Task(
-                kind="script",
-                name="contract_check",
-                title="校验离线评测契约与隔离边界",
-                argv=[
-                    "$GROVE_PYTHON",
-                    str(script),
-                    "--contract",
-                    str(ev.task.dir / "contract.json"),
-                    "--project-dir",
-                    str(ctx.paths.project_dir),
-                    "--out",
-                    str(out_json),
-                ],
-                timeout="2m",
-            )
-        ]
-
-    def _handle_contract_check(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
-        s = ctx.state
-        out = thaw_json_value(ev.output_json) or {}
-        if isinstance(ev, TaskFailed) or not out.get("ok"):
-            errs = "; ".join(str(x) for x in (out.get("errors") or ())) or str(getattr(ev, "error", "contract invalid"))
-            if int(s["seq"]["scout_repairs"]) < int(s["cfg"]["max_repair"]):
-                s["seq"]["scout_repairs"] = int(s["seq"]["scout_repairs"]) + 1
-                return [self._make_scout_task(ctx, error_hint=errs)]
-            return [Attention(f"离线评测契约校验未通过：{errs}")]
-
-        contract = dict(out.get("contract") or {})
         s["contract"] = contract
         s["phase"] = "search"
         m0 = s["candidates"]["M000"]
-        if contract.get("baseline_neural_params"):
+        if contract.get("baseline_neural_params") is not None:
             m0["n_neural_params"] = int(contract["baseline_neural_params"])
         wb_cfg = contract.get("wb_baseline")
         if isinstance(wb_cfg, Mapping) and scoring.is_num(wb_cfg.get("raw_metric")):
@@ -337,60 +456,9 @@ class Xai(Method):
                 "raw_metric": wb_raw,
                 "nmse_db": scoring.to_db(wb_raw, m_scale),
             }
-        if scoring.is_num(contract.get("baseline_metric")):
-            b_val = float(contract["baseline_metric"])
-            m0["raw_metric"] = b_val
-            m_name, _, _ = st.resolved_metric_info(s)
-            _refresh_all_baseline_deltas(s)
-            set_baseline(ctx, "参考神经网络基线 M000", {m_name: b_val})
-
-        for sd in contract.get("seed_directions") or ():
-            if isinstance(sd, Mapping) and sd.get("title"):
-                st.register_direction(
-                    s,
-                    title=str(sd["title"]),
-                    short=str(sd.get("short") or sd["title"]),
-                    family=str(sd.get("family") or "whitebox_paradigm"),
-                    epistemology=str(sd.get("epistemology") or ""),
-                    hypothesis=str(sd.get("hypothesis") or ""),
-                    inspired_refs=list(sd.get("inspired_refs") or ()),
-                )
-        islands.ensure_direction_quota(s)
+        for seed in contract["seed_directions"]:
+            _add_direction(s, seed)
         return None
-
-    def _make_baseline_eval_task(self, ctx: ContextProtocol) -> Task:
-        s = ctx.state
-        m_name, m_dir, m_scale = st.resolved_metric_info(s)
-        out_dir = ctx.paths.work_dir / "evals" / "M000"
-        out_json = out_dir / "eval_result.json"
-        spec_path = out_dir / "eval_spec.json"
-        _write_json(
-            spec_path,
-            {
-                "cand_id": "M000",
-                "worktree": ".",
-                "out_dir": str(out_dir),
-                "eval_cmd": s["contract"]["eval_cmd"],
-                "split_eval_cmds": s["contract"].get("split_eval_cmds") or {},
-                "primary_metric": m_name,
-                "primary_direction": m_dir,
-                "metric_scale": m_scale,
-            },
-        )
-        m0 = s["candidates"]["M000"]
-        m0["stage"] = "evaluating"
-        script = ctx.paths.method_dir / "scripts" / "run_eval.py"
-        resources = s["cfg"]["eval_resources"] or None
-        return Task(
-            kind="script",
-            name="eval_baseline",
-            title="客观测量参考神经网络基线 M000 (Train/Valid/Test)",
-            argv=["$GROVE_PYTHON", str(script), "--spec", str(spec_path), "--out", str(out_json)],
-            workdir={"from": "HEAD"},
-            resources=resources,
-            timeout=s["cfg"]["eval_timeout"],
-            meta={"cand": "M000"},
-        )
 
     def _handle_eval_baseline(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
         s = ctx.state
@@ -398,7 +466,7 @@ class Xai(Method):
         m0["eval_task"] = ev.task.id
         out = thaw_json_value(ev.output_json) or {}
         if isinstance(ev, TaskDone) and out.get("ok") and scoring.is_num(out.get("raw_metric")):
-            m_name, _, m_scale = st.resolved_metric_info(s)
+            m_name, m_dir, m_scale = st.resolved_metric_info(s)
             _hydrate_eval_splits(m0, out, m_scale)
             b_val = float(m0["raw_metric"])
             m0["aux_metrics"] = {
@@ -406,6 +474,7 @@ class Xai(Method):
             }
             m0["eval_seconds"] = float(out["eval_seconds"]) if scoring.is_num(out.get("eval_seconds")) else ev.duration
             m0["stage"] = "done"
+            _refresh_cand_vs_m000(m0, m0, m_dir=m_dir, m_scale=m_scale)
             _refresh_all_baseline_deltas(s)
             base_metrics: dict[str, float | Mapping[str, Any]] = {m_name: b_val}
             if scoring.is_num(m0.get("nmse_db")):
@@ -422,11 +491,9 @@ class Xai(Method):
             t_txt = f", Test={charter.fmt_db(t_db)}" if t_db is not None else ""
             v_str = charter.fmt_db(m0.get("nmse_db"))
             ctx.headline(f"基线神经网络 M000: Valid={v_str}{t_txt}")
+            self._check_goal_convergence(s)
             return None
 
-        if scoring.is_num(m0.get("raw_metric")):
-            m0["stage"] = "done"
-            return None
         err = out.get("error") or str(getattr(ev, "error", "baseline evaluation failed"))
         m0["stage"] = "failed"
         m0["error_hint"] = str(err)[:500]
@@ -442,109 +509,84 @@ class Xai(Method):
             cand["stage"] = "failed"
             cand["error_hint"] = str(ev.error)[:500]
             return None
+        if ev.commit is None:
+            cand.update(stage="failed", error_hint="Missing explorer Git snapshot")
+            return None
+        proposal = ev.json("proposal.json", default={})
+        if isinstance(proposal, Mapping):
+            cand["change_tag"] = st.clean_tag(proposal.get("change_tag"), fallback=cid)
+            cand["title"] = cand["change_tag"]
+            leads = proposal.get("leads", [])
+            if isinstance(leads, list):
+                cand["leads"] = [lead.strip() for lead in leads if isinstance(lead, str) and lead.strip()]
+            cand["submission_summary"] = ev.summary
+            cand["paradigm_family"] = str(proposal.get("paradigm_family") or cand["paradigm_family"])[:64]
         cand["proposal_path"] = str(ev.task.dir / "proposal.json")
-        cand["stage"] = "need_gate"
+        cand["derivation_path"] = str(ev.task.dir / "derivation.md")
+        # A repair diff alone can hide a violation introduced by the first submission.
+        cand.setdefault("base_commit", ev.commit.base_commit)
+        cand["head_commit"] = ev.commit.head_commit
+        cand["patch_path"] = str(ev.commit.patch_path or "")
+        cand["verification_retries"] = 0
+        cand["stage"] = "verifying"
+        # Refill the coding slot while the review is running, even under a finite candidate budget.
+        return self._pump(ctx, review=self._verifier_task(ctx, cand))
+
+    def _verifier_task(self, ctx: ContextProtocol, cand: Mapping[str, Any], error: str = "") -> Task:
+        return Task(
+            kind="agent",
+            name="verifier",
+            role="verifier",
+            title=f"独立核验白盒机理、数据边界与微调 · {cand['id']}",
+            brief=briefs.verifier_brief(ctx, cand, error),
+            deliverables=["verification.json"],
+            meta={"cand": cand["id"], "code_task": cand["code_task"]},
+        )
+
+    def _handle_verifier(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
+        s = ctx.state
+        cand = s["candidates"][ev.task.meta["cand"]]
+        if cand["stage"] != "verifying" or ev.task.meta["code_task"] != cand["code_task"]:
+            return None
+        cand["verifier_task"] = ev.task.id
+        try:
+            if isinstance(ev, TaskFailed):
+                raise ValueError(str(ev.error))
+            result = st.verification_result(ev.json("verification.json"))
+        except ValueError as exc:
+            cand["error_hint"] = str(exc)
+            if cand["verification_retries"] < s["cfg"]["max_repair"]:
+                cand["verification_retries"] += 1
+                return [self._verifier_task(ctx, cand, str(exc))]
+            cand["stage"] = "failed"
+            return None
+
+        cand["verification_reason"] = result.pop("reason")
+        if not result.pop("ok"):
+            return self._repair(ctx, cand, cand["verification_reason"], "rejected")
+        cand.update(result, is_pure_whitebox=True, stage="ready_eval", error_hint="")
+        if not cand["allow_deepen"]:
+            # Close this chain up to its structural root. A clean leap has no code parent to lock.
+            node = cand
+            while True:
+                node["basin_exhausted"] = True
+                if node["git_parent"] == "M000" or not node.get("is_micro_tweak"):
+                    break
+                node = s["candidates"][node["git_parent"]]
+            s["directions"][cand["direction_id"]]["force_leap_ids"].append(cand["id"])
+            s["pending_branch_reviews"].append(cand["id"])
         return None
 
-    def _build_gate_task(self, ctx: ContextProtocol, cand: dict[str, Any]) -> Task:
-        s = ctx.state
-        cid = str(cand["id"])
-        mode = str(cand.get("mode") or "genesis")
-        cands = s["candidates"]
-
-        ref_shingles: list[list[str]] = []
-        if mode in ("genesis", "paradigm_leap"):
-            for oid in s["cand_order"]:
-                oc = cands.get(oid) or {}
-                if oid not in ("M000", cid) and oc.get("ast_shingles"):
-                    ref_shingles.append(list(oc["ast_shingles"]))
-        else:
-            p_c = cands.get(str(cand.get("parent") or "")) or {}
-            if p_c.get("ast_shingles"):
-                ref_shingles.append(list(p_c["ast_shingles"]))
-
-        taboo_shingles = [
-            list((cands.get(str(tb.get("cand_id") or "")) or {}).get("ast_shingles") or ())
-            for tb in (s.get("taboo_approaches") or ())
-            if (cands.get(str(tb.get("cand_id") or "")) or {}).get("ast_shingles")
-        ]
-        spec_path = ctx.paths.work_dir / "gates" / f"{cid}_spec.json"
-        out_path = ctx.paths.work_dir / "gates" / f"{cid}_result.json"
-        contract = s.get("contract") or {}
-        _write_json(
-            spec_path,
-            {
-                "cand_id": cid,
-                "mode": mode,
-                "editable_paths": contract.get("editable_paths") or s["cfg"]["editable_paths"],
-                "fixed_paths": contract.get("fixed_paths") or s["cfg"]["fixed_paths"],
-                "hidden_test_paths": contract.get("hidden_test_paths") or s["cfg"]["hidden_test_paths"],
-                "max_whitebox_params": s["cfg"]["max_whitebox_params"],
-                "min_leap_novelty": s["cfg"]["min_leap_novelty"],
-                "reference_shingles": ref_shingles[-16:],
-                "taboo_shingles": taboo_shingles[-10:],
-            },
-        )
-        cand["stage"] = "gating"
-        script = ctx.paths.method_dir / "scripts" / "cand_gate.py"
-        return Task(
-            kind="script",
-            name="cand_gate",
-            title=f"纯白盒纯度与结构跳出度门禁 · {cid}",
-            argv=[
-                "$GROVE_PYTHON",
-                str(script),
-                "--worktree",
-                ".",
-                "--proposal",
-                str(cand.get("proposal_path") or ""),
-                "--spec",
-                str(spec_path),
-                "--out",
-                str(out_path),
-            ],
-            cwd=f"task:{cand['code_task']}",
-            timeout="3m",
-            meta={"cand": cid},
-        )
-
-    def _handle_cand_gate(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
-        s = ctx.state
-        cid = str((ev.task.meta or {}).get("cand") or "")
-        cand = s["candidates"].get(cid)
-        if not cand:
+    def _repair(
+        self, ctx: ContextProtocol, cand: dict[str, Any], error: str, failure_stage: str
+    ) -> list[Action] | None:
+        cand["error_hint"] = error[:800]
+        cand["is_pure_whitebox"] = False
+        if cand["repairs"] >= ctx.state["cfg"]["max_repair"]:
+            cand["stage"] = failure_stage
             return None
-        cand["gate_task"] = ev.task.id
-        out = thaw_json_value(ev.output_json) or {}
-        if isinstance(ev, TaskFailed) or not out.get("ok"):
-            errs = "\n".join(str(e) for e in (out.get("errors") or ())) or str(getattr(ev, "error", "gate failed"))
-            cand["error_hint"] = errs[:800]
-            if int(cand.get("repairs") or 0) < int(s["cfg"]["max_repair"]):
-                cand["repairs"] = int(cand.get("repairs") or 0) + 1
-                cand["stage"] = "coding"
-                return [self._make_repair_explore_task(ctx, cand, errs)]
-            cand["stage"] = "rejected"
-            return None
-
-        cand["is_pure_whitebox"] = bool(out.get("is_pure_whitebox", True))
-        cand["n_white_params"] = int(out.get("n_white_params") or 0)
-        cand["ast_nodes"] = int(out.get("ast_nodes") or 0)
-        cand["ast_novelty"] = float(out["ast_novelty"]) if scoring.is_num(out.get("ast_novelty")) else 0.5
-        cand["ast_shingles"] = [str(x) for x in (out.get("ast_shingles") or ())[:220]]
-        prof = out.get("operator_profile") if isinstance(out.get("operator_profile"), Mapping) else {}
-        cand["operator_profile"] = {
-            ax: (float(prof[ax]) if scoring.is_num(prof.get(ax)) else 0.0) for ax in st.OPERATOR_AXES
-        }
-        cand["change_tag"] = st.clean_tag(out.get("change_tag") or cand.get("change_tag"), fallback=cid)
-        cand["title"] = cand["change_tag"]
-        cand["paradigm_family"] = str(out.get("paradigm_family") or cand.get("paradigm_family") or "whitebox")[:36]
-        cand["equation_summary"] = str(out.get("equation_summary") or "")[:400]
-        cand["physical_constants"] = list(out.get("physical_constants") or ())[:32]
-        cand["checklist"] = dict(out.get("checklist") or {})
-        cand["checklist_passed"] = int(out.get("checklist_passed") or 5)
-        cand["warnings"] = [str(w) for w in (out.get("warnings") or ())[:12]]
-        cand["error_hint"] = ""
-        cand["stage"] = "ready_eval"
+        cand["repairs"] += 1
+        cand["stage"] = "repair_pending"
         return None
 
     def _make_repair_explore_task(self, ctx: ContextProtocol, cand: Mapping[str, Any], err_txt: str) -> Task:
@@ -554,14 +596,20 @@ class Xai(Method):
             kind="agent",
             name="explore",
             role="explorer",
-            title=f"纯白盒门禁返修 · {cid} (第{cand['repairs']}次)",
-            brief=briefs.explorer_brief(ctx, cand, gate_error=err_txt),
+            title=f"白盒候选返修 · {cid} (第{cand['repairs']}次)",
+            brief=briefs.explorer_brief(ctx, cand, repair_error=err_txt),
             deliverables=[
                 "proposal.json",
                 {"path": "derivation.md", "kind": "markdown", "label": "白盒数学推导"},
             ],
             workdir={"from": f"task:{p_task}", "parents": [p_task]},
-            meta={"cand": cid, "direction": cand.get("direction_id"), "mode": cand.get("mode")},
+            meta={
+                "cand": cid,
+                "direction": cand["direction_id"],
+                "mode": cand["mode"],
+                "parent": cand["git_parent"],
+                "hypothesis": cand["hypothesis"],
+            },
         )
 
     def _build_eval_task(self, ctx: ContextProtocol, cand: dict[str, Any]) -> Task:
@@ -589,10 +637,10 @@ class Xai(Method):
         resources = s["cfg"]["eval_resources"] or None
         return Task(
             kind="script",
-            name="evaluate",
+            name="eval_baseline" if cid == "M000" else "evaluate",
             title=f"客观三集评测 (Train/Valid/Test) · {cid} ({cand.get('change_tag')})",
             argv=["$GROVE_PYTHON", str(script), "--spec", str(spec_path), "--out", str(out_json)],
-            cwd=f"task:{cand['code_task']}",
+            workdir={"from": "HEAD" if cid == "M000" else f"task:{cand['code_task']}"},
             resources=resources,
             timeout=s["cfg"]["eval_timeout"],
             meta={"cand": cid},
@@ -608,13 +656,7 @@ class Xai(Method):
         out = thaw_json_value(ev.output_json) or {}
         if isinstance(ev, TaskFailed) or not out.get("ok") or not scoring.is_num(out.get("raw_metric")):
             err = out.get("error") or out.get("stdout_tail") or str(getattr(ev, "error", "evaluation failed"))
-            cand["error_hint"] = str(err)[:800]
-            if int(cand.get("repairs") or 0) < int(s["cfg"]["max_repair"]):
-                cand["repairs"] = int(cand.get("repairs") or 0) + 1
-                cand["stage"] = "coding"
-                return [self._make_repair_explore_task(ctx, cand, f"Evaluation runtime error:\n{err}")]
-            cand["stage"] = "failed"
-            return None
+            return self._repair(ctx, cand, f"Evaluation runtime error:\n{err}", "failed")
 
         self._record_successful_eval(ctx, cand, out, ev.duration)
         return None
@@ -664,7 +706,9 @@ class Xai(Method):
                     "test_gain_db_vs_m000": cand.get("test_gain_db_vs_m000"),
                     "gen_gap_db": cand.get("gen_gap_db"),
                     "n_white_params": cand.get("n_white_params"),
-                    "ast_novelty": cand.get("ast_novelty"),
+                    "is_micro_tweak": cand["is_micro_tweak"],
+                    "allow_deepen": cand["allow_deepen"],
+                    "checklist_passed": cand["checklist_passed"],
                 },
             ),
         )
@@ -674,7 +718,7 @@ class Xai(Method):
             t_gain = cand.get("test_gain_db_vs_m000")
             t_txt = f", Test={charter.fmt_db(t_db)}" if t_db is not None else ""
             g_val = t_gain if scoring.is_num(t_gain) else cand.get("gain_db_vs_m000")
-            g_txt = f" (超越 M000 {float(g_val):+.2f} dB)" if scoring.is_num(g_val) else ""
+            g_txt = f" (相对 M000 {float(g_val):+.2f} dB)" if scoring.is_num(g_val) else ""
             ctx.headline(
                 f"新纯白盒冠军 {cand['id']} [{cand.get('change_tag')}]: "
                 f"Valid={charter.fmt_db(cand.get('nmse_db'))}{t_txt}{g_txt}"
@@ -720,13 +764,8 @@ class Xai(Method):
                 cand["is_breakthrough"] = True
             else:
                 d_obj["stagnant_streak"] = int(d_obj.get("stagnant_streak") or 0) + 1
-                if cand.get("mode") == "deepen" and cand.get("parent") in s["candidates"]:
-                    p_node = s["candidates"][str(cand["parent"])]
-                    p_step = cand.get("parent_delta_db")
-                    if p_step is None or float(p_step) < min_step:
-                        p_node["basin_exhausted"] = True
 
-            if int(d_obj.get("stagnant_streak") or 0) >= int(s["cfg"]["stagnation_patience"]):
+            if int(d_obj.get("stagnant_streak") or 0) == int(s["cfg"]["stagnation_patience"]):
                 s["taboo_approaches"].append(
                     {
                         "direction_id": did,
@@ -752,7 +791,7 @@ class Xai(Method):
             return
         if s["cfg"]["require_beat_baseline"]:
             m0 = st.baseline_cand(s) or {}
-            if scoring.is_num(m0.get("raw_metric")) and not scoring.is_better(
+            if not scoring.is_num(m0.get("raw_metric")) or not scoring.is_better(
                 best["raw_metric"], m0["raw_metric"], direction=m_dir
             ):
                 return
@@ -760,7 +799,7 @@ class Xai(Method):
 
     def _handle_critic(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
         s = ctx.state
-        s["last_critic_eval_seq"] = int(s["seq"]["eval"])
+        s["last_critic_eval_seq"] = ev.task.meta["eval_seq"]
         if isinstance(ev, TaskFailed):
             return None
         rev_md = ev.task.dir / "strategic_review.md"
@@ -772,14 +811,20 @@ class Xai(Method):
         dec = ev.json("review_decision.json", default={})
         if not isinstance(dec, Mapping):
             dec = {}
+        if not isinstance(dec.get("new_directions", []), list) or not isinstance(
+            dec.get("retire_directions", []), list
+        ):
+            dec = {}
 
+        new_dirs = [nd for nd in dec.get("new_directions") or () if _valid_direction(nd)]
+        available = len(islands.active_directions(s)) + len(new_dirs) - s["cfg"]["num_directions"]
         retired_ids: list[str] = []
         for item in dec.get("retire_directions") or ():
             if not isinstance(item, Mapping):
                 continue
             did = str(item.get("direction_id") or "").strip()
             d_obj = s["directions"].get(did)
-            if d_obj and d_obj.get("status") == "active":
+            if d_obj and d_obj.get("status") == "active" and len(retired_ids) < available:
                 d_obj["status"] = "retired"
                 d_obj["retire_reason"] = str(item.get("reason") or "已达该框架局部最优上限")[:180]
                 retired_ids.append(did)
@@ -794,21 +839,10 @@ class Xai(Method):
                     }
                 )
 
-        spawned_ids: list[str] = []
-        for nd in dec.get("new_directions") or ():
-            if isinstance(nd, Mapping) and nd.get("title"):
-                created = st.register_direction(
-                    s,
-                    title=str(nd["title"]),
-                    short=str(nd.get("short") or nd["title"]),
-                    family=str(nd.get("family") or "excavated_whitebox"),
-                    epistemology=str(nd.get("epistemology") or ""),
-                    hypothesis=str(nd.get("hypothesis") or ""),
-                    inspired_refs=list(nd.get("inspired_refs") or ()),
-                )
-                spawned_ids.append(str(created["id"]))
-
-        spawned_ids.extend(str(extra["id"]) for extra in islands.ensure_direction_quota(s))
+        s["recommendations"] = [r for r in s["recommendations"] if r["direction_id"] not in retired_ids]
+        spawned_ids = [_add_direction(s, nd) for nd in new_dirs]
+        orders = dec.get("recommendations", [])
+        added = islands.enqueue(s, orders if isinstance(orders, list) else [], source="critic")
 
         s["seq"]["critic"] = int(s["seq"]["critic"]) + 1
         s["critic_runs"].append(
@@ -816,6 +850,8 @@ class Xai(Method):
                 "id": f"R{s['seq']['critic']:02d}",
                 "task_id": ev.task.id,
                 "eval_seq": int(s["seq"]["eval"]),
+                "stopped_branches": list(ev.task.meta["stopped_branches"]),
+                "recommendations_added": added,
                 "retired": retired_ids,
                 "spawned": spawned_ids,
                 "diagnosis": str(dec.get("bottleneck_diagnosis") or "")[:240],
@@ -823,24 +859,14 @@ class Xai(Method):
         )
         return None
 
-    def _handle_digest(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
-        digest_path = ctx.paths.work_dir / "reports" / "final_digest.json"
-        return [
-            Task(
-                kind="agent",
-                name="reporter",
-                role="reporter",
-                title="生成最终 Test 验收纯白盒可解释算法总报告",
-                brief=briefs.reporter_brief(ctx, digest_path, is_final=True),
-                deliverables=[
-                    {"path": "milestone.md", "kind": "markdown", "label": "纯白盒三集验收总报告 (Test为准)"},
-                    "digest.json",
-                ],
-            )
-        ]
-
     def _handle_reporter(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
         s = ctx.state
+        if isinstance(ev, TaskFailed):
+            return [Attention(f"白盒报告生成失败：{ev.error}")]
+        report = ev.task.dir / "milestone.md"
+        if not report.is_file() or not report.read_text(encoding="utf-8").strip():
+            return [Attention("reporter 未返回完整的 milestone.md。")]
+        (ctx.paths.work_dir / "FINAL_WHITEBOX_ALGORITHM.md").write_bytes(report.read_bytes())
         best = st.authoritative_champion_cand(s)
         m_name, _, m_scale = st.resolved_metric_info(s)
         if best:
@@ -850,7 +876,7 @@ class Xai(Method):
             tr_db = charter.fmt_db(st.cand_split_db(best, "train", m_scale))
             if t_raw is not None:
                 t_gain = best.get("test_gain_db_vs_m000")
-                g_str = f"，Test 超越神经网络 {float(t_gain):+.2f} dB" if scoring.is_num(t_gain) else ""
+                g_str = f"，Test 相对神经网络增益 {float(t_gain):+.2f} dB" if scoring.is_num(t_gain) else ""
                 verdict_part = (
                     f"最终 Test {m_name}={charter.fmt_num(t_raw)} ({charter.fmt_db(t_db)}){g_str} "
                     f"[Valid={v_db}, Train={tr_db}]"
@@ -864,40 +890,30 @@ class Xai(Method):
                 f"{verdict_part}，仅含 {best.get('n_white_params', 0)} 个显式物理常数。"
             )
             return [Finish("completed", summary=summary, task_id=str(best["code_task"]))]
-        return [Finish("completed", summary="XAI 搜索结束（无通过门禁的纯白盒候选）。")]
+        return [Finish("completed", summary="XAI 搜索结束（无通过核验且完成评测的纯白盒候选）。")]
 
-    def _pump(self, ctx: ContextProtocol) -> list[Action]:
+    def _pump(self, ctx: ContextProtocol, *, review: Task | None = None) -> list[Action]:
         s = ctx.state
         if s.get("phase") != "search":
             return []
 
-        actions: list[Action] = []
-        # 0. Launch objective M000 baseline evaluation if not yet evaluated or running
+        actions: list[Action] = [review] if review else []
         m0 = s["candidates"]["M000"]
         b_active = ctx.tasks.list(name="eval_baseline", status=("ready", "running"))
         if not b_active and not scoring.is_num(m0.get("raw_metric")) and m0.get("stage") != "failed":
-            actions.append(self._make_baseline_eval_task(ctx))
+            actions.append(self._build_eval_task(ctx, m0))
 
-        # 1. Immediately schedule gate checks for completed explorer tasks
-        for cid in s["cand_order"]:
-            cand = s["candidates"].get(cid)
-            if cand and cand.get("stage") == "need_gate":
-                actions.append(self._build_gate_task(ctx, cand))
-
-        # 2. Immediately schedule parallel evaluations up to eval_slots (0 = unlimited!)
         actions.extend(self._schedule_evaluations(ctx))
-
-        # 3. Check budget / closing state
-        max_c = int(s["cfg"]["max_candidates"])
-        proposed_n = int(s["seq"]["cand"])
-        budget_exhausted = max_c > 0 and proposed_n >= max_c
-        if s.get("closing") or budget_exhausted:
-            return actions + self._pump_closing(ctx, actions_scheduled=bool(actions))
-
-        # 4. Trigger Critic reflection & new-direction excavation when needed
-        critic_busy = bool(ctx.tasks.list(name="critic", status=("ready", "running")))
+        actions.extend(self._schedule_explorers(ctx))
+        limit = s["cfg"]["max_candidates"]
+        closing = s["closing"] or (limit and s["seq"]["cand"] >= limit)
         need_c, c_reason = islands.needs_critic_intervention(s)
-        if need_c and not critic_busy:
+        if not closing and not need_c:
+            need_c, c_reason = islands.needs_assignment_refill(s)
+        if need_c and not ctx.tasks.list(name="critic", status=("ready", "running")):
+            s["last_planning_cand"] = s["seq"]["cand"]
+            flagged = s["pending_branch_reviews"]
+            s["pending_branch_reviews"] = []
             actions.append(
                 Task(
                     kind="agent",
@@ -905,6 +921,7 @@ class Xai(Method):
                     role="critic",
                     title="全局瓶颈审视、淘汰局部最优与新白盒方向挖掘",
                     brief=briefs.critic_brief(ctx, c_reason),
+                    meta={"stopped_branches": flagged, "eval_seq": s["seq"]["eval"]},
                     deliverables=[
                         "review_decision.json",
                         {"path": "strategic_review.md", "kind": "markdown", "label": "瓶颈审视与新方向蓝图"},
@@ -912,8 +929,11 @@ class Xai(Method):
                 )
             )
 
-        # 5. Fill all parallel explorer slots across active directions
-        actions.extend(self._schedule_explorers(ctx))
+        if closing:
+            return actions + self._pump_closing(ctx, actions_scheduled=bool(actions))
+        if not actions and not ctx.tasks.list(status=("ready", "running")):
+            s.pop("last_planning_cand", None)
+            return [Attention("critic 未提供可派发的独立假设，请检查 review_decision.json 后恢复以重新规划。")]
         return actions
 
     def _schedule_evaluations(self, ctx: ContextProtocol) -> list[Action]:
@@ -933,9 +953,14 @@ class Xai(Method):
         s = ctx.state
         max_conc = int(s["cfg"]["max_concurrent_explorers"])
         max_cands = int(s["cfg"]["max_candidates"])
-        active_exp = len(ctx.tasks.list(name="explore", status=("ready", "running")))
+        candidates = s["candidates"].values()
+        free = max_conc - sum(c["stage"] == "coding" for c in candidates)
         out: list[Action] = []
-        while active_exp + len(out) < max_conc:
+        for cand in candidates:
+            if cand["stage"] == "repair_pending" and len(out) < free:
+                cand["stage"] = "coding"
+                out.append(self._make_repair_explore_task(ctx, cand, cand["error_hint"]))
+        while len(out) < free and not s["closing"]:
             if max_cands > 0 and int(s["seq"]["cand"]) >= max_cands:
                 break
             plan = islands.plan_next_exploration(s, ctx.rng)
@@ -953,12 +978,15 @@ class Xai(Method):
         git_p = str(plan["git_parent"])
         log_p = str(plan["logical_parent"])
 
+        order = plan["order"]
+        s["recommendations"].remove(order)
         if mode == "deepen" and log_p in s["candidates"]:
             p_node = s["candidates"][log_p]
             p_node["deepen_children"] = int(p_node.get("deepen_children") or 0) + 1
         if mode == "paradigm_leap" and did in s["directions"]:
             d_obj = s["directions"][did]
             d_obj["leap_count"] = int(d_obj.get("leap_count") or 0) + 1
+            d_obj["force_leap_ids"].clear()
 
         cand: dict[str, Any] = {
             "id": cid,
@@ -971,17 +999,19 @@ class Xai(Method):
             "inspired_by": list(plan.get("inspired_by") or ()),
             "avoid_ids": list(plan.get("avoid_ids") or ()),
             "rationale": str(plan.get("rationale") or ""),
+            "hypothesis": order["hypothesis"],
+            "assigned_by": order["source"],
+            "leads": [],
             "stage": "coding",
             "title": f"{st.MODE_LABELS.get(mode, mode)} · {did}",
             "change_tag": f"{did} {mode}",
             "paradigm_family": str((s["directions"].get(did) or {}).get("family") or "whitebox"),
             "equation_summary": "",
             "physical_constants": [],
-            "is_pure_whitebox": True,
+            "is_pure_whitebox": False,
+            "is_micro_tweak": None,
+            "allow_deepen": None,
             "n_white_params": 0,
-            "ast_nodes": 0,
-            "ast_novelty": None,
-            "ast_shingles": [],
             "operator_profile": dict.fromkeys(st.OPERATOR_AXES, 0.0),
             "splits": st.empty_splits(),
             "train_metric": None,
@@ -999,7 +1029,7 @@ class Xai(Method):
             "basin_exhausted": False,
             "is_breakthrough": False,
             "code_task": None,
-            "gate_task": None,
+            "verifier_task": None,
             "eval_task": None,
             "repairs": 0,
             "error_hint": "",
@@ -1025,7 +1055,7 @@ class Xai(Method):
                 {"path": "derivation.md", "kind": "markdown", "label": "白盒数学推导"},
             ],
             workdir=wdir,
-            meta={"cand": cid, "direction": did, "mode": mode},
+            meta={"cand": cid, "direction": did, "mode": mode, "parent": git_p, "hypothesis": order["hypothesis"]},
         )
 
     def _pump_closing(self, ctx: ContextProtocol, *, actions_scheduled: bool) -> list[Action]:
@@ -1033,20 +1063,21 @@ class Xai(Method):
         s["closing"] = True
         if actions_scheduled:
             return []
-        inflight_names = ("explore", "cand_gate", "evaluate", "eval_baseline", "critic", "milestone_digest", "reporter")
-        for tname in inflight_names:
-            if ctx.tasks.list(name=tname, status=("ready", "running")):
+        for name in ("explore", "verifier", "evaluate", "eval_baseline", "critic", "reporter"):
+            if ctx.tasks.list(name=name, status=("ready", "running")):
                 return []
-        state_snap = ctx.paths.work_dir / "reports" / "state_snapshot.json"
-        digest_out = ctx.paths.work_dir / "reports" / "final_digest.json"
-        _write_json(state_snap, dict(s))
-        script = ctx.paths.method_dir / "scripts" / "milestone_digest.py"
+        digest_path = ctx.paths.work_dir / "reports" / "final_digest.json"
+        _write_json(digest_path, _final_digest(s))
         return [
             Task(
-                kind="script",
-                name="milestone_digest",
-                title="汇总纯白盒最优方程与对比统计账本",
-                argv=["$GROVE_PYTHON", str(script), "--state-json", str(state_snap), "--out", str(digest_out)],
-                timeout="2m",
+                kind="agent",
+                name="reporter",
+                role="reporter",
+                title="生成最终 Test 验收纯白盒算法总报告",
+                brief=briefs.reporter_brief(ctx, digest_path, is_final=True),
+                deliverables=[
+                    {"path": "milestone.md", "kind": "markdown", "label": "纯白盒三集验收总报告 (Test为准)"},
+                    "digest.json",
+                ],
             )
         ]

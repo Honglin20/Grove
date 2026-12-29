@@ -315,6 +315,9 @@ def _run_one_subprocess(
     split_tag: str = "",
 ) -> tuple[int, str, str]:
     sub_env = dict(os.environ)
+    # Parallel candidates share CPU cores. Keep explicit job/user thread settings.
+    sub_env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    sub_env.setdefault("OMP_NUM_THREADS", "1")
     sub_env["OUTPUT_JSON"] = str(out_json)
     sub_env["GROVE_OUTPUT_JSON"] = str(out_json)
     sub_env["PYTHONUNBUFFERED"] = "1"
@@ -568,15 +571,11 @@ def run_evaluation(spec: Mapping[str, Any]) -> dict[str, Any]:
     valid_metric = split_vals["valid"] if split_vals["valid"] is not None else bare_val
     train_metric = split_vals["train"]
     test_metric = split_vals["test"]
-    raw_metric = (
-        valid_metric
-        if valid_metric is not None
-        else (bare_val if bare_val is not None else (test_metric if test_metric is not None else train_metric))
-    )
-    if raw_metric is None:
+    raw_metric = valid_metric
+    if train_metric is None or valid_metric is None or test_metric is None:
         avail = sorted(raw_map)[:12]
         return _build_failure_payload(
-            f"Primary metric '{primary_metric}' not found in evaluation output (available keys: {avail}).",
+            f"Expected train/valid/test '{primary_metric}' scores (available keys: {avail}).",
             resolved_scale=fallback_scale,
             eval_seconds=eval_seconds,
             stdout_tail=full_log,

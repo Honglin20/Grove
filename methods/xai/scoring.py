@@ -91,13 +91,6 @@ def is_better(
     return orient(float(cand_val), direction) > orient(float(ref_val), direction) + eps
 
 
-def complexity_index(n_white_params: int, ast_nodes: int) -> float:
-    """Compute smooth white-box description length index combining explicit constants and AST size."""
-    p_term = float(max(0, int(n_white_params)))
-    ast_term = math.log2(float(max(1, int(ast_nodes))) + 1.0)
-    return round(p_term + 0.75 * ast_term, 4)
-
-
 def mdl_score(
     raw_val: float,
     *,
@@ -105,7 +98,6 @@ def mdl_score(
     direction: str,
     scale: str,
     n_white_params: int = 0,
-    ast_nodes: int = 40,
 ) -> float:
     """Compute accuracy-first MDL score (dB gain when available, with mild Occam parsimony tie-break)."""
     if base_val is not None and is_num(base_val):
@@ -114,7 +106,7 @@ def mdl_score(
     else:
         db_v = to_db(raw_val, scale)
         primary = (-db_v if direction == "min" else db_v) if db_v is not None else orient(raw_val, direction)
-    penalty = 0.006 * complexity_index(n_white_params, ast_nodes)
+    penalty = 0.006 * n_white_params
     return primary - penalty
 
 

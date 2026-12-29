@@ -1,6 +1,6 @@
 method: xai
 run:
-  max_parallel: 4
+  max_parallel: 12
   workspace:
     protected_paths:
       - evaluate.py
@@ -14,4 +14,4 @@ inputs:
   fixed_paths: ["evaluate.py"]
   num_directions: 4
   max_candidates: 24
-  max_concurrent_explorers: 4
+  max_concurrent_explorers: 6

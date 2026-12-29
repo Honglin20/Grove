@@ -5,7 +5,7 @@
 > 1. The files in `references/` are **ONLY an open diagnostic methodology and mathematical lens catalog—NEVER a closed list of allowed algorithms**!
 > 2. **Code & `train` Tensor Physics Come First**: Always inspect the repository's actual forward signal flow, tensor dimensions, and empirical `train` residuals **BEFORE** consulting any external formula. If measured `train` data contradicts a textbook assumption (e.g., non-OFDM layout, non-stationary interference, task-specific forward operator), **discard the textbook template immediately** and derive from first principles!
 > 3. **Go Beyond `references/`**: Actively combine first-principles mathematical derivation with open `WebSearch` (inverse problems, harmonic analysis, statistical estimation, physics-informed solvers) to invent domain-native algorithms **not listed anywhere in `references/`**.
-> 4. **3-Split Scientific Firewall (`Train / Valid / Test`)**: Run all exploratory probes and constant calibrations **ONLY on `train`** (`valid` is reserved for Grove's objective evolutionary selection; `test` / `hidden_test_paths` is **100% sealed** as the authoritative final verdict!).
+> 4. **3-Split Scientific Firewall (`Train / Valid / Test`)**: Run all exploratory probes and constant calibrations **ONLY on `train`** (`valid` is reserved for Grove's objective evolutionary selection; `test` / `hidden_test_paths` is reserved for automated measurement, with aggregate Test scores visible to agents.).
 
 ## 0. Six First-Principles Diagnostic Questions (Ask Data Before Picking Any Method!)
 
@@ -116,7 +116,7 @@ def diagnose_train_residuals(y_true: torch.Tensor, y_wb: torch.Tensor, y_m000: t
 ## 4. True Mechanism Unification (`synthesis`) vs Forbidden Output Averaging
 
 When dispatched in `synthesis` mode between Anchor `A` and Orthogonal Partner `B`:
-- **STRICTLY FORBIDDEN**: `y_hat = w * model_A(x) + (1.0 - w) * model_B(x)` (or frequency-bin linear blending of two independent black-box-like pipelines). Convex combinations only interpolate variance; they **never** fix phase errors, never sharpen subspaces, and bloat AST complexity for marginal $<0.05\text{ dB}$ gain.
+- **STRICTLY FORBIDDEN**: `y_hat = w * model_A(x) + (1.0 - w) * model_B(x)` (or frequency-bin linear blending of two independent black-box-like pipelines). Convex combinations only interpolate variance; they **never** fix phase errors, never sharpen subspaces, and increase implementation complexity for marginal $<0.05\text{ dB}$ gain.
 - **TRUE MATHEMATICAL UNIFICATION** composes the *internal physical operators* of `A` and `B` into a single coherent probabilistic solver:
   1. **Optimal Basis $\circ$ Bayesian Mixture**: Project raw observations onto Partner `A`'s leakage-free **2D DPSS / Slepian subspace** $\mathbf{z} = \mathbf{\Psi}^H \mathbf{y}$, then evaluate Partner `B`'s **Multi-Cluster `GMM-MMSE` responsibilities and exact Cholesky posteriors** directly in the low-dimensional Slepian coordinate space ($\dim D \ll N_f N_t$, both faster and vastly better conditioned!).
   2. **IRC Colored Whitening $\circ$ Closed-Loop Virtual Pilots**: Use Partner `A`'s **OAS-shrunk `MMSE-IRC` residual covariance** $\hat{\mathbf{R}}_{uu}^{-1/2}$ to whiten spatial/inter-carrier interference first, then run Partner `B`'s **Data-Aided Soft Virtual Pilot `JCEDD` / Cavity-`EP` loop** in the whitened domain with exact post-whitening SINR variances.
@@ -125,9 +125,9 @@ When dispatched in `synthesis` mode between Anchor `A` and Orthogonal Partner `B
 
 ---
 
-## 5. Clean-Slate `paradigm_leap` Protocol (`ast_novelty >= min_leap_novelty`)
+## 5. Clean-Slate `paradigm_leap` Protocol
 
 When dispatched in `paradigm_leap` mode:
 1. Your Git worktree is checked out from clean `M000` `HEAD` so old plateaued code does not anchor your design.
-2. Read the `avoid_ids` list in your brief: **do not re-implement the same basis + same solver + same one-shot pipeline** with renamed variables—`cand_gate.py` computes normalized AST structural distance against `avoid_ids` and rejects disguised clones (`ast_novelty < min_leap_novelty`).
+2. Read `avoid_ids` and follow the assigned new hypothesis. The independent verifier compares actual formulas and mechanisms with prior designs.
 3. Switch **at least two primary operator axes** simultaneously (e.g., from `cov_shrinkage` one-shot FFT Wiener $\to$ `spectral_basis` 2D Slepian projection + `iterative_loop` closed-loop soft virtual pilots + `robust_stat` Student-$t$ IRLS).

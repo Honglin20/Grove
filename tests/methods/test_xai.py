@@ -5,16 +5,20 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import random
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
 
+from grove.api import TaskDone, TaskView
 from grove.host.registry import get_host_adapter
 from grove.host.templates import split_agent_frontmatter
 from grove.plot.validator import PanelValidator
@@ -68,7 +72,7 @@ def estimate_channel(y_obs: np.ndarray, pilot_mask: np.ndarray, x_pilot: np.ndar
     return (kf @ (ls * pilot_mask) @ kt) / ((kf @ pilot_mask @ kt) + max(noise_var, 1e-4))
 '''
 
-# 2) Illegal black-box neural attempt (should be blocked by cand_gate.py and repaired!)
+# 2) Illegal black-box neural attempt (should be rejected by the independent verifier and repaired!)
 ILLEGAL_NN_CODE = '''"""Illegal black-box neural network candidate."""
 
 import torch.nn as nn
@@ -193,87 +197,267 @@ def test_xai_manifest_purity_references_and_host_compilation() -> None:
         txt = rf.read_text(encoding="utf-8")
         assert "ANTI-ANCHORING" in txt, rf.name
 
-    # Verify all 4 agent role markdown files compile cleanly across Claude, Codex, and OpenCode
-    assert len(loaded.agent_files) == 4
+    assert {p.name for p in (XAI_DIR / "scripts").glob("*.py")} == {"run_eval.py"}
+    assert len(loaded.agent_files) == 5
     for host in (HostName.CLAUDE, HostName.CODEX, HostName.OPENCODE):
         adapter = get_host_adapter(host)
-        for role_name, src in loaded.agent_files.items() if isinstance(loaded.agent_files, dict) else [(p.stem, p) for p in loaded.agent_files]:
+        roles = loaded.agent_files
+        for role_name, src in roles.items() if isinstance(roles, dict) else [(p.stem, p) for p in roles]:
             parsed = split_agent_frontmatter(src.read_text(encoding="utf-8"), fallback_name=role_name)
             assert parsed.raw_frontmatter.get("inherit_claude_tools") is True
-            assert "WebSearch" in parsed.neutral_tools
+            if role_name != "verifier":
+                assert "WebSearch" in parsed.neutral_tools
             compiled = adapter.compile_agent_markdown("xai", parsed)
             assert parsed.role_name in compiled
 
 
-def test_xai_advisory_checklist_gate_blocks_blackbox_but_never_crashes_on_soft_heuristics(tmp_path: Path) -> None:
-    gate_script = XAI_DIR / "scripts" / "cand_gate.py"
-    wt = tmp_path / "wt"
-    wt.mkdir()
-    (wt / "evaluate.py").write_text("print('nmse=0.1')\n", encoding="utf-8")
+def _review(*, micro: bool = False, equation: str = "h = Ry") -> dict[str, Any]:
+    st = _load_xai_sub("state")
+    return {
+        "ok": True,
+        "reason": "same operator, updated noise floor" if micro else "analytic estimator verified",
+        "is_micro_tweak": micro,
+        "allow_deepen": not micro,
+        "equation_summary": equation,
+        "operator_profile": {key: float(key == "cov_shrinkage") for key in st.OPERATOR_AXES},
+        "physical_constants": [{"name": "sigma", "value": 0.1, "meaning": "noise"}],
+        "checklist": {k: not micro or k not in ("not_micro_tweak", "escaped_plateau") for k in st.CHECKLIST},
+    }
 
-    # 1. Pure white-box WITH missing optional proposal fields AND helper file AND low novelty -> ok=True + warnings!
-    (wt / "model.py").write_text(LOCAL_OPT_1D_CODE, encoding="utf-8")
-    (wt / "helper_math.py").write_text("def shrink(x): return 0.9 * x\n", encoding="utf-8")
-    prop = tmp_path / "proposal_minimal.json"
-    prop.write_text(json.dumps({"change_tag": "基于 C001: 1D核插值"}), encoding="utf-8")
+
+def test_verification_format_does_not_default_to_success() -> None:
+    st = _load_xai_sub("state")
+    accepted = st.verification_result(_review(micro=True))
+    assert accepted["checklist_passed"] == 3 and accepted["n_white_params"] == 1
+    for invalid in (
+        None,
+        {},
+        {"ok": "false"},
+        {"ok": False},
+        _review() | {"is_micro_tweak": True},
+        _review() | {"operator_profile": {}},
+        _review() | {"physical_constants": [42]},
+    ):
+        with pytest.raises(ValueError):
+            st.verification_result(invalid)
+    for field in ("pure_whitebox", "train_only_calibrated"):
+        review = _review()
+        review["checklist"][field] = False
+        with pytest.raises(ValueError):
+            st.verification_result(review)
+
+
+def test_scout_contract_preserves_boundaries_and_split_argv(tmp_path: Path) -> None:
+    flow = _load_xai_sub("flow")
+    cfg = flow.st.normalize_cfg({"num_directions": 2, "max_concurrent_explorers": 2, "fixed_paths": ["evaluate.py"]})
+    raw = {
+        "split_eval_cmds": {key: ["score", key] for key in ("train", "val", "test")},
+        "seed_directions": [{"title": key, "hypothesis": key} for key in ("A", "B")],
+        "fixed_paths": ["loader.py"],
+    }
+    normalized = flow._scout_contract(raw, cfg, tmp_path)
+    assert normalized["split_eval_cmds"]["valid"] == ["score", "val"]
+    assert normalized["fixed_paths"] == ["evaluate.py", "loader.py"]
+    for bad in (
+        {"editable_paths": ["evaluate.py"]},
+        {"editable_paths": ["../other"]},
+        {"editable_paths": [".grove/data"]},
+        {"primary_direction": "wrong"},
+        {"eval_cmd": "shell"},
+        {"split_eval_cmds": {"train": ["score"]}},
+        {"seed_directions": []},
+    ):
+        with pytest.raises(ValueError):
+            flow._scout_contract(raw | bad, cfg, tmp_path)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_eval_child_thread_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool) -> None:
+    for key, value in (("OPENBLAS_NUM_THREADS", "3"), ("OMP_NUM_THREADS", "2")):
+        if explicit:
+            monkeypatch.setenv(key, value)
+        else:
+            monkeypatch.delenv(key, raising=False)
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import json, os, sys\n"
+        "a,b = (int(os.environ[k]) for k in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS'))\n"
+        "print(json.dumps({'nmse': {'train': a, 'valid': b, 'test': 7}[sys.argv[1]]}))\n",
+        encoding="utf-8",
+    )
     spec = tmp_path / "spec.json"
+    out = tmp_path / "out.json"
     spec.write_text(
         json.dumps(
             {
-                "cand_id": "C002",
-                "mode": "paradigm_leap",
-                "editable_paths": ["model.py"],
-                "fixed_paths": ["evaluate.py"],
-                "min_leap_novelty": 0.95,
+                "worktree": str(tmp_path),
+                "out_dir": str(tmp_path / "metrics"),
+                "eval_cmd": ["$GROVE_PYTHON", "probe.py", "{split}"],
             }
         ),
         encoding="utf-8",
     )
-    out1 = tmp_path / "gate1.json"
     subprocess.run(
-        [
-            sys.executable,
-            str(gate_script),
-            "--worktree",
-            str(wt),
-            "--proposal",
-            str(prop),
-            "--spec",
-            str(spec),
-            "--out",
-            str(out1),
-        ],
+        [sys.executable, str(XAI_DIR / "scripts/run_eval.py"), "--spec", str(spec), "--out", str(out)],
         check=True,
+        timeout=20,
     )
-    res1 = json.loads(out1.read_text(encoding="utf-8"))
-    assert res1["ok"] is True, res1
-    assert res1["is_pure_whitebox"] is True
-    assert res1["change_tag"] == "1D核插值"  # Fluff prefix stripped!
-    assert "checklist" in res1 and res1["checklist"]["pure_whitebox"] is True
-    assert isinstance(res1["warnings"], list) and len(res1["warnings"]) >= 1
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["ok"], report
+    assert (report["train_metric"], report["valid_metric"], report["test_metric"]) == (
+        (3, 2, 7) if explicit else (1, 1, 7)
+    )
 
-    # 2. Black-box nn.Linear -> HARD BLOCKED (ok=False)!
-    (wt / "model.py").write_text(ILLEGAL_NN_CODE, encoding="utf-8")
-    out2 = tmp_path / "gate2.json"
-    subprocess.run(
-        [
-            sys.executable,
-            str(gate_script),
-            "--worktree",
-            str(wt),
-            "--proposal",
-            str(prop),
-            "--spec",
-            str(spec),
-            "--out",
-            str(out2),
-        ],
-        check=True,
+
+def _portfolio(tmp_path: Path, directions: int = 4) -> tuple[Any, Any]:
+    flow = _load_xai_sub("flow")
+    state = flow.st.new_state({"num_directions": directions})
+    flow._register_m000_slot(state)
+    state["phase"] = "search"
+    for i in range(directions):
+        flow._add_direction(
+            state,
+            {
+                "title": f"Direction {i}",
+                "hypothesis": f"Primary {i}",
+                "subhypotheses": [f"Alternative {i}", f"Reserve {i}"],
+            },
+        )
+    ctx = SimpleNamespace(
+        state=state,
+        rng=random.Random(1),
+        paths=SimpleNamespace(work_dir=tmp_path, project_dir=tmp_path, method_dir=XAI_DIR),
     )
-    res2 = json.loads(out2.read_text(encoding="utf-8"))
-    assert res2["ok"] is False
-    assert res2["is_pure_whitebox"] is False
-    assert any("Linear" in e for e in res2["errors"])
+    return flow, ctx
+
+
+def _mark_done(cand: dict[str, Any], *, valid: float = 0.1, test: float = 0.2) -> None:
+    cand.update(
+        stage="done",
+        code_task=f"task-{cand['id']}",
+        is_pure_whitebox=True,
+        allow_deepen=True,
+        raw_metric=valid,
+        valid_metric=valid,
+        train_metric=0.05,
+        test_metric=test,
+        equation_summary=f"formula {cand['id']}",
+    )
+
+
+def test_six_parallel_orders_are_unique_and_refill_while_verifying(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path)
+    method = flow.Xai()
+    state = ctx.state
+    assert state["cfg"]["max_deepen_streak"] == 100
+    first = method._schedule_explorers(ctx)
+    assert len(first) == 6
+    assert len({t.meta["direction"] for t in first[:4]}) == 4
+    assert len({t.meta["hypothesis"] for t in first}) == 6
+    assert all(t.workdir["from"] == "HEAD" and t.meta["hypothesis"] in t.brief for t in first)
+    assert method._schedule_explorers(ctx) == []
+    assert flow.islands.enqueue(state, [{"direction_id": "D01", "hypothesis": " PRIMARY   0 "}], source="critic") == 0
+    state["candidates"]["C001"]["stage"] = "verifying"
+    refill = method._schedule_explorers(ctx)
+    assert len(refill) == 1 and refill[0].meta["hypothesis"] not in {t.meta["hypothesis"] for t in first}
+    assert sum(c["stage"] == "coding" for c in state["candidates"].values()) == 6
+
+
+def test_critic_named_fusion_reserves_distinct_parents_and_stagnation_overrides(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=6)
+    method = flow.Xai()
+    state = ctx.state
+    first = method._schedule_explorers(ctx)
+    for task in first:
+        _mark_done(state["candidates"][task.meta["cand"]])
+    recs = [
+        {
+            "direction_id": f"D{i:02d}",
+            "parent_id": f"C{i:03d}",
+            "hypothesis": f"Controlled test {i}",
+            "inspired_by": ["C002"] if i == 1 else [],
+        }
+        for i in range(1, 7)
+    ]
+    (tmp_path / "review_decision.json").write_text(json.dumps({"recommendations": recs}), encoding="utf-8")
+    review = TaskDone(
+        TaskView(
+            id="r",
+            name="critic",
+            kind="agent",
+            status="done",
+            dir=tmp_path,
+            meta={"eval_seq": 6, "stopped_branches": []},
+        )
+    )
+    method._handle_critic(ctx, review)
+    second = method._schedule_explorers(ctx)
+    assert len(second) == 6 and len({t.workdir["from"] for t in second}) == 6
+    assert {t.workdir["from"] for t in second} == {f"task:task-C{i:03d}" for i in range(1, 7)}
+    assert all(t.meta["hypothesis"].startswith("Controlled test") for t in second)
+    assert second[0].meta["mode"] == "synthesis"
+    assert state["candidates"]["C007"]["inspired_by"] == ["C002"]
+    assert not flow.islands._eligible_deepen_parents(state, "D01")
+    for task in second:
+        _mark_done(state["candidates"][task.meta["cand"]])
+    state["directions"]["D01"]["stagnant_streak"] = state["cfg"]["stagnation_patience"]
+    assert flow.islands.enqueue(state, [recs[0] | {"hypothesis": "tempting but stale"}], source="critic") == 1
+    reset = method._schedule_explorers(ctx)[0]
+    assert reset.meta["mode"] == "paradigm_leap" and reset.workdir["from"] == "HEAD"
+    assert reset.meta["hypothesis"] != "tempting but stale"
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_micro_tweak_potential_is_independent_of_the_checklist(tmp_path: Path, allow: bool) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=2)
+    state = ctx.state
+    state["cfg"]["max_concurrent_explorers"] = 2
+    method = flow.Xai()
+    method._schedule_explorers(ctx)
+    root = state["candidates"]["C001"]
+    _mark_done(root)
+    state["candidates"]["C002"]["stage"] = "evaluating"
+    state["cfg"]["max_concurrent_explorers"] = 1
+    task = method._schedule_explorers(ctx)[0]
+    assert task.meta["parent"] == "C001"
+    cand = state["candidates"]["C003"]
+    cand.update(stage="verifying", code_task="work", verification_retries=0)
+    verdict = _review(micro=True) | {"allow_deepen": allow}
+    (tmp_path / "verification.json").write_text(json.dumps(verdict), encoding="utf-8")
+    ev = TaskDone(
+        TaskView(
+            id="v",
+            name="verifier",
+            kind="agent",
+            status="done",
+            dir=tmp_path,
+            meta={"cand": "C003", "code_task": "work"},
+        )
+    )
+    method._handle_verifier(ctx, ev)
+    assert cand["stage"] == "ready_eval" and cand["is_micro_tweak"]
+    assert cand["basin_exhausted"] is not allow and root["basin_exhausted"] is not allow
+    assert flow.islands.needs_critic_intervention(state)[0] is not allow
+    cand.update(stage="done", raw_metric=0.09, parent_delta_db=0.04)
+    next_order = method._schedule_explorers(ctx)[0]
+    if allow:
+        assert next_order.workdir["from"] == "task:work"
+        history = flow.briefs._review_history(state, state["candidates"]["C004"])
+        assert "M000 -> C001 -> C003 -> C004" in history
+        assert "Consecutive prior micro-tweaks on this path: 1" in history and "0.04 dB" in history
+    else:
+        assert next_order.workdir["from"] == "HEAD" and next_order.meta["mode"] == "paradigm_leap"
+        assert {"C001", "C003"} <= set(state["candidates"]["C004"]["avoid_ids"])
+
+
+def test_report_distinguishes_valid_and_test_winners(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path)
+    flow.Xai()._schedule_explorers(ctx)
+    _mark_done(ctx.state["candidates"]["C001"], valid=0.01, test=0.1)
+    _mark_done(ctx.state["candidates"]["C002"], valid=0.1, test=0.01)
+    digest = flow._final_digest(ctx.state)
+    assert digest["global_best_whitebox"]["id"] == "C001"
+    assert digest["champion_id"] == digest["best_on_test_whitebox"]["id"] == "C002"
 
 
 def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_panels(
@@ -308,6 +492,10 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     seen_first_principles_no_refs = False
     seen_open_lit_with_refs = False
     seen_test_visible_in_brief = False
+    rejected = False
+    retry_verification = True
+    seen_micro_review = False
+    reviewed = set()
 
     deadline = time.monotonic() + 90.0
     while time.monotonic() < deadline:
@@ -348,12 +536,14 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                             "editable_paths": ["model.py"],
                             "fixed_paths": ["evaluate.py"],
                             "baseline_neural_params": 1056,
+                            "baseline_metric": 0.00000001,  # Never substitute a scout estimate for real M000 scores.
                             "problem_summary": "2D fractional-delay OFDM grid with Train/Valid/OOD-Test",
                             "seed_directions": [
                                 {
                                     "title": "第一性原理局部核平滑",
                                     "short": "局部核平滑",
                                     "family": "local_kernel_interp",
+                                    "subhypotheses": ["Boundary correction using mirrored pilots"],
                                     "epistemology": "first_principles",
                                     "hypothesis": "1D separable exponential kernel smoothing from train correlations.",
                                 },
@@ -361,6 +551,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                                     "title": "2D限带子空间与软虚拟导频闭环",
                                     "short": "子空间闭环",
                                     "family": "bandlimited_closed_loop_mmse",
+                                    "subhypotheses": ["Robust mixture precision control"],
                                     "epistemology": "open_literature",
                                     "hypothesis": (
                                         "Joint 2D bandlimited prior LMMSE + 4-round QPSK soft virtual pilots."
@@ -375,6 +566,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                 assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary="Scout contract ready")["ok"]
 
             elif role == "explorer":
+                assert "Your only hypothesis" in order_md and "Fixed code parent" in order_md
                 if "Epistemology Track: `first_principles`" in order_md and "### Mode: `paradigm_leap`" not in order_md:
                     assert "Diagnostic Methodology Lenses (`references/`" not in order_md
                     seen_first_principles_no_refs = True
@@ -384,7 +576,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                 if "Test=" in order_md:
                     seen_test_visible_in_brief = True
 
-                # Test black-box gate catch + self-healing repair once!
+                # Submit an illegal implementation once to exercise repair and a fresh review.
                 if not injected_blackbox_once:
                     injected_blackbox_once = True
                     (wdir / "model.py").write_text(ILLEGAL_NN_CODE, encoding="utf-8")
@@ -403,7 +595,10 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                     assert res["ok"]
                     continue
 
-                is_winning_dir = "D02" in order_md or "D03" in order_md or "paradigm_leap" in order_md
+                if "Fix Issue on This Worktree Snapshot" in order_md:
+                    assert "hidden network" in order_md
+                    assert (wdir / "model.py").read_text(encoding="utf-8") == ILLEGAL_NN_CODE
+                is_winning_dir = "Direction `D01`" not in order_md or "### Mode: `paradigm_leap`" in order_md
                 code_to_write = WINNING_WHITEBOX_CODE if is_winning_dir else LOCAL_OPT_1D_CODE
                 tag = "2D限带子空间+4轮软导频闭环" if is_winning_dir else "1D可分离核平滑"
                 eq = (
@@ -417,6 +612,8 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                     json.dumps(
                         {
                             "change_tag": tag,
+                            "leads": ["Residual energy at frame edges"],
+                            "parent_id": "C999",  # Explorer cannot change the assigned lineage.
                             "paradigm_family": "joint_2d_closed_loop" if is_winning_dir else "separable_1d",
                             "equation_summary": eq,
                             "mechanism_rationale": "Exact 2D bandlimited prior + closed-loop QPSK virtual pilots",
@@ -438,7 +635,37 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                 )
                 assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary=f"Delivered {tag}")["ok"]
 
+            elif role == "verifier":
+                assert "git diff " in order_md and "derivation.md" in order_md and "evaluate.py" in order_md
+                assert "Parent, sibling and related formulas" in order_md
+                match = re.search(r"Proposal: `([^`]+)`", order_md)
+                assert match
+                proposal_path = Path(match.group(1))
+                proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
+                diff_cmd = re.search(r"`(git diff [a-f0-9]+ [a-f0-9]+ --)`", order_md)
+                assert diff_cmd
+                patch = subprocess.check_output(diff_cmd.group(1).split(), cwd=proj)
+                cid = re.search(r"Independent review of `(C\d+)`", order_md)[1]
+                if proposal["paradigm_family"] == "bad_nn":
+                    assert b"nn.Linear" in patch and not rejected
+                    rejected = True
+                    result = {"ok": False, "reason": "hidden network in model.py"}
+                elif retry_verification:
+                    retry_verification = False
+                    result = {"ok": True}  # Must retry verifier, never explorer or evaluation.
+                else:
+                    assert b"nn.Linear" not in patch
+                    assert cid not in reviewed
+                    reviewed.add(cid)
+                    result = _review(micro=cid == "C003", equation=proposal["equation_summary"])
+                (tdir / "verification.json").write_text(json.dumps(result), encoding="utf-8")
+                assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary="Checked equations")["ok"]
+
             elif role == "critic":
+                assert "ledger.json" in order_md
+                if "same operator, updated noise floor" in order_md:
+                    assert "C003" in order_md
+                    seen_micro_review = True
                 if "Test=" in order_md:
                     seen_test_visible_in_brief = True
                 (tdir / "strategic_review.md").write_text(
@@ -470,6 +697,11 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
 
             elif role == "reporter":
                 digest = json.loads((run_dir / "work" / "reports" / "final_digest.json").read_text(encoding="utf-8"))
+                assert digest["champion_id"] == digest["best_on_test_whitebox"]["id"]
+                assert digest["counts"]["evaluated_pure_whitebox"] == 4
+                assert digest["counts"]["micro_tweaks"] == 1
+                assert digest["beats_m000_on_test"]
+                assert len(digest["three_split_benchmark_verdict"]["comparison_table"]) == 5
                 (tdir / "digest.json").write_text(json.dumps(digest, ensure_ascii=False, indent=2), encoding="utf-8")
                 (tdir / "milestone.md").write_text(
                     "# 最终纯白盒超越神经网络验收报告（以 Test 为准）\n\n纯白盒算法在 Test 集超越基线 > +10 dB。\n",
@@ -486,10 +718,25 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     assert seen_open_lit_with_refs is True
     assert seen_test_visible_in_brief is True
 
-    state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    with engine._open_store(run_id) as store:
+        row = store.get_run(run_id)
+        assert row is not None
+        state = json.loads(row.state_json)
     st_mod = _load_xai_sub("state")
     m0 = state["candidates"]["M000"]
     champ = st_mod.authoritative_champion_cand(state)
+    ledger = json.loads((run_dir / "work/commons/ledger.json").read_text(encoding="utf-8"))
+    assert ledger["nodes"] == state["candidates"]
+    assert (run_dir / "work/FINAL_WHITEBOX_ALGORITHM.md").read_text(encoding="utf-8").startswith("# 最终纯白盒")
+    assert all(c["parent"] != "C999" for c in ledger["nodes"].values())
+    assert ledger["nodes"]["C002"]["leads"] == ["Residual energy at frame edges"]
+    assert rejected and seen_micro_review and len(reviewed) == 4
+    assert state["candidates"]["C001"]["repairs"] == 1
+    micro = state["candidates"]["C003"]
+    assert micro["stage"] == "done" and micro["is_micro_tweak"] and micro["basin_exhausted"]
+    assert micro["checklist_passed"] == 3 and micro["n_white_params"] == 1
+    assert micro["operator_profile"] == _review()["operator_profile"]
+    assert m0["stage"] == "done" and all(m0["splits"][sp]["raw"] is not None for sp in st_mod.SPLIT_NAMES)
     assert champ is not None and champ["is_pure_whitebox"] is True
     assert champ["test_metric"] < m0["test_metric"] * 0.15  # > +8 dB improvement on authoritative Test split!
     assert champ["test_gain_db_vs_m000"] > 8.0
@@ -513,9 +760,8 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
         "xai-candidates-table",
     } <= panel_ids
 
-    validator = PanelValidator()
-    for p in panels_list:
-        assert validator.validate_panel(p) == [], p["id"]
+    _, issues = PanelValidator().validate_panels(panels_list)
+    assert not issues, issues
 
     placed = place_panels(panels_list, 920, 452)
     assert placed.process is not None and placed.process["id"] == "xai-graph"

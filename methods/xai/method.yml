@@ -3,7 +3,7 @@ spec: "3.2"
 description: >-
   XAI（目标导向多方向纯白盒算法发散发现引擎）：面向无线接收机（类 DeepRx 等）及科学信号处理模型的白盒化与精度破顶研究。
   零预设代码框套，自主勘察仓库代码、数据特征与参考神经网络机理，结合内置 SOTA 白盒/信号处理知识库（references/）与 Web 检索，
-  并行开辟多条正交数学方向。内置硬性“防局部最优小修小补”机制（单节点精修配额锁 + AST 结构跳出度门禁 + 干净基线跳框重构
+  并行开辟多条正交数学方向。内置硬性“防局部最优小修小补”机制（单节点精修配额锁 + verifier 独立机理核验 + 干净基线跳框重构
   paradigm_leap + Critic 瓶颈审视与死胡同淘汰重开），满载利用 CPU/GPU 并发评测，直至找到精度（NMSE）超越神经网络且物理可解释的纯白盒算法。
 
 when_to_use:
@@ -12,9 +12,9 @@ when_to_use:
   - "要求最终交付结果 100% 为纯白盒、数学机理完全透明可解释，并配备学术级实时收敛、简洁度 Pareto 与算子归因看板"
 
 constraints:
-  - "所有正式入榜与最终交付候选必须通过纯白盒静态与运行时门禁（严禁暗藏黑盒神经网络层 nn.Linear/nn.Conv/Transformer 等，严禁推理期加载或调用参考神经网络权重）"
+  - "所有正式入榜与最终交付候选必须通过verifier 独立白盒核验（严禁暗藏黑盒神经网络层 nn.Linear/nn.Conv/Transformer 等，严禁推理期加载或调用参考神经网络权重）"
   - "评测脚本、数据加载器与隐藏测试集全程受保护隔离；所有数据探索、残差切片与物理常数标定仅允许在训练集上执行，严禁窥探或过拟合测试集"
-  - "每个结构盆地最多允许 max_deepen_streak 次渐进深化（deepen），耗尽或连续停滞后强制在干净基线快照上执行跳框重构（paradigm_leap）并通过 AST 结构新颖度硬门控"
+  - "每个结构盆地最多允许 max_deepen_streak 次渐进深化（deepen），耗尽或连续停滞后强制在干净基线快照上执行跳框重构（paradigm_leap）。合法微调仍评测，有高收益依据时允许继续，仅在潜力不足时封锁分支并通知 critic"
 
 recommended_max_parallel: "CPU/GPU 充足时建议设为 4～12+（方法按并发槽位自动满载派发多方向并行白盒探索与 Critic 审视）"
 
@@ -109,24 +109,20 @@ inputs:
     description: 单个方向连续多少次评测未取得显著突破（< min_significant_gain_db）即判定陷入局部最优并强制跳框或淘汰
   max_deepen_streak:
     type: integer
-    default: 2
-    description: 单个父节点结构盆地最多允许派生的渐进深化（deepen）子代数（硬锁死无休止小修小补）
-  min_leap_novelty:
-    type: number
-    default: 0.32
-    description: 开宗立派（genesis）与跳框重构（paradigm_leap）要求的最低 AST 结构相异度（0..1，低于此值直接打回重写）
+    default: 100
+    description: 单个父节点的深化次数兜底上限，通常由 verifier 结合历史收益和剩余潜力决定是否继续
   min_significant_gain_db:
     type: number
     default: 0.15
-    description: 判定为有效机理突破、可解锁 deepen 深化配额的最小单步增益（单位 dB）
+    description: 统计显著突破及供 verifier 评估剩余潜力参考的单步增益（单位 dB）
   critic_every:
     type: integer
     default: 5
     description: 每新增多少个完成评测的白盒候选，触发一次 Critic 全局瓶颈审视、残差诊断、算子提炼与新方向挖掘
   reuse_baseline:
     type: boolean
-    default: true
-    description: 跨 Run 缓存复用参考神经网络基线 M000 分数与仓库勘察契约（保存在 .grove/xai_cache/）
+    default: false
+    description: 兼容旧配置，M000 始终在本次运行的干净快照上实测三集
   eval_timeout:
     type: string
     default: "30m"
@@ -134,7 +130,7 @@ inputs:
   max_repair:
     type: integer
     default: 2
-    description: 纯白盒门禁或新颖度门禁未通过时的原快照自愈重设计最大次数
+    description: 违规或运行失败时的候选返修次数上限，勘察与审核输出异常分别按此上限重试
   execution_notes:
     type: string
     default: ""

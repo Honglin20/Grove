@@ -75,14 +75,60 @@ def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "hidden_test_paths": [str(p) for p in (inputs.get("hidden_test_paths") or ()) if str(p).strip()],
         "max_whitebox_params": max(0, int(inputs.get("max_whitebox_params") or 64)),
         "stagnation_patience": max(2, int(inputs.get("stagnation_patience") or 3)),
-        "max_deepen_streak": max(1, int(inputs.get("max_deepen_streak") or 2)),
-        "min_leap_novelty": max(0.05, min(0.90, float(inputs.get("min_leap_novelty") or 0.32))),
+        "max_deepen_streak": max(1, int(inputs.get("max_deepen_streak") or 100)),
         "min_significant_gain_db": max(0.01, float(inputs.get("min_significant_gain_db") or 0.15)),
         "critic_every": max(2, int(inputs.get("critic_every") or 5)),
-        "reuse_baseline": bool(inputs.get("reuse_baseline", True)),
         "eval_timeout": str(inputs.get("eval_timeout") or "30m").strip() or "30m",
         "max_repair": max(0, int(inputs.get("max_repair") if inputs.get("max_repair") is not None else 2)),
         "execution_notes": str(inputs.get("execution_notes") or "").strip(),
+    }
+
+
+CHECKLIST = ("pure_whitebox", "not_micro_tweak", "residual_targeted", "escaped_plateau", "train_only_calibrated")
+
+
+def verification_result(raw: Any) -> dict[str, Any]:
+    """Validate the verifier's wire format. Only the verifier judges mathematical meaning."""
+    if not isinstance(raw, dict) or type(raw.get("ok")) is not bool:
+        raise ValueError("verification.json requires boolean ok")
+    if not isinstance(raw.get("reason"), str) or not raw["reason"].strip():
+        raise ValueError("Give evidence in reason")
+    if not raw["ok"]:
+        return {"ok": False, "reason": raw["reason"]}
+    checks = raw.get("checklist")
+    if not isinstance(checks, dict) or any(type(checks.get(k)) is not bool for k in CHECKLIST):
+        raise ValueError("Supply all five boolean checklist results")
+    if not checks["pure_whitebox"] or not checks["train_only_calibrated"]:
+        raise ValueError("ok=true contradicts a purity or data violation")
+    if type(raw.get("allow_deepen")) is not bool:
+        raise ValueError("Independently assess remaining potential in boolean allow_deepen")
+    if type(raw.get("is_micro_tweak")) is not bool or raw["is_micro_tweak"] == checks["not_micro_tweak"]:
+        raise ValueError("is_micro_tweak must be the inverse of not_micro_tweak")
+    profile = raw.get("operator_profile")
+    if (
+        not isinstance(profile, dict)
+        or set(profile) != set(OPERATOR_AXES)
+        or not all(scoring.is_num(v) and 0 <= v <= 1 for v in profile.values())
+    ):
+        raise ValueError("Supply all seven operator_profile scores in [0,1]")
+    constants = raw.get("physical_constants")
+    if not isinstance(constants, list) or not all(
+        isinstance(c, dict) and c.get("name") and c.get("meaning") and scoring.is_num(c.get("value")) for c in constants
+    ):
+        raise ValueError("Supply physical_constants as named scalar values with meanings")
+    if not isinstance(raw.get("equation_summary"), str) or not raw["equation_summary"].strip():
+        raise ValueError("Provide the verified equation_summary")
+    return {
+        "ok": True,
+        "reason": raw["reason"],
+        "checklist": {k: checks[k] for k in CHECKLIST},
+        "checklist_passed": sum(checks[k] for k in CHECKLIST),
+        "is_micro_tweak": raw["is_micro_tweak"],
+        "allow_deepen": raw["allow_deepen"],
+        "operator_profile": profile,
+        "physical_constants": constants,
+        "n_white_params": len(constants),
+        "equation_summary": raw["equation_summary"],
     }
 
 
@@ -106,6 +152,8 @@ def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "wb_baseline": {},
         "taboo_approaches": [],
         "critic_runs": [],
+        "pending_branch_reviews": [],
+        "recommendations": [],
         "map_elites": {},
         "notes": [],
         "last_critic_eval_seq": 0,
@@ -173,7 +221,7 @@ def evaluated_whitebox_cands(state: Mapping[str, Any]) -> list[dict[str, Any]]:
         if cid != "M000"
         and cid in cands
         and cands[cid].get("stage") == "done"
-        and cands[cid].get("is_pure_whitebox", True)
+        and cands[cid].get("is_pure_whitebox") is True
         and scoring.is_num(cands[cid].get("raw_metric"))
     ]
     done.sort(key=lambda c: int(c.get("eval_seq") or c.get("seq") or 0))
@@ -204,7 +252,6 @@ def best_whitebox_cand(state: Mapping[str, Any], *, by_split: str = "valid") -> 
                 direction=m_dir,
                 scale=m_scale,
                 n_white_params=int(c.get("n_white_params") or 0),
-                ast_nodes=int(c.get("ast_nodes") or 40),
             ),
         )
 
@@ -245,8 +292,10 @@ def register_direction(
     elif pol == "always":
         epist = epistemology or "open_literature"
     else:
-        epist = epistemology if epistemology in ("first_principles", "open_literature") else (
-            "first_principles" if idx % 2 == 1 else "open_literature"
+        epist = (
+            epistemology
+            if epistemology in ("first_principles", "open_literature")
+            else ("first_principles" if idx % 2 == 1 else "open_literature")
         )
     entry: dict[str, Any] = {
         "id": did,
@@ -262,6 +311,7 @@ def register_direction(
         "created_at_eval": int(state["seq"]["eval"]),
         "stagnant_streak": 0,
         "leap_count": 0,
+        "force_leap_ids": [],
         "best_cand_id": None,
         "best_metric": None,
         "best_db": None,
