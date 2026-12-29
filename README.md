@@ -75,5 +75,6 @@ inputs:
 
 - **Runnable Examples** — Self-contained demo projects in [`examples/`](examples/).
 - **Architecture & Custom Method SDK** — [Grove v3.2 Specification](docs/spec/grove-v3.md).
+- **Method Design Principles** — [Minimal Scripts, Agent Autonomy & Agent-Loop Construction](docs/spec/method-design-principles.md).
 - **Search Methods Guide** — [Built-in Methods](docs/spec/methods.md) ([`methods/`](methods/)).
 - **Web Dashboard & Visualization** — [Web UI Guide](docs/web/pages.md) · [Panel Data Contract](docs/web/panel-contract.md).

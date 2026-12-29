@@ -1,6 +1,8 @@
 # 方法怎么写：prof_opt 与 evotrias
 
-2026-12-11 ｜ 配套 [grove-v3.md](grove-v3.md) 与 [docs/web/](../web/README.md) ｜ 状态：**拟议定稿**。`method.yml` 和示例项目已在仓库中；`flow.py`、算法模块与 `agents/*.md` 以本文为实现基准。
+2026-12-11 ｜ 配套 [grove-v3.md](grove-v3.md)、[method-design-principles.md](method-design-principles.md) 与 [docs/web/](../web/README.md) ｜ 状态：**拟议定稿**。`method.yml` 和示例项目已在仓库中；`flow.py`、算法模块与 `agents/*.md` 以本文为实现基准。
+
+> **核心方法设计原则（新建与优化 Method 必读）**：详见 [《Grove 方法设计核心原则：构造 Agent 循环，而非用脚本限制 Agent》](method-design-principles.md)。**尽可能少用 `scripts/`（默认零脚本）**，除非是客观防篡改真值评测、脱离宿主的长耗时进程监管等关键或 100% 确定的机械任务；确定性内存状态计算放入 `flow.py` 同级 Python 模块，语义判断、探索与审查交给具有极大自主权的 Agent 角色闭环。（注：下表中早期原型 `prof_opt` 含大量辅助脚本的反面做法已于 `4a94942` 退役，新方法应以 `evotrias` / `xai` v2 为准。）
 
 两个方法代表两类正交形态，验证 Grove 原子底座不带任何单一算法偏见：
 - **`prof_opt`（顺序/有向图闭环型）**：节点串行推进、带失败修复回边（`po_repair`）与异步占卡后台全量训练；
@@ -11,13 +13,13 @@
 
 ## 一、一个方法目录包含哪些文件
 
-| 文件 | 必须有吗 | 写什么 | `prof_opt` | `evotrias` |
+| 文件 | 必须有吗 | 写什么 | `prof_opt`（已退役原型） | `evotrias`（推荐范式） |
 |---|---|---|---|---|
 | `method.yml` | 必须 | 声明：名称、规范版本、输入参数、环境变量、是否接收人工插入、入口类 | 有 | 有 |
 | `flow.py` | 必须 | 纯状态机：收到原子事件，更新 `ctx.state`，返回新任务或终态 | ~90 行，两张路由表 | ~150 行 + 5 个算法模块 |
 | `agents/<role>.md` | 有 `agent` 任务即必须 | 宿主中立的角色说明：拿到工单怎么做，最后调 `grove_done` 打卡 | 7 个节点角色 + 18 个辅助子代理 | 4 个角色 |
 | `*.py` 算法模块 | 按需 | `flow.py` 内部调用的纯算法逻辑 | 不需要 | 5 个（谱系/选择/Notes/元指导/平原） |
-| `scripts/` | 按需 | `script` 任务或角色调用的辅助脚本 | 约 47 个 | 不需要 |
+| `scripts/` | **默认不写**（仅限关键隔离评测或 100% 确定任务） | 客观真值评测或脱离宿主的长进程脚本（严禁写启发式门禁/AST 审查脚本，见 [设计原则](method-design-principles.md)） | 约 47 个（历史反例） | **0 个（不需要）** |
 | `references/` | 可选 | 供角色只读查阅的参考规范 | 有 | 无 |
 
 职责三分：有哪些角色看 `agents/` 目录；每个角色具体怎么做看 `agents/<role>.md`；什么时候派谁、拼什么工单、走哪条分支全在 `flow.py`。

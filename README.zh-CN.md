@@ -75,5 +75,6 @@ inputs:
 
 - **示例工程** — 查看 [`examples/`](examples/) 获取自包含可运行示例。
 - **架构与自定义方法 SDK** — [Grove v3.2 核心规范](docs/spec/grove-v3.md)。
+- **方法设计核心原则** — [极简脚本、Agent 自主权与循环构造原则](docs/spec/method-design-principles.md)。
 - **搜索方法指南** — [内置方法说明](docs/spec/methods.md)（[`methods/`](methods/)）。
 - **Web 看板与可视化** — [Web 看板规范](docs/web/pages.md) · [面板数据契约](docs/web/panel-contract.md)。

@@ -1,6 +1,6 @@
 # Grove 基座规范 v3.2
 
-2026-12-14 ｜ 第三版（3.2 修订） ｜ 状态：**3.2 的改动已实现；验证做到哪一步见[状态记录](../status/2026-12-14-single-run-global-install.md)** ｜ 配套文档：[methods.md](methods.md)（两个代表性方法的完整定义）、[docs/web/](../web/README.md)（页面规范、绘图风格与面板接口）、[2026-12-10-references.md](../research/2026-12-10-references.md)（外部材料与实测依据）、[ADR-0001](../architecture/adr-0001-single-active-run-and-user-level-install.md)
+2026-12-14 ｜ 第三版（3.2 修订） ｜ 状态：**3.2 的改动已实现；验证做到哪一步见[状态记录](../status/2026-12-14-single-run-global-install.md)** ｜ 配套文档：[method-design-principles.md](method-design-principles.md)（方法设计核心原则：极简脚本与构造 Agent 循环）、[methods.md](methods.md)（两个代表性方法的完整定义）、[docs/web/](../web/README.md)（页面规范、绘图风格与面板接口）、[2026-12-10-references.md](../research/2026-12-10-references.md)（外部材料与实测依据）、[ADR-0001](../architecture/adr-0001-single-active-run-and-user-level-install.md)
 
 标〔需求〕的是发起人原话或已确认裁定，标〔拟议〕的是设计，标〔实测〕的有探针或宿主验证依据。
 
@@ -24,7 +24,7 @@
 |---|---|
 | 1 | **100% 主会话原生驱动与跨宿主通用**：严禁后台黑盒调用 `claude -p`；全程通过主会话 Skill 原生调度子代理。核心调度零 Hook 强绑定，原生适配 Claude Code、CAC（`.cac`）、Codex CLI、OpenCode。 |
 | 2 | **第一性原理原子化**：Grove 只定义**规范**与**操作系统/调度级原子底座**（状态事务、工单队列、进程组监管、字节流阻塞监听、资源令牌租借、Git 快照工作树、读写边界守卫、通用历史看板）。任何特定算法或领域概念（如种群、父代、谱系、Fitness、Notes、Epoch、Loss、Zero-Cost、低保真早停）严禁进入 `grove.runtime` 与 `grove.host`。 |
-| 3 | **方法完全自治**：每个方法（`methods/<name>/`）是自包含目录，拥有自己的状态机 `flow.py`、声明 `method.yml`、角色 `agents/*.md` 与辅助脚本。更换或组合算法只需新增一个 `methods/<name>/` 目录，基座一行代码不动。 |
+| 3 | **方法完全自治**：每个方法（`methods/<name>/`）是自包含目录，拥有自己的状态机 `flow.py`、声明 `method.yml`、角色 `agents/*.md` 与按需极简脚本。更换或组合算法只需新增一个 `methods/<name>/` 目录，基座一行代码不动。方法内部遵循**极简脚本与最大 Agent 自主权原则**（构造 Agent 循环而非用启发式脚本限制 Agent，详见 [method-design-principles.md](method-design-principles.md)）。 |
 | 4 | **全程零人工介入闭环**：一旦启动，子代理通过 `grove_done` 自交单触发毫秒级状态推进与后台脚本拉起；长耗时等待下沉至 `grove-waiter` 看守子代理或子代理级 `grove_watch` 长轮询阻塞原语，具备四重防断链与崩溃自动续接机制。 |
 | 5 | **真实工程无侵入与全链路可回溯**：不改原仓库目录结构、不强迫固定 `eval.py` 契约、不污染原仓库分支/暂存区/`.gitignore`；每一次尝试永久保存 Git 提交与 `git diff` 谱系（DAG）、工单派发链、日志输出与四维耗时/算力记账，Web 界面 100% 可回溯。 |
 
@@ -55,8 +55,9 @@ grove/
 ├── README.md
 ├── docs/
 │   ├── spec/
-│   │   ├── grove-v3.md         # 基座核心规范（本文）
-│   │   └── methods.md          # 方法编写规范与状态机拓扑范例
+│   │   ├── grove-v3.md                 # 基座核心规范（本文）
+│   │   ├── method-design-principles.md # 方法设计核心原则（极简脚本、Agent 极大自主权与循环构造）
+│   │   └── methods.md                  # 方法编写规范与状态机拓扑范例
 │   ├── web/                    # Web 界面细则：pages.md、chart-style.md、panel-contract.md 与原型参考
 │   ├── research/               # 外部参考与宿主实测记录
 │   ├── architecture/           # 总体架构蓝图与分层边界记录（master-plan.md）
@@ -126,8 +127,8 @@ src/grove/
 methods/<name>/
 ├── method.yml            # 必填：方法声明（名称、规范版本、入口类、输入 Schema、环境变量模板）
 ├── flow.py               # 必填：纯状态机（class Xxx(Method)）
-├── *.py                  # 可选：该方法自用的算法模块（选父、搜索树、路由表、解析器等）
-├── scripts/              # 可选：该方法配套的辅助命令行脚本
+├── *.py                  # 可选：该方法自用的算法模块（选父、搜索树、路由表、面板生成等）
+├── scripts/              # 可选（默认不写）：仅限客观隔离评测或 100% 确定性的长进程/机械任务，见 method-design-principles.md
 ├── agents/
 │   ├── <role>.md         # 该方法的工单执行角色（正文零模板，Frontmatter 宿主中立）
 │   └── <helper>.md       # 可选：角色内部自行派发的子代理
