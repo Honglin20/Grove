@@ -1,0 +1,300 @@
+"""JSON-pure state schema, 3-split (train/valid/test) ledgers, and anti-anchoring epistemology for XAI."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from . import scoring
+
+OPERATOR_AXES: tuple[str, ...] = (
+    "spectral_basis",
+    "subspace_svd",
+    "cov_shrinkage",
+    "bayesian_mixture",
+    "iterative_loop",
+    "robust_stat",
+    "analytic_nonlinear",
+)
+
+OPERATOR_LABELS: dict[str, str] = {
+    "spectral_basis": "频谱/正交基变换",
+    "subspace_svd": "精确子空间/矩阵分解",
+    "cov_shrinkage": "统计协方差与收缩滤波",
+    "bayesian_mixture": "多假设贝叶斯/核混合",
+    "iterative_loop": "闭环反馈与不动点迭代",
+    "robust_stat": "非高斯鲁棒重加权",
+    "analytic_nonlinear": "解析非线性与后验映射",
+}
+
+MODE_LABELS: dict[str, str] = {
+    "baseline": "参考神经网络基线",
+    "genesis": "开宗立派(Genesis)",
+    "paradigm_leap": "跳框重构(Paradigm Leap)",
+    "synthesis": "跨方向融合(Synthesis)",
+    "deepen": "机理深化(Deepen)",
+}
+
+SPLIT_NAMES: tuple[str, ...] = ("train", "valid", "test")
+
+_FLUFF_PREFIX_RE = re.compile(r"^(?:复现|基于|继承|修改|微调|优化|改进)\s*[CM0-9]+\s*[:：·\-—]*\s*", re.IGNORECASE)
+
+
+def clean_tag(raw: Any, fallback: str = "白盒算子探索", max_len: int = 24) -> str:
+    """Strip lineage-boilerplate prefixes and bound tag length cleanly."""
+    txt = str(raw or "").strip().replace("\n", " ")
+    txt = _FLUFF_PREFIX_RE.sub("", txt).strip()
+    if not txt:
+        txt = fallback
+    return txt[:max_len]
+
+
+def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize method inputs into primitive JSON-safe config dict."""
+    ref_pol = str(inputs.get("references_policy") or "gated").strip()
+    if ref_pol not in ("gated", "always", "off"):
+        ref_pol = "gated"
+    return {
+        "goal": str(inputs.get("goal") or "").strip(),
+        "eval_cmd": [str(x) for x in (inputs.get("eval_cmd") or ()) if str(x).strip()],
+        "eval_dir": str(inputs.get("eval_dir") or "").strip(),
+        "primary_metric": str(inputs.get("primary_metric") or "nmse").strip() or "nmse",
+        "primary_direction": "max" if str(inputs.get("primary_direction") or "min") == "max" else "min",
+        "metric_scale": str(inputs.get("metric_scale") or "auto").strip() or "auto",
+        "references_policy": ref_pol,
+        "target_metric": float(inputs.get("target_metric") or 0.0),
+        "require_beat_baseline": bool(inputs.get("require_beat_baseline", True)),
+        "num_directions": max(2, int(inputs.get("num_directions") or 4)),
+        "max_candidates": max(0, int(inputs.get("max_candidates") if inputs.get("max_candidates") is not None else 48)),
+        "max_concurrent_explorers": max(1, int(inputs.get("max_concurrent_explorers") or 6)),
+        "eval_slots": max(0, int(inputs.get("eval_slots") or 0)),
+        "eval_resources": {str(k): int(v) for k, v in (inputs.get("eval_resources") or {}).items() if int(v) > 0},
+        "editable_paths": [str(p) for p in (inputs.get("editable_paths") or ()) if str(p).strip()],
+        "fixed_paths": [str(p) for p in (inputs.get("fixed_paths") or ()) if str(p).strip()],
+        "hidden_test_paths": [str(p) for p in (inputs.get("hidden_test_paths") or ()) if str(p).strip()],
+        "max_whitebox_params": max(0, int(inputs.get("max_whitebox_params") or 64)),
+        "stagnation_patience": max(2, int(inputs.get("stagnation_patience") or 3)),
+        "max_deepen_streak": max(1, int(inputs.get("max_deepen_streak") or 2)),
+        "min_leap_novelty": max(0.05, min(0.90, float(inputs.get("min_leap_novelty") or 0.32))),
+        "min_significant_gain_db": max(0.01, float(inputs.get("min_significant_gain_db") or 0.15)),
+        "critic_every": max(2, int(inputs.get("critic_every") or 5)),
+        "reuse_baseline": bool(inputs.get("reuse_baseline", True)),
+        "eval_timeout": str(inputs.get("eval_timeout") or "30m").strip() or "30m",
+        "max_repair": max(0, int(inputs.get("max_repair") if inputs.get("max_repair") is not None else 2)),
+        "execution_notes": str(inputs.get("execution_notes") or "").strip(),
+    }
+
+
+def empty_splits() -> dict[str, dict[str, float | None]]:
+    """Return initialized 3-split metric dictionary (`train`, `valid`, `test`)."""
+    return {sp: {"raw": None, "db": None, "gain_db_vs_m000": None} for sp in SPLIT_NAMES}
+
+
+def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Initialize fresh JSON-serializable state for an XAI run."""
+    cfg = normalize_cfg(inputs)
+    return {
+        "phase": "boot",
+        "cfg": cfg,
+        "contract": {},
+        "seq": {"cand": 0, "dir": 0, "eval": 0, "critic": 0, "scout_repairs": 0},
+        "directions": {},
+        "direction_order": [],
+        "candidates": {},
+        "cand_order": [],
+        "wb_baseline": {},
+        "taboo_approaches": [],
+        "critic_runs": [],
+        "map_elites": {},
+        "notes": [],
+        "last_critic_eval_seq": 0,
+        "global_stagnant_evals": 0,
+        "closing": False,
+        "finish_requested": False,
+    }
+
+
+def resolved_metric_info(state: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Return ``(metric_name, direction, resolved_scale)`` using Stage-0 contract + baseline sample."""
+    cfg = state["cfg"]
+    contract = state.get("contract") or {}
+    m_name = str(contract.get("primary_metric") or cfg["primary_metric"] or "nmse")
+    m_dir = str(contract.get("primary_direction") or cfg["primary_direction"] or "min")
+    scale_cfg = str(contract.get("metric_scale") or cfg["metric_scale"] or "auto")
+    m0 = (state.get("candidates") or {}).get("M000") or {}
+    sample = float(m0["raw_metric"]) if scoring.is_num(m0.get("raw_metric")) else None
+    if sample is None:
+        for cid in state.get("cand_order") or ():
+            cand = (state.get("candidates") or {}).get(cid) or {}
+            if scoring.is_num(cand.get("raw_metric")):
+                sample = float(cand["raw_metric"])
+                break
+    return m_name, m_dir, scoring.detect_metric_scale(m_name, scale_cfg, sample)
+
+
+def cand_split_raw(cand: Mapping[str, Any], split: str) -> float | None:
+    """Read raw metric for ``split`` ('train', 'valid', 'test'), falling back cleanly for 'valid'."""
+    splits = cand.get("splits")
+    if isinstance(splits, Mapping):
+        sp = splits.get(split)
+        if isinstance(sp, Mapping) and scoring.is_num(sp.get("raw")):
+            return float(sp["raw"])
+    flat_key = f"{split}_metric"
+    if scoring.is_num(cand.get(flat_key)):
+        return float(cand[flat_key])
+    if split == "valid" and scoring.is_num(cand.get("raw_metric")):
+        return float(cand["raw_metric"])
+    return None
+
+
+def cand_split_db(cand: Mapping[str, Any], split: str, scale: str = "linear_nmse") -> float | None:
+    """Read dB metric for ``split`` ('train', 'valid', 'test')."""
+    splits = cand.get("splits")
+    if isinstance(splits, Mapping):
+        sp = splits.get(split)
+        if isinstance(sp, Mapping) and scoring.is_num(sp.get("db")):
+            return float(sp["db"])
+    raw = cand_split_raw(cand, split)
+    return scoring.to_db(raw, scale) if raw is not None else None
+
+
+def baseline_cand(state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return neural network reference baseline ``M000`` if registered."""
+    return (state.get("candidates") or {}).get("M000")
+
+
+def evaluated_whitebox_cands(state: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return completed pure white-box candidates sorted by ``eval_seq``."""
+    cands = state.get("candidates") or {}
+    done = [
+        cands[cid]
+        for cid in state.get("cand_order") or ()
+        if cid != "M000"
+        and cid in cands
+        and cands[cid].get("stage") == "done"
+        and cands[cid].get("is_pure_whitebox", True)
+        and scoring.is_num(cands[cid].get("raw_metric"))
+    ]
+    done.sort(key=lambda c: int(c.get("eval_seq") or c.get("seq") or 0))
+    return done
+
+
+def best_whitebox_cand(state: Mapping[str, Any], *, by_split: str = "valid") -> dict[str, Any] | None:
+    """Return best pure white-box candidate ranked on ``by_split`` ('valid' during search, 'test' for audit)."""
+    done = evaluated_whitebox_cands(state)
+    if not done:
+        return None
+    _, m_dir, m_scale = resolved_metric_info(state)
+    m0 = baseline_cand(state) or {}
+    base_v = cand_split_raw(m0, by_split) or (float(m0["raw_metric"]) if scoring.is_num(m0.get("raw_metric")) else None)
+
+    eligible = [c for c in done if cand_split_raw(c, by_split) is not None]
+    if not eligible:
+        eligible = done
+
+    def rank_key(c: Mapping[str, Any]) -> tuple[float, float]:
+        val = cand_split_raw(c, by_split)
+        rv = float(val if val is not None else c["raw_metric"])
+        return (
+            scoring.orient(rv, m_dir),
+            scoring.mdl_score(
+                rv,
+                base_val=base_v,
+                direction=m_dir,
+                scale=m_scale,
+                n_white_params=int(c.get("n_white_params") or 0),
+                ast_nodes=int(c.get("ast_nodes") or 40),
+            ),
+        )
+
+    return max(eligible, key=rank_key)
+
+
+def authoritative_champion_cand(state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return champion pure white-box candidate ranked on Test when available (else Valid)."""
+    done = evaluated_whitebox_cands(state)
+    if any(cand_split_raw(c, "test") is not None for c in done):
+        return best_whitebox_cand(state, by_split="test")
+    return best_whitebox_cand(state, by_split="valid")
+
+
+def register_direction(
+    state: dict[str, Any],
+    *,
+    title: str,
+    family: str,
+    hypothesis: str,
+    short: str = "",
+    epistemology: str = "",
+    inspired_refs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create and append a new orthogonal mathematical direction niche.
+
+    Alternates ``epistemology`` between ``'first_principles'`` (pure data/code derivation without reference
+    anchoring!) and ``'open_literature'`` (symptom-driven WebSearch + diagnostic methodology lenses).
+    """
+    state["seq"]["dir"] = int(state["seq"]["dir"]) + 1
+    idx = int(state["seq"]["dir"])
+    did = f"D{idx:02d}"
+    clean_title = clean_tag(title, fallback=f"白盒方向 {did}", max_len=36)
+    short_lbl = clean_tag(short or clean_title, fallback=did, max_len=12)
+    pol = state["cfg"].get("references_policy", "gated")
+    if pol == "off":
+        epist = "first_principles"
+    elif pol == "always":
+        epist = epistemology or "open_literature"
+    else:
+        epist = epistemology if epistemology in ("first_principles", "open_literature") else (
+            "first_principles" if idx % 2 == 1 else "open_literature"
+        )
+    entry: dict[str, Any] = {
+        "id": did,
+        "index": idx,
+        "title": clean_title,
+        "short": short_lbl,
+        "family": str(family or "data_driven_whitebox").strip()[:32],
+        "epistemology": epist,
+        "hypothesis": str(hypothesis or "").strip(),
+        "inspired_refs": [str(r) for r in (inspired_refs or ()) if str(r).strip()][:5],
+        "status": "active",
+        "retire_reason": "",
+        "created_at_eval": int(state["seq"]["eval"]),
+        "stagnant_streak": 0,
+        "leap_count": 0,
+        "best_cand_id": None,
+        "best_metric": None,
+        "best_db": None,
+        "best_gain_db": None,
+        "best_test_metric": None,
+        "best_test_db": None,
+        "best_test_gain_db": None,
+    }
+    state["directions"][did] = entry
+    state["direction_order"].append(did)
+    return entry
+
+
+def update_map_elites(state: dict[str, Any], cand: Mapping[str, Any]) -> str:
+    """Insert candidate into 2D (Parsimony Tier x Dominant Operator Signature) MAP-Elites grid (ranked on valid!)."""
+    n_p = int(cand.get("n_white_params") or 0)
+    p_bin = "p0_closed" if n_p == 0 else ("p1_compact" if n_p <= 8 else ("p2_medium" if n_p <= 24 else "p3_rich"))
+    prof = cand.get("operator_profile") if isinstance(cand.get("operator_profile"), Mapping) else {}
+    ranked_ops = sorted(
+        OPERATOR_AXES,
+        key=lambda ax: float(prof.get(ax, 0.0)) if scoring.is_num(prof.get(ax)) else 0.0,
+        reverse=True,
+    )
+    top_ops = [ax for ax in ranked_ops[:2] if scoring.is_num(prof.get(ax)) and float(prof.get(ax, 0.0)) > 0.15]
+    op_sig = "+".join(top_ops) if top_ops else str(cand.get("paradigm_family") or "general")[:24]
+    cell_key = f"{p_bin}::{op_sig}"
+
+    _, m_dir, _ = resolved_metric_info(state)
+    grid = state.setdefault("map_elites", {})
+    incumbent_id = grid.get(cell_key)
+    incumbent = (state.get("candidates") or {}).get(incumbent_id) if incumbent_id else None
+    c_val = cand_split_raw(cand, "valid")
+    i_val = cand_split_raw(incumbent, "valid") if incumbent else None
+    if incumbent is None or scoring.is_better(c_val, i_val, direction=m_dir):
+        grid[cell_key] = str(cand["id"])
+    return cell_key
