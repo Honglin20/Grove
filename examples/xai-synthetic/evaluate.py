@@ -98,27 +98,38 @@ def _eval_split(samples: list[dict[str, Any]]) -> tuple[float, dict[str, float]]
     return nmse, buckets
 
 
+def _samples(split: str) -> list[dict[str, Any]]:
+    if split == "test":
+        return _generate_split_dataset(
+            seed=99, n_samples=64, snr_db_range=(8.0, 32.0), max_delay_taps=5.2, doppler_rate=0.32, impulse_prob=0.03
+        )
+    return _generate_split_dataset(
+        seed=11 if split == "train" else 22,
+        n_samples=48,
+        snr_db_range=(5.0, 22.0),
+        max_delay_taps=4.5,
+        doppler_rate=0.22,
+        impulse_prob=0.02,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate wireless channel estimator across Train, Valid, and Test.")
     parser.add_argument("--out", default="", help="Optional output JSON file path.")
-    parser.add_argument("--valid-only", action="store_true", help="Internal trial, no Test access.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--valid-only", action="store_true")
+    group.add_argument("--split", choices=("train", "valid", "test"))
     args = parser.parse_args()
-    valid_set = _generate_split_dataset(
-        seed=22, n_samples=48, snr_db_range=(5.0, 22.0), max_delay_taps=4.5, doppler_rate=0.22, impulse_prob=0.02
-    )
-    if args.valid_only:
-        value, _ = _eval_split(valid_set)
-        print(json.dumps({"nmse": value}))
+    split = "valid" if args.valid_only else args.split
+    if split:
+        value, _ = _eval_split(_samples(split))
+        payload = {"nmse": value, f"{split}_nmse": value}
+        if args.out:
+            Path(args.out).write_text(json.dumps(payload), encoding="utf-8")
+        print(json.dumps(payload))
         return
 
-    train_set = _generate_split_dataset(
-        seed=11, n_samples=48, snr_db_range=(5.0, 22.0), max_delay_taps=4.5, doppler_rate=0.22, impulse_prob=0.02
-    )
-    # Held-out Test split includes OOD high-SNR (up to 32 dB) & slightly wider Doppler/delay to test extrapolation!
-    test_set = _generate_split_dataset(
-        seed=99, n_samples=64, snr_db_range=(8.0, 32.0), max_delay_taps=5.2, doppler_rate=0.32, impulse_prob=0.03
-    )
-
+    train_set, valid_set, test_set = (_samples(name) for name in ("train", "valid", "test"))
     train_nmse, _ = _eval_split(train_set)
     valid_nmse, val_buckets = _eval_split(valid_set)
     test_nmse, test_buckets = _eval_split(test_set)

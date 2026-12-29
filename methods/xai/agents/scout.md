@@ -45,7 +45,12 @@ You are the Stage-0 autonomous investigator for **XAI**. Before parallel white-b
   - Always ensure `{worktree}` is loaded first on `PYTHONPATH` (or executed as working directory) so each candidate's isolated Git worktree is evaluated!
 
 Supply initial `mechanisms` as an open list of names grounded in this task. They do not limit later directions.
-For Explorer trials supply a single-split `trial_cmd` argv that returns only the aggregate primary metric.
+Register the user's original entrypoint. Prefer `eval_cmd` with `{split}` when supported, or the exact
+`split_eval_cmds` argv for train, valid and test. Grove reuses these for managed native calls. Check the
+flag names, output metric, scale and direction from code/help. Do not run Test or modify protected files.
+For combined evaluators bind `train_cmd` and `trial_cmd` to isolated Train and Valid invocations. Use
+the same adapter for both if one is needed. Validate that selecting a split occurs before loading data.
+Never fake a Train-only invocation by filtering combined output. Report unavailable splits explicitly.
 An existing Valid split command or `{split}` evaluator is reused automatically. With a combined evaluator,
 prefer the existing entrypoint's Valid-only flag or use the same wrapper with a single-split option.
 If Valid cannot be isolated, define a fixed, disjoint holdout from Train and set `trial_split` to
@@ -86,6 +91,7 @@ Design `num_directions` mutually orthogonal pure white-box directions balancing 
 {
   "mechanisms": ["Local interpolation", "Joint spectral projection"],
   "trial_split": "valid",
+  "train_cmd": ["$GROVE_PYTHON", "<work_dir>/harness/eval_wrapper.py", "--worktree", "{worktree}", "--train-only", "--out-json", "{out_json}"],
   "trial_cmd": ["$GROVE_PYTHON", "<work_dir>/harness/eval_wrapper.py", "--worktree", "{worktree}", "--valid-only", "--out-json", "{out_json}"],
   "eval_cmd": [
     "$GROVE_PYTHON",

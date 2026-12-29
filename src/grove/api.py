@@ -927,6 +927,12 @@ class Method(ABC):
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         """Advance ``ctx.state`` on an atomic ``event`` and return newly scheduled tasks or terminal signals."""
 
+    def adapt_watch_argv(
+        self, argv: list[str], *, task_name: str, meta: Mapping[str, Any], work_dir: Path, cwd: Path
+    ) -> list[str]:
+        """Route or reject an agent command before job allocation. Script tasks never use this hook."""
+        return argv
+
     def on_finish(self, ctx: ContextProtocol, reason: str) -> None:
         """Optional hook invoked right before a run enters a terminal state via any path."""
         return

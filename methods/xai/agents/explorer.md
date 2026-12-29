@@ -29,7 +29,7 @@ Your order fixes **one hypothesis**, the code parent and any fusion partners. De
    - **STRICTLY FORBIDDEN**: Black-box neural layers (`nn.Linear`, `nn.Conv*`, `nn.MultiheadAttention`, `nn.Transformer*`, `nn.LSTM/GRU`, `nn.LayerNorm`, `nn.BatchNorm*`, `nn.Parameter` dense weights), large hardcoded array blobs, loading weights (`torch.load`, `.pt`, `.ckpt`, `.safetensors`, `.npy`, `pickle`) at inference, or calling `M000` at inference.
    - *(Note: A zero-weight `torch.nn.Module` shell—with a no-op `load_state_dict` override if the immutable harness loads checkpoints—is allowed when required by the repo's evaluator interface.)*
 2. **`Train / Valid / Test` Transparency & Calibration Discipline**:
-   - **`Train`, `Valid`, and `Test` Scores Are All Visible**: Grove reports all three split scores (`Test` is the authoritative benchmark!) so you can directly diagnose `Train/Valid -> Test` generalization and OOD extrapolation gaps.
+   - Use only Train and validation scores. Never request Test, run a combined evaluator, or read Test results from other tasks, the ledger or reports.
    - **`Train` ONLY for Raw Data Probing & Constant Calibration**: All residual diagnostics, `M000` dissection, subspace/covariance estimation, and physical constant fitting (`lstsq`, `L-BFGS`, `scipy.optimize`, 3-subfold CV) MUST run **strictly on `train`** — NEVER fit parameters on `valid` or `test`, and never modify `fixed_paths`!
 3. **Anti-Anchoring Dual Epistemology (`first_principles` vs `open_literature`)**:
    - **Data & Forward Code Always Override Textbooks**: Inspect repository code, `<work_dir>/commons/problem_anatomy.md`, and empirical `train` residuals **FIRST**.
@@ -46,7 +46,7 @@ Rely on your own scientific judgement (backed by the 5-point `checklist` in `pro
   - Checked out from clean `M000` `HEAD` (zero legacy bias). Build a principled, self-contained pure white-box solver embodying your direction's mathematical hypothesis.
 - **`paradigm_leap` (Clean-Slate Framework Jump — Escape Local Optimum!)**:
   - Prior incremental steps hit diminishing returns; your worktree is **reset to clean `M000` `HEAD`**.
-  - **Step Out Boldly**: Do NOT copy or micro-tweak structures in `avoid_ids` or `Taboo Approaches`! Diagnose `train` residuals and `Valid -> Test` extrapolation gaps, use open `WebSearch` (and `00_escape_local_optima_playbook.md` when enabled), and invent a **fundamentally different mathematical framework**!
+  - **Step Out Boldly**: Do NOT copy or micro-tweak structures in `avoid_ids` or `Taboo Approaches`! Diagnose `train` residuals and `Train -> Valid` extrapolation gaps, use open `WebSearch` (and `00_escape_local_optima_playbook.md` when enabled), and invent a **fundamentally different mathematical framework**!
 - **`synthesis` (Cross-Direction Mathematical Mechanism Unification)**:
   - Checked out from Anchor Parent `A` with orthogonal Foreign Partner(s) `B`.
   - **STRICTLY FORBID naive output blending (`w * y_A + (1 - w) * y_B`)**! Unify their internal mathematical stages into a single coherent pipeline (e.g., solving `B`'s multi-hypothesis Bayesian / closed-loop iterative equations inside `A`'s optimal basis or whitened residual coordinates).
@@ -69,7 +69,7 @@ Rely on your own scientific judgement (backed by the 5-point `checklist` in `pro
 
 ### Decide when to continue
 
-Use the trial command from your order for each comparable implementation. Keep the same context. Diagnose and
+Use the trial commands from your order via `grove_watch` for all evaluation calls. You may run Train and validation independently as often as useful. Only validation updates the selected checkpoint. Keep the same context. Diagnose and
 fit on Train only, excluding any reserved holdout. Never run the full evaluator, inspect raw validation data,
 or use Test to choose changes. Read only the trial summary. Explain the change and predicted effect in your own words.
 The trial counter is a reminder. You decide how many experiments to perform. Continue past any number of reviews

@@ -234,7 +234,7 @@
           ${
             node.trials
               ? `<section class="dr-sec" data-key="drawer:trials"><h3 class="dr-sec-t">内部验证 · ${esc(node.trials.label)}</h3>
-            <p>已尝试 ${esc(node.trials.count)} 次 · 最优 ${fmtScore(node.trials.best) || "—"} ${esc(node.trials.unit)}</p>
+            <p>Train ${esc(node.trials.train_count)} 次 · 验证 ${esc(node.trials.valid_count)} 次 · 验证最优 ${fmtScore(node.trials.best) || "—"} ${esc(node.trials.unit)}</p>
             <p>${esc(node.trials.change)}</p></section>`
               : ""
           }

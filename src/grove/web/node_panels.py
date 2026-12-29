@@ -77,6 +77,9 @@ def trial_summary(path: Path | None) -> dict[str, Any] | None:
     last = rows[-1]
     return {
         "count": len(rows),
+        "train_count": sum(row.get("split") == "train" for row in rows),
+        "valid_count": sum(row.get("split") != "train" for row in rows),
+        "latest_split": str(last.get("split") or data.get("split") or "valid")[:20],
         "measured": sum(finite(row.get("score")) is not None for row in rows),
         "label": " · ".join(str(data.get(k) or "")[:60] for k in ("split", "metric")),
         "unit": str(data.get("unit") or "")[:20],
@@ -95,44 +98,44 @@ def _trial_panels(path: Path | None) -> list[dict[str, Any]]:
     data, rows = _trial_rows(path)
     if not rows:
         return []
-    label = f"{str(data.get('split', ''))[:48]} · {str(data.get('metric', ''))[:48]}"
+    validation = "Train 留出集" if data.get("split") == "train_holdout" else "Valid"
+    label = str(data.get("metric", ""))[:48]
     if data.get("unit"):
         label += f" ({str(data['unit'])[:16]})"
+    series = []
+    sampled = False
+    # Preserve global call order while keeping Train out of the validation optimum.
+    limit = MAX_PANEL_POINTS // 3
+    for name, key, role, field, train in (
+        ("Train 实测", "train", "amber", "score", True),
+        (f"{validation} 实测", "actual", "blue", "score", False),
+        (f"{validation} 历史最优", "best", "teal", "best", False),
+    ):
+        points = [
+            [i, finite(row.get(field))]
+            for i, row in enumerate(rows, 1)
+            if (row.get("split") == "train") == train and finite(row.get(field)) is not None
+        ]
+        if not points:
+            continue
+        if len(points) > limit:
+            sampled = True
+            points = [points[i * (len(points) - 1) // (limit - 1)] for i in range(limit)]
+        series.append(
+            {"id": key, "name": name, "role": role, "draw": "step" if field == "best" else "line", "points": points}
+        )
     panels = []
-    # Only limit the display, never the number of experiments the task may perform.
-    pairs = [
-        (i, r)
-        for i, r in enumerate(rows, 1)
-        if finite(r.get("score")) is not None and finite(r.get("best")) is not None
-    ]
-    limit = MAX_PANEL_POINTS // 2
-    if pairs:
-        sample = pairs if len(pairs) <= limit else [pairs[i * (len(pairs) - 1) // (limit - 1)] for i in range(limit)]
+    if series:
         panels.append(
             {
                 "id": "trial-curve",
                 "type": "progress",
                 "span": 2,
-                "title": f"节点内部验证 · {label}" + ("（抽样显示）" if len(pairs) > limit else ""),
+                "title": f"节点内部验证 · {label}" + ("（抽样显示）" if sampled else ""),
                 "data": {
-                    "x": {"kind": "index", "label": "试验序号"},
+                    "x": {"kind": "index", "label": "评测序号"},
                     "y": {"label": label, "direction": data["direction"]},
-                    "series": [
-                        {
-                            "id": "actual",
-                            "name": "本次实测",
-                            "role": "blue",
-                            "draw": "line",
-                            "points": [[i, r["score"]] for i, r in sample],
-                        },
-                        {
-                            "id": "best",
-                            "name": "历史最优",
-                            "role": "teal",
-                            "draw": "step",
-                            "points": [[i, r["best"]] for i, r in sample],
-                        },
-                    ],
+                    "series": series,
                 },
             }
         )
@@ -141,6 +144,7 @@ def _trial_panels(path: Path | None) -> list[dict[str, Any]]:
         table.append(
             [
                 i,
+                "Train" if row.get("split") == "train" else validation,
                 str(row.get("change", ""))[:300],
                 finite(row.get("score")),
                 finite(row.get("best")),
@@ -155,7 +159,10 @@ def _trial_panels(path: Path | None) -> list[dict[str, Any]]:
             "type": "table",
             "span": 2,
             "title": f"节点试验记录 · 最近 {len(table)} 次",
-            "data": {"columns": ["序号", "改动", label, "最优值", "相对前最佳改善", "秒", "依据或错误"], "rows": table},
+            "data": {
+                "columns": ["序号", "数据集", "改动", label, "验证最优", "相对前最佳改善", "秒", "依据或错误"],
+                "rows": table,
+            },
         }
     )
     return panels

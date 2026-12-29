@@ -335,14 +335,15 @@
       const note = t.error ? "验证失败" : t.review && n.state === "running" ? "建议复盘" : "";
       return `<tr data-key="trial:${esc(n.id)}">
         <td><a href="${esc(detail.nodeHref(n.id))}" data-open-node="${esc(n.id)}">${esc(n.id)}</a> ${chip(n.state)}</td>
-        <td>${esc(t.label)}</td><td>${esc(t.measured)} / ${esc(t.count)}</td>
-        <td>${mark(t.latest)}</td><td>${mark(t.best)}${t.best_trial ? ` · #${esc(t.best_trial)}` : ""}</td>
+        <td>${esc(t.label)}</td><td>${esc(t.train_count)} / ${esc(t.valid_count)}</td>
+          <td>${esc(t.measured)} / ${esc(t.count)}</td>
+        <td>${esc(t.latest_split)} ${mark(t.latest)}</td><td>${mark(t.best)}${t.best_trial ? ` · #${esc(t.best_trial)}` : ""}</td>
         <td>${mark(t.gain)}</td><td>${esc(fmtShortDuration(t.seconds))}</td>
         <td>${note ? `${note} · ` : ""}${esc(t.change)}</td></tr>`;
     });
     return `<section class="page-sec" data-key="node-trials"><h2 class="sec-title">节点内部验证</h2>
-      <div class="tbl-scroll"><table class="bt"><thead><tr><th>节点</th><th>验证指标</th><th>成功 / 尝试</th>
-      <th>最近</th><th>历史最优</th><th>相对前最佳改善</th><th>验证用时</th><th>最近改动</th></tr></thead>
+      <div class="tbl-scroll"><table class="bt"><thead><tr><th>节点</th><th>验证指标</th><th>Train / 验证次数</th><th>成功 / 尝试</th>
+      <th>最近</th><th>验证最优</th><th>相对前最佳改善</th><th>验证用时</th><th>最近改动</th></tr></thead>
       <tbody>${rows.join("")}</tbody></table></div></section>`;
   }
 

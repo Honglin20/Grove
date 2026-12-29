@@ -1,4 +1,4 @@
-"""Dynamic work-order brief builders for XAI (full Train/Valid/Test visibility + agent self-audit checklist)."""
+"""Dynamic XAI work orders with role-specific evaluation feedback."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ Answer these five questions honestly. An incremental experiment may be worthwhil
 2. `not_micro_tweak`: Did I introduce a **genuine mathematical/structural change** (new operator, basis, covariance
    estimator, closed-loop feedback, or likelihood) rather than merely nudging constants/thresholds/window sizes?
 3. `residual_targeted`: Is this structure directly motivated by measured error structure on `train` (or
-   `Train/Valid -> Test` generalization gap)?
+   `Train -> Valid` generalization gap)?
 4. `escaped_plateau`: If prior attempts in this direction slowed down, did I boldly jump to a new mathematical
    framework instead of piling ad-hoc patches onto a saturated baseline?
 5. `train_only_calibrated`: Were all constants calibrated strictly on `train` (never fitted on `valid` or `test`)?"""
@@ -43,14 +43,12 @@ def _contract_scope_block(state: Mapping[str, Any]) -> str:
     editable = contract.get("editable_paths") or cfg["editable_paths"]
     fixed = contract.get("fixed_paths") or cfg["fixed_paths"]
     hidden = contract.get("hidden_test_paths") or cfg["hidden_test_paths"]
-    eval_cmd = contract.get("eval_cmd") or cfg["eval_cmd"]
     return (
         "## Repository Scope & `Train / Valid / Test` Rules\n"
         f"- Editable Algorithm Paths (`editable_paths`): `{editable or '(follow repo model implementation files)'}`\n"
         f"- Immutable Evaluation / Data Paths (`fixed_paths`, NEVER edit): `{fixed}`\n"
-        f"- Test Data Paths (`hidden_test_paths` — `Test` score is visible, NEVER fit constants on Test!): "
+        f"- Test Data Paths (`hidden_test_paths` — NEVER inspect Test data or run Test): "
         f"`{hidden}`\n"
-        f"- Objective Evaluation Command (`eval_cmd`): `{eval_cmd}`"
     )
 
 
@@ -86,7 +84,8 @@ def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
         f" editable_paths={json.dumps(cfg['editable_paths'])}, fixed_paths={json.dumps(cfg['fixed_paths'])},"
         f" hidden_test_paths={json.dumps(cfg['hidden_test_paths'])}.\n"
         "Include open-ended `mechanisms`. Supply an isolated `trial_cmd` for Valid or a fixed train_holdout "
-        "unless split_eval_cmds.valid or {split} is available. Never run Test inside a trial.\n"
+        "unless split_eval_cmds.valid or {split} is available. Use the original split entrypoint when possible. "
+        "If combined, also register a Train-only train_cmd. Never run Test inside a trial.\n"
         "Deliver `contract.json` and `problem_anatomy.md` in your task directory, then call `grove_done`."
     )
 
@@ -123,7 +122,7 @@ def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any], *, allow_
         avoid_lines = [
             f"  * `{aid}` (`{(cands.get(aid) or {}).get('paradigm_family')}`: "
             f"{str((cands.get(aid) or {}).get('equation_summary') or '')[:80]}) "
-            f"plateaued at {charter.fmt_splits_inline(cands.get(aid) or {}, m_scale)}"
+            f"plateaued at {charter.fmt_splits_inline(cands.get(aid) or {}, m_scale, include_test=False)}"
             for aid in avoid_ids
         ]
         avoid_txt = "\n".join(avoid_lines) if avoid_lines else "  * (Prior incremental basin hit diminishing returns)"
@@ -133,7 +132,7 @@ def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any], *, allow_
             "- Prior incremental tuning hit diminishing returns. Your worktree is RESET to clean `HEAD` (`M000`)!\n"
             "- Plateaued structures to step away from:\n"
             f"{avoid_txt}\n"
-            f"- Re-examine `train` residuals & `Valid -> Test` gap, {search_tip}, and architect a **genuinely new "
+            f"- Re-examine `train` residuals & `Train -> Valid` gap, {search_tip}, and architect a **genuinely new "
             "mathematical framework** (do NOT make minor tweaks to the old approach!)."
         )
 
@@ -143,15 +142,15 @@ def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any], *, allow_
         partner_lines = [
             f"  * Partner `{iid}` [dir `{(cands.get(iid) or {}).get('direction_id')}` · "
             f"`{(cands.get(iid) or {}).get('change_tag')}`]: "
-            f"{charter.fmt_splits_inline(cands.get(iid) or {}, m_scale)}, "
+            f"{charter.fmt_splits_inline(cands.get(iid) or {}, m_scale, include_test=False)}, "
             f"eq=`{str((cands.get(iid) or {}).get('equation_summary') or '')[:90]}`"
             for iid in (cand.get("inspired_by") or ())
         ]
         return (
             "### Mode: `synthesis` (Cross-Direction Mathematical Mechanism Unification)\n"
-            f"- Anchor Parent in worktree: `{p_id}` ({charter.fmt_splits_inline(p_c, m_scale)}).\n"
+            f"- Anchor Parent in worktree: `{p_id}` ({charter.fmt_splits_inline(p_c, m_scale, include_test=False)}).\n"
             "- Orthogonal Foreign Elite(s) to unify with:\n"
-            + ("\n".join(partner_lines) or "  * (See bulletin.md top foreign elites)")
+            + ("\n".join(partner_lines) or "  * (Use the assigned partners)")
             + "\n- Unify their underlying mathematical stages (avoid naive `w*y1 + (1-w)*y2` output blending)."
         )
 
@@ -160,9 +159,10 @@ def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any], *, allow_
     rem = max(0, int(state["cfg"]["max_deepen_streak"]) - int(p_c.get("deepen_children") or 0))
     return (
         f"### Mode: `deepen` (Parent `{p_id}`, routine child slots={rem}, unlimited local trials)\n"
-        f"- Parent `{p_id}` (`{p_c.get('change_tag')}`): {charter.fmt_splits_inline(p_c, m_scale)}, "
+        f"- Parent `{p_id}` (`{p_c.get('change_tag')}`): "
+        f"{charter.fmt_splits_inline(p_c, m_scale, include_test=False)}, "
         f"eq=`{str(p_c.get('equation_summary') or '')[:105]}`.\n"
-        "- Diagnose the specific error term remaining in Parent's `train` residuals or `Valid -> Test` gap and add a "
+        "- Diagnose the specific error term remaining in Parent's `train` residuals or `Train -> Valid` gap and add a "
         "principled mathematical upgrade (a focused adjustment is welcome with strong Train evidence)."
     )
 
@@ -173,14 +173,19 @@ def _trial_instructions(ctx: ContextProtocol, cid: str) -> str:
     args = ["$GROVE_PYTHON", str(ctx.paths.method_dir / "scripts" / "run_eval.py")]
     trial = json.dumps([*args, "--trial", cid, "--change", "<change>", "--reason", "<evidence>"])
     restore = json.dumps([*args, "--restore-best", cid])
+    train = json.dumps([*args, "--trial", cid, "--split", "train", "--change", "<change>"])
+    train_hint = f"For Train use argv={train}. " if contract.get("train_cmd") else ""
+
     return (
         f"## Local trials for {cid} ({contract.get('trial_split', 'valid')})\n"
         f"Open mechanism names: {s.get('mechanisms', [])}. New names welcome.\n"
         f"Holdout contract: {contract.get('trial_notes', 'Use the assigned split only.')}\n"
         "Use grove_watch in the assigned worktree (omit cwd, supply run_id and task_id from this order). "
         f"Pass resources={json.dumps(s['cfg']['eval_resources'])} and argv={trial}. "
+        f"{train_hint}Train and validation attempts are unlimited. Only validation selects a checkpoint. "
+        "Do not read Test scores in the ledger, bulletin or reviews. Never invoke the full evaluator.\n"
         f"To restore this task's best editable code use argv={restore}. Wait for each job to exit.\n"
-        f"Review every {s['cfg'].get('trial_review_every', 6)} trials and on diminishing returns. "
+        f"Review every {s['cfg'].get('trial_review_every', 6)} validation trials and on diminishing returns. "
         "These are reminders only. Continue whenever justified, as many times as needed. "
         "Finish with a reproducible candidate or a well-supported negative result, even below M000. "
         "Include mechanisms, outcome, evidence, selected trial and leads.\n"
@@ -188,7 +193,7 @@ def _trial_instructions(ctx: ContextProtocol, cid: str) -> str:
 
 
 def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_error: str = "") -> str:
-    """Build a single-assignment brief for ``explorer`` with full 3-split visibility and self-audit checklist."""
+    """Build a single-assignment brief with Train and validation feedback only."""
     s = ctx.state
     did = str(cand.get("direction_id") or "")
     d_obj = (s.get("directions") or {}).get(did) or {}
@@ -198,7 +203,7 @@ def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_erro
     directive = "Repair this snapshot in place." if repair_error else _mode_directive(s, cand, allow_refs=allow_refs)
     err_block = f"\n## Fix Issue on This Worktree Snapshot\n```\n{repair_error}\n```\n" if repair_error else ""
     sit_txt = charter.render_situation(
-        s, method_dir=ctx.paths.method_dir, work_dir=ctx.paths.work_dir, show_references=allow_refs
+        s, method_dir=ctx.paths.method_dir, work_dir=ctx.paths.work_dir, show_references=allow_refs, explorer=True
     )
     return (
         f"{charter.render_charter(s)}\n\n"
@@ -218,7 +223,7 @@ def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_erro
         f"{_trial_instructions(ctx, cand['id'])}\n"
         f"{SELF_AUDIT_CHECKLIST_BLOCK}\n\n"
         "## Implement and validate the assigned hypothesis on `Train`\n"
-        "1. Read `<work_dir>/commons/problem_anatomy.md` and `<work_dir>/commons/strategic_review.md`.\n"
+        "1. Read `<work_dir>/commons/problem_anatomy.md`.\n"
         "2. Run fast Python probes & constant calibration on `train` data (GPU/CPU freely; never fit on `test`!).\n"
         "3. Implement clean **100% Pure White-Box** code in `editable_paths`.\n"
         "4. Deliver `proposal.json` (including `change_tag`, `paradigm_family`, `equation_summary`, "
@@ -335,7 +340,7 @@ def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
         "3. **Excavate Bold New Directions (`new_directions`)**:\n"
         "   - Use first-principles mathematical reasoning and open `WebSearch` to propose genuinely distinct white-box "
         "frameworks capable of surpassing `M000` on `Test`!\n"
-        "4. Update `<work_dir>/commons/whitebox_ops.py` and `<work_dir>/commons/strategic_review.md`.\n"
+        "4. Update `<work_dir>/commons/whitebox_ops.py`.\n"
         "Deliver `review_decision.json` and `strategic_review.md` in your task directory, then call `grove_done`."
     )
 

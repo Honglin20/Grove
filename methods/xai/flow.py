@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -236,6 +237,31 @@ def _scope_paths(raw: Any, project: Path) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+def _requests_test(argv: list[str]) -> bool:
+    names = {"test", "--test", "--test-only", "--all", "--split=test", "--split=all"}
+    return any(arg.lower() in names for arg in argv) or "--split all" in " ".join(argv).lower()
+
+
+def _command_key(argv: list[str], cwd: Path) -> tuple[str, ...]:
+    """Compare common Python entrypoint spellings without changing the registered command."""
+    args = list(argv)
+    if args[0] in ("$GROVE_PYTHON", "{grove_python}") or re.fullmatch(
+        r"python(?:[0-9.]+)?(?:\.exe)?", Path(args[0]).name.lower()
+    ):
+        args[0] = "python"
+        while args[1:2] in (["-u"], ["-B"]):
+            args.pop(1)
+        if len(args) > 1 and not args[1].startswith("-"):
+            args[1] = str((cwd / args[1]).resolve())
+    return tuple(piece for arg in args for piece in (arg.split("=", 1) if arg.startswith("--split=") else [arg]))
+
+
+def _entrypoint(args: tuple[str, ...]) -> tuple[str, ...]:
+    if args[0] in ("python", "bash", "sh", "node"):
+        return args[:3] if args[1:2] in (("-m",), ("-c",)) else args[:2]
+    return args[:1]
+
+
 def _trial_contract(raw: dict[str, Any], cmd: list[str], splits: dict[str, Any]) -> dict[str, Any]:
     # The full command may also run Test. Never use it for an inner trial.
     trial = raw.get("trial_cmd") or splits.get("valid")
@@ -250,7 +276,23 @@ def _trial_contract(raw: dict[str, Any], cmd: list[str], splits: dict[str, Any])
         raise ValueError("The combined three-split evaluator cannot serve as trial_cmd")
     if trial == splits.get("test") and not any("{split}" in t for t in trial):
         raise ValueError("trial_cmd cannot use the Test command")
-    return {"trial_cmd": trial, "trial_split": split}
+    train = raw.get("train_cmd") or splits.get("train")
+    if not train and any("{split}" in arg for arg in cmd) and split == "valid":
+        train = cmd
+    if train and (not isinstance(train, list) or not all(isinstance(a, str) and a.strip() for a in train)):
+        raise ValueError("train_cmd must be a Train-only argv")
+    allowed = {"trial_cmd": trial, "trial_split": split, "train_cmd": train or []}
+    # Compare rendered argv as well as templates. In particular, a hardcoded --split test
+    # must not masquerade as a separate validation entry for a {split} evaluator.
+    formal_test = splits.get("test") or cmd
+    test_args = [a.replace("{split}", "test") for a in formal_test]
+    for name, args in ((split, trial), ("train", train or [])):
+        rendered = [a.replace("{split}", name) for a in args]
+        if rendered and (rendered == test_args or _requests_test(rendered)):
+            raise ValueError(f"{name} cannot invoke the Test or combined command")
+    if train and [a.replace("{split}", "train") for a in train] == [a.replace("{split}", split) for a in trial]:
+        raise ValueError("Use distinct Train and validation commands")
+    return allowed
 
 
 def _scout_contract(raw: Any, cfg: Mapping[str, Any], project: Path) -> dict[str, Any]:
@@ -413,6 +455,42 @@ class Xai(Method):
 
     protected_path_inputs = ("eval_dir",)
 
+    def adapt_watch_argv(
+        self, argv: list[str], *, task_name: str, meta: Mapping[str, Any], work_dir: Path, cwd: Path
+    ) -> list[str]:
+        """Recognize Scout's native commands and use the same measured path as explicit trials."""
+        path = work_dir / "commons/trial_spec.json"
+        if not path.is_file():
+            return argv
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        runner = Path(__file__).resolve().parent / "scripts/run_eval.py"
+        actual = _command_key(argv, cwd)
+        entry = _entrypoint(actual)
+        if str(runner) in entry:
+            if any(a.split("=")[0] == "--spec" for a in argv):
+                raise ValueError("Formal Test evaluation is reserved for scheduled scripts")
+            return argv
+        registered = [spec.get("eval_cmd"), *spec.get("split_eval_cmds", {}).values()]
+        for name, cmd in (("train", spec.get("train_cmd")), (spec["trial_split"], spec["trial_cmd"])):
+            if not cmd:
+                continue
+            registered.append(cmd)
+            rendered = [arg.replace("{split}", name).replace("{worktree}", str(cwd)) for arg in cmd]
+            if actual == _command_key(rendered, cwd) and task_name == "explore":
+                return [
+                    "$GROVE_PYTHON",
+                    str(runner),
+                    "--trial",
+                    meta["cand"],
+                    "--split",
+                    name,
+                    "--change",
+                    f"Native {name} evaluation",
+                ]
+        if any(entry == _entrypoint(_command_key(cmd, cwd)) for cmd in registered if cmd):
+            raise ValueError("Use the registered Train or Valid command. Test requires formal evaluation.")
+        return argv
+
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         if isinstance(event, Started):
             ctx.state.clear()
@@ -500,6 +578,9 @@ class Xai(Method):
                     for key in (
                         "trial_cmd",
                         "trial_split",
+                        "train_cmd",
+                        "eval_cmd",
+                        "split_eval_cmds",
                         "primary_metric",
                         "primary_direction",
                         "metric_scale",
@@ -576,7 +657,7 @@ class Xai(Method):
         cand.pop("trial_summary", None)
         history = ev.json("trials.json", default={})
         if isinstance(history, Mapping) and history.get("task_id") == ev.task.id:
-            keys = ("split", "metric", "best", "best_trial", "count")
+            keys = ("split", "metric", "best", "best_trial", "count", "train_count", "valid_count")
             cand["trial_summary"] = {k: history.get(k) for k in keys}
         if isinstance(ev, TaskFailed):
             cand["stage"] = "failed"

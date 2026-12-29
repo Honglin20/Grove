@@ -6,7 +6,7 @@ run:
       - evaluate.py
 inputs:
   goal: "剖析 2D 无线资源网格导频与数据信号结构，找到在 Train/Valid/Test（尤其分布外高信噪比与快变 Test 集）上大幅超越参考神经网络的 100% 纯白盒算法"
-  eval_cmd: ["$GROVE_PYTHON", "evaluate.py", "--out", "{out_json}"]
+  eval_cmd: ["$GROVE_PYTHON", "evaluate.py", "--split", "{split}"]
   primary_metric: "nmse"
   primary_direction: "min"
   references_policy: "gated"

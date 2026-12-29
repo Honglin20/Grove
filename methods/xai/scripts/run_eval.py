@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -689,9 +689,11 @@ def _restore(history: dict[str, Any], paths: list[str]) -> dict[str, Any]:
 def _measure_trial(spec: dict[str, Any], directory: Path) -> float:
     # Never substitute the combined evaluation command here, even if it emits a Valid key.
     metric = spec["primary_metric"]
-    cmd = [arg.replace("{split}", spec["trial_split"]) for arg in spec["trial_cmd"]]
+    split = spec["trial_split"]
+    key = "train" if split == "train" else "valid"
+    cmd = [arg.replace("{split}", split) for arg in spec["trial_cmd"]]
     error, values, _, _ = _execute_multi_split(
-        {"valid": cmd},
+        {key: cmd},
         split_tag=spec["trial_split"],
         worktree=Path.cwd(),
         out_dir=directory,
@@ -699,9 +701,9 @@ def _measure_trial(spec: dict[str, Any], directory: Path) -> float:
         primary_metric=metric,
         base_pm=_base_metric_name(metric),
     )
-    if error or values["valid"] is None:
+    if error or values[key] is None:
         raise ValueError(error or "No trial metric returned")
-    return values["valid"]
+    return values[key]
 
 
 def _record_score(history: dict[str, Any], row: dict[str, Any], value: float, spec: dict[str, Any]) -> None:
@@ -709,6 +711,9 @@ def _record_score(history: dict[str, Any], row: dict[str, Any], value: float, sp
     history["scale"] = scale
     score = value if scale == "generic" else _to_db(value, scale)
     history["unit"] = "" if scale == "generic" else "dB"
+    if row.get("split") == "train":
+        row.update(raw=value, score=score, review=False)
+        return
     prior = history["best"]
     sign = 1 if history["direction"] == "max" else -1
     gain = None if prior is None else sign * (score - prior)
@@ -719,10 +724,12 @@ def _record_score(history: dict[str, Any], row: dict[str, Any], value: float, sp
     stagnant = gain is not None and (gain <= 0 if scale == "generic" else gain < spec["min_gain_db"])
     history["stagnant"] = history.get("stagnant", 0) + 1 if stagnant else 0
     row.update(raw=value, score=score, gain=gain, best=history["best"])
-    row["review"] = history["stagnant"] >= 2 or row["trial"] % spec["review_every"] == 0
+    row["review"] = history["stagnant"] >= 2 or history.get("valid_count", row["trial"]) % spec["review_every"] == 0
 
 
-def _run_trial(args: argparse.Namespace, work: Path, task: Path, cid: str) -> dict[str, Any]:
+def _run_trial(
+    args: argparse.Namespace, work: Path, task: Path, cid: str, measure: Callable[[], float] | None = None
+) -> dict[str, Any]:
     spec = json.loads((work / "commons/trial_spec.json").read_text(encoding="utf-8"))
     path = work / "trials" / f"{cid}.json"
     local = task / "trials.json"
@@ -740,18 +747,39 @@ def _run_trial(args: argparse.Namespace, work: Path, task: Path, cid: str) -> di
     paths = spec["editable_paths"]
     if args.restore_best:
         return _restore(history, paths)
+    split = args.split or spec["trial_split"]
+    if split not in ("train", spec["trial_split"]) or split not in ("train", "valid", "train_holdout"):
+        raise ValueError("Only Train and the registered validation split are allowed")
+    if split == "train" and not measure:
+        if not spec.get("train_cmd"):
+            raise ValueError("Scout must register a Train-only command")
+        spec.update(trial_cmd=spec["train_cmd"], trial_split="train")
     if not args.change.strip():
         raise ValueError("Describe the experiment with --change")
     start = time.monotonic()
     number = len(history["rows"]) + 1
-    row = {"trial": number, "change": args.change[:300], "reason": args.reason[:800], "tree": _snapshot(paths)}
+    history.setdefault("train_count", 0)
+    history.setdefault("valid_count", number - 1)
+    history["train_count" if split == "train" else "valid_count"] += 1
+    row = {
+        "trial": number,
+        "split": split,
+        "change": args.change[:300],
+        "reason": args.reason[:800],
+        "tree": _snapshot(paths),
+    }
     try:
-        with tempfile.TemporaryDirectory(dir=task) as tmp:
-            value = _measure_trial(spec, Path(tmp))
+        if measure:
+            value = float(measure())
+            if not math.isfinite(value):
+                raise ValueError("Non-finite trial score")
+        else:
+            with tempfile.TemporaryDirectory(dir=task) as tmp:
+                value = _measure_trial(spec, Path(tmp))
         if row["tree"] != _snapshot(paths):
             raise ValueError("Editable code changed during measurement")
         _record_score(history, row, value, spec)
-    except (ValueError, OSError) as exc:
+    except Exception as exc:
         row["error"] = str(exc)[:500]
     row["seconds"] = round(time.monotonic() - start, 3)
     history["rows"].append(row)
@@ -781,6 +809,12 @@ def _trial(args: argparse.Namespace) -> dict[str, Any]:
     assignment = f"## Your Candidate Assignment: `{cid}`"
     if assignment not in (task / "order.md").read_text(encoding="utf-8"):
         raise ValueError("Candidate does not match the current order")
+    return _locked_trial(args, work, task, cid)
+
+
+def _locked_trial(
+    args: argparse.Namespace, work: Path, task: Path, cid: str, measure: Callable[[], float] | None = None
+) -> dict[str, Any]:
     directory = work / "trials"
     directory.mkdir(exist_ok=True)
     lock = directory / f"{cid}.lock"
@@ -793,7 +827,38 @@ def _trial(args: argparse.Namespace) -> dict[str, Any]:
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _run_trial(args, work, task, cid)
+        return _run_trial(args, work, task, cid, measure)
+
+
+def _native_assignment() -> tuple[Path, Path, str] | None:
+    # Grove's isolated checkout is <project>/.grove/wt/<run>/<task>.
+    root = Path.cwd()
+    if root.parent.parent.name != "wt" or root.parent.parent.parent.name != ".grove":
+        return None
+    run = root.parent.parent.parent / "runs" / root.parent.name
+    work, task = run / "work", run / "tasks" / root.name
+    order = task / "order.md"
+    if not order.is_file() or not (work / "commons/trial_spec.json").is_file():
+        return None
+    match = re.search(r"^## Your Candidate Assignment: `(C[0-9]+)`", order.read_text(encoding="utf-8"), re.M)
+    return (work, task, match[1]) if match else None
+
+
+def native_evaluation(split: str, measure: Callable[[], float]) -> float:
+    """Optional project-side hook. Call before opening the dataset in a Python entrypoint."""
+    assignment = _native_assignment()
+    if not assignment:
+        return measure()
+    work, task, cid = assignment
+    if split not in ("train", "valid", "train_holdout"):
+        raise ValueError("Explorer cannot evaluate Test or combined splits")
+    if os.environ.get("XAI_EVAL_SPLIT") == split and os.environ.get("GROVE_TASK_DIR") == str(task):
+        return measure()  # The outer runner owns the record.
+    args = argparse.Namespace(restore_best=None, split=split, change=f"Native {split} evaluation", reason="")
+    result = _locked_trial(args, work, task, cid, measure)
+    if not result["ok"]:
+        raise ValueError(result["error"])
+    return result["raw"]
 
 
 def main() -> int:
@@ -802,6 +867,7 @@ def main() -> int:
     mode.add_argument("--spec", help="Path to a formal three-split eval_spec.json")
     mode.add_argument("--trial", metavar="CANDIDATE")
     mode.add_argument("--restore-best", metavar="CANDIDATE")
+    ap.add_argument("--split", choices=("train", "valid", "train_holdout"))
     ap.add_argument("--change", default="")
     ap.add_argument("--reason", default="")
     ap.add_argument("--out", default="", help="Path to write evaluation output JSON")
@@ -816,6 +882,13 @@ def main() -> int:
         _emit_output(result, args.out)
         return 0 if result["ok"] else 1
 
+    if _native_assignment():
+        ap.error("Explorer cannot run formal Test evaluation")
+    task_dir = os.environ.get("GROVE_TASK_DIR")
+    if task_dir:
+        order = Path(task_dir) / "order.md"
+        if order.is_file() and "## Your Candidate Assignment:" in order.read_text(encoding="utf-8"):
+            ap.error("Explorer cannot run formal Test evaluation")
     spec, spec_err = _load_spec(args.spec)
     if spec_err:
         _emit_output(

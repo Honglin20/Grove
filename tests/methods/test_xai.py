@@ -506,6 +506,19 @@ def _exercise_live_trials(engine, run_id, tid, run_dir, wdir, code):
         ledger = json.loads((run_dir / "work/commons/ledger.json").read_text(encoding="utf-8"))
         assert ledger["nodes"]["C002"]["stage"] == "coding" and not ledger["critic_runs"]
     assert report["rows"][1]["gain"] < 0 and report["rows"][2]["review"]
+    native = ["$GROVE_PYTHON", "evaluate.py"]
+    for split in ("train", "valid", "train"):
+        job = engine.watch_subprocess(run_id, tid, argv=[*native, f"--split={split}"], timeout=35)
+        assert job["terminal"], job
+    for blocked in ([*native, "--split", "test"], native, [*argv, "--spec", "fake.json"]):
+        with pytest.raises(ValueError, match="Test"):
+            engine.watch_subprocess(run_id, tid, argv=blocked, timeout=5)
+    report = json.loads(trials.read_text(encoding="utf-8"))
+    assert (report["train_count"], report["valid_count"], report["count"]) == (2, 5, 7), report
+    assert all(row.get("score") is not None for row in report["rows"])
+    assert "best" not in report["rows"][-1] and report["best_trial"] == 1
+    panels = load_node_panels(run_dir, "C002")
+    assert not panels["issues"] and "Train 实测" in panels["panels"][0]["html"]
     job = engine.watch_subprocess(run_id, tid, argv=[*argv, "--restore-best", "C002"], timeout=20)
     assert job["terminal"] and model.read_text(encoding="utf-8") == code, job
 
@@ -579,8 +592,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                 (tdir / "contract.json").write_text(
                     json.dumps(
                         {
-                            "eval_cmd": ["$GROVE_PYTHON", "evaluate.py", "--out", "{out_json}"],
-                            "trial_cmd": ["$GROVE_PYTHON", "evaluate.py", "--valid-only"],
+                            "eval_cmd": ["$GROVE_PYTHON", "evaluate.py", "--split", "{split}"],
                             "mechanisms": ["local interpolation"],
                             "primary_metric": "nmse",
                             "primary_direction": "min",
@@ -625,8 +637,8 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                 if "Epistemology Track: `open_literature`" in order_md or "### Mode: `paradigm_leap`" in order_md:
                     assert "references" in order_md
                     seen_open_lit_with_refs = True
-                if "Test=" in order_md:
-                    seen_test_visible_in_brief = True
+                assert "Test=" not in order_md and "ΔTest_vs_M000" not in order_md
+                assert "--split" in order_md and "train" in order_md
 
                 # Submit an illegal implementation once to exercise repair and a fresh review.
                 if not injected_blackbox_once:
@@ -790,7 +802,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     assert micro["basin_exhausted"] != micro["allow_deepen"]
     assert micro["checklist_passed"] == 3 and micro["n_white_params"] == 1
     assert micro["mechanisms"] == _review()["mechanisms"]
-    assert state["candidates"]["C002"]["trial_summary"]["count"] == 4
+    assert state["candidates"]["C002"]["trial_summary"]["count"] == 7
     assert m0["stage"] == "done" and all(m0["splits"][sp]["raw"] is not None for sp in st_mod.SPLIT_NAMES)
     assert champ is not None and champ["is_pure_whitebox"] is True
     assert champ["test_metric"] < m0["test_metric"] * 0.15  # > +8 dB improvement on authoritative Test split!
@@ -823,7 +835,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
 
     WebExporter().export_run_archive(run_dir)
     html = (run_dir / "run-page.html").read_text(encoding="utf-8")
-    assert "trial-curve" in html and "controlled test 4" in html
+    assert "trial-curve" in html and "controlled test 4" in html and "Train 实测" in html
     assert "xai-nmse-progress" in html
     assert "Test" in html and "Valid" in html and "Train" in html
 
@@ -898,7 +910,12 @@ def test_trial_command_must_not_fall_back_to_combined_or_test():
         f._trial_contract({"trial_cmd": ["test"]}, ["all"], {"test": ["test"]})
     assert f._trial_contract({}, ["eval", "{split}"], {})["trial_cmd"] == ["eval", "{split}"]
     trial = {"trial_split": "train_holdout", "trial_cmd": ["holdout"]}
-    assert f._trial_contract(trial, ["all"], {}) == trial
+    assert f._trial_contract(trial, ["all"], {}) == {**trial, "train_cmd": []}
+    unified = ["$GROVE_PYTHON", "evaluate.py", "--split", "{split}"]
+    assert f._trial_contract({}, unified, {})["train_cmd"] == unified
+    for role in ("train_cmd", "trial_cmd"):
+        with pytest.raises(ValueError, match="Test"):
+            f._trial_contract({role: [*unified[:-1], "test"]}, unified, {})
 
 
 def test_critic_can_exceed_advisory_limit_but_not_borrow_an_occupied_parent(tmp_path):
@@ -983,3 +1000,81 @@ def test_trial_repeated_reviews_never_stop_an_improving_max_metric():
         history["rows"].append(row)
     assert history["best_trial"] == 7 and history["best"] == 6
     assert [r["trial"] for r in history["rows"] if r["review"]] == [2, 4, 6]
+
+
+def test_native_hook_records_only_its_own_worktree_and_never_opens_test(tmp_path, monkeypatch):
+    harness = _load_xai_sub("scripts.run_eval")
+    assert harness.native_evaluation("train", lambda: 2.0) == 2.0
+    root = tmp_path / ".grove"
+    run = root / "runs/r-1"
+    work = run / "work"
+    task = run / "tasks/t-0003"
+    wt = root / "wt/r-1/t-0003"
+    (work / "commons").mkdir(parents=True)
+    task.mkdir(parents=True)
+    wt.mkdir(parents=True)
+    (task / "order.md").write_text("## Your Candidate Assignment: `C007`", encoding="utf-8")
+    spec = {
+        "trial_split": "valid",
+        "editable_paths": ["model.py"],
+        "primary_metric": "loss",
+        "primary_direction": "min",
+        "metric_scale": "generic",
+        "review_every": 2,
+        "min_gain_db": 0.1,
+    }
+    (work / "commons/trial_spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    (work / "commons/ledger.json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(wt)
+    subprocess.run(["git", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "xai@grove.local"], check=True)
+    subprocess.run(["git", "config", "user.name", "XAI Test"], check=True)
+    (wt / "model.py").write_text("value = 3", encoding="utf-8")
+    entry = wt / "score.py"
+    entry.write_text(
+        f"import sys\nsys.path.insert(0, {str(XAI_DIR / 'scripts')!r})\n"
+        "from run_eval import native_evaluation\n"
+        "def score():\n"
+        "    with open('opened', 'a') as f: f.write(sys.argv[1] + '\\n')\n"
+        "    return float(sys.argv[2])\n"
+        "print(native_evaluation(sys.argv[1], score))\n",
+        encoding="utf-8",
+    )
+    _git_commit_all(wt, "test evaluation entrypoint")
+    denied = subprocess.run([sys.executable, "score.py", "test", "0"], check=False, capture_output=True, text=True)
+    assert denied.returncode and "cannot evaluate Test" in denied.stderr and not Path("opened").exists()
+    for split, value in (("train", 0.001), ("valid", 3), ("train", 0.002), ("valid", 1)):
+        result = subprocess.run([sys.executable, "score.py", split, str(value)], check=True, capture_output=True)
+        assert float(result.stdout) == value
+    with pytest.raises(ValueError, match="Non-finite"):
+        harness.native_evaluation("train", lambda: float("nan"))
+    monkeypatch.setenv("GROVE_TASK_DIR", str(task))
+    monkeypatch.setenv("XAI_EVAL_SPLIT", "valid")
+    assert harness.native_evaluation("valid", lambda: 2) == 2
+    history = json.loads((work / "trials/C007.json").read_text(encoding="utf-8"))
+    assert history["count"] == 5 and history["train_count"] == 3 and history["valid_count"] == 2
+    assert history["best"] == 1 and history["best_trial"] == 4
+    assert [row.get("review") for row in history["rows"][:4]] == [False, False, False, True]
+    assert history["rows"][-1]["error"]
+
+
+def test_scout_registered_commands_are_scoped_to_the_entrypoint(tmp_path):
+    flow = _load_xai_sub("flow")
+    entry = ["$GROVE_PYTHON", "score.py", "--split", "{split}"]
+    spec = flow._trial_contract({}, entry, {})
+    (tmp_path / "commons").mkdir()
+    (tmp_path / "commons/trial_spec.json").write_text(json.dumps(spec), encoding="utf-8")
+
+    def route(argv):
+        return flow.Xai().adapt_watch_argv(
+            argv, task_name="explore", meta={"cand": "C009"}, work_dir=tmp_path, cwd=tmp_path
+        )
+
+    other = ["python", "diagnose.py", "--split", "train"]
+    assert route(other) == other
+    for split in ("train", "valid"):
+        routed = route(["python", "./score.py", "--split", split])
+        assert routed[2:6] == ["--trial", "C009", "--split", split]
+    for opts in (["--split=test"], ["--split", "test"], [], ["--invalid"]):
+        with pytest.raises(ValueError, match="Test"):
+            route(["python", str(tmp_path / "score.py"), *opts])
