@@ -13,12 +13,22 @@ from typing import Any
 
 import yaml
 
-from grove.spec import parse_duration_seconds
+from grove.spec import MAX_WAIT_SECONDS, parse_duration_seconds
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 _ALLOWED_GROVE_TOP_KEYS: frozenset[str] = frozenset({"method", "run", "inputs", "output"})
 _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
-    {"max_parallel", "seed", "resources", "workspace", "budget", "dataset", "agent_idle_timeout", "baseline"}
+    {
+        "max_parallel",
+        "seed",
+        "resources",
+        "workspace",
+        "budget",
+        "dataset",
+        "agent_idle_timeout",
+        "patrol_interval",
+        "baseline",
+    }
 )
 _ALLOWED_WORKSPACE_KEYS: frozenset[str] = frozenset(
     {"mounts", "env", "python_editable_redirect", "protected_paths", "hidden_paths"}
@@ -91,6 +101,7 @@ class ProjectConfig:
     dataset: Mapping[str, Any] = field(default_factory=dict)
     baseline: Mapping[str, Any] = field(default_factory=dict)
     agent_idle_timeout: str | float | None = None
+    patrol_interval: str | float | None = None
     raw_inputs: Mapping[str, Any] = field(default_factory=dict)
     # What the project's jobs print as progress and as readings (``grove.yml`` ``output:``), as declared
     output: Mapping[str, Any] = field(default_factory=dict)
@@ -111,6 +122,8 @@ class ProjectConfig:
             run_section["baseline"] = copy.deepcopy(dict(self.baseline))
         if self.agent_idle_timeout is not None:
             run_section["agent_idle_timeout"] = self.agent_idle_timeout
+        if self.patrol_interval is not None:
+            run_section["patrol_interval"] = self.patrol_interval
         out: dict[str, Any] = {
             "project_dir": str(self.project_dir),
             "method": self.method_ref,
@@ -235,6 +248,29 @@ def _validate_baseline_section(raw_baseline: Any) -> dict[str, Any]:
     return validate_baseline_config(raw_baseline)
 
 
+def _validate_optional_run_durations(run_raw: Mapping[str, Any]) -> tuple[Any, Any]:
+    agent_idle_raw = run_raw.get("agent_idle_timeout")
+    if agent_idle_raw is not None:
+        if isinstance(agent_idle_raw, bool):
+            raise ValueError(f"grove.yml run.agent_idle_timeout must be a duration or 0, got {agent_idle_raw!r}")
+        if not (isinstance(agent_idle_raw, (int, float)) and float(agent_idle_raw) == 0.0):
+            parse_duration_seconds(agent_idle_raw)
+
+    patrol_raw = run_raw.get("patrol_interval")
+    if patrol_raw is not None:
+        if isinstance(patrol_raw, bool):
+            raise ValueError(f"grove.yml run.patrol_interval must be a positive duration, got {patrol_raw!r}")
+        try:
+            patrol_sec = parse_duration_seconds(patrol_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid grove.yml run.patrol_interval {patrol_raw!r}: {exc}") from exc
+        if patrol_sec > float(MAX_WAIT_SECONDS):
+            raise ValueError(
+                f"grove.yml run.patrol_interval must be <= {MAX_WAIT_SECONDS}s (20m), got {patrol_raw!r}"
+            )
+    return agent_idle_raw, patrol_raw
+
+
 def load_project_config(project_dir: Path) -> ProjectConfig:
     """Read and validate ``<project_dir>/grove.yml`` (Spec v3.2 §3.5)."""
     resolved_proj = Path(project_dir).resolve()
@@ -282,12 +318,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         parse_dataset_config(run_raw["dataset"])
         cleaned_dataset = copy.deepcopy(dict(run_raw["dataset"]))
 
-    agent_idle_raw = run_raw.get("agent_idle_timeout")
-    if agent_idle_raw is not None:
-        if isinstance(agent_idle_raw, bool):
-            raise ValueError(f"grove.yml run.agent_idle_timeout must be a duration or 0, got {agent_idle_raw!r}")
-        if not (isinstance(agent_idle_raw, (int, float)) and float(agent_idle_raw) == 0.0):
-            parse_duration_seconds(agent_idle_raw)
+    agent_idle_raw, patrol_raw = _validate_optional_run_durations(run_raw)
 
     inputs_raw = raw.get("inputs") or {}
     if not isinstance(inputs_raw, Mapping):
@@ -307,6 +338,7 @@ def load_project_config(project_dir: Path) -> ProjectConfig:
         dataset=MappingProxyType(cleaned_dataset),
         baseline=MappingProxyType(cleaned_baseline),
         agent_idle_timeout=agent_idle_raw,
+        patrol_interval=patrol_raw,
         raw_inputs=MappingProxyType(copy.deepcopy(dict(inputs_raw))),
         output=MappingProxyType(cleaned_output),
         max_parallel_explicit="max_parallel" in run_raw,

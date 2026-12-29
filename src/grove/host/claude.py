@@ -37,17 +37,19 @@ _REQUIRED_PERMISSIONS: tuple[str, ...] = (
     "mcp__grove__*",
     "Skill(grove)",
     "Agent(grove-*)",
+    "Bash(* -m grove wait *)",
+    "Bash(grove wait *)",
 )
 
 # Match all tools while a run is active (.grove/guard.on fast-paths before Python starts when idle):
 # - Subagents refresh their liveness heartbeat on any tool (Read/Bash/WebFetch/MCP/etc.) and get fenced
 #   if their dispatch was reclaimed.
-# - Main sessions record their session_id as the run driver on grove_start/grove_next/grove_wait.
+# - Main sessions record their session_id as the run driver and auto-approve safe background grove wait patrols.
 _PRETOOLUSE_MATCHER = ""
 
 # Active Grove hooks installed into Claude Code / CAC settings.json:
-# - PreToolUse: driver registration, subagent order.md binding, heartbeat, fencing, and Layer-1 guard
-# - Stop: prevents the driving session from going idle while a run is running/stalled
+# - PreToolUse: driver registration, safe patrol launch tracking, subagent order.md binding, heartbeat, and guard
+# - Stop: releases idle turn for smooth user chat once background patrol is live; blocks unmonitored stops
 # - SubagentStop: enforces grove_done and reclaims abnormally exiting subagents in 0s
 _INSTALLED_HOOK_SPECS: tuple[tuple[str, str], ...] = (
     ("PreToolUse", _PRETOOLUSE_MATCHER),

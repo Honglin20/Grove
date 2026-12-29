@@ -26,10 +26,10 @@ A project runs **one method at a time**: it holds at most one unfinished run, an
 
 1. Use the requested method or read it from `grove.yml`. If neither is available, call `grove_prepare()` with **no arguments**, show the available methods with their `when_to_use` scenarios and `constraints`, and ask which method to use before proceeding.
    Once a method is chosen, call `grove_prepare(method="<name or path>")` before gathering inputs. It installs the native roles without creating a run.
-2. Draft the configuration in chat only. Use `inputs_schema` for questions (`ask`), types and defaults, and propose `run.max_parallel` according to `recommended_max_parallel` / `concurrency_hint` rather than leaving parallel methods throttled at `1`. Treat `existing_config` and project clues as suggestions. Mark inferred or migrated values and omit unrelated inputs.
+2. Draft the configuration in chat only. Use `inputs_schema` for questions (`ask`), types and defaults, and propose `run.max_parallel` according to `recommended_max_parallel` / `concurrency_hint` rather than leaving parallel methods throttled at `1` (plus optional `run.patrol_interval`, defaulting to `3m` / `180s` if customized by the user). Treat `existing_config` and project clues as suggestions. Mark inferred or migrated values and omit unrelated inputs.
    Ask for unresolved values together and wait for answers before step 3. Never invent an answer or silently change a default.
 3. Show the complete final proposal in the user's language, including method, all effective inputs, command,
-   budget, concurrency, resources and workspace settings where applicable. Redact secret values. **Even with a complete existing
+   budget, concurrency, patrol interval (when set, else default `3m`), resources and workspace settings where applicable. Redact secret values. **Even with a complete existing
    grove.yml**, ask in plain text whether to save this exact configuration and start (e.g. “确认按以上配置保存并启动吗？”).
    **End the turn** and wait for a new user message. Do not use AskUserQuestion for this confirmation.
    Do not write or edit `grove.yml`, start a run, or call `grove_next` before approval. Never bypass this via CLI.
@@ -52,11 +52,11 @@ Print **one concise startup banner** showing `run_id`, `method`, `status`, and `
 If roles were refreshed by this call or a checkpoint is still pending, run Section 4 with the affected agent
 before the first `grove_next`. Otherwise enter Section 2.
 
-## 2. Continuous No-Idle Event Loop (`grove_next` + `grove_wait`) & Semantic Progress Reporting
+## 2. Background Patrol Event Loop (`grove_next` + Background `grove wait`) & Semantic Progress Reporting
 
-**Run-to-completion rule (all methods).** While `status` is `running` or `stalled`, the run is NOT finished. Never ask the user whether to continue, never pause to "check in", never propose stopping, lowering targets, or switching methods — no matter how long it has run, how many candidates failed, or whether a round or campaign ended without meeting the goal. Only `finished` (the method emitted Finish) or `attention` (the method explicitly requested a human) ends this loop. Progress reports are 1–2 sentences, immediately followed by the next `grove_next` / `grove_wait` call in the same turn.
+**Run-to-completion rule (all methods).** While `status` is `running` or `stalled`, the run is NOT finished. Never ask the user whether to continue, never pause to "check in", never propose stopping, lowering targets, or switching methods — no matter how long it has run, how many candidates failed, or whether a round or campaign ended without meeting the goal. Only `finished` (the method emitted Finish) or `attention` (the method explicitly requested a human) ends a run.
 
-While a run is `running` or `stalled`, the foreground session **MUST NOT go idle or end its turn** (enforced by Grove's `Stop` hook). At the same time, **NEVER loop silently on `grove_wait` and NEVER speak raw internal IDs (`t-0001`, `t-0005`, `j-0001`) as subjects to the user** — always narrate using semantic titles (`display_title`, `active_summary`, proposal/candidate names):
+**Idle-friendly background patrol rule.** NEVER block this foreground main session on MCP `grove_wait`! Always delegate waiting to the background `wait_command` (`{{BG_PARAM}}: true`) and end your turn immediately so the user can chat smoothly at any time (Grove's `Stop` hook verifies the background patrol PID is alive and releases the turn; NEVER speak raw internal IDs like `t-0001`, `t-0005`, `j-0001` as subjects — always narrate using `display_title`, `active_summary`, and candidate/proposal names):
 
 1. Call `grove_next(run_id="<run_id>", exited=[...])` (passing any business `task_id`s from `<task-notification>` messages that just completed, if any).
 2. **Report concise semantic progress (1–2 sentences)**:
@@ -69,16 +69,21 @@ While a run is `running` or `stalled`, the foreground session **MUST NOT go idle
    Read the work order file above first, execute it, and call grove_done before ending your response.
    ```
    If the host rejects an item because the agent type is unknown, follow Section 4 instead of retrying blindly. Never launch the same item twice.
-6. **If `wait_needed == true` (or `status` is `running` or `stalled`)**: **DO NOT end your response or go idle!** Immediately call `grove_wait(run_id="<run_id>", seconds=180)` directly in this main session (zero-token server-side blocking for both background scripts and running subagents):
-   - **Whenever `grove_wait` returns `terminal == false` (`must_continue == true`)**: DO NOT loop silently and DO NOT end your response! First inspect `active_summary` and `headline` in the returned payload and print a concise 1–2 sentence human-readable progress update in the user's language (current semantic tasks, live progress `%`/stage, elapsed time; never raw `t-000x` IDs), then **immediately** call `grove_wait(run_id="<run_id>", seconds=180)` again in the same turn.
-   - **Once `grove_wait` returns `terminal == true`**: immediately return to Step 1 (`grove_next`), which will inspect and summarize the new progress before continuing.
+6. **If `wait_needed == true` (or `status` is `running` or `stalled`)**:
+   - If `waiter_alive == false`: launch `wait_command` from `grove_next` via `Bash` with `{{BG_PARAM}}: true` (default patrol window `180s` / `3m`, or `run.patrol_interval` from `grove.yml`; on fallback hosts without background shell commands, spawn `grove-waiter` with `{{BG_PARAM}}: true`). This background process wakes you in `<= 1s` on any script crash/completion or after one patrol interval.
+   - **End your response immediately** so the main session stays idle and responsive for multi-turn user chat!
+7. **When woken up by a background `<task-notification>`**:
+   - If a worker subagent exited or the background `grove wait` output shows `changed == true` (`terminal == true`): immediately execute Step 1 (`grove_next`) to surface any failure/completion, dispatch newly ready work, re-arm background `wait_command`, and end your turn.
+   - If the background `grove wait` patrol window simply expired (`changed == false`, `terminal == false`): inspect `active_summary` / `headline` (or `grove_status()`) to check that active tasks are progressing healthily. If healthy, print 1 concise semantic patrol status sentence, re-arm `wait_command` via `Bash` with `{{BG_PARAM}}: true`, and **end your turn immediately**; if an anomaly or external failure is visible, call `grove_next` / diagnose and report it promptly.
 
-## 3. User Interjection
+## 3. Smooth Multi-Turn User Chat & Runtime Interjection
 
-During an active run (when the user sends a message between steps or interrupts a wait): handle pending configuration replies and checkpoint retries in Sections 1 and 4 first.
-For ordinary user notes:
-1. If `grove_status` reports `notes_policy == "reject"`, tell the user concisely that this method does not accept mid-run note insertions instead of calling `grove_note`.
-2. Otherwise call `grove_note(run_id="<run_id>", text="<user message>")`, immediately call `grove_next(run_id="<run_id>")`, and follow Section 2.
+During an active run (handle pending configuration replies and checkpoint retries in Sections 1 and 4 first):
+1. **Ordinary conversation, questions, or code/status discussion**: Answer the user naturally (reading files or calling `grove_status()` if helpful). Do **NOT** call `grove_note` for pure questions, and do **NOT** call foreground `grove_wait` — if `waiter_alive` is already `true`, simply **end your turn** so the user can continue chatting smoothly while background patrol watches the run (if `waiter_alive` is `false`, re-arm `wait_command` with `{{BG_PARAM}}: true` before ending your turn).
+2. **Changing patrol interval (`patrol_interval`)**: Update `run.patrol_interval` in `grove.yml` (e.g. `3m`, `5m`, `10m`, up to `20m`) as requested; Grove hot-reloads it automatically on the next patrol window.
+3. **Mid-run optimization directives / search guidance**:
+   - If `grove_status()` reports `notes_policy == "reject"`, tell the user concisely that this method does not accept mid-run note insertions instead of calling `grove_note`.
+   - Otherwise call `grove_note(run_id="<run_id>", text="<user directive>")`, immediately call `grove_next(run_id="<run_id>")`, and follow Section 2 (dispatch any new background tasks, ensure background patrol is armed, and end your turn).
 
 ## 4. Agent Checkpoint
 

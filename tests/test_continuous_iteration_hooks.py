@@ -542,3 +542,167 @@ def test_stop_hook_scopes_to_driver_session_and_honours_explicit_yield(tmp_path:
         rc_w, out_w, _ = execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=driver_stop)
         assert rc_w == 0 and json.loads(out_w)["decision"] == "block"
 
+
+def test_patrol_interval_config_default_custom_hot_reload_and_validation(tmp_path: Path) -> None:
+    import pytest
+
+    from grove.runtime.loader import load_project_config
+
+    proj = _write_two_stage_project(tmp_path / "proj", max_parallel=1)
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+
+    # 1. Default patrol_seconds is 180s (3 minutes) when run.patrol_interval is omitted.
+    step1 = engine.next_step(run_id)
+    assert step1["patrol_seconds"] == DEFAULT_WAIT_SECONDS == 180
+    assert "--seconds 180" in step1["wait_command"]
+    assert engine.get_status(run_id)["patrol_seconds"] == 180
+
+    # 2. Live-editing grove.yml run.patrol_interval hot-reloads on the very next status/step/Stop hook!
+    (proj / "grove.yml").write_text(
+        "method: ./loop_test\nrun:\n  max_parallel: 1\n  patrol_interval: 5m\ninputs: {}\n",
+        encoding="utf-8",
+    )
+    assert load_project_config(proj).patrol_interval == "5m"
+    assert engine.get_status(run_id)["patrol_seconds"] == 300
+    step_reload = engine.next_step(run_id)
+    assert step_reload["patrol_seconds"] == 300
+    assert "--seconds 300" in step_reload["wait_command"]
+
+    stop_payload = json.dumps({"session_id": "main-patrol", "cwd": str(proj)})
+    _, stop_out, _ = execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=stop_payload)
+    assert "seconds=300" in json.loads(stop_out)["reason"]
+    assert "--seconds 300" in json.loads(stop_out)["reason"]
+
+    # 3. Invalid patrol_interval values are rejected cleanly.
+    for bad_val in ("true", "0", "-10s", "25m"):
+        (proj / "grove.yml").write_text(
+            f"method: ./loop_test\nrun:\n  max_parallel: 1\n  patrol_interval: {bad_val}\ninputs: {{}}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="patrol_interval"):
+            load_project_config(proj)
+
+
+def test_pre_tool_use_auto_allows_safe_background_wait_and_rejects_shell_chaining(tmp_path: Path) -> None:
+    from grove.runtime.waiter import is_waiter_alive, parse_safe_wait_command
+
+    proj = _write_two_stage_project(tmp_path / "proj", max_parallel=1)
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    step = engine.next_step(run_id)
+    wait_cmd = step["wait_command"]
+    rdir = proj / ".grove" / "runs" / run_id
+
+    # Unsafe shell chaining or arbitrary env vars MUST NOT parse or auto-allow.
+    for unsafe_cmd in (
+        f"{wait_cmd}; echo injected",
+        f"{wait_cmd} && whoami",
+        f"{wait_cmd} | cat",
+        f"{wait_cmd} > /tmp/out",
+        f"LD_PRELOAD=/tmp/evil.so {wait_cmd}",
+        "python3 -m grove control --run-id " + run_id,
+    ):
+        assert parse_safe_wait_command(unsafe_cmd) is None
+        bad_payload = json.dumps(
+            {
+                "session_id": "driver-sec",
+                "tool_name": "Bash",
+                "tool_input": {"command": unsafe_cmd, "run_in_background": True},
+                "cwd": str(proj),
+            }
+        )
+        assert execute_hook_event(project_dir=proj, host="claude", event="PreToolUse", stdin_text=bad_payload) == (
+            0,
+            "",
+            "",
+        )
+        assert is_waiter_alive(rdir) is False
+
+    # Safe background grove wait command IS auto-allowed, records driver_session + launch grace, and lets Stop go idle!
+    good_payload = json.dumps(
+        {
+            "session_id": "driver-sec",
+            "tool_name": "Bash",
+            "tool_input": {"command": wait_cmd, "run_in_background": True},
+            "cwd": str(proj),
+        }
+    )
+    rc, out, err = execute_hook_event(project_dir=proj, host="claude", event="PreToolUse", stdin_text=good_payload)
+    assert rc == 0 and err == ""
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert is_waiter_alive(rdir) is True
+
+    stop_payload = json.dumps({"session_id": "driver-sec", "cwd": str(proj)})
+    assert execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=stop_payload) == (0, "", "")
+
+
+def test_real_background_wait_subprocess_allows_multi_turn_chat_and_wakes_fast_on_task_failure(
+    tmp_path: Path,
+) -> None:
+    import shlex
+    import subprocess
+
+    from grove.runtime.engine_mark import engine_of
+    from grove.runtime.waiter import build_wait_command, is_waiter_alive
+
+    proj = _write_two_stage_project(tmp_path / "proj", max_parallel=1)
+    engine = RuntimeEngine(proj)
+    run_id = engine.start_or_resume()["run_id"]
+    step = engine.next_step(run_id)
+    disp = step["dispatch"][0]
+    task_id = disp["task_id"]
+    rdir = proj / ".grove" / "runs" / run_id
+    assert engine_of(rdir)["pid"] == os.getpid()
+
+    # Spawn a real detached CLI `python -m grove wait` subprocess (just like Claude Code Bash run_in_background=True).
+    cmd_str = build_wait_command(proj, run_id, 30)
+    proc = subprocess.Popen(
+        shlex.split(cmd_str),
+        cwd=str(proj),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (rdir / "waiter.hb").is_file():
+            time.sleep(0.03)
+        assert (rdir / "waiter.hb").is_file()
+        assert is_waiter_alive(rdir) is True
+
+        # Multi-turn user chat: 6 consecutive Stop events MUST all succeed (0, "", "") without blocking on grove_wait!
+        stop_payload = json.dumps({"session_id": "chat-driver", "cwd": str(proj)})
+        for _ in range(6):
+            assert execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=stop_payload) == (
+                0,
+                "",
+                "",
+            )
+        assert not (proj / STOP_HOOK_STATE_FILE).exists()
+
+        # Simulate background task failing suddenly -> background `grove wait` subprocess wakes and exits in < 2.5s!
+        t0 = time.monotonic()
+        engine.complete_task(run_id, task_id, 1, status="failed", summary="simulated training crash")
+        stdout_text, stderr_text = proc.communicate(timeout=5.0)
+        elapsed = time.monotonic() - t0
+        assert proc.returncode == 0, stderr_text
+        assert elapsed < 2.5
+        assert json.loads(stdout_text.strip()) == {"changed": True, "terminal": True, "must_continue": False}
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+
+    # Once background patrol exited: waiter.hb is cleaned up, persistent MCP PID is restored in engine.json,
+    # and Stop hook blocks unmonitored idle until main session advances & re-arms patrol!
+    assert not (rdir / "waiter.hb").exists()
+    assert is_waiter_alive(rdir) is False
+    assert engine_of(rdir)["alive"] is True
+    assert engine_of(rdir)["pid"] == os.getpid()
+
+    rc_after, out_after, _ = execute_hook_event(project_dir=proj, host="claude", event="Stop", stdin_text=stop_payload)
+    assert rc_after == 0
+    assert json.loads(out_after)["decision"] == "block"
+
+

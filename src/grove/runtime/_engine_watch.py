@@ -28,7 +28,6 @@ from grove.runtime.store import SQLiteStore
 from grove.runtime.workspace import build_worktree_pythonpath
 from grove.spec import (
     ACTIVE_JOB_STATUSES,
-    DEFAULT_WAIT_SECONDS,
     DEFAULT_WATCH_TIMEOUT_SECONDS,
     MAX_WAIT_SECONDS,
     TERMINAL_RUN_STATUSES,
@@ -127,12 +126,17 @@ def wait_for_change(
     engine: Any,
     run_id: str,
     *,
-    seconds: int | float = DEFAULT_WAIT_SECONDS,
+    seconds: int | float | None = None,
 ) -> dict[str, Any]:
     """``grove_wait``: zero-token blocking monitor for script/agent progress or stall backoff wakeup."""
     from grove.runtime.driver import bump_driver_progress
+    from grove.runtime.waiter import (
+        build_wait_command,
+        clear_waiter_heartbeat,
+        resolve_patrol_seconds,
+        write_waiter_heartbeat,
+    )
 
-    clamped = min(max(0.05, float(seconds)), float(MAX_WAIT_SECONDS))
     rdir = engine.run_dir(run_id)
     bump_driver_progress(engine.project_dir, run_id)
 
@@ -140,8 +144,16 @@ def wait_for_change(
         initial_run = store.get_run(run_id)
         if initial_run is None:
             raise ValueError(f"Run {run_id!r} not found")
+        cfg = json.loads(initial_run.config_json or "{}")
+        target_seconds = (
+            float(resolve_patrol_seconds(cfg, project_dir=engine.project_dir))
+            if seconds is None
+            else float(seconds)
+        )
+        clamped = min(max(0.05, target_seconds), float(MAX_WAIT_SECONDS))
         if initial_run.status in TERMINAL_RUN_STATUSES or initial_run.status is RunStatus.ATTENTION:
             _set_waiter_lease(store, run_id, None)
+            clear_waiter_heartbeat(rdir)
             return WaitOutcome(changed=False, terminal=True).to_payload()
 
         initial_cursor = initial_run.event_cursor
@@ -150,6 +162,7 @@ def wait_for_change(
         }
         now = time.time()
         _set_waiter_lease(store, run_id, now + WAITER_HEARTBEAT_TTL_SECONDS)
+        my_pid, _ = write_waiter_heartbeat(rdir, seconds=clamped, now=now)
 
     deadline = time.monotonic() + clamped
     last_refresh_mono = time.monotonic()
@@ -162,7 +175,9 @@ def wait_for_change(
                     return outcome.to_payload()
                 now_mono = time.monotonic()
                 if (now_mono - last_refresh_mono) >= WAITER_HEARTBEAT_REFRESH_SECONDS:
-                    _set_waiter_lease(store, run_id, time.time() + WAITER_HEARTBEAT_TTL_SECONDS)
+                    now_wall = time.time()
+                    _set_waiter_lease(store, run_id, now_wall + WAITER_HEARTBEAT_TTL_SECONDS)
+                    write_waiter_heartbeat(rdir, seconds=clamped, now=now_wall)
                     last_refresh_mono = now_mono
 
             remaining = deadline - time.monotonic()
@@ -171,10 +186,12 @@ def wait_for_change(
 
                 summary_lines: list[str] = []
                 cur_headline: str | None = None
+                cur_cfg: Mapping[str, Any] = cfg
                 with run_lock(rdir), engine._open_store(run_id) as store:
                     cur_run = store.get_run(run_id)
                     if cur_run is not None:
                         cur_headline = cur_run.headline
+                        cur_cfg = json.loads(cur_run.config_json or "{}")
                         _, summary_lines = build_active_tasks_and_summary(
                             store=store,
                             project_dir=engine.project_dir,
@@ -183,17 +200,29 @@ def wait_for_change(
                             tasks=store.list_tasks(run_id, statuses=(TaskStatus.READY, TaskStatus.RUNNING)),
                             now=time.time(),
                         )
+                next_patrol = resolve_patrol_seconds(cur_cfg, project_dir=engine.project_dir)
+                wait_cmd = build_wait_command(engine.project_dir, run_id, next_patrol)
+                patrol_instruction = (
+                    "RUN STILL ACTIVE (patrol window expired without a state change). "
+                    "Inspect active_summary / headline to verify tasks are progressing healthily and print a concise "
+                    "1-sentence semantic progress summary (never raw task IDs like t-0001). "
+                    f"In a main session, re-arm background patrol via Bash(`{wait_cmd}`, run_in_background: true) "
+                    "and immediately end your turn so the session stays idle for user chat; inside a grove-waiter "
+                    f"subagent or fallback host, call grove_wait(run_id={run_id!r}, seconds={next_patrol}) again."
+                )
                 return WaitOutcome(
                     changed=False,
                     terminal=False,
                     active_summary=tuple(summary_lines),
                     headline=cur_headline,
+                    instruction=patrol_instruction,
                 ).to_payload()
             with cond:
                 cond.wait(timeout=min(WAITER_IDLE_RECONCILE_SECONDS, remaining))
     finally:
         with run_lock(rdir), engine._open_store(run_id) as store:
             _set_waiter_lease(store, run_id, None)
+            clear_waiter_heartbeat(rdir, pid=my_pid)
 
 
 def _build_watch_spec_from_request(req: WatchRequest) -> WatchSpec | None:

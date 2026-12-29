@@ -13,7 +13,6 @@ from typing import Any, Final
 from grove.host.files import read_json_object
 from grove.runtime.driver import read_driver_progress, read_driver_session
 from grove.spec import (
-    DEFAULT_WAIT_SECONDS,
     GUARD_SENTINEL_NAME,
     DispatchStatus,
     RunStatus,
@@ -155,9 +154,10 @@ def _record_stop_block_or_trip_breaker(
 
 
 def _clear_waiter_lease_on_active_run(project_dir: Path) -> None:
-    """Release ``waiter_lease_until`` on the active run when a ``grove-waiter`` subagent exits."""
+    """Release ``waiter_lease_until`` and ``waiter.hb`` on the active run when ``grove-waiter`` exits."""
     from grove.runtime.locks import run_lock
     from grove.runtime.store import SQLiteStore
+    from grove.runtime.waiter import clear_waiter_heartbeat
 
     found = _open_active_no_idle_run(project_dir)
     if found is None:
@@ -169,6 +169,7 @@ def _clear_waiter_lease_on_active_run(project_dir: Path) -> None:
             latest.waiter_lease_until = None
             latest.updated_at = time.time()
             store.update_run(latest)
+        clear_waiter_heartbeat(db_file.parent)
 
 
 def _find_subagent_binding(
@@ -265,6 +266,44 @@ def handle_subagent_stop_event(
     return (0, "", "")
 
 
+def _inspect_active_run_work(
+    project_dir: Path,
+    run_row: Any,
+    db_file: Path,
+) -> tuple[bool, int, int, int, int, int, str]:
+    """Return ``(has_dispatchable, ready_cnt, running_cnt, script_cnt, pending_cnt, patrol_s, wait_cmd)``."""
+    from grove.runtime.store import SQLiteStore
+    from grove.runtime.waiter import build_wait_command, resolve_patrol_seconds
+
+    with SQLiteStore(db_file) as store:
+        ready_agents = store.list_tasks(run_row.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))
+        running_agents = store.list_tasks(run_row.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,))
+        active_scripts = store.list_tasks(
+            run_row.run_id,
+            kind=TaskKind.SCRIPT,
+            statuses=(TaskStatus.READY, TaskStatus.RUNNING),
+        )
+        active_jobs = store.list_jobs(run_row.run_id, origin="script", active_only=True)
+        undelivered = store.list_undelivered_events(run_row.run_id)
+
+    has_unreconciled_exit = any(bool(j.exit_path) and Path(j.exit_path).is_file() for j in active_jobs)
+    cfg = json.loads(run_row.config_json or "{}")
+    max_parallel = int((cfg.get("run") or {}).get("max_parallel", 1))
+    patrol_s = resolve_patrol_seconds(cfg, project_dir=project_dir)
+    wait_cmd = build_wait_command(project_dir, run_row.run_id, patrol_s)
+    pending_cnt = len(undelivered) + (1 if has_unreconciled_exit else 0)
+    has_dispatchable = (bool(ready_agents) and len(running_agents) < max_parallel) or pending_cnt > 0
+    return (
+        has_dispatchable,
+        len(ready_agents),
+        len(running_agents),
+        len(active_scripts),
+        pending_cnt,
+        patrol_s,
+        wait_cmd,
+    )
+
+
 def handle_stop_event(
     *,
     project_dir: Path,
@@ -272,7 +311,7 @@ def handle_stop_event(
     load_binding_fn: Callable[[Path, str], dict[str, Any] | None],
     clear_bindings_fn: Callable[..., int],
 ) -> tuple[int, str, str]:
-    """Prevent the driving session from going idle while a Grove run is ``running`` or ``stalled``."""
+    """Allow the driving session to go idle for chat once a background patrol waiter is verified live."""
     # Defensive: if a host fires ``Stop`` on a bound subagent (identified strictly by agent_id), apply subagent rules.
     if _find_subagent_binding(project_dir, payload, load_binding_fn):
         return handle_subagent_stop_event(
@@ -290,7 +329,7 @@ def handle_stop_event(
 
     run_row, db_file = found
 
-    # Only keep the driving session alive; unrelated sessions in the same project must be free to stop.
+    # Only keep the driving session accountable; unrelated sessions in the same project are free to stop.
     driver = read_driver_session(project_dir)
     driver_sid = str(driver.get("session_id") or "").strip()
     driver_rid = str(driver.get("run_id") or "").strip()
@@ -304,6 +343,17 @@ def handle_stop_event(
         _clear_stop_state(project_dir, session_id or None)
         return (0, "", "")
 
+    from grove.runtime.waiter import is_waiter_alive
+
+    has_disp, ready_cnt, running_cnt, script_cnt, pending_cnt, patrol_s, wait_cmd = _inspect_active_run_work(
+        project_dir,
+        run_row,
+        db_file,
+    )
+    if not has_disp and is_waiter_alive(db_file.parent):
+        _clear_stop_state(project_dir, session_id or None)
+        return (0, "", "")
+
     progress_seq = int(progress.get("seq", 0)) if progress_for_run and isinstance(progress.get("seq"), int) else 0
     if not _record_stop_block_or_trip_breaker(
         project_dir,
@@ -314,37 +364,23 @@ def handle_stop_event(
     ):
         return (0, "", "")
 
-    from grove.runtime.store import SQLiteStore
-
-    with SQLiteStore(db_file) as store:
-        ready_agents = store.list_tasks(run_row.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.READY,))
-        running_agents = store.list_tasks(run_row.run_id, kind=TaskKind.AGENT, statuses=(TaskStatus.RUNNING,))
-        active_scripts = store.list_tasks(
-            run_row.run_id,
-            kind=TaskKind.SCRIPT,
-            statuses=(TaskStatus.READY, TaskStatus.RUNNING),
-        )
-        undelivered = store.list_undelivered_events(run_row.run_id)
-
-    cfg = json.loads(run_row.config_json or "{}")
-    max_parallel = int((cfg.get("run") or {}).get("max_parallel", 1))
-    has_dispatchable = (bool(ready_agents) and len(running_agents) < max_parallel) or bool(undelivered)
-
-    if has_dispatchable:
+    if has_disp:
         return _block_response(
             f"Grove run {run_row.run_id!r} is still {str(run_row.status).upper()} "
-            f"({len(ready_agents)} ready agent task(s), {len(undelivered)} pending event(s)). "
-            f"Going idle while a run is active is disabled. Immediately call "
-            f"grove_next(run_id={run_row.run_id!r}), launch any returned dispatch items in the background, "
-            f"and then call grove_wait(run_id={run_row.run_id!r}, seconds={DEFAULT_WAIT_SECONDS})."
+            f"({ready_cnt} ready agent task(s), {pending_cnt} pending event(s)). "
+            f"Immediately call grove_next(run_id={run_row.run_id!r}), launch any returned dispatch items in the "
+            f"background, arm background patrol via Bash(`{wait_cmd}`, run_in_background: true) "
+            f"(patrol window seconds={patrol_s}; fallback: grove_wait(run_id={run_row.run_id!r}, seconds={patrol_s})), "
+            "and then end your turn."
         )
 
     return _block_response(
         f"Grove run {run_row.run_id!r} is still {str(run_row.status).upper()} "
-        f"(running_agents={len(running_agents)}, active_scripts={len(active_scripts)}). "
-        f"Going idle while a run is active is disabled. Do NOT end your turn — immediately call "
-        f"grove_wait(run_id={run_row.run_id!r}, seconds={DEFAULT_WAIT_SECONDS}), keep calling grove_wait "
-        f"while terminal == false, and call grove_next(run_id={run_row.run_id!r}) once terminal == true."
+        f"(running_agents={running_cnt}, active_scripts={script_cnt}), and no background patrol process is active. "
+        f"Call grove_next(run_id={run_row.run_id!r}) first if a previous task or patrol just completed, then launch "
+        f"background patrol via Bash(`{wait_cmd}`, run_in_background: true) (patrol window seconds={patrol_s}; "
+        f"fallback: grove_wait(run_id={run_row.run_id!r}, seconds={patrol_s})) and end your turn so the session "
+        "stays idle for user chat."
     )
 
 

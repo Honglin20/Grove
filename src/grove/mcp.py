@@ -38,14 +38,15 @@ _SERVER_INSTRUCTIONS = (
     "Grove Spec 3.2 atomic scheduling server. "
     "Before every new run call grove_prepare, show the full proposed configuration and end the turn "
     "for explicit user confirmation before writing grove.yml or calling grove_start. "
-    "Resume an existing run with grove_start(run_id). Drive runs continuously via grove_next + grove_wait "
-    "(do NOT go idle while a run is running or stalled: launch dispatched subagents in the background, "
-    f"block zero-token on grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) until terminal == true, "
-    "then call grove_next). "
+    "Resume an existing run with grove_start(run_id). Drive runs via grove_next + background CLI patrol: "
+    "launch dispatched subagents in the background, arm the returned wait_command via Bash with "
+    f"run_in_background=true (default patrol window {DEFAULT_WAIT_SECONDS}s, configurable via run.patrol_interval "
+    "in grove.yml), and end your turn immediately so the main session stays idle for smooth user chat "
+    "(never block the main session on foreground grove_wait). "
     "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
     "and MUST call grove_done before ending their turn. "
-    "Whenever grove_watch or grove_wait returns terminal == false (must_continue == true), "
-    "the caller MUST NOT end its turn and MUST immediately re-invoke the tool."
+    "Whenever grove_watch returns terminal == false (must_continue == true), "
+    "the subagent MUST NOT end its turn and MUST immediately re-invoke grove_watch."
 )
 
 
@@ -159,9 +160,11 @@ def create_mcp_server(
             "Reconcile finished background jobs and stale subagents, reclaim any subagents in exited that "
             "terminated without calling grove_done, deliver pending events synchronously to the method state "
             "machine, launch ready script tasks, claim up to max_parallel agent work orders, and return "
-            "{run_id, status, dispatch, spawn_waiter, wait_needed, headline?, attention?, finished?, instruction}. "
-            "Always follow the returned instruction: while the run is active, launch dispatched tasks in the "
-            f"background and immediately call grove_wait(run_id, seconds={DEFAULT_WAIT_SECONDS}) instead of going idle."
+            "{run_id, status, dispatch, spawn_waiter, wait_needed, waiter_alive, patrol_seconds, wait_command?, "
+            "headline?, active_summary?, attention?, finished?, instruction}. "
+            "Always follow the returned instruction: launch dispatched tasks in the background, arm wait_command "
+            "via Bash with run_in_background=true when wait_needed and not waiter_alive, and end your turn "
+            "immediately so the main session stays idle for user chat."
         ),
     )
     async def grove_next(
@@ -202,17 +205,17 @@ def create_mcp_server(
         name="grove_wait",
         description=(
             "Block zero-token on background script completion, running subagent progress, failure, or stall "
-            f"backoff wakeup for run_id (default {DEFAULT_WAIT_SECONDS}s, up to {MAX_WAIT_SECONDS}s per window). "
-            "MANDATORY ANTI-DROP & PROGRESS SUMMARY CONTRACT: Inspect the returned JSON payload. Whenever "
-            "terminal == false (must_continue == true), first print a concise 1-2 sentence semantic progress "
-            "summary to the user from active_summary / headline (never raw task IDs like t-0001), then DO NOT "
-            f"end your response or go idle — immediately call grove_wait(run_id=..., seconds={DEFAULT_WAIT_SECONDS}) "
-            "again until terminal == true, then immediately call grove_next(run_id=...)."
+            f"backoff wakeup for run_id (default: run.patrol_interval or {DEFAULT_WAIT_SECONDS}s, up to "
+            f"{MAX_WAIT_SECONDS}s per window). Intended for dedicated grove-waiter subagents or fallback hosts "
+            "without background shell commands (foreground main sessions should launch wait_command via Bash "
+            "with run_in_background=true instead so user chat stays unblocked). Inspect the returned JSON payload: "
+            "when terminal == false (must_continue == true), summarize semantic progress from active_summary / "
+            "headline (never raw task IDs like t-0001) and continue monitoring until terminal == true."
         ),
     )
     async def grove_wait(
         run_id: str,
-        seconds: int = DEFAULT_WAIT_SECONDS,
+        seconds: int | None = None,
     ) -> dict[str, Any]:
         return await _run_engine_call(
             lambda: active_engine.wait_for_change(run_id, seconds=seconds)
