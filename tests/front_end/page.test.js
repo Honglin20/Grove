@@ -1051,6 +1051,33 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
     assert.equal(btns[1].getAttribute("aria-pressed"), "true");
     assert.equal(panes[0].hasAttribute("hidden"), true);
     assert.equal(panes[1].hasAttribute("hidden"), false);
+
+    // When a card carries data-panel-id, switching to sub-view "1" survives a fresh server poll redraw (where "0" is default)
+    G.store.run = { run_id: "r-1", project_id: "p-1" };
+    const makeKeyedCard = () => {
+      const b = [makeBtn("0"), makeBtn("1")];
+      const p = [makePane("0"), makePane("1")];
+      const c = {
+        getAttribute: (k) => (k === "data-panel-id" ? "xai-strategic-review" : null),
+        querySelectorAll: (sel) => (sel === "[data-panel-view]" ? b : sel === "[data-view-panel]" ? p : []),
+      };
+      b.forEach((btn) => {
+        btn.closest = (sel) => (sel === ".gcard" ? c : null);
+      });
+      return { card: c, btns: b, panes: p };
+    };
+    const live = makeKeyedCard();
+    G.switchPanelView(live.btns[1]);
+    assert.equal(G.ui.panelViews.get("r-1@p-1|xai-strategic-review"), "1");
+
+    const polled = makeKeyedCard();
+    G.applyPanelViews({
+      querySelectorAll: (sel) => (sel === ".gcard[data-panel-id]" ? [polled.card] : []),
+    });
+    assert.equal(polled.btns[0].classList.contains("on"), false);
+    assert.equal(polled.btns[1].classList.contains("on"), true);
+    assert.equal(polled.panes[0].hasAttribute("hidden"), true);
+    assert.equal(polled.panes[1].hasAttribute("hidden"), false);
   });
 
   test("0-stdout silent JSON script renders command summary and KV table instead of empty log box", () => {

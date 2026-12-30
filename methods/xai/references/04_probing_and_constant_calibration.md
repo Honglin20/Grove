@@ -14,14 +14,28 @@ XAI enforces a strict **3-Split (`Train` / `Valid` / `Test`)** experimental prot
 
 ---
 
-## 2. Probing Reference Neural Network `M000` on `train` (To Surpass It, Never Distill It!)
+## 2. Goal-Driven Routes from `M000` & `train` Data: Weight Reverse-Engineering, Output/Module Distillation & Direct Fitting
 
-> **CRITICAL DISTINCTION**: Never train or fit your white-box formula to imitate $\hat{Y}_{\text{M000}}$! Fitting to $\hat{Y}_{\text{M000}}$ caps your accuracy *worse* than `M000`. Instead, fit/verify against ground-truth $Y_{\text{train}}$ while dissecting **what physical invariants `M000` discovered** AND **where `M000` fails (`r_M000 = Y_train - Y_hat_M000`)**.
+> **GOAL-DRIVEN PRINCIPLE (ALL ROUTES ALLOWED)**: What matters is the **final metric on `Test`** and that the **delivered inference algorithm itself is white-box and human-interpretable**. During exploration on `train`, you may freely analyze `M000`'s weights, imitate/distill `M000`'s outputs or intermediate modules, fit directly to ground-truth $Y_{\text{train}}$, or combine them! *(Just never load or call `M000` weights in your committed inference code, and never fit on `valid` or `test`.)*
 
-### 2.1 Three Fast `train`-Batch Probes on `M000`
-*(Run inside a temporary scratch script on `train` only; NEVER import or load `M000` weights in your committed algorithm!)*
+### 2.1 Four High-Yield Extraction & Probing Routes on `train`
+*(Run inside a temporary scratch script on `train` only; delete scratch scripts before `grove_done`!)*
 
-1. **Isolate `M000`'s Worst-15% Failure Slice (`r_M000 = Y_train - Y_hat_M000`)**:
+1. **Direct Weight & Internal-Circuit Reverse-Engineering (`M000.state_dict()`)**:
+   - Load `M000` in a scratch probe and inspect its learned weights and hidden representations directly:
+     - **Linear / Conv / Attention Weight SVD & Fourier Spectra**: Run SVD or 1D/2D FFT on `M000`'s convolution kernels, linear projections, and attention `W_Q^T W_K` / `W_V` matrices (cf. Nanda et al. Fourier circuit dissection). Low-rank or bandlimited weight spectra reveal exact analytical filters, subspaces, or trigonometric/harmonic identities that can be written directly in closed form!
+     - **Decompilation & Discrete State / Program Extraction**: For sequence, Transformer, or recurrent architectures, cluster or quantize hidden states (cf. Michaud et al. `MIPS`, Weiss et al. $L^*$ automata extraction) or trace attention selection/aggregation patterns + causal ablations (cf. RASP-style Transformer decompilation) to recover compact executable Python logic.
+
+2. **Module-Level & Black-Box Symbolic Distillation / Output Imitation (`train` Only)**:
+   - Record `(input, activation/output)` pairs of `M000` (either end-to-end $\hat{Y}_{\text{M000}}$ or individual low-dimensional sub-modules/scoring heads/calibration blocks, cf. Cranmer et al. / SymTorch / PySR / symbolic metamodels):
+     - Search or fit explicit mathematical expressions (rational functions, polynomials, exponentials, `logsumexp`, trigonometric/Bessel bases, analytical kernels) to approximate `M000` sub-modules or overall behavior, then plug the explicit formula back into the pipeline and test downstream metric gain!
+     - **Hybrid Teacher + Ground-Truth Objective on `train`**: When $Y_{\text{train}}$ is noisy or `M000` denoises effectively, fit interpretable formula parameters $\boldsymbol{\alpha}$ on `train` via $(1 - \lambda)\|f_{\boldsymbol{\alpha}}(X) - Y_{\text{train}}\|_2^2 + \lambda \|f_{\boldsymbol{\alpha}}(X) - \hat{Y}_{\text{M000}}\|_2^2$ (tuning or annealing $\lambda \in [0, 1]$ so the interpretable formula absorbs `M000`'s inductive bias and can still surpass `M000` on clean targets!).
+
+3. **Piecewise-Affine & Rule / Decision-Tree Extraction**:
+   - When `M000` implements regime switching, thresholding, or piecewise-linear ReLU gating (cf. `TREPAN`, `ECLAIRE`, or ReLU activation-branch symbolic execution):
+     - Extract explicit `if-then` threshold rules, shallow decision trees over interpretable summary statistics (e.g., instantaneous SNR, spectral flatness, outlier kurtosis), or exact piecewise-affine / regime-gated analytical solvers.
+
+4. **Residual & Failure-Slice Probing to Surpass `M000` (`r_M000 = Y_train - Y_hat_M000`)**:
    ```python
    # On a representative train subset (e.g. B = 512..2048 samples):
    err_m000 = (Y_train - Y_hat_m000).abs().square().flatten(1).sum(1)
@@ -33,62 +47,28 @@ XAI enforces a strict **3-Split (`Train` / `Valid` / `Test`)** experimental prot
    worst_share = (err_m000[worst_idx].sum() / err_m000.sum()).item()
    print(f"M000 overall train NMSE: {(err_m000.sum()/pow_true.sum()):.6e}, worst-15% causes {worst_share:.1%} of total error")
    ```
-   - Inspect `X_train[worst_idx]` vs `Y_train[worst_idx]`: Does `M000` fail at **highest SNR** (approximation/conditioning floor), **edge subcarriers/symbols** (zero-padded conv / FFT leakage), **high Doppler / large delay spread** (receptive-field saturation), or **impulsive outliers**? Solving that exact regime with exact white-box math immediately beats `M000`!
-
-2. **SVD Effective Rank of `Y_train` & `M000` Activations**:
-   - Compute singular values of reshaped frequency/time/spatial slices of `Y_train` (and noise-subtracted `X_train`):
-     $$\text{Energy}(D) = \frac{\sum_{d=1}^D \sigma_d^2}{\sum_{j=1}^N \sigma_j^2}$$
-   - The smallest $D$ achieving $99.99\%$ clean signal energy tells you the exact delay bandwidth $W_\tau$ and Doppler bandwidth $W_d$ for 2D DPSS/Slepian or Multi-Kronecker subspace projection (`02`)!
-
-3. **Jacobian & Second-Order Hessian Separability Probe ($J_x, H_{ij}$)**:
-   - On 8–16 `train` samples (low SNR vs high SNR), compute sensitivity $J_x = \frac{\partial \hat{Y}_{\text{M000}}}{\partial X}$ via `torch.autograd.grad` or finite perturbation $X + \epsilon \mathbf{e}_j$:
-     - **Shift-invariant Toeplitz $J_x$** $\implies$ stationary Wiener filter; **boundary-asymmetric $J_x$** $\implies$ exact non-stationary boundary LMMSE (`02`) beats conv padding.
-     - **$J_x$ varies strongly across samples** $\implies$ regime-adaptive `GMM-MMSE` (`01`, `02`) or sample-wise $\hat{\sigma}^2$ + `MMSE-IRC` (`03`) is essential.
-     - **Large directional curvature $\|f(x+\delta) + f(x-\delta) - 2f(x)\|$** $\implies$ nonlinear constellation posterior $\eta_{\text{MMSE}}(r, \tau^2)$, Bussgang compensation, or phase de-rotation (`03`) is active!
+   - Inspect `X_train[worst_idx]` vs `Y_train[worst_idx]`, SVD effective rank of `Y_train` & `M000` activations, and input-output Jacobian/Hessian sensitivity $J_x = \frac{\partial \hat{Y}_{\text{M000}}}{\partial X}$ to pinpoint where `M000` hits an approximation floor (high SNR conditioning, boundary padding, open-loop bottleneck, or heavy-tail outliers) and surpass it with exact analytical math!
 
 ---
 
-## 3. Calibrating Explicit Physical Constants on `train` (`<= max_whitebox_params`)
+## 3. Calibrating Explicit Constants, Symbolic Coefficients & Thresholds on `train`
 
-A pure white-box algorithm typically contains $0$ to $32$ explicit, physically meaningful scalar constants (strictly `<= max_whitebox_params`, default `64`), such as:
-- Normalized Slepian passband limits $(W_\tau, W_d)$ and causal center shift $f_c$;
-- Noise-variance estimator floor $\epsilon_\sigma$ and prior power-decay exponents $(\gamma_f, \gamma_t)$;
-- `GMM-MMSE` cluster delay spreads $\{\tau_{\text{rms},k}\}_{k=1}^K$, Doppler widths $\{f_{d,k}\}_{k=1}^K$, and prior log-weights $\{\log \pi_k\}_{k=1}^K$;
-- Closed-loop damping factors $(\beta_{\text{EP}}, \beta_{\text{vp}})$, Student-$t$ degrees of freedom $\nu$, or Bussgang polynomial coefficients $(c_3, c_5)$.
+An interpretable white-box algorithm expresses its fitted quantities as explicit, named scalar constants, symbolic coefficients, or rule thresholds (respecting `max_whitebox_params` when `> 0`), such as:
+- Subspace/Slepian passband limits $(W_\tau, W_d)$, noise floors $\epsilon_\sigma$, or `GMM-MMSE` physical cluster scales;
+- Symbolically distilled formula coefficients, rational/polynomial/basis weights, or piecewise decision thresholds;
+- Closed-loop damping factors $(\beta_{\text{EP}}, \beta_{\text{vp}})$ or robust Student-$t$ degrees of freedom $\nu$.
 
 ### 3.1 Variable Projection (Closed-Form Inner Ridge + Low-Dim Outer Optimization)
-Never optimize linear weights with slow gradient descent when exact closed-form least squares exists (**Golub–Pereyra Variable Projection**):
-1. Given outer physical constants $\boldsymbol{\alpha} \in \mathbb{R}^p$ ($p \le 10$), construct basis/feature dictionary $\mathbf{\Phi}(\boldsymbol{\alpha})$ on `train`.
-2. Solve optimal linear/spectral weights $\mathbf{w}^\star(\boldsymbol{\alpha})$ in closed form in `float64`/`complex128`:
-   $$\mathbf{w}^\star(\boldsymbol{\alpha}) = \left(\mathbf{\Phi}(\boldsymbol{\alpha})^H \mathbf{\Phi}(\boldsymbol{\alpha}) + \lambda \mathbf{I}\right)^{-1} \mathbf{\Phi}(\boldsymbol{\alpha})^H \mathbf{y}_{\text{train}}$$
-3. Optimize the outer objective $L(\boldsymbol{\alpha}) = 10 \log_{10} \text{NMSE}_{\text{train}}(\boldsymbol{\alpha}, \mathbf{w}^\star(\boldsymbol{\alpha}))$ over $\boldsymbol{\alpha}$ using:
-   - **Differentiable PyTorch `torch.optim.LBFGS`** (`line_search_fn="strong_wolfe"`, `float64`, 25–50 steps across 3–5 physical multi-starts), OR
-   - **`scipy.optimize.minimize(..., method="Powell")` / `"L-BFGS-B"`** when $\boldsymbol{\alpha}$ includes discrete/non-smooth bounds.
+Prefer exact closed-form least squares for linear coefficients (**Golub–Pereyra Variable Projection**):
+1. Given outer nonlinear/structural parameters $\boldsymbol{\alpha}$, construct interpretable basis/feature dictionary $\mathbf{\Phi}(\boldsymbol{\alpha})$ on `train`.
+2. Solve optimal linear coefficients $\mathbf{w}^\star(\boldsymbol{\alpha})$ in closed form in `float64`/`complex128` against $Y_{\text{train}}$ (or hybrid target $(1-\lambda)Y_{\text{train}} + \lambda \hat{Y}_{\text{M000}}$):
+   $$\mathbf{w}^\star(\boldsymbol{\alpha}) = \left(\mathbf{\Phi}(\boldsymbol{\alpha})^H \mathbf{\Phi}(\boldsymbol{\alpha}) + \gamma \mathbf{I}\right)^{-1} \mathbf{\Phi}(\boldsymbol{\alpha})^H \mathbf{y}_{\text{target}}$$
+3. Optimize outer parameters $\boldsymbol{\alpha}$ via differentiable PyTorch `torch.optim.LBFGS` (`float64`, multi-start) or `scipy.optimize.minimize(..., method="Powell" / "L-BFGS-B")`.
 
-### 3.2 Mandatory 3-Subfold Stability Audit & Physical Snapping
-Before baking calibrated constants into your Python code:
-1. Split `train` into **3 disjoint subfolds** $(S_1, S_2, S_3)$.
-2. Check both **out-of-fold validation NMSE** and **parameter stability** across the 3 subfolds:
-   ```python
-   import numpy as np
-
-   def audit_and_snap_constants(fold_estimates: list[dict[str, float]], full_est: dict[str, float]) -> dict[str, float]:
-       """Snap noisy/insensitive parameters and round stable physical constants cleanly."""
-       canonical = [0.0, 0.25, 0.5, 1.0 / np.sqrt(2.0), np.log(2.0), 1.0, np.sqrt(2.0), 2.0, np.pi]
-       cleaned = {}
-       for name, val in full_est.items():
-           vals = np.array([f[name] for f in fold_estimates], dtype=np.float64)
-           rel_std = float(np.std(vals) / max(abs(np.mean(vals)), 1e-8))
-           # Snap to canonical mathematical constant if within 1% and fold variance > 2%
-           snapped = val
-           for c in canonical:
-               if abs(val - c) <= 0.01 * max(abs(c), 1.0) and rel_std > 0.02:
-                   snapped = float(c)
-                   break
-           cleaned[name] = round(float(snapped), 6)
-       return cleaned
-   ```
-3. **Parsimony Pruning**: Any constant that improves 3-subfold out-of-fold NMSE by $< 0.01\text{ dB}$ should be fixed to its theoretical physical value ($1.0$, $0.5$, $\ln 2$, etc.) and removed from free constants, boosting your MDL parsimony rank (`scoring.mdl_score`)!
+### 3.2 3-Subfold `train` Generalization Check
+Before baking fitted constants/coefficients into your Python code:
+1. Split `train` into **3 disjoint subfolds** $(S_1, S_2, S_3)$ and verify out-of-fold NMSE so your formula or distilled rule generalizes cleanly without overfitting `train` noise.
+2. Drop terms or thresholds that hurt 3-subfold out-of-fold accuracy, keeping whichever interpretable formulation achieves the best out-of-fold metric!
 
 ---
 

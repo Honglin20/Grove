@@ -243,6 +243,12 @@ def _build_overview_split(panels: Sequence[Mapping[str, Any]], half_units: int) 
     scat_panel = next((p for p in panels if isinstance(p, Mapping) and p.get("type") == PanelType.SCATTER), None)
     if prog_panel is None or scat_panel is None:
         return None
+    if (
+        int(prog_panel.get("span") or 1) >= 2
+        and prog_panel.get("id") != "base-trend"
+        and scat_panel.get("id") == "base-tradeoff"
+    ):
+        return None
     return {
         "progress_html": chart_card(prog_panel, half_units),
         "scatter_html": chart_card(scat_panel, half_units),

@@ -815,17 +815,31 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     assert views_payload["issues"] == [], views_payload["issues"]
     panels_list = views_payload["panels"]
     panel_ids = {p["id"] for p in panels_list}
+    assert "xai-pareto-novelty" not in panel_ids
     assert {
         "xai-stats",
         "xai-graph",
+        "xai-strategic-review",
         "xai-nmse-progress",
         "xai-split-generalization",
-        "xai-pareto-novelty",
         "xai-attribution",
         "xai-split-heatmap",
         "xai-directions-table",
         "xai-candidates-table",
     } <= panel_ids
+
+    by_id = {p["id"]: p for p in panels_list}
+    assert by_id["xai-nmse-progress"]["span"] == 2
+    assert by_id["xai-attribution"]["span"] == 2
+    assert (run_dir / "work/commons/critic_reviews/R01.md").is_file()
+    assert (run_dir / "work/commons/critic_reviews/R01_decision.json").is_file()
+    strat_views = by_id["xai-strategic-review"].get("views") or []
+    assert len(strat_views) == 3
+    assert "历轮审视档案" in strat_views[2]["label"]
+    assert "R01" in strat_views[2]["data"]["text"]
+
+    run_payload = build_run_payload(run_dir)
+    assert run_payload["overview_split"] is None  # Best-progress chart occupies its own full row on Overview!
 
     _, issues = PanelValidator().validate_panels(panels_list)
     assert not issues, issues
@@ -837,7 +851,10 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     tree_node_ids = {n["id"] for n in placed.process["data"]["nodes"]}
     assert "M000" in tree_node_ids and "scout" not in tree_node_ids
     milestone_ids = [m["id"] for m in placed.process["data"]["milestones"]]
-    assert "scout" in milestone_ids
+    assert "scout" in milestone_ids and "R01" in milestone_ids
+    r01_ms = next(m for m in placed.process["data"]["milestones"] if m["id"] == "R01")
+    assert r01_ms["ref"] == {"name": "critic", "meta": {"critic": "R01"}}
+    assert any(t["name"] == "critic" and (t.get("meta") or {}).get("critic") == "R01" for t in run_payload["all_tasks"])
 
     from grove.web.canvas import canvas_of_run
 
@@ -853,7 +870,66 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     html = (run_dir / "run-page.html").read_text(encoding="utf-8")
     assert "trial-curve" in html and "controlled test 4" in html and "Train 实测" in html
     assert "xai-nmse-progress" in html
+    assert "xai-pareto-novelty" not in html
     assert "Test" in html and "Valid" in html and "Train" in html
+
+
+def test_multi_round_critic_archives_every_round_and_goal_oriented_scoring(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=2)
+    flow._init_workspace(ctx)
+    method = flow.Xai()
+    state = ctx.state
+
+    # Purely result-oriented scoring: zero penalty on explicit constant count
+    s0 = flow.scoring.mdl_score(0.01, base_val=0.1, direction="min", scale="linear_nmse", n_white_params=0)
+    s80 = flow.scoring.mdl_score(0.01, base_val=0.1, direction="min", scale="linear_nmse", n_white_params=80)
+    assert s0 == pytest.approx(s80)
+
+    # Simulate 3 consecutive Critic review rounds and verify every round's markdown & decision are preserved and shown
+    for idx in (1, 2, 3):
+        rid = f"R{idx:02d}"
+        tdir = tmp_path / f"critic_task_{idx}"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "strategic_review.md").write_text(
+            f"# {rid} 审视报告\n\n第 {idx} 轮核心结论：逆向权重与符号蒸馏分析第 {idx} 阶段。\n",
+            encoding="utf-8",
+        )
+        (tdir / "review_decision.json").write_text(
+            json.dumps({"bottleneck_diagnosis": f"Round-{idx} bottleneck detail"}),
+            encoding="utf-8",
+        )
+        state["seq"]["eval"] = idx * 3
+        ev = TaskDone(
+            TaskView(
+                id=f"t-critic-{idx}",
+                name="critic",
+                kind="agent",
+                status="done",
+                dir=tdir,
+                meta={"critic": rid, "eval_seq": idx * 3, "stopped_branches": []},
+            )
+        )
+        method._handle_critic(ctx, ev)
+
+    assert len(state["critic_runs"]) == 3
+    for idx in (1, 2, 3):
+        rid = f"R{idx:02d}"
+        saved_md = (tmp_path / "commons" / "critic_reviews" / f"{rid}.md").read_text(encoding="utf-8")
+        assert f"第 {idx} 轮核心结论" in saved_md
+        assert (tmp_path / "commons" / "critic_reviews" / f"{rid}_decision.json").is_file()
+
+    panel = flow.panels._strategic_review_panel(ctx)
+    _, issues = PanelValidator().validate_panels([panel])
+    assert not issues, issues
+    views = panel["views"]
+    assert len(views) == 3
+    assert views[0]["label"] == "Critic 最新审视 (R03)"
+    assert "第 3 轮核心结论" in views[0]["data"]["text"]
+    assert views[1]["label"] == "实时禁忌表与防停滞状态"
+    assert views[2]["label"] == "历轮审视档案 (3 轮)"
+    for idx in (1, 2, 3):
+        assert f"第 {idx} 轮核心结论" in views[2]["data"]["text"]
+        assert f"Round-{idx} bottleneck detail" in views[2]["data"]["text"]
 
 
 @pytest.mark.parametrize("stock", [8, 12, 16, 24])

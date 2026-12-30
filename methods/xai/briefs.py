@@ -15,15 +15,26 @@ from . import state as st
 SELF_AUDIT_CHECKLIST_BLOCK = """## Mandatory Self-Audit Checklist (Verify & Record `checklist` in `proposal.json`!)
 Answer these five questions honestly. An incremental experiment may be worthwhile. For a micro-tweak set
 `not_micro_tweak=false` and show Train ablations, expected gain, remaining headroom and a stopping condition:
-1. `pure_whitebox`: Is 100% of inference pure, transparent math/signal-processing code (zero black-box neural layers,
-   zero loading `M000` neural weights)?
-2. `not_micro_tweak`: Did I introduce a **genuine mathematical/structural change** (new operator, basis, covariance
-   estimator, closed-loop feedback, or likelihood) rather than merely nudging constants/thresholds/window sizes?
-3. `residual_targeted`: Is this structure directly motivated by measured error structure on `train` (or
-   `Train -> Valid` generalization gap)?
-4. `escaped_plateau`: If prior attempts in this direction slowed down, did I boldly jump to a new mathematical
-   framework instead of piling ad-hoc patches onto a saturated baseline?
-5. `train_only_calibrated`: Were all constants calibrated strictly on `train` (never fitted on `valid` or `test`)?"""
+1. `pure_whitebox`: Is 100% of final inference transparent, human-interpretable white-box code (explicit math,
+   analytical/signal operators, symbolic formulas, or readable rules/programs — zero black-box neural layers and zero
+   loading/calling `M000` neural weights at inference)? (Note: analyzing `M000` weights or distilling/fitting `M000`
+   outputs on `train` during development to obtain the interpretable algorithm is fully allowed!)
+2. `not_micro_tweak`: Did I introduce a **genuine mathematical/structural change** (new operator, basis, distilled
+   symbolic formula/rule, weight-decompiled mechanism, closed-loop feedback, or likelihood) rather than merely nudging
+   constants/thresholds/window sizes?
+3. `residual_targeted`: Is this structure directly motivated by measured data/model structure on `train` (residuals,
+   `M000` weight/activation structure, teacher distillation fidelity, or `Train -> Valid` generalization gap)?
+4. `escaped_plateau`: If prior attempts in this direction slowed down, did I boldly jump to a new framework instead of
+   piling ad-hoc patches onto a saturated baseline?
+5. `train_only_calibrated`: Were all data probes, teacher output fits/distillations, and constants calibrated strictly
+   on `train` (never fitted on `valid` or `test`)?"""
+
+
+def _max_params_text(state: Mapping[str, Any]) -> str:
+    limit = int(state["cfg"]["max_whitebox_params"])
+    if limit <= 0:
+        return "unlimited (explicit interpretable scalars/coefficients/thresholds; no opaque dense weight matrices)"
+    return str(limit)
 
 
 def _allow_references_for(state: Mapping[str, Any], *, epistemology: str, mode: str) -> bool:
@@ -53,7 +64,7 @@ def _contract_scope_block(state: Mapping[str, Any]) -> str:
 
 
 def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
-    """Build Stage-0 ``scout`` brief for autonomous code/data excavation and 3-split wiring."""
+    """Build Stage-0 ``scout`` brief for autonomous code/data/weight excavation and 3-split wiring."""
     s = ctx.state
     cfg = s["cfg"]
     width = min(cfg["max_concurrent_explorers"], cfg["max_candidates"] or cfg["max_concurrent_explorers"])
@@ -63,20 +74,22 @@ def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
         f"- Target Project Directory (`project_dir`): `{ctx.paths.project_dir}`\n"
         f"- Shared Run Commons (`<work_dir>/commons/`): `{ctx.paths.work_dir / 'commons'}`\n"
         f"{err_sec}\n"
-        "## Stage-0 Zero-Prior Autonomous Scouting Assignment\n"
+        "## Stage-0 Goal-Driven Autonomous Scouting Assignment\n"
         "1. **Inspect Code & Wire `Train / Valid / Test` 3-Split Offline Evaluation**:\n"
         "   - Inspect code, data loaders (`train`, `valid`, `test`), reference neural model, and evaluation scripts.\n"
         '   - Wire `eval_cmd` (and optional `split_eval_cmds: {"train": [...], "valid": [...], "test": [...]}` '
         "or `{split}` placeholder, using `<work_dir>/harness/` wrappers if needed without mutating repo evaluators) "
         "so Grove's objective runner measures **`train`, `valid`, AND `test`** primary metric (`nmse`), with `Test` "
         "as the ultimate benchmark!\n"
-        "2. **First-Principles Data & Reference Model (`M000`) Excavation (`train` ONLY!)**:\n"
-        "   - BEFORE consulting any external literature, run Python probes on `train` data to uncover tensor meanings, "
-        "forward signal physics, correlations/rank, noise statistics, and `M000` error slices.\n"
+        "2. **Data, `M000` Weight & Output Excavation (`train` ONLY!)**:\n"
+        "   - Run Python probes on `train` data AND inspect `M000`'s architecture, learned weights/kernels/attention, "
+        "intermediate activations, outputs, and error slices.\n"
         "   - Write `<work_dir>/commons/problem_anatomy.md` and initialize `<work_dir>/commons/whitebox_ops.py`.\n"
-        "3. **Seed Orthogonal Initial White-Box Directions (`seed_directions`)**:\n"
-        f"   - Formulate `{cfg['num_directions']}` genuinely orthogonal pure white-box directions grounded in your "
-        "actual data measurements (mixing pure `first_principles` derivations with `open_literature` directions).\n"
+        "3. **Seed Diverse Goal-Driven Interpretable Directions (`seed_directions`)**:\n"
+        f"   - Formulate `{cfg['num_directions']}` genuinely orthogonal directions aimed strictly at winning on the "
+        "target metric with an interpretable final algorithm — freely spanning **weight/circuit reverse-engineering of "
+        "`M000`**, **fitting/imitating/distilling `M000` outputs or sub-modules into symbolic formulas or rules**, "
+        "**first-principles data/physics derivations**, and **open-literature analytical/iterative solvers**.\n"
         f"   - Supply at least {width} "
         "distinct experiments in total. Aim for two waves of coding slots. Add subhypotheses (list of strings) "
         "under seed_directions. Each must test a distinct mechanism that can start independently from M000.\n"
@@ -93,15 +106,16 @@ def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
 def _epistemology_guidance(ctx: ContextProtocol, *, allow_refs: bool, epistemology: str) -> str:
     if not allow_refs:
         return (
-            "- **Epistemology Track: `first_principles` (Zero-Reference Anti-Anchoring Mode)**:\n"
-            "  Derive your mathematical formulation directly from repository code, `train` tensor diagnostics, and "
-            "first-principles linear algebra / probability / optimization — zero textbook template bias!"
+            "- **Epistemology Track: `first_principles` (Direct Data, Weight & Teacher Probing Mode)**:\n"
+            "  Build your interpretable algorithm directly from repository code, `train` data, `M000` weight or "
+            "activation analysis, or `M000` output fitting/distillation — zero textbook template bias!"
         )
     ref_dir = ctx.paths.method_dir / "references"
     return (
-        f"- **Epistemology Track: `{epistemology}` (Symptom-Driven Open Search + Diagnostic Lenses)**:\n"
-        f"  Diagnose `train` residuals FIRST. You may consult diagnostic lenses in `{ref_dir}`, **NEVER as a closed "
-        "menu** — actively use `WebSearch` to discover broader mathematical methods beyond `references/`!"
+        f"- **Epistemology Track: `{epistemology}` (Goal-Driven Open Search + Diagnostic Lenses)**:\n"
+        f"  Probe `train` data and `M000` weights/outputs FIRST. You may consult diagnostic lenses in `{ref_dir}`, "
+        "**NEVER as a closed menu** — actively use `WebSearch` (mechanistic decompilation, symbolic distillation, rule "
+        "extraction, analytical/inverse solvers) to achieve the best possible metric!"
     )
 
 
@@ -216,16 +230,18 @@ def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_erro
         f"- **Your only hypothesis** ({cand['assigned_by']}): {cand['hypothesis']}\n"
         "Do not select a parent, switch direction, or add another fusion source. Use the supplied worktree. "
         "Extra observations belong in `proposal.json` as `leads` (list of strings) for the next critic.\n"
-        f"- Max named scalar constants: {s['cfg']['max_whitebox_params']}\n"
+        f"- Max named scalar constants: {_max_params_text(s)}\n"
         f"- Dispatch Rationale: {cand.get('rationale', '')}\n"
         f"{_epistemology_guidance(ctx, allow_refs=allow_refs, epistemology=epist)}\n\n"
         f"{directive}\n\n"
         f"{_trial_instructions(ctx, cand['id'])}\n"
         f"{SELF_AUDIT_CHECKLIST_BLOCK}\n\n"
-        "## Implement and validate the assigned hypothesis on `Train`\n"
+        "## Implement and validate the assigned hypothesis on `Train` (Goal-Driven: Any Route to Interpretable Code!)\n"
         "1. Read `<work_dir>/commons/problem_anatomy.md`.\n"
-        "2. Run fast Python probes & constant calibration on `train` data (GPU/CPU freely; never fit on `test`!).\n"
-        "3. Implement clean **100% Pure White-Box** code in `editable_paths`.\n"
+        "2. Freely use ANY discovery path on `train`: inspect/decompose `M000` weights & activations, fit/imitate/"
+        "distill `M000` outputs or sub-modules into symbolic formulas/rules, or derive analytical/iterative solvers "
+        "against `train` data (GPU/CPU freely; never fit on `test`!).\n"
+        "3. Implement clean, self-contained **100% Interpretable White-Box** inference code in `editable_paths`.\n"
         "4. Deliver `proposal.json` (including `change_tag`, `paradigm_family`, `equation_summary`, "
         "`mechanism_rationale`, `physical_constants`, `leads` and five truthful `checklist` booleans) and "
         "`derivation.md`, then call `grove_done`."
@@ -285,7 +301,11 @@ def verifier_brief(ctx: ContextProtocol, cand: Mapping[str, Any], error: str = "
         f"`{ctx.paths.work_dir / 'trials' / (cand['id'] + '.json')}` if present.\n"
         f"Proposal: `{cand['proposal_path']}`\nDerivation: `{cand['derivation_path']}`\n"
         f"{_contract_scope_block(s)}\n"
-        f"Maximum named scalar constants: {s['cfg']['max_whitebox_params']}.\n"
+        f"Maximum named scalar constants: {_max_params_text(s)}.\n"
+        "NOTE: Goal-driven derivation via `M000` weight/circuit analysis, `M000` output/sub-module symbolic "
+        "distillation or imitation, explicit rule/piecewise extraction, or analytical fitting on `train` is FULLY "
+        "ALLOWED, provided the committed inference code itself is transparent, self-contained, human-interpretable "
+        "(zero hidden neural layers, zero loading `M000` weights at inference) and never fitted on Valid/Test.\n"
         f"## Parent, sibling and related formulas\n{_review_history(s, cand)}\n"
         "Judge is_micro_tweak and allow_deepen separately. Consider marginal gain from one more experiment. "
         "Repeated small changes need progressively stronger evidence. Return verification.json in your task directory."
@@ -329,17 +349,19 @@ def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
         "Return non-overlapping `recommendations` with direction_id, hypothesis, reason and optional parent_id "
         "and inspired_by. To override a plateau or child limit supply an explicit parent_id and continue_reason "
         "with new evidence. Include independent M000 alternatives. Respect the already assigned work.\n"
-        "## Top Evaluated Pure White-Box Candidates (`Train / Valid / Test`)\n"
+        "## Top Evaluated Interpretable White-Box Candidates (`Train / Valid / Test`)\n"
         + ("\n".join(cand_lines) or "  * (None evaluated yet)")
         + "\n\n## Your Critic & Horizon-Excavation Checklist Assignment\n"
         "1. **Micro-Tweak & Local-Optimum Audit**:\n"
         "   - Compare verifier decisions and realized gains. Respect promising micro-tweaks. A closed branch can "
         "coexist with productive siblings. Retire exhausted directions and provide replacements in new_directions.\n"
-        "2. **Residual & Extrapolation Diagnosis**:\n"
-        "   - Probe `train` residuals vs `M000` and analyze why `Test` differs from `Train/Valid`.\n"
-        "3. **Excavate Bold New Directions (`new_directions`)**:\n"
-        "   - Use first-principles mathematical reasoning and open `WebSearch` to propose genuinely distinct white-box "
-        "frameworks capable of surpassing `M000` on `Test`!\n"
+        "2. **Residual, Weight & Teacher-Gap Diagnosis**:\n"
+        "   - Probe `train` residuals vs `M000`, inspect `M000`'s weights/internal circuits/outputs if unexplored, "
+        "and analyze why `Test` differs from `Train/Valid`.\n"
+        "3. **Excavate Bold Goal-Driven New Directions (`new_directions`)**:\n"
+        "   - Propose genuinely distinct interpretable routes (`M000` weight/circuit decompilation, `M000` output or "
+        "module symbolic distillation / rule extraction, first-principles mathematical solvers, or open `WebSearch`) "
+        "aimed strictly at winning on `Test`!\n"
         "4. Update `<work_dir>/commons/whitebox_ops.py`.\n"
         "Deliver `review_decision.json` and `strategic_review.md` in your task directory, then call `grove_done`."
     )

@@ -29,12 +29,18 @@
     </div>`;
   }
 
-  // Switch between static pre-rendered sub-views inside the same .gcard
-  function switchPanelView(el) {
-    const card = el.closest(".gcard");
-    if (!card) return;
-    const idx = el.getAttribute("data-panel-view");
-    card.querySelectorAll("[data-panel-view]").forEach((btn) => {
+  function panelViewKey(card) {
+    const pid = typeof card.getAttribute === "function" ? card.getAttribute("data-panel-id") || "" : "";
+    if (!pid || !G.shell) return "";
+    const cur = G.route.current || {};
+    const rk = G.shell.runKeyOf(G.store.run || { run_id: cur.runId || "", project_id: cur.project || "" });
+    return `${rk}|${pid}`;
+  }
+
+  function applyCardView(card, idx) {
+    const btns = [...card.querySelectorAll("[data-panel-view]")];
+    if (!btns.some((btn) => btn.getAttribute("data-panel-view") === idx)) return;
+    btns.forEach((btn) => {
       const on = btn.getAttribute("data-panel-view") === idx;
       btn.classList.toggle("on", on);
       btn.setAttribute("aria-pressed", on ? "true" : "false");
@@ -43,6 +49,39 @@
       if (pane.getAttribute("data-view-panel") === idx) pane.removeAttribute("hidden");
       else pane.setAttribute("hidden", "");
     });
+  }
+
+  function savePanelViews() {
+    if (!G.ui || !G.ui.panelViews) return;
+    try {
+      const lines = [...G.ui.panelViews.entries()].map(([k, v]) => `${k}=${v}`);
+      sessionStorage.setItem("grove-panel-views", lines.join("\n"));
+    } catch {
+      /* no storage */
+    }
+  }
+
+  function applyPanelViews(root) {
+    const map = G.ui && G.ui.panelViews;
+    if (!map || !map.size || !root || typeof root.querySelectorAll !== "function") return;
+    root.querySelectorAll(".gcard[data-panel-id]").forEach((card) => {
+      const idx = map.get(panelViewKey(card));
+      if (idx != null) applyCardView(card, idx);
+    });
+  }
+
+  // Switch between static pre-rendered sub-views inside the same .gcard and persist across live redraws
+  function switchPanelView(el) {
+    const card = el.closest(".gcard");
+    if (!card) return;
+    const idx = el.getAttribute("data-panel-view");
+    const key = panelViewKey(card);
+    if (key && G.ui && G.ui.panelViews) {
+      if (idx === "0") G.ui.panelViews.delete(key);
+      else G.ui.panelViews.set(key, idx);
+      savePanelViews();
+    }
+    applyCardView(card, idx);
   }
 
   // Toggle collapsed group expansion hint in graph canvas and remember in URL
@@ -67,8 +106,12 @@
     G.onClick(selector, action);
   }
 
-  // Exported helper for unit tests
+  G.finishMarkup(applyPanelViews);
+  G.afterDraw(() => applyPanelViews(document));
+
+  // Exported helpers for unit tests
   G.switchPanelView = switchPanelView;
+  G.applyPanelViews = applyPanelViews;
 
   // The tab of the run's column this part draws (``20-run.js`` looks the tab up by name)
   views.runTab.charts = chartsTab;

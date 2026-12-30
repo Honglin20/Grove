@@ -1,17 +1,21 @@
-# 01 · Mechanistic Reverse-Engineering of Neural Wireless & Signal Receivers
+# 01 · Mechanistic Reverse-Engineering, Weight Dissection & Symbolic Equivalence of Neural Models
 
 > [!IMPORTANT]
 > **[ANTI-ANCHORING RULE — DIAGNOSTIC LENS ONLY, NEVER A CLOSED MENU]**
-> Use these mechanistic equivalences as **interpretive lenses** to understand *why* `M000` works, never as a rigid menu restricting what you can invent! Always inspect `M000`'s actual architecture and empirical `train` activations/residuals first; if `M000` uses domain-specific layers or non-wireless operators, reverse-engineer its exact Jacobian/SVD behavior directly from `train` data and use open `WebSearch` to find the sharpest analytical counterpart.
+> Use these mechanistic equivalences and reverse-engineering patterns as **interpretive lenses**, never as a rigid menu restricting what you can build! XAI is **100% goal/result-oriented**: you may freely inspect `M000`'s weights and hidden activations (SVD/Fourier weight decomposition, Transformer/RNN circuit or state decompilation, causal ablation), symbolically distill or imitate `M000`'s outputs/sub-modules into explicit formulas or `if-then`/piecewise rules on `train`, or replace neural approximations with exact analytical solvers!
 
-## 1. Core Thesis: Every Neural Receiver Block Approximates an Exact Analytical Operator
+## 1. Core Thesis: Decompiling Neural Blocks into Explicit Operators, Formulas, or Rules
 
-Deep neural receivers—such as **DeepRx** (2D dilated depthwise-separable ResNets), **U-Nets**, **Transformers / Linear & Softmax Attention receivers**, and **Deep Unrolled networks**—do not perform magic. Recent theoretical breakthroughs in mechanistic interpretability of wireless and signal-processing models prove that every architectural primitive inside `M000` is a **finite-depth, SGD-fitted parametric approximation** to a classical or Bayesian analytical signal-processing operator:
+Neural networks—whether **Transformers**, **RNNs/State-Space models**, **2D ResNets (`DeepRx`) / U-Nets**, **MLPs**, or **Deep Unrolled networks**—can be converted into interpretable white-box algorithms along two complementary directions (which can be freely combined!):
 
-- **Kunde et al. (*AISTATS 2025*)** & **Zecchin & Simeone (*IEEE TWC / TSP 2024–2025*)**: In-context Transformer / Attention wireless equalizers and channel estimators implement empirical cross-correlation, preconditioned gradient least-squares, and hierarchical Bayesian mixture-of-LMMSE estimators.
-- **Fesl, Joham & Utschick (*IEEE TSP 2023/2024*, `GMM-MMSE`)**: Conditional Gaussian Mixture MMSE (`GMM-MMSE`) is structurally isomorphic to a single-layer Softmax Multi-Head Attention network whose heads are exact LMMSE filters gated by quadratic Gaussian log-likelihoods.
-- **Ha et al. (*2026*, `A-MMSE` Kronecker Filter)** & **Tuononen et al. (DeepRx SNR-Manifold Probing)**: DeepRx's multi-scale 2D convolutional residual blocks approximate Kronecker-factorized 2D Wiener filtering modulated along an internal low-dimensional SNR and delay/Doppler-spread manifold.
-- **Yu et al. (*2023–2025*, `CRATE` / `RF-CRATE`)**: Transformer Self-Attention + FFN blocks correspond 1-to-1 to **Multi-Subspace Gaussian Rate-Reduction Projection** followed by **Proximal Sparse / Finite-Alphabet ISTA Denoising**.
+1. **General Mechanistic Decompilation & Symbolic/Rule Distillation (Domain-Agnostic)**:
+   - **Weight & Activation Circuit Reverse-Engineering**: Decompose weights/activations via Fourier/SVD spectra and causal frequency/subspace ablation (Nanda et al.), quantize/autoencode continuous hidden states into discrete state transitions & Python code (`MIPS`, Michaud et al.; $L^*$ automata extraction, Weiss et al.), or decompile Transformer selection/aggregation heads into minimal sequence programs (`RASP` decompilation, Huang et al.).
+   - **Module-Level & End-to-End Symbolic/Rule Extraction**: Fit explicit symbolic formulas to sub-module or teacher input-output mappings on `train` (Cranmer et al.; `SymTorch` / `PySR`; symbolic metamodels, Alaa & van der Schaar), or extract `if-then` rules / decision trees / piecewise-affine `Ax + b` regions (`TREPAN`, `ECLAIRE`, ReLU-branch symbolic execution).
+2. **Exact Analytical Signal-Processing & Bayesian Equivalences (Continuous / Physical Domains)**:
+   - **Kunde et al. (*AISTATS 2025*)** & **Zecchin & Simeone (*IEEE TWC / TSP 2024–2025*)**: In-context Transformer / Attention equalizers and channel estimators implement empirical cross-correlation, preconditioned gradient least-squares, and hierarchical Bayesian mixture-of-LMMSE estimators.
+   - **Fesl, Joham & Utschick (*IEEE TSP 2023/2024*, `GMM-MMSE`)**: Conditional Gaussian Mixture MMSE (`GMM-MMSE`) is structurally isomorphic to a single-layer Softmax Multi-Head Attention network whose heads are exact LMMSE filters gated by quadratic Gaussian log-likelihoods.
+   - **Ha et al. (*2026*, `A-MMSE` Kronecker Filter)** & **Tuononen et al. (DeepRx SNR-Manifold Probing)**: DeepRx's multi-scale 2D convolutional residual blocks approximate Kronecker-factorized 2D Wiener filtering modulated along an internal low-dimensional SNR and delay/Doppler-spread manifold.
+   - **Yu et al. (*2023–2025*, `CRATE` / `RF-CRATE`)**: Transformer Self-Attention + FFN blocks correspond 1-to-1 to **Multi-Subspace Gaussian Rate-Reduction Projection** followed by **Proximal Sparse / Finite-Alphabet ISTA Denoising**.
 
 ### Why Pure White-Box Can SURPASS `M000`
 Neural networks suffer from four fundamental limitations that unconstrained pure white-box mathematics completely eliminates:

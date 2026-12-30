@@ -57,29 +57,29 @@ If Valid cannot be isolated, define a fixed, disjoint holdout from Train and set
 `train_holdout`. Document its identifiers in `trial_notes` and exclude them from calibration.
 Never invoke Test for a trial, even if hiding its score. Identify concrete editable implementation paths.
 
-### Step 2: Run Zero-Prior Python Probes Strictly on `train` + `M000`
-Execute a fast Python diagnostic script on `train` batches (use GPU if available; NEVER read `hidden_test_paths`!):
-1. **Forward Physics & Tensor Anatomy**: Exact tensor shapes, complex layout, pilot/observation mask, forward operator linearity/bilinearity, SNR range, and target normalization.
-2. **Intrinsic Structure & Noise Law on `train`**:
-   - Singular-value / spectral energy decay along each axis ($99.9\%$ and $99.99\%$ cutoffs), shift-invariance vs boundary asymmetry (`edge_ripple_ratio`), and inter-channel/subcarrier colored covariance.
-   - Multi-regime spread across samples (bimodal/multi-cluster statistics), residual kurtosis / heavy-tailed outliers, and amplitude/phase nonlinearities.
-3. **Reference Neural Network `M000` Dissection on `train`**:
-   - Parameter count (`baseline_neural_params`), architecture primitives, and **`M000`'s worst-15% error slice on `train` (`Y_train - Y_hat_M000`)**—identifying the exact regimes where `M000` hits an approximation or receptive-field ceiling!
-   - Include a classical baseline only if already documented with its evaluation split. Run probes on Train only.
+### Step 2: Run Python Probes Strictly on `train` Data + `M000` Weights, Activations & Outputs
+Execute a fast Python diagnostic script on `train` batches and `M000` weights (use GPU if available; NEVER read `hidden_test_paths`!):
+1. **Forward Mapping & Tensor Anatomy**: Exact tensor shapes, complex/feature layout, observation structure, linearity/nonlinearity, SNR/regime range, and target normalization.
+2. **Intrinsic Data Structure & Noise Law on `train`**:
+   - Singular-value / spectral energy decay along each axis, shift-invariance vs boundary asymmetry (`edge_ripple_ratio`), inter-channel/feature covariance, multi-regime spread, outliers, and nonlinearities.
+3. **Reference Neural Network `M000` Weight, Activation & Output Dissection**:
+   - Inspect `M000`'s architecture and **`state_dict()` weights** directly: SVD/Fourier spectra of learned kernels/matrices, attention head structures, hidden-state clustering, or piecewise activation behavior!
+   - Measure `M000`'s input-output Jacobian/curvature on `train`, sub-module input-output behavior (candidates for symbolic distillation or rule extraction!), and `M000`'s worst-15% error slice (`Y_train - Y_hat_M000`).
+   - Include a classical baseline only if already documented with its evaluation split. Run data probes on Train only.
 
 ### Step 3: Compound Shared Run Commons
 1. Write **`<work_dir>/commons/problem_anatomy.md`** (and copy to `problem_anatomy.md` in your task directory) detailing:
    - Exact model interface contract & 3-split (`train / valid / test`) boundary;
-   - Quantitative `train` tensor diagnostics table (SVD ranks, correlation decay, kurtosis, colored coupling, regime spread);
-   - `M000` architecture anatomy and its worst-15% `train` failure slice.
-2. Populate **`<work_dir>/commons/whitebox_ops.py`** with clean, verified, pure white-box tensor primitives tailored to this repo's exact tensor layout.
+   - Quantitative `train` tensor diagnostics table;
+   - `M000` architecture, weight/activation dissection findings (what operators/rules `M000` internally learned), distillable sub-modules, and worst-15% `train` failure slice.
+2. Populate **`<work_dir>/commons/whitebox_ops.py`** with clean, verified, interpretable white-box primitives tailored to this repo's exact tensor layout.
 
-### Step 4: Propose `num_directions` Dual-Epistemology Orthogonal `seed_directions`
-Plan a portfolio for the entire explorer pool. Each direction's `hypothesis` is its first work order. Add `subhypotheses` as standalone one-sentence experiments, enough for two concurrent waves within budget. Spread them across directions. Compare the targeted residual, operator and falsifiable prediction to remove conceptual duplicates. No two orders may be paraphrases, threshold sweeps or dependent on an unfinished experiment. No explorer will choose its parent or negotiate scope.
+### Step 4: Propose `num_directions` Goal-Driven Orthogonal `seed_directions`
+Plan a portfolio for the entire explorer pool. Each direction's `hypothesis` is its first work order. Add `subhypotheses` as standalone one-sentence experiments, enough for two concurrent waves within budget. Spread them across directions. Compare the targeted mechanism, operator and falsifiable prediction to remove conceptual duplicates. No two orders may be paraphrases, threshold sweeps or dependent on an unfinished experiment. No explorer will choose its parent or negotiate scope.
 
-Design `num_directions` mutually orthogonal pure white-box directions balancing **two complementary epistemologies** to prevent prior-lock:
-- **`"epistemology": "first_principles"` (~50% of directions)**: Derived purely from the repository's forward signal equations and `train` tensor measurements—zero reliance on `references/`!
-- **`"epistemology": "open_literature"` (~50% of directions)**: Combines measured `train` symptoms with open `WebSearch` (and diagnostic lenses from `<method_dir>/references/` only where physically justified—never limiting directions to `references/`!).
+Design `num_directions` mutually orthogonal interpretable directions **strictly oriented toward achieving the best target metric**—freely spanning weight/circuit reverse-engineering of `M000`, symbolic distillation / output & sub-module fitting / rule extraction from `M000` on `train`, first-principles data/physics solvers, and open-literature methods across two complementary epistemologies:
+- **`"epistemology": "first_principles"` (~50% of directions)**: Derived directly from repository code, `train` data, `M000` weight/activation dissection, or `M000` output/module symbolic fitting & rule extraction—zero reliance on `references/`!
+- **`"epistemology": "open_literature"` (~50% of directions)**: Combines measured `train` & `M000` diagnostics with open `WebSearch` (mechanistic decompilation, symbolic regression/distillation, rule extraction, analytical/iterative solvers, and diagnostic lenses from `<method_dir>/references/` where applicable).
 
 ---
 
