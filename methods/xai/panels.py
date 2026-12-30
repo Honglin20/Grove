@@ -510,7 +510,9 @@ def _cand_badges(cand: Mapping[str, Any], *, direction_id: str = "") -> list[str
     if direction_id and direction_id != "boot":
         badges.append(direction_id)
     badges.append(_MODE_SHORT.get(mode, "白盒"))
-    if cand.get("n_white_params") is not None:
+    if cand.get("is_stepping_stone"):
+        badges.append("渐进跳板")
+    elif cand.get("n_white_params") is not None:
         badges.append(f"{int(cand['n_white_params'])}常数")
     if cand.get("is_breakthrough"):
         badges.append("突破")
@@ -2161,6 +2163,8 @@ def _directions_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _review_label(cand: Mapping[str, Any]) -> str:
+    if cand.get("is_stepping_stone"):
+        return f"渐进跳板(待去黑盒) · {cand.get('checklist_passed', '—')}/5"
     if not cand.get("is_pure_whitebox"):
         return "—"
     label = "微调" if cand.get("is_micro_tweak") else "白盒"
@@ -2196,7 +2200,7 @@ def _cand_table_row(
     eq = str(cand.get("equation_summary") or cand.get("change_tag") or cand.get("rationale") or "—")
     eq_cell = _clip(f"[{fam}] {eq}" if (fam and fam not in eq) else eq, 72)
 
-    has_wp = not is_m0 and cand.get("is_pure_whitebox")
+    has_wp = not is_m0 and (cand.get("is_pure_whitebox") or cand.get("is_stepping_stone"))
     n_wp: int | None = int(cand["n_white_params"]) if has_wp else None
     review = _review_label(cand)
     raw_va = _opt_round(_split_raw(cand, "valid"), 6)
@@ -2272,7 +2276,18 @@ def _candidates_table_panel(state: Mapping[str, Any]) -> dict[str, Any]:
 
 def _const_val_and_meaning(entry: Mapping[str, Any]) -> tuple[str, str]:
     raw_v = entry.get("value")
-    val = _fmt_num(raw_v, 6) if scoring.is_num(raw_v) else str(raw_v or "—")
+    if scoring.is_num(raw_v):
+        val = _fmt_num(raw_v, 6)
+    elif isinstance(entry.get("values"), list) and entry["values"]:
+        preview = ", ".join(_fmt_num(x, 4) for x in entry["values"][:5])
+        suffix = f" … (共{len(entry['values'])}项)" if len(entry["values"]) > 5 else ""
+        val = f"[{preview}]{suffix}"
+    elif isinstance(entry.get("shape"), list) and entry["shape"]:
+        cnt = entry.get("count")
+        dof_txt = f", 自由度={cnt}" if isinstance(cnt, int) else ""
+        val = f"shape={entry['shape']}{dof_txt}"
+    else:
+        val = str(raw_v or "—")
     meaning = str(
         entry.get("meaning") or entry.get("physical_meaning") or entry.get("description") or "显式标定物理常数"
     )
@@ -2335,7 +2350,12 @@ def _node_stats_card(
         comp_sub = "参考深度学习基线 (Reference NN)"
     else:
         n_wp = int(cand.get("n_white_params") or 0)
-        comp_val = f"{n_wp} 个物理常数" if cand.get("is_pure_whitebox") else "待核验"
+        if cand.get("is_stepping_stone"):
+            comp_val = f"渐进跳板 ({n_wp} 自由度)"
+        elif cand.get("is_pure_whitebox"):
+            comp_val = f"{n_wp} 个物理常数"
+        else:
+            comp_val = "待核验"
         comp_sub = _review_label(cand)
 
     return {
@@ -2406,7 +2426,8 @@ def _node_split_grouped(
         m0_vals = [_opt_round(_split_plot_val(m0, sp, m_scale, use_db=is_db), 4) for sp in active_sps]
         if any(v is not None for v in m0_vals):
             groups.append({"label": "M000 (参考神经网络)", "values": m0_vals})
-    groups.append({"label": f"{cid} (纯白盒)", "values": c_vals})
+    c_lbl = f"{cid} (渐进跳板)" if cand.get("is_stepping_stone") else f"{cid} (纯白盒)"
+    groups.append({"label": c_lbl, "values": c_vals})
 
     return {
         "id": f"node-splits-{cid}",
@@ -2452,6 +2473,14 @@ def _node_markdown_card(
         f"```text\n{eq}\n```",
         "",
     ]
+    if cand.get("is_stepping_stone"):
+        lines.extend(
+            [
+                f"> **渐进式逐模块白盒化跳板节点**：当前仍待剥离的黑盒模块为 `{cand.get('remaining_blackbox')}`"
+                "（仅 100% 纯白盒节点可入围最终冠军榜与收尾交付）。",
+                "",
+            ]
+        )
     if is_m0:
         contract = state.get("contract", {})
         lines = [f"### {tag}", str(contract.get("problem_summary") or "等待 Scout 提交分析。"), ""]
@@ -2473,11 +2502,13 @@ def _node_markdown_card(
         g_v = "0.00 dB" if is_m0 else _fmt_signed(raw_g, is_db=is_db)
         lines.append(f"| {sp_zh} | `{r_v}` | `{d_v}` | `{m_v}` | **{g_v}** |")
 
-    if cand.get("is_pure_whitebox"):
+    if cand.get("is_pure_whitebox") or cand.get("is_stepping_stone"):
         consts = _parse_physical_constants(cand.get("physical_constants"))
-        lines.extend(["", "#### 显式命名物理常数表 (`physical_constants`)"])
+        lines.extend(["", "#### 显式命名物理常数与结构化白盒算子表 (`physical_constants`)"])
         if consts:
-            lines.extend(["| 常数名称 / 符号 | 标定数值 (仅由 `train` 拟合) | 物理与统计含义 |", "|---|---:|---|"])
+            lines.extend(
+                ["| 常数 / 算子名称 | 标定数值或维度 (仅由 `train` 拟合) | 物理与统计含义 |", "|---|---:|---|"]
+            )
             for c_name, c_val, c_mean in consts:
                 safe_n = c_name.replace("|", "/")
                 safe_v = c_val.replace("|", "/")

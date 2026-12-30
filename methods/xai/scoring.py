@@ -91,6 +91,37 @@ def is_better(
     return orient(float(cand_val), direction) > orient(float(ref_val), direction) + eps
 
 
+def is_significant_gain(
+    cand_val: Any,
+    ref_val: Any,
+    *,
+    direction: str,
+    scale: str,
+    min_gain_db: float,
+) -> bool:
+    """Return True if ``cand_val`` achieves a meaningful jump over ``ref_val``.
+
+    Preserves exact ``gain_db >= min_gain_db`` semantics for ``linear_nmse`` and ``db`` scales,
+    while properly recognizing error-rate reduction and relative jumps on bounded/signed ``generic`` metrics.
+    """
+    if not is_better(cand_val, ref_val, direction=direction):
+        return False
+    if not is_num(ref_val):
+        return True
+    if scale in ("linear_nmse", "db"):
+        g_db = gain_db(cand_val, ref_val, direction=direction, scale=scale)
+        return g_db is not None and g_db >= min_gain_db
+    cv, rv = float(cand_val), float(ref_val)
+    if direction == "max" and 0.0 <= rv < 1.0 and 0.0 <= cv <= 1.0:
+        err_gain_db = 10.0 * math.log10(max(1.0 - rv, _LINEAR_FLOOR) / max(1.0 - cv, _LINEAR_FLOOR))
+        return err_gain_db >= min_gain_db or (cv - rv) >= 0.005
+    g_db = gain_db(cv, rv, direction=direction, scale=scale)
+    if g_db is not None and cv > 0.0 and rv > 0.0 and g_db >= min_gain_db:
+        return True
+    rel_thresh = max(10.0 ** (min_gain_db / 10.0) - 1.0, 0.01)
+    return abs(cv - rv) / max(abs(rv), 1e-6) >= rel_thresh
+
+
 def mdl_score(
     raw_val: float,
     *,

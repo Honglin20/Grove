@@ -11,32 +11,33 @@ from . import state as st
 
 CHARTER_HEADER = """=== XAI GOAL-DRIVEN INTERPRETABLE ALGORITHM DISCOVERY CHARTER ===
 1. Ultimate Scientific & Engineering Objective (Result-Oriented, Method-Agnostic):
-   Deliver a **100% Interpretable White-Box Algorithm** that maximizes performance on `{metric_spec}` (aiming to match
-   or surpass the reference neural network `M000`) — with **final conclusions judged authoritatively on `Test`**!
+   Deliver a **100% Interpretable White-Box Algorithm** that maximizes performance on `{metric_spec}` — using the
+   reference neural network `M000` as a **springboard (NOT an upper ceiling)** to **SURPASS `M000` and hit the target
+   accuracy**, with **final conclusions judged authoritatively on `Test`**!
    - User Mission: {goal}
    - Environment & Compute Notes: {exec_notes}
 
-2. Five Core Operating Principles (All Routes Allowed — Final Algorithm Must Be Interpretable):
-   - **Principle 1 · Goal-Driven Exploration & Interpretable Final Output**:
-     ANY discovery route is welcome — **fitting/imitating `M000`'s outputs or sub-modules** (symbolic distillation,
-     explicit formula fitting, piecewise/decision-rule extraction), **analyzing & reverse-engineering `M000`'s weights
-     and internal activations** (SVD/Fourier weight dissection, kernel/attention decompilation, state/circuit
-     extraction), **first-principles data/physics derivation**, or hybrid combinations! The ONLY hard requirement on
-     delivered code is **final inference itself is self-contained, transparent, human-interpretable white-box code**
-     (explicit math, signal/analytical operators, symbolic formulas, readable rules/programs — zero opaque black-box
-     neural layers like `nn.Linear`/`nn.Conv*`/`nn.Transformer*` and zero loading/calling `M000` weights at inference).
-   - **Principle 2 · Agent-Driven Paradigm Excavation & Anti-Micro-Tweak Checklist**:
-     Assess marginal gains using branch history. Controlled incremental changes with credible high returns are
-     welcome. Report them honestly. Repeated tweaks require stronger Train evidence. The explorer decides when to
-     hand off. Trial reviews are advisory. The verifier advises on further work and the critic can revisit a
-     branch with new evidence. Respect the assigned hypothesis, global budget and user finish requests.
-   - **Principle 3 · Open Multi-Path Toolbox (`M000` Weights + `M000` Outputs + `Train` Data + `WebSearch`)**:
-     Inspect repository code, `M000` weights/activations, and `train` tensors freely. Never get boxed into preset
-     templates — combine weight reverse-engineering, teacher distillation, analytical solvers, and `WebSearch` freely.
+2. Five Core Operating Principles (All Routes Allowed — Final Delivered Algorithm Must Be Pure White-Box):
+   - **Principle 1 · Goal-Driven Discovery, Expressive White-Box Operators & Progressive Module Replacement**:
+     ANY discovery route is welcome — **`M000` weight & activation reverse-engineering** (SVD/Fourier weight
+     dissection, kernel/attention/ReLU circuit decompilation), **`M000` output/sub-module symbolic distillation & rule
+     extraction**, **progressive module-by-module white-boxing** (declaring intermediate grey-to-white stepping stones
+     via `is_stepping_stone=true` while stripping remaining black-box modules in child steps), **structured explicit
+     white-box operators** (Train-derived SVD/KLT/Wiener matrices, 1D/2D splines/GAMs, rational functions, decision
+     trees), **white-box ensembling / regime-gated fusion / multi-stage residual boosting ($f_1(X)+f_2(X)$)**, and
+     **first-principles analytical/iterative solvers**! Only `100% pure_whitebox` candidates (zero black-box neural
+     layers, zero loading/calling `M000` weights at inference) qualify for the final leaderboard and champion delivery.
+   - **Principle 2 · `M000` Is a Reference Springboard, Not the Ceiling**:
+     Imitating `M000` outputs alone caps out at `M000`'s errors! Always follow up weight reverse-engineering or teacher
+     distillation by **re-calibrating and boosting directly against true `Train` targets ($Y_{{\\text{{train}}}}$)** to
+     eliminate `M000`'s approximation bias and surpass `M000`!
+   - **Principle 3 · Maximally Dispersed Orthogonal Portfolio & Targeted Reference Routing**:
+     `Scout` and `Critic` partition active directions across genuinely distinct methodological archetypes and route
+     targeted diagnostic lenses (`inspired_refs`) + `WebSearch` so parallel explorers never converge to one template.
    - **Principle 4 · `Train / Valid / Test` Transparency & Calibration Discipline**:
      Explorers use only Train and validation feedback. Formal evaluation handles Test after verification.
-     Inspecting pretrained `M000` weights is allowed; all data probing, output imitation/distillation, and constant
-     fitting must use Train only, excluding reserved holdouts.
+     Inspecting pretrained `M000` weights is allowed; all data probing, output imitation/distillation, subspace/spline
+     estimation, ensemble weighting, and constant fitting must use Train only, excluding reserved holdouts.
    - **Principle 5 · Compounding Verified Interpretable Primitives**:
      Reuse and contribute clean, tested white-box operators in `<work_dir>/commons/whitebox_ops.py`.
 === END OF CHARTER ==="""
@@ -73,6 +74,26 @@ def fmt_splits_inline(cand: Mapping[str, Any], m_scale: str, *, include_test: bo
     return ", ".join(parts) if parts else "pending"
 
 
+def reference_catalog_lines(method_dir: Path) -> list[str]:
+    """List built-in reference lens filenames and titles so Scout/Critic can route them selectively."""
+    ref_dir = method_dir / "references"
+    if not ref_dir.is_dir():
+        return []
+    out: list[str] = []
+    for rf in sorted(ref_dir.glob("*.md")):
+        title = rf.stem
+        try:
+            for raw_ln in rf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = raw_ln.strip()
+                if ln.startswith("# "):
+                    title = ln[2:].strip()
+                    break
+        except OSError:
+            pass
+        out.append(f"  * `{rf.name}` — {title}")
+    return out
+
+
 def render_charter(state: Mapping[str, Any]) -> str:
     """Render top-of-brief charter with live metric specification."""
     cfg = state["cfg"]
@@ -85,15 +106,21 @@ def render_charter(state: Mapping[str, Any]) -> str:
 
 
 def _baseline_lines(state: Mapping[str, Any]) -> list[str]:
-    """Summarize Train / Valid / Test metrics across M000 and current best white-box champion."""
+    """Summarize Train / Valid / Test metrics across M000, target metric, and current best white-box champion."""
     lines: list[str] = []
-    _, _, m_scale = st.resolved_metric_info(state)
+    _, m_dir, m_scale = st.resolved_metric_info(state)
     m0 = st.baseline_cand(state)
     if m0 and scoring.is_num(m0.get("raw_metric")):
         nn_p = f", neural_params={m0['n_neural_params']}" if m0.get("n_neural_params") else ""
-        lines.append(f"- Reference Neural Network `M000`: {fmt_splits_inline(m0, m_scale)}{nn_p}")
+        lines.append(f"- Reference Neural Springboard `M000`: {fmt_splits_inline(m0, m_scale)}{nn_p}")
     else:
-        lines.append("- Reference Neural Network `M000`: measuring asynchronously (do NOT wait to design white-box!)")
+        lines.append("- Reference Neural Springboard `M000`: measuring asynchronously (do NOT wait to design!)")
+
+    tgt = float(state["cfg"].get("target_metric") or 0.0)
+    if tgt != 0.0:
+        tgt_db = scoring.to_db(tgt, m_scale)
+        t_disp = f"{fmt_num(tgt)} ({fmt_db(tgt_db)})" if tgt_db is not None else fmt_num(tgt)
+        lines.append(f"- Configured Target Accuracy Threshold (`{m_dir}`): {t_disp} (higher goal beyond `M000`!)")
 
     wb0 = state.get("wb_baseline") or {}
     if scoring.is_num(wb0.get("raw_metric")):
@@ -109,7 +136,9 @@ def _baseline_lines(state: Mapping[str, Any]) -> list[str]:
         g_lbl = "ΔTest_vs_M000" if scoring.is_num(t_gain) else "Δ_vs_M000"
         g_txt = f", {g_lbl}={float(g_val):+.2f} dB" if scoring.is_num(g_val) else ""
         surpassed = scoring.is_num(g_val) and float(g_val) > 0.0
-        verdict = " [SURPASSED M000!]" if surpassed else " [STILL CHASING M000 — EXPLORE BOLDER PARADIGMS!]"
+        verdict = (
+            " [SURPASSED M000 — PUSH FURTHER!]" if surpassed else " [STILL CHASING M000 — BOOST / ENSEMBLE / LEAP!]"
+        )
         c_hdr = f"`{best['id']}` [{best.get('direction_id')} · `{best.get('change_tag')}`]"
         lines.append(
             f"- Current Champion Pure White-Box {c_hdr}: "
@@ -131,10 +160,12 @@ def _direction_lines(state: Mapping[str, Any]) -> list[str]:
         tg = row.get("test_gain_db_vs_m000")
         g_val = tg if scoring.is_num(tg) else row["gain_db_vs_m000"]
         g_str = f", vs_M000={float(g_val):+.2f}dB" if scoring.is_num(g_val) else ""
+        refs = row.get("inspired_refs") or ()
+        r_str = f", lenses={list(refs)[:2]}" if refs else ""
         lines.append(
             f"  * [{row['id']} · {status_tag} · {ep_tag}] {row['title']} (`{row['family']}`): "
             f"eval={row['evaluated_n']}, inflight={row['inflight_n']}, stagnant={row['stagnant_streak']}, "
-            f"leaps={row['leap_count']}, best={row['best_cand_id'] or '—'} (Valid={v_str}{t_str}{g_str})"
+            f"leaps={row['leap_count']}, best={row['best_cand_id'] or '—'} (Valid={v_str}{t_str}{g_str}){r_str}"
         )
     return lines
 
@@ -164,6 +195,7 @@ def render_situation(
     work_dir: Path,
     show_references: bool = True,
     explorer: bool = False,
+    targeted_refs: list[str] | None = None,
 ) -> str:
     """Render live Train / Valid / Test empirical digest, direction portfolio, and knowledge pointers."""
     done_n = len(st.evaluated_whitebox_cands(state))
@@ -172,10 +204,15 @@ def render_situation(
         _, _, scale = st.resolved_metric_info(state)
         lines = ["## Explorer feedback (Train and validation only)"]
         lines.extend(
-            f"- {cand['id']}: {fmt_splits_inline(cand, scale, include_test=False)}"
+            f"- {cand['id']} ({'Reference NN Springboard' if cand['id'] == 'M000' else 'Best Pure White-Box'}): "
+            f"{fmt_splits_inline(cand, scale, include_test=False)}"
             for cand in (st.baseline_cand(state), st.best_whitebox_cand(state, by_split="valid"))
             if cand
         )
+        tgt = float(state["cfg"].get("target_metric") or 0.0)
+        if tgt != 0.0:
+            t_db = scoring.to_db(tgt, scale)
+            lines.append(f"- Target Metric Goal: {fmt_db(t_db) if t_db is not None else fmt_num(tgt)}")
     else:
         lines = [
             "## Live Empirical Situation (`Train / Valid / Test` — Final Verdict by `Test`)",
@@ -202,8 +239,16 @@ def render_situation(
     if not explorer:
         lines.append(f"- Critic review and bulletin: `{work_dir / 'commons'}`")
     if show_references and state["cfg"].get("references_policy") != "off":
-        lines.append(
-            f"- Optional Diagnostic Methodology Lenses (`references/`, NOT a closed menu — pair with `WebSearch`!): "
-            f"`{method_dir / 'references'}`"
-        )
+        ref_dir = method_dir / "references"
+        if targeted_refs:
+            routed = ", ".join(f"`{r}`" for r in targeted_refs)
+            lines.append(
+                f"- Targeted Diagnostic Methodology Lenses (`references/`, routed to this niche: {routed} under "
+                f"`{ref_dir}`; pair with `WebSearch`, do NOT converge to other directions' templates!)"
+            )
+        else:
+            lines.append(
+                "- Optional Diagnostic Methodology Lenses (`references/`, NOT a closed menu — pair with "
+                f"`WebSearch`!): `{ref_dir}`"
+            )
     return "\n".join(lines)
