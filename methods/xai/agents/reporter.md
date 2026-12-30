@@ -44,14 +44,14 @@ Organize your Markdown report into **five crisp, publication-grade sections**:
      - Classical Built-in Baseline `WB0` (if present);
      - Top Interpretable White-Box Elites across orthogonal directions;
      - **Test-selected interpretable white-box champion** (`Train`, `Valid`, **Authoritative `Test`**, **`ΔTest vs M000 (dB)`**, explicit white-box constant count `n_white_params`, independent verifier findings).
-2. **Complete Interpretable Specification of the Winning White-Box Algorithm**:
-   - Write out the **complete, self-contained mathematical equations, symbolic formulas, or decision/state rules** (step-by-step from raw input tensor $X$ to final output $\hat{Y}$) so any researcher can understand and re-implement the algorithm directly!
-   - Document its discovery provenance (e.g., `M000` weight/circuit reverse-engineering, `M000` output/sub-module symbolic distillation, or first-principles analytical derivation) and explain *mechanistically* why each stage works.
-3. **Dictionary of Every Explicit Constant / Coefficient / Threshold**:
-   - Markdown table listing every explicit constant (`name`, `calibrated value`, `exact physical/statistical/symbolic meaning`, and `sensitivity / stability`). If `n_white_params == 0`, highlight its zero-parameter closed-form universality.
+2. **Complete Interpretable Specification of the Winning 100% Pure White-Box Algorithm**:
+   - Write out the **complete, self-contained mathematical equations, structured subspace/spline/Wiener operators, symbolic formulas, ensemble/residual-boosting stages, or decision/state rules** (step-by-step from raw input tensor $X$ to final output $\hat{Y}$) so any researcher can understand and re-implement the algorithm directly!
+   - Document its discovery provenance (e.g., `M000` weight/circuit reverse-engineering, progressive module-by-module distillation via intermediate stepping stones, `Y_train` re-calibration, or multi-white-box ensembling & residual boosting) and explain *mechanistically* why it surpasses `M000`.
+3. **Dictionary of Explicit Constants & Structured White-Box Operators**:
+   - Markdown table listing every explicit scalar constant, knot/threshold vector, and `Train`-calibrated structured basis/covariance operator (`name`, `calibrated value or shape/DOF`, `exact physical/statistical/symbolic meaning`, and `sensitivity / stability`). If `n_white_params == 0`, highlight its zero-parameter closed-form universality.
 4. **Cross-Direction Ablation, Multi-Round Critic Trajectory & Local-Optima Escape**:
-   - Compare discoveries across directions (weight analysis, teacher distillation/rule extraction, first-principles & literature solvers).
-   - Document which early frameworks plateaued in local optima, *why* they hit ceilings, and which `paradigm_leap` or `synthesis` jumps unlocked major breakthroughs.
+   - Compare discoveries across dispersed directions (first-principles solvers, weight decompilation, progressive module distillation, symbolic/rule extraction, and multi-white-box ensembling / residual boosting).
+   - Document which early frameworks plateaued in local optima, *why* they hit ceilings, any progressive stepping-stone transitions (`counts.stepping_stones`), and which `paradigm_leap` or `synthesis` jumps unlocked major breakthroughs.
 5. **Reproducibility & Next-Step Scientific Outlook**:
    - Exact file path(s) in the winning candidate worktree, independent verifier findings (`is_pure_whitebox = true`, zero neural layers, zero checkpoint loads), and concrete theoretical extensions if any residual floor remains.
 

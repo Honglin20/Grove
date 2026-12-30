@@ -70,6 +70,46 @@ def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
 CHECKLIST = ("pure_whitebox", "not_micro_tweak", "residual_targeted", "escaped_plateau", "train_only_calibrated")
 
 
+def _constant_dof(entry: Any) -> int | None:
+    """Validate one constant/operator entry and return its counted white-box degrees of freedom."""
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    meaning = entry.get("meaning")
+    if not (isinstance(name, str) and name.strip() and isinstance(meaning, str) and meaning.strip()):
+        return None
+    explicit_cnt = entry.get("count")
+    if explicit_cnt is not None and (type(explicit_cnt) is not int or explicit_cnt < 0):
+        return None
+    if scoring.is_num(entry.get("value")):
+        return explicit_cnt if explicit_cnt is not None else 1
+    vals = entry.get("values")
+    if isinstance(vals, list) and vals and all(scoring.is_num(v) for v in vals):
+        return explicit_cnt if explicit_cnt is not None else len(vals)
+    shape = entry.get("shape")
+    if isinstance(shape, list) and shape and all(type(d) is int and d > 0 for d in shape):
+        return explicit_cnt if explicit_cnt is not None else 1
+    return None
+
+
+def _stepping_stone_status(raw: Mapping[str, Any], checks: Mapping[str, bool]) -> tuple[bool, bool, str]:
+    """Validate pure white-box vs explicit progressive module-replacement stepping stone."""
+    raw_step = raw.get("is_stepping_stone", False)
+    if type(raw_step) is not bool:
+        raise ValueError("is_stepping_stone must be boolean when provided")
+    if not checks["train_only_calibrated"]:
+        raise ValueError("ok=true contradicts a purity or data violation")
+    if checks["pure_whitebox"]:
+        return True, False, ""
+    rem = raw.get("remaining_blackbox")
+    if not raw_step or not isinstance(rem, str) or not rem.strip():
+        raise ValueError(
+            "ok=true contradicts a purity or data violation "
+            "(progressive stepping stones require is_stepping_stone=true and nonempty remaining_blackbox)"
+        )
+    return False, True, rem.strip()
+
+
 def verification_result(raw: Any) -> dict[str, Any]:
     """Validate the verifier's wire format. Only the verifier judges mathematical meaning."""
     if not isinstance(raw, dict) or type(raw.get("ok")) is not bool:
@@ -81,30 +121,33 @@ def verification_result(raw: Any) -> dict[str, Any]:
     checks = raw.get("checklist")
     if not isinstance(checks, dict) or any(type(checks.get(k)) is not bool for k in CHECKLIST):
         raise ValueError("Supply all five boolean checklist results")
-    if not checks["pure_whitebox"] or not checks["train_only_calibrated"]:
-        raise ValueError("ok=true contradicts a purity or data violation")
+    is_pure, is_step, rem_bb = _stepping_stone_status(raw, checks)
     if type(raw.get("allow_deepen")) is not bool:
         raise ValueError("Independently assess remaining potential in boolean allow_deepen")
     if type(raw.get("is_micro_tweak")) is not bool or raw["is_micro_tweak"] == checks["not_micro_tweak"]:
         raise ValueError("is_micro_tweak must be the inverse of not_micro_tweak")
     tags = labels(raw.get("mechanisms", []))
     constants = raw.get("physical_constants")
-    if not isinstance(constants, list) or not all(
-        isinstance(c, dict) and c.get("name") and c.get("meaning") and scoring.is_num(c.get("value")) for c in constants
-    ):
-        raise ValueError("Supply physical_constants as named scalar values with meanings")
+    if not isinstance(constants, list):
+        raise ValueError("Supply physical_constants as named scalar or structured white-box operator entries")
+    dofs = [_constant_dof(c) for c in constants]
+    if any(d is None for d in dofs):
+        raise ValueError("Supply physical_constants with name, meaning, and numeric value/values or positive shape")
     if not isinstance(raw.get("equation_summary"), str) or not raw["equation_summary"].strip():
         raise ValueError("Provide the verified equation_summary")
     return {
         "ok": True,
         "reason": raw["reason"],
+        "is_pure_whitebox": is_pure,
+        "is_stepping_stone": is_step,
+        "remaining_blackbox": rem_bb,
         "checklist": {k: checks[k] for k in CHECKLIST},
         "checklist_passed": sum(checks[k] for k in CHECKLIST),
         "is_micro_tweak": raw["is_micro_tweak"],
         "allow_deepen": raw["allow_deepen"],
         "mechanisms": tags,
         "physical_constants": constants,
-        "n_white_params": len(constants),
+        "n_white_params": sum(d for d in dofs if d is not None),
         "equation_summary": raw["equation_summary"],
     }
 
@@ -192,7 +235,7 @@ def baseline_cand(state: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def evaluated_whitebox_cands(state: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return completed pure white-box candidates sorted by ``eval_seq``."""
+    """Return completed 100% pure white-box candidates sorted by ``eval_seq``."""
     cands = state.get("candidates") or {}
     done = [
         cands[cid]
@@ -201,6 +244,22 @@ def evaluated_whitebox_cands(state: Mapping[str, Any]) -> list[dict[str, Any]]:
         and cid in cands
         and cands[cid].get("stage") == "done"
         and cands[cid].get("is_pure_whitebox") is True
+        and scoring.is_num(cands[cid].get("raw_metric"))
+    ]
+    done.sort(key=lambda c: int(c.get("eval_seq") or c.get("seq") or 0))
+    return done
+
+
+def evaluated_parentable_cands(state: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return evaluated pure white-box or progressive stepping-stone candidates eligible as code parents."""
+    cands = state.get("candidates") or {}
+    done = [
+        cands[cid]
+        for cid in state.get("cand_order") or ()
+        if cid != "M000"
+        and cid in cands
+        and cands[cid].get("stage") == "done"
+        and (cands[cid].get("is_pure_whitebox") is True or cands[cid].get("is_stepping_stone") is True)
         and scoring.is_num(cands[cid].get("raw_metric"))
     ]
     done.sort(key=lambda c: int(c.get("eval_seq") or c.get("seq") or 0))
@@ -257,25 +316,26 @@ def register_direction(
 ) -> dict[str, Any]:
     """Create and append a new orthogonal mathematical direction niche.
 
-    Alternates ``epistemology`` between ``'first_principles'`` (pure data/code derivation without reference
-    anchoring!) and ``'open_literature'`` (symptom-driven WebSearch + diagnostic methodology lenses).
+    Honors Scout/Critic's targeted ``epistemology`` and ``inspired_refs`` routing while keeping
+    zero-prior ``first_principles`` anchor diversity under ``gated`` policy.
     """
     state["seq"]["dir"] = int(state["seq"]["dir"]) + 1
     idx = int(state["seq"]["dir"])
     did = f"D{idx:02d}"
     clean_title = clean_tag(title, fallback=f"白盒方向 {did}", max_len=36)
     short_lbl = clean_tag(short or clean_title, fallback=did, max_len=12)
+    clean_refs = [str(r).strip() for r in (inspired_refs or ()) if str(r).strip()][:5]
     pol = state["cfg"].get("references_policy", "gated")
     if pol == "off":
         epist = "first_principles"
     elif pol == "always":
-        epist = epistemology or "open_literature"
+        epist = epistemology if epistemology in ("first_principles", "open_literature") else "open_literature"
+    elif epistemology in ("first_principles", "open_literature"):
+        epist = epistemology
+    elif clean_refs:
+        epist = "open_literature"
     else:
-        epist = (
-            epistemology
-            if epistemology in ("first_principles", "open_literature")
-            else ("first_principles" if idx % 2 == 1 else "open_literature")
-        )
+        epist = "first_principles" if idx % 3 == 1 else "open_literature"
     entry: dict[str, Any] = {
         "id": did,
         "index": idx,
@@ -284,7 +344,7 @@ def register_direction(
         "family": str(family or "data_driven_whitebox").strip()[:32],
         "epistemology": epist,
         "hypothesis": str(hypothesis or "").strip(),
-        "inspired_refs": [str(r) for r in (inspired_refs or ()) if str(r).strip()][:5],
+        "inspired_refs": clean_refs,
         "status": "active",
         "retire_reason": "",
         "created_at_eval": int(state["seq"]["eval"]),

@@ -76,6 +76,8 @@ def _register_m000_slot(state: dict[str, Any]) -> None:
         "equation_summary": "Pretrained black-box neural network baseline (target to surpass with pure white-box)",
         "physical_constants": [],
         "is_pure_whitebox": False,
+        "is_stepping_stone": False,
+        "remaining_blackbox": "",
         "n_white_params": 0,
         "n_neural_params": None,
         "mechanisms": [],
@@ -155,7 +157,18 @@ def _decide_branch(s: dict[str, Any], cand: dict[str, Any]) -> None:
     if delta is None and not cand["allow_deepen"]:
         cand["waiting_for_baseline"] = True
         return
-    surprise = scoring.is_num(delta) and delta >= s["cfg"]["min_significant_gain_db"]
+    min_step = float(s["cfg"]["min_significant_gain_db"])
+    p_c = s["candidates"].get(str(cand.get("parent") or "")) or {}
+    _, m_dir, m_scale = st.resolved_metric_info(s)
+    sig_raw = (
+        m_scale == "generic"
+        and scoring.is_num(cand.get("raw_metric"))
+        and scoring.is_num(p_c.get("raw_metric"))
+        and scoring.is_significant_gain(
+            cand["raw_metric"], p_c["raw_metric"], direction=m_dir, scale=m_scale, min_gain_db=min_step
+        )
+    )
+    surprise = (scoring.is_num(delta) and delta >= min_step) or sig_raw
     if cand["allow_deepen"] or surprise:
         cand["allow_deepen"] = True
         return
@@ -199,7 +212,12 @@ def _refresh_all_baseline_deltas(state: dict[str, Any]) -> None:
 def _append_bulletin(ctx: ContextProtocol, cand: Mapping[str, Any]) -> None:
     """Append separated Train / Valid / Test empirical digest + checklist score to bulletin.md."""
     b_path = ctx.paths.work_dir / "commons" / "bulletin.md"
-    badge = "BREAKTHROUGH" if cand.get("is_breakthrough") else "EVAL"
+    if cand.get("is_stepping_stone"):
+        badge = "STEPPING-STONE"
+    elif cand.get("is_breakthrough"):
+        badge = "BREAKTHROUGH"
+    else:
+        badge = "EVAL"
     splits = cand.get("splits") or {}
     tr_s = charter.fmt_db((splits.get("train") or {}).get("db"))
     va_s = charter.fmt_db(cand.get("nmse_db"))
@@ -209,11 +227,12 @@ def _append_bulletin(ctx: ContextProtocol, cand: Mapping[str, Any]) -> None:
         g_val = cand.get("gain_db_vs_m000")
     g_s = f"{float(g_val):+.2f} dB" if scoring.is_num(g_val) else "n/a"
     cl_n = cand["checklist_passed"]
+    rem_txt = f", remaining_bb=`{cand['remaining_blackbox'][:60]}`" if cand.get("is_stepping_stone") else ""
     line = (
         f"- **[{badge}] `{cand['id']}`** (`{cand.get('direction_id')}` · `{cand.get('mode')}` · "
         f"`{cand.get('change_tag')}`): Train=`{tr_s}`, Valid=`{va_s}`, Test=`{te_s}`, "
         f"Δ_vs_M000=`{g_s}`, checklist=`{cl_n}/5`, constants=`{cand.get('n_white_params', 0)}`, "
-        f"micro_tweak=`{cand['is_micro_tweak']}`, deepen=`{cand['allow_deepen']}`, "
+        f"micro_tweak=`{cand['is_micro_tweak']}`, deepen=`{cand['allow_deepen']}`{rem_txt}, "
         f"eq=`{cand.get('equation_summary', '')[:105]}`\n"
     )
     with b_path.open("a", encoding="utf-8") as fp:
@@ -428,6 +447,9 @@ def _final_digest(state: Mapping[str, Any]) -> dict[str, Any]:
         "counts": {
             "total_proposed": state["seq"]["cand"],
             "evaluated_pure_whitebox": len(done),
+            "stepping_stones": sum(
+                bool(c.get("is_stepping_stone")) for c in state["candidates"].values() if c.get("stage") == "done"
+            ),
             "micro_tweaks": sum(bool(c.get("is_micro_tweak")) for c in done),
             "micro_tweaks_allowed": sum(1 for c in done if c["is_micro_tweak"] and c["allow_deepen"]),
             "rejected": sum(c["stage"] == "rejected" for c in state["candidates"].values()),
@@ -729,7 +751,7 @@ class Xai(Method):
         cand["verification_reason"] = result.pop("reason")
         if not result.pop("ok"):
             return self._repair(ctx, cand, cand["verification_reason"], "rejected")
-        cand.update(result, is_pure_whitebox=True, stage="ready_eval", error_hint="")
+        cand.update(result, stage="ready_eval", error_hint="")
         st.register_tags(s, result["mechanisms"])
         cand["verifier_allow_deepen"] = cand["allow_deepen"]
         return None
@@ -739,6 +761,7 @@ class Xai(Method):
     ) -> list[Action] | None:
         cand["error_hint"] = error[:800]
         cand["is_pure_whitebox"] = False
+        cand["is_stepping_stone"] = False
         if cand["repairs"] >= ctx.state["cfg"]["max_repair"]:
             cand["stage"] = failure_stage
             return None
@@ -843,7 +866,8 @@ class Xai(Method):
         if scoring.is_num(p_c.get("raw_metric")):
             cand["parent_delta_db"] = scoring.gain_db(raw_v, float(p_c["raw_metric"]), direction=m_dir, scale=m_scale)
 
-        self._update_stagnation_and_elites(s, cand, prev_global_best, m_dir=m_dir, m_scale=m_scale)
+        if cand.get("is_pure_whitebox"):
+            self._update_stagnation_and_elites(s, cand, prev_global_best, m_dir=m_dir, m_scale=m_scale)
         _decide_branch(s, cand)
         _append_bulletin(ctx, cand)
         collect_records(
@@ -864,12 +888,20 @@ class Xai(Method):
                     "test_gain_db_vs_m000": cand.get("test_gain_db_vs_m000"),
                     "gen_gap_db": cand.get("gen_gap_db"),
                     "n_white_params": cand.get("n_white_params"),
+                    "is_pure_whitebox": bool(cand.get("is_pure_whitebox")),
+                    "is_stepping_stone": bool(cand.get("is_stepping_stone")),
                     "is_micro_tweak": cand["is_micro_tweak"],
                     "allow_deepen": cand["allow_deepen"],
                     "checklist_passed": cand["checklist_passed"],
                 },
             ),
         )
+        if cand.get("is_stepping_stone"):
+            ctx.headline(
+                f"渐进白盒跳板 {cand['id']} [{cand.get('change_tag')}]: "
+                f"Valid={charter.fmt_db(cand.get('nmse_db'))} (待剥离黑盒: {cand.get('remaining_blackbox', '')[:48]})"
+            )
+            return
         best = st.best_whitebox_cand(s, by_split="valid")
         if best and best["id"] == cand["id"]:
             t_db = st.cand_split_db(cand, "test", m_scale)
@@ -904,10 +936,8 @@ class Xai(Method):
 
         if d_obj is not None:
             prev_dir_best = d_obj.get("best_metric")
-            step_db = (
-                scoring.gain_db(raw_v, float(prev_dir_best), direction=m_dir, scale=m_scale)
-                if scoring.is_num(prev_dir_best)
-                else None
+            sig_jump = prev_dir_best is None or scoring.is_significant_gain(
+                raw_v, prev_dir_best, direction=m_dir, scale=m_scale, min_gain_db=min_step
             )
             if prev_dir_best is None or scoring.is_better(raw_v, prev_dir_best, direction=m_dir):
                 d_obj["best_cand_id"] = str(cand["id"])
@@ -917,7 +947,7 @@ class Xai(Method):
                 d_obj["best_test_metric"] = st.cand_split_raw(cand, "test")
                 d_obj["best_test_db"] = st.cand_split_db(cand, "test", m_scale)
                 d_obj["best_test_gain_db"] = cand.get("test_gain_db_vs_m000")
-            if prev_dir_best is None or (step_db is not None and step_db >= min_step):
+            if sig_jump:
                 d_obj["stagnant_streak"] = 0
                 cand["is_breakthrough"] = True
             else:
@@ -1186,6 +1216,8 @@ class Xai(Method):
             "equation_summary": "",
             "physical_constants": [],
             "is_pure_whitebox": False,
+            "is_stepping_stone": False,
+            "remaining_blackbox": "",
             "is_micro_tweak": None,
             "allow_deepen": None,
             "n_white_params": 0,

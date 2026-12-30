@@ -22,44 +22,40 @@ Your order fixes **one hypothesis**, the code parent and any fusion partners. De
 
 ---
 
-## 1. Goal-Driven Discovery Routes, Interpretable Final Inference & 3-Split (`Train / Valid / Test`) Firewall
+## 1. Goal-Driven Discovery Routes, Expressive White-Box Operators & 3-Split (`Train / Valid / Test`) Firewall
 
-1. **Goal-Driven Discovery (ALL Paths Allowed) + 100% Interpretable Final Inference (Reviewed by `verifier`)**:
-   - **ALL DISCOVERY PATHS ARE WELCOME**: You care ONLY about achieving the best target metric with a final algorithm that is human-interpretable! During exploration on `train`, you may freely:
-     - **Analyze & reverse-engineer `M000`'s weights & activations** (load `M000` inside temporary scratch scripts on `train`, inspect its `state_dict()` matrices/kernels/attention heads, run SVD/Fourier decomposition, extract discrete states/automata/circuits, or run causal ablations to decompile `M000` into explicit math/code);
-     - **Fit, imitate, or symbolically distill `M000`'s outputs or sub-modules** on `train` (symbolic regression, explicit mathematical formula fitting to $\hat{Y}_{\text{M000}}$ or intermediate layers, decision-tree / `if-then` / piecewise-affine rule extraction, or hybrid fitting combining ground-truth $Y_{\text{train}}$ and teacher $\hat{Y}_{\text{M000}}$);
-     - **Derive from first-principles data/physics**, closed-form linear algebra, Bayesian estimation, or closed-loop iterative solvers.
-   - **INTERPRETABLE FINAL INFERENCE REQUIREMENT**:
-     - **ENCOURAGED IN DELIVERED CODE**: Full GPU/CPU batch-vectorized tensor mathematics (`torch`, `torch.linalg`, `torch.fft`, `torch.special`, `torch.logsumexp`, `numpy`, `scipy`), explicit symbolic formulas, analytical/iterative solvers, readable piecewise/rule/state-machine logic, named explicit scalar constants/coefficients/thresholds (respecting `max_whitebox_params` when `> 0`), and verified helpers in `<work_dir>/commons/whitebox_ops.py`.
-     - **STRICTLY FORBIDDEN IN DELIVERED INFERENCE CODE**: Black-box neural layers (`nn.Linear`, `nn.Conv*`, `nn.MultiheadAttention`, `nn.Transformer*`, `nn.LSTM/GRU`, `nn.LayerNorm`, `nn.BatchNorm*`, `nn.Parameter` dense weights), unexplained dense weight blobs/lookup tables, loading checkpoints (`torch.load`, `.pt`, `.ckpt`, `.safetensors`, `.npy`, `pickle`) at inference, or calling `M000` at inference.
-     - *(Note: A zero-weight `torch.nn.Module` shell—with a no-op `load_state_dict` override if the immutable harness loads checkpoints—is allowed when required by the repo's evaluator interface.)*
+1. **Goal-Driven Discovery (`M000` Is a Springboard, NOT the Ceiling!)**:
+   - **ALL DISCOVERY PATHS ARE WELCOME**: Your sole mission is achieving the highest accuracy (surpassing `M000` toward the target metric) with an interpretable final white-box algorithm! During exploration on `train`, freely use:
+     - **Mechanistic Weight & Activation Reverse-Engineering of `M000`** (`state_dict()` SVD/Fourier dissection, kernel/attention/ReLU circuit decompilation, causal sub-circuit ablation);
+     - **Symbolic / Rational / Spline / Rule Distillation + `Y_train` Residual Boosting** (distill `M000` outputs or sub-modules to harvest structure, then **ALWAYS re-calibrate and boost residuals directly against true $Y_{\text{train}}$** so your accuracy surpasses `M000` rather than capping at `M000`!);
+     - **Progressive Module-by-Module White-Boxing (`is_stepping_stone: true`)**: If `M000` is a complex multi-stage network and your hypothesis peels off one black-box sub-module first, replace that module with white-box math, verify end-to-end `Valid` accuracy via `--trial`, and declare `"is_stepping_stone": true` and `"remaining_blackbox": "<exact modules left>"` with `checklist.pure_whitebox = false` in `proposal.json` (child tasks will strip the remaining black-box modules; **only `100% pure_whitebox` candidates qualify as final champions**);
+     - **First-Principles Analytical / Bayesian / Closed-Loop Iterative Solvers** & **Multi-White-Box Ensembling**.
+   - **EXPRESSIVE WHITE-BOX FINAL INFERENCE (ALLOWED vs FORBIDDEN)**:
+     - **ENCOURAGED IN DELIVERED CODE**: Batch-vectorized tensor math (`torch`, `torch.linalg`, `torch.fft`, `numpy`, `scipy`), closed-form & iterative solvers, **structured explicit white-box operators** (`Train`-derived sample covariance / Ledoit-Wolf shrinkage Wiener matrices, SVD/KLT/PCA orthogonal bases, 1D/2D splines & GAMs, Padé rational curves, explicit `if-then` decision trees & regime tables), **explicit white-box ensembles & multi-stage residual boosters (`f_1(X) + f_2(X)`)**, named constants/operator descriptors in `physical_constants` (`{"name", "value", "meaning"}`, `{"name", "values": [...], "meaning"}`, or `{"name", "shape": [...], "count": <dof>, "meaning"}`), and helpers in `<work_dir>/commons/whitebox_ops.py`.
+     - **STRICTLY FORBIDDEN IN `100% pure_whitebox` INFERENCE**: Black-box neural layers (`nn.Linear`, `nn.Conv*`, `nn.MultiheadAttention`, `nn.Transformer*`, `nn.LSTM/GRU`, `nn.LayerNorm`, `nn.BatchNorm*`), dumping `M000`'s raw multi-layer neural weights verbatim into NumPy arrays without mathematical reduction, or loading/calling `M000` checkpoints at inference. *(A zero-weight `torch.nn.Module` interface shell with a no-op `load_state_dict` is allowed when required by the harness.)*
 2. **`Train / Valid / Test` Transparency & Calibration Discipline**:
    - Use only Train and validation scores. Never request Test, run a combined evaluator, or read Test results from other tasks, the ledger or reports.
-   - **`Train` ONLY for Raw Data Probing, Teacher Distillation & Constant Fitting**: Inspecting pretrained `M000` weights is allowed; all data diagnostics, `M000` output/activation imitation or symbolic distillation, subspace/covariance estimation, and constant fitting (`lstsq`, `L-BFGS`, `scipy.optimize`, 3-subfold CV) MUST run **strictly on `train`** — NEVER fit parameters on `valid` or `test`, and never modify `fixed_paths`!
-3. **Anti-Anchoring Dual Epistemology (`first_principles` vs `open_literature`)**:
-   - **Data, `M000` & Target Metric Always Override Textbooks**: Inspect repository code, `<work_dir>/commons/problem_anatomy.md`, `M000` weights/outputs, and empirical `train` residuals **FIRST**.
-   - If your brief specifies **`Epistemology Track: first_principles`** (or `references/` is omitted), build your interpretable algorithm directly from `train` data, `M000` weight/circuit reverse-engineering, `M000` output/module symbolic fitting, or first-principles mathematics without relying on `references/`.
-   - If `references/` is shown (`open_literature` or `paradigm_leap`), treat `references/*.md` **ONLY as diagnostic methodology lenses, NEVER as a closed menu**! Actively use `WebSearch` (mechanistic interpretability, symbolic distillation, rule extraction, inverse/analytical solvers) to win on the target metric!
+   - **`Train` ONLY for Raw Data Probing, Teacher Distillation, Ensemble Weighting & Constant Fitting**: Inspecting pretrained `M000` weights is allowed; all data diagnostics, `M000` distillation, KLT/covariance/spline estimation, out-of-fold ensemble/boosting weights, and constant fitting MUST run **strictly on `train`** — NEVER fit on `valid` or `test`, and never modify `fixed_paths`!
+3. **Targeted Reference Routing & Portfolio Diversity (`first_principles` vs `open_literature`)**:
+   - Inspect repository code, `<work_dir>/commons/problem_anatomy.md`, `M000` weights/outputs, and `train` residuals **FIRST**.
+   - If your brief specifies **`first_principles`**, build directly from `train` data, `M000` weight/output probing, or first-principles math without relying on `references/`.
+   - If `references/` is routed, prioritize your direction's **targeted `inspired_refs` lenses** + `WebSearch` so parallel directions stay maximally dispersed across the search space!
 
 ---
 
-## 2. Agent-Driven Anti-Local-Optima & Self-Audit Checklist
-
-Rely on your own scientific judgement (backed by the 5-point `checklist` in `proposal.json` and independent `verifier` and `critic` audits) to **avoid getting stuck in micro-tweaking ("小修小补")**:
+## 2. Exploration Modes & White-Box Combination Power
 
 - **`genesis` (Clean-Slate Orthogonal Direction Root)**:
-  - Checked out from clean `M000` `HEAD` (zero legacy bias). Build a clean, self-contained interpretable white-box algorithm embodying your direction's hypothesis.
+  - Checked out from clean `M000` `HEAD`. Build a self-contained white-box algorithm (or explicit progressive module-replacement stepping stone) embodying your direction's hypothesis.
 - **`paradigm_leap` (Clean-Slate Framework Jump — Escape Local Optimum!)**:
-  - Prior incremental steps hit diminishing returns; your worktree is **reset to clean `M000` `HEAD`**.
-  - **Step Out Boldly**: Do NOT copy or micro-tweak structures in `avoid_ids` or `Taboo Approaches`! Re-examine `train` residuals, `M000` weights/sub-modules, and `Train -> Valid` gaps, use open `WebSearch`, and architect a **fundamentally different interpretable approach**!
-- **`synthesis` (Cross-Direction Mechanism Unification)**:
-  - Checked out from Anchor Parent `A` with orthogonal Foreign Partner(s) `B`.
-  - **STRICTLY FORBID naive output blending (`w * y_A + (1 - w) * y_B`)**! Unify their internal interpretable stages into a single coherent algorithm (e.g., combining `A`'s analytical/weight-derived operator with `B`'s symbolically distilled correction or closed-loop refinement).
-- **`deepen` (Principled Structural Extension)**:
-  - `max_deepen_streak` concerns new child nodes only. It never limits your own trials. Reassess the verifier’s residual hypothesis and suggested stopping condition using fresh evidence. A small adjustment is justified when a controlled Train ablation shows large, reproducible remaining gains. Compare with previous attempts, show uncertainty, and explain why this next test is worthwhile. Mark `not_micro_tweak=false` honestly for such changes.
-  - Identify the exact error term left in your parent's `train` predictions (vs $Y_{\text{train}}$ or $\hat{Y}_{\text{M000}}$) and introduce a substantive interpretable upgrade.
+  - Worktree is **reset to clean `M000` `HEAD`**. Step away from `avoid_ids` and `Taboo Approaches`, use `WebSearch` and `train` residual forensics, and architect a fundamentally different interpretable mechanism!
+- **`synthesis` (White-Box Ensembling, Regime Gating, Residual Boosting & Stage Unification)**:
+  - Checked out from Anchor Parent `A` with Elite Partner(s) `B` (read Partner `B`'s exact code via `git show <git_commit>:<path>` from your brief!).
+  - **ALL INTERPRETABLE WHITE-BOX COMBINATIONS ARE FULLY UNLOCKED**: you may freely build out-of-fold `Train`-calibrated linear/convex or precision-weighted white-box ensembles ($\sum_k W_k(X)\hat{Y}_k$), SNR/residual/regime-gated white-box switches, multi-stage white-box residual boosting ($\hat{Y}_A + \eta f_{\text{corr}}(X, \hat{Y}_A, \hat{Y}_B)$), or unified multi-stage operator pipelines!
+- **`deepen` (Structural Upgrade, Residual Boosting, or Next Progressive Module Stripping)**:
+  - `max_deepen_streak` concerns new child nodes only; it never limits your local trials. If your parent is a progressive `is_stepping_stone`, strip the next `remaining_blackbox` module into explicit white-box math. Otherwise target the parent's `train` residual ($Y_{\text{train}} - \hat{Y}_{\text{parent}}$) via operator upgrades or an explicit white-box residual boosting stage!
 - **Verifier / Eval Repair Turn**:
-  - If given a verifier rejection or an evaluation traceback, preserve your core interpretable idea while fixing the interpretability violation, shape/dtype mismatch, or numerical singularity.
+  - Preserve your core interpretable idea while fixing the reported purity/schema violation, shape/dtype mismatch, or numerical singularity.
 
 ---
 
