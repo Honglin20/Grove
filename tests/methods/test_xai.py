@@ -173,7 +173,9 @@ def test_xai_manifest_purity_references_and_host_compilation() -> None:
     assert loaded.name == "xai"
     assert loaded.spec == "3.2"
     assert "references_policy" in loaded.inputs_schema
-    assert loaded.inputs_schema["references_policy"]["default"] == "gated"
+    assert loaded.inputs_schema["references_policy"]["default"] == "always"
+    assert loaded.inputs_schema["max_whitebox_params"]["default"] == 0
+    assert loaded.inputs_schema["require_beat_baseline"]["default"] is False
 
     # Method root Python files must strictly import only Python stdlib, grove.api, and relative modules
     allowed_roots = set(sys.stdlib_module_names) | {"__future__", "grove"}
@@ -232,6 +234,8 @@ def test_verification_format_does_not_default_to_success() -> None:
     accepted = st.verification_result(_review(micro=True))
     assert accepted["checklist_passed"] == 3 and accepted["n_white_params"] == 1
     for invalid in (
+        _review() | {"is_stepping_stone": True},
+        _review() | {"remaining_blackbox": "teacher"},
         None,
         {},
         {"ok": "false"},
@@ -348,6 +352,85 @@ def _mark_done(cand: dict[str, Any], *, valid: float = 0.1, test: float = 0.2) -
     )
 
 
+@pytest.mark.parametrize(
+    ("policy", "epistemology", "visible"),
+    [
+        ("gated", "first_principles", False),
+        ("gated", "open_literature", True),
+        ("always", "first_principles", True),
+        ("off", "open_literature", False),
+    ],
+)
+def test_scout_research_is_optional_and_scoped_to_the_direction(tmp_path, policy, epistemology, visible):
+    flow, ctx = _portfolio(tmp_path, directions=2)
+    method = flow.Xai()
+    state = ctx.state
+    state["cfg"].update(references_policy=policy, max_concurrent_explorers=2)
+    state["contract"] = {
+        "editable_paths": ["predict.py"],
+        "fixed_paths": ["score.py"],
+        "hidden_test_paths": ["sealed/"],
+        "trial_split": "train_holdout",
+        "trial_notes": "Exclude rows 100-130",
+    }
+    state["mechanisms"] = ["UNVERIFIED_MECHANISM"]
+    state["baseline_anatomy"] = "UNVERIFIED_REPORT"
+    state["taboo_approaches"] = [{"reason": "UNVERIFIED_CEILING"}]
+    for did, direction in state["directions"].items():
+        direction.update(
+            title="UNVERIFIED_DIAGNOSIS",
+            short="UNVERIFIED",
+            family="UNVERIFIED_FAMILY",
+            epistemology=epistemology,
+            inspired_refs=[f"UNVERIFIED_RECIPE_{did}"],
+        )
+    # No shared report or helpers are required to dispatch. A repair retains its original question.
+    tasks = method._schedule_explorers(ctx)
+    assert len(tasks) == 2
+    cand = state["candidates"][tasks[0].meta["cand"]]
+    cand.update(stage="verifying", code_task="snapshot")
+    tasks.append(method._make_repair_explore_task(ctx, cand, "Fix dtype"))
+    tasks.extend(method._schedule_explorers(ctx))
+    assert len(tasks) == 4
+    assert tasks[2].workdir["from"] == "task:snapshot"
+    for task in tasks:
+        did = task.meta["direction"]
+        order = task.brief
+        assert "UNVERIFIED" not in task.title + order
+        question = tmp_path / "commons" / "questions" / f"{task.meta['cand']}.json"
+        hint = json.loads(question.read_text(encoding="utf-8"))
+        assert hint["hypothesis"] == state["candidates"][task.meta["cand"]]["hypothesis"]
+        assert str(question) in order and hint["hypothesis"] not in order
+        assert all(key in order for key in ("predict.py", "score.py", "sealed/", "Exclude rows 100-130"))
+        assert "You may skip all shared research" in order and "problem_anatomy.md" in order
+        assert "ignore this question, change direction" in order and "Choose any technical path or references" in order
+        route = tmp_path / "commons" / "refs" / f"{did}.json"
+        assert (str(route) in order) is visible
+        if visible:
+            assert json.loads(route.read_text(encoding="utf-8")) == {"inspired_refs": [f"UNVERIFIED_RECIPE_{did}"]}
+        else:
+            assert not route.exists()
+            assert "Optional references:" not in order
+
+
+def test_xai_role_instructions_support_independent_counterevidence(tmp_path):
+    flow, ctx = _portfolio(tmp_path)
+    roles = XAI_DIR / "agents"
+    scout = (roles / "scout.md").read_text(encoding="utf-8")
+    explorer = (roles / "explorer.md").read_text(encoding="utf-8")
+    assert "All shared research is optional" in explorer
+    assert "counterexample" in explorer and "disproved" in explorer
+    assert "independent control" in (roles / "critic.md").read_text(encoding="utf-8")
+    assert "Skipping optional research" in (roles / "verifier.md").read_text(encoding="utf-8")
+    assert "if your leading interpretation is false" in scout
+    sample = json.loads(scout.split("```json")[1].split("```")[0])
+    cfg = dict(ctx.state["cfg"], num_directions=2, max_concurrent_explorers=3)
+    contract = flow._scout_contract(sample, cfg, tmp_path)
+    assert contract["mechanisms"] == []
+    assert all(d["hypothesis"].endswith("?") for d in contract["seed_directions"])
+    assert "Check disproved nodes" in flow.briefs.critic_brief(ctx, "conflicting evidence")
+
+
 def test_six_parallel_orders_are_unique_and_refill_while_verifying(tmp_path: Path) -> None:
     flow, ctx = _portfolio(tmp_path)
     method = flow.Xai()
@@ -357,7 +440,8 @@ def test_six_parallel_orders_are_unique_and_refill_while_verifying(tmp_path: Pat
     assert len(first) == 6
     assert len({t.meta["direction"] for t in first[:4]}) == 4
     assert len({t.meta["hypothesis"] for t in first}) == 6
-    assert all(t.workdir["from"] == "HEAD" and t.meta["hypothesis"] in t.brief for t in first)
+    assert all(t.workdir["from"] == "HEAD" and t.meta["mode"] == "genesis" for t in first)
+    assert all(t.meta["hypothesis"] not in t.brief and "plateaued at pending" not in t.brief for t in first)
     assert method._schedule_explorers(ctx) == []
     assert flow.islands.enqueue(state, [{"direction_id": "D01", "hypothesis": " PRIMARY   0 "}], source="critic") == 0
     state["candidates"]["C001"]["stage"] = "verifying"
@@ -536,6 +620,8 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     cfg["inputs"]["trial_review_every"] = 2
     cfg["inputs"]["max_candidates"] = 5
     cfg["inputs"]["stagnation_patience"] = 2
+    # Beating the neural baseline alone must not satisfy a stricter user objective.
+    cfg["inputs"]["target_metric"] = 0.0001
     cfg["inputs"]["max_deepen_streak"] = 1
     cfg["inputs"]["critic_every"] = 2
     (proj / "grove.yml").write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
@@ -553,7 +639,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     run_dir = proj / ".grove" / "runs" / run_id
 
     injected_blackbox_once = False
-    seen_first_principles_no_refs = False
+    seen_first_principles_with_refs = False
     seen_open_lit_with_refs = False
     seen_test_visible_in_brief = False
     rejected = False
@@ -586,7 +672,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                 (tdir / "problem_anatomy.md").write_text(
                     "# 2D OFDM 时频网格信道恢复机理剖析\n\n"
                     "- 导频呈 `[::4, ::2]` 稀疏采样，多径时延限带且存在非高斯脉冲干扰；\n"
-                    "- 参考网络 `M000` 在高信噪比 Test 集存在固定偏置饱和平台。\n",
+                    "- SCOUT_UNVERIFIED_BIAS 仅来自一个 Train 批次，尚待独立验证。\n",
                     encoding="utf-8",
                 )
                 (tdir / "contract.json").write_text(
@@ -609,12 +695,13 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                                     "family": "local_kernel_interp",
                                     "subhypotheses": ["Boundary correction using mirrored pilots"],
                                     "epistemology": "first_principles",
-                                    "hypothesis": "1D separable exponential kernel smoothing from train correlations.",
+                                    "hypothesis": "SCOUT_UNVERIFIED_CLAIM: only use separable kernel smoothing.",
                                 },
                                 {
                                     "title": "2D限带子空间与软虚拟导频闭环",
                                     "short": "子空间闭环",
                                     "family": "bandlimited_closed_loop_mmse",
+                                    "inspired_refs": ["SCOUT_UNVERIFIED_RECIPE"],
                                     "subhypotheses": ["Robust mixture precision control"],
                                     "epistemology": "open_literature",
                                     "hypothesis": (
@@ -630,12 +717,22 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
                 assert engine.complete_task(run_id, tid, dispatch_n, status="ok", summary="Scout contract ready")["ok"]
 
             elif role == "explorer":
-                assert "Your only hypothesis" in order_md and "Fixed code parent" in order_md
-                if "Epistemology Track: `first_principles`" in order_md and "### Mode: `paradigm_leap`" not in order_md:
-                    assert "Diagnostic Methodology Lenses (`references/`" not in order_md
-                    seen_first_principles_no_refs = True
-                if "Epistemology Track: `open_literature`" in order_md or "### Mode: `paradigm_leap`" in order_md:
-                    assert "references" in order_md
+                assert "Optional starting question" in order_md and "Starting Git snapshot" in order_md
+                assert "You may skip all shared research" in order_md
+                assert "SCOUT_UNVERIFIED" not in order_md
+                if "Assignment: `C001`" in order_md:
+                    question = run_dir / "work" / "commons" / "questions" / "C001.json"
+                    assert str(question) in order_md and "SCOUT_UNVERIFIED_CLAIM" in question.read_text(
+                        encoding="utf-8"
+                    )
+                assert "Read `<work_dir>/commons/problem_anatomy.md`" not in order_md
+                assert "Optional references:" in order_md
+                assert "Choose any technical path or references" in order_md
+                if "Direction `D01`" in order_md:
+                    seen_first_principles_with_refs = True
+                if "Direction `D02`" in order_md:
+                    route = run_dir / "work" / "commons" / "refs" / "D02.json"
+                    assert str(route) in order_md and "SCOUT_UNVERIFIED_RECIPE" in route.read_text(encoding="utf-8")
                     seen_open_lit_with_refs = True
                 assert "Test=" not in order_md and "ΔTest_vs_M000" not in order_md
                 assert "--split" in order_md and "train" in order_md
@@ -763,6 +860,8 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
             elif role == "reporter":
                 digest = json.loads((run_dir / "work" / "reports" / "final_digest.json").read_text(encoding="utf-8"))
                 assert digest["champion_id"] == digest["best_on_test_whitebox"]["id"]
+                assert digest["target_metric"] == 0.0001 and digest["target_met"] is False
+                assert digest["beats_m000_on_test"] is True
                 assert digest["counts"]["evaluated_pure_whitebox"] == 5
                 assert digest["counts"]["micro_tweaks"] == 1
                 assert digest["beats_m000_on_test"]
@@ -779,7 +878,7 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
     status = engine.get_status(run_id)
     assert status["status"] == "finished", status
     assert (proj / "evaluate.py").read_bytes() == eval_bytes_before, "Protected evaluate.py must never be modified!"
-    assert seen_first_principles_no_refs is True
+    assert seen_first_principles_with_refs is True
     assert seen_open_lit_with_refs is True
     assert seen_test_visible_in_brief is True
 
@@ -1034,6 +1133,61 @@ def test_critic_can_exceed_advisory_limit_but_not_borrow_an_occupied_parent(tmp_
     assert flow.islands._direction_plan(state, direction, ctx.rng)["git_parent"] == "M000"
 
 
+@pytest.mark.parametrize(
+    ("direction", "valid", "test", "expected"),
+    [
+        ("min", 0.1, 0.7, False),
+        ("min", 0.9, 0.5, True),
+        ("max", 0.9, 0.4, False),
+        ("max", 0.1, 0.5, True),
+        ("max", 0.1, 0.6, True),
+        ("min", 0.1, None, False),
+        ("min", 0.6, 0.0, True),
+    ],
+)
+def test_only_verified_test_target_closes_search(tmp_path, direction, valid, test, expected):
+    flow, ctx = _portfolio(tmp_path)
+    method = flow.Xai()
+    s = ctx.state
+    s["cfg"].update(target_metric=0.5, primary_direction=direction, metric_scale="generic")
+    assert s["cfg"]["max_whitebox_params"] == 0 and not s["cfg"]["require_beat_baseline"]
+    task = method._schedule_explorers(ctx)[0]
+    assert f"{'<=' if direction == 'min' else '>='} 0.5" in task.brief
+    cand = s["candidates"][task.meta["cand"]]
+    _mark_done(cand, valid=valid, test=test)
+    cand.update(is_pure_whitebox=False, is_stepping_stone=True, remaining_blackbox="experimental teacher")
+    method._check_goal_convergence(s)
+    assert not s["closing"] and flow._final_digest(s)["target_met"] is False
+    cand.update(is_pure_whitebox=True, is_stepping_stone=False)
+    method._check_goal_convergence(s)
+    assert s["closing"] is expected
+    digest = flow._final_digest(s)
+    assert digest["target_met"] is expected and digest["target_metric"] == 0.5
+    critic = flow.briefs.critic_brief(ctx, "Review the measured result")
+    assert f"User target met on Test by a verified pure white-box candidate: {expected}" in critic
+    assert "STILL CHASING" not in critic and "higher goal beyond" not in critic
+    comparison = flow.panels._stats_panel(s)["data"]["items"][0]["compare"]
+    assert ("已达标" if expected else "尚未达标") in comparison
+
+
+def test_explicit_baseline_condition_compares_test_and_unset_target_never_claims_success(tmp_path):
+    flow, ctx = _portfolio(tmp_path)
+    s = ctx.state
+    method = flow.Xai()
+    method._schedule_explorers(ctx)
+    _mark_done(s["candidates"]["C001"], valid=0.01, test=0.2)
+    _mark_done(s["candidates"]["C002"], valid=0.10, test=0.1)
+    assert flow._final_digest(s)["target_met"] is None
+    s["cfg"].update(target_metric=0.15, require_beat_baseline=True)
+    assert flow.st.target_met(s) is False
+    s["candidates"]["M000"].update(raw_metric=0.5, test_metric=0.1)
+    assert flow.st.target_met(s) is False
+    s["candidates"]["M000"].update(test_metric=0.11)
+    assert flow.st.target_met(s) is True
+    digest = flow._final_digest(s)
+    assert digest["champion_id"] == "C002" and digest["global_best_whitebox"]["id"] == "C001"
+
+
 def test_slow_baseline_cannot_close_a_winning_root(tmp_path):
     flow, ctx = _portfolio(tmp_path)
     flow.Xai()._schedule_explorers(ctx)
@@ -1192,10 +1346,10 @@ def test_structured_operators_stepping_stones_ensembling_and_targeted_refs(tmp_p
     }
     state["candidates"]["M000"].update(stage="done", raw_metric=0.05, valid_metric=0.05, test_metric=0.05)
 
-    # 1. Scout & Critic briefs expose the full 00..05 reference lens catalog including 05 reverse-engineering manual
+    # Give Scout a directory, without inserting the same recipe into every discussion.
     s_brief = flow.briefs.scout_brief(ctx)
-    assert "05_reverse_engineering_distillation_and_boosting.md" in s_brief
-    assert "Archetype II" in s_brief
+    assert "Optional references:" in s_brief and "05_reverse_engineering_distillation_and_boosting.md" not in s_brief
+    assert "omit findings and prescribed solutions" in s_brief
 
     # 2. Structured white-box operators (shape+count and knot values) validate & render cleanly
     struct_verdict = {
@@ -1310,9 +1464,15 @@ def test_structured_operators_stepping_stones_ensembling_and_targeted_refs(tmp_p
     syn_task = by_dir[d3_id]
     assert syn_task.meta["mode"] == "synthesis"
     assert syn_task.workdir["from"] == f"task:{c2['code_task']}"
-    assert "05_reverse_engineering_distillation_and_boosting.md" in syn_task.brief
+    # Only the link is visible until this Explorer opts into the direction's recommendations.
+    route = tmp_path / "commons" / "refs" / f"{d3_id}.json"
+    assert str(route) in syn_task.brief
+    assert "05_reverse_engineering_distillation_and_boosting.md" not in syn_task.brief
+    assert json.loads(route.read_text(encoding="utf-8"))["inspired_refs"] == [
+        "05_reverse_engineering_distillation_and_boosting.md"
+    ]
     assert f"commit-{first_wave[2].meta['cand']}" in syn_task.brief
-    assert "ALL INTERPRETABLE COMBINATION MODES ARE ENCOURAGED" in syn_task.brief
+    assert "Other combinations are equally welcome" in syn_task.brief
 
     # 5. Generic bounded metric significance check (e.g. Accuracy 0.90 -> 0.92 is significant!)
     assert flow.scoring.is_significant_gain(0.92, 0.90, direction="max", scale="generic", min_gain_db=0.15) is True

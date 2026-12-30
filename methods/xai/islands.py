@@ -234,7 +234,8 @@ def _direction_plan(
     state: Mapping[str, Any], direction: Mapping[str, Any], rng: random.Random
 ) -> dict[str, Any] | None:
     did = direction["id"]
-    history = direction_candidates(state, did)
+    # Parallel siblings have no result yet. They cannot justify a framework jump or opening references.
+    history = [c for c in direction_candidates(state, did) if c["stage"] in ("done", "disproved")]
     flagged = direction["force_leap_ids"]
     forced = bool(flagged) or direction["stagnant_streak"] >= state["cfg"]["stagnation_patience"]
     pool = [] if forced else _eligible_deepen_parents(state, did)

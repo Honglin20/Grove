@@ -12,22 +12,11 @@ from grove.api import ContextProtocol
 from . import charter, scoring
 from . import state as st
 
-SELF_AUDIT_CHECKLIST_BLOCK = """## Mandatory Self-Audit Checklist (Verify & Record `checklist` in `proposal.json`!)
-Answer these five questions honestly. An incremental experiment may be worthwhile. For a micro-tweak set
-`not_micro_tweak=false` and show Train ablations, expected gain, remaining headroom and a stopping condition:
-1. `pure_whitebox`: Is 100% of final inference transparent, human-interpretable white-box code (explicit math,
-   analytical/signal operators, symbolic formulas, or readable rules/programs — zero black-box neural layers and zero
-   loading/calling `M000` neural weights at inference)? (Note: analyzing `M000` weights or distilling/fitting `M000`
-   outputs on `train` during development to obtain the interpretable algorithm is fully allowed!)
-2. `not_micro_tweak`: Did I introduce a **genuine mathematical/structural change** (new operator, basis, distilled
-   symbolic formula/rule, weight-decompiled mechanism, closed-loop feedback, or likelihood) rather than merely nudging
-   constants/thresholds/window sizes?
-3. `residual_targeted`: Is this structure directly motivated by measured data/model structure on `train` (residuals,
-   `M000` weight/activation structure, teacher distillation fidelity, or `Train -> Valid` generalization gap)?
-4. `escaped_plateau`: If prior attempts in this direction slowed down, did I boldly jump to a new framework instead of
-   piling ad-hoc patches onto a saturated baseline?
-5. `train_only_calibrated`: Were all data probes, teacher output fits/distillations, and constants calibrated strictly
-   on `train` (never fitted on `valid` or `test`)?"""
+SELF_AUDIT_CHECKLIST_BLOCK = """## Report the five checklist booleans in proposal.json
+- pure_whitebox: is final inference fully interpretable?
+- train_only_calibrated: were probes and fitting confined to Train, excluding holdouts?
+- not_micro_tweak, residual_targeted, escaped_plateau: describe what actually happened.
+The last three are diagnostic only. A small change, a new method or a pivot is equally welcome."""
 
 
 def _max_params_text(state: Mapping[str, Any]) -> str:
@@ -37,15 +26,12 @@ def _max_params_text(state: Mapping[str, Any]) -> str:
     return str(limit)
 
 
-def _allow_references_for(state: Mapping[str, Any], *, epistemology: str, mode: str) -> bool:
-    pol = str(state["cfg"].get("references_policy") or "gated")
-    if pol == "off":
-        return False
-    if pol == "always":
-        return True
-    if mode == "paradigm_leap":
-        return True
-    return epistemology == "open_literature"
+def show_reading_list(state: Mapping[str, Any], direction: Mapping[str, Any], mode: str) -> bool:
+    """Control suggestions only. All Explorers choose their own methods and sources."""
+    policy = state["cfg"]["references_policy"]
+    return policy == "always" or (
+        policy == "gated" and (direction.get("epistemology") == "open_literature" or mode == "paradigm_leap")
+    )
 
 
 def _contract_scope_block(state: Mapping[str, Any]) -> str:
@@ -64,92 +50,52 @@ def _contract_scope_block(state: Mapping[str, Any]) -> str:
 
 
 def scout_brief(ctx: ContextProtocol, error_hint: str = "") -> str:
-    """Build Stage-0 ``scout`` brief for autonomous code/data/weight excavation and dispersed direction seeding."""
+    """Request an operational contract, bounded observations and independent research questions."""
     s = ctx.state
     cfg = s["cfg"]
     width = min(cfg["max_concurrent_explorers"], cfg["max_candidates"] or cfg["max_concurrent_explorers"])
     err_sec = f"\n## Previous Contract Validation Error to Fix\n```\n{error_hint}\n```\n" if error_hint else ""
-    ref_cat = "\n".join(charter.reference_catalog_lines(ctx.paths.method_dir))
-    ref_block = (
-        f"\n## Built-In Diagnostic Lens Catalog (`{ctx.paths.method_dir / 'references'}` — Route Selectively!)\n"
-        "Inspect repository code, `train` data, and `M000` weights/outputs FIRST before opening any lens file. "
-        "When seeding `open_literature` directions, route ONLY the 1–2 specific `inspired_refs` files (or `WebSearch` "
-        "queries) matching each direction's distinct niche so parallel explorers NEVER homogenize:\n"
-        f"{ref_cat}\n"
-        if ref_cat and cfg.get("references_policy") != "off"
-        else ""
-    )
+    policy = cfg["references_policy"]
+    ref_block = ""
+    if policy != "off":
+        ref_block = (
+            f"Optional references: `{ctx.paths.method_dir / 'references'}`. Use any sources or none. "
+            "Keep suggestions separate in inspired_refs.\n"
+        )
     return (
         f"{charter.render_charter(s)}\n\n"
         f"- Target Project Directory (`project_dir`): `{ctx.paths.project_dir}`\n"
         f"- Shared Run Commons (`<work_dir>/commons/`): `{ctx.paths.work_dir / 'commons'}`\n"
         f"{err_sec}\n"
-        "## Stage-0 Goal-Driven Autonomous Scouting Assignment\n"
-        "1. **Inspect Code & Wire `Train / Valid / Test` 3-Split Offline Evaluation**:\n"
-        "   - Inspect code, data loaders (`train`, `valid`, `test`), reference neural model, and evaluation scripts.\n"
-        '   - Wire `eval_cmd` (and optional `split_eval_cmds: {"train": [...], "valid": [...], "test": [...]}` '
-        "or `{split}` placeholder, using `<work_dir>/harness/` wrappers if needed without mutating repo evaluators) "
-        "so Grove's objective runner measures **`train`, `valid`, AND `test`** primary metric (`nmse`), with `Test` "
-        "as the ultimate benchmark!\n"
-        "2. **Data, `M000` Weight & Sub-Module Excavation (`train` ONLY — `M000` Is a Springboard!)**:\n"
-        "   - Run Python probes on `train` data AND inspect `M000`'s architecture, `state_dict()` weights/kernels/"
-        "attention, intermediate module activations, outputs, and worst-15% error slices (`Y_train - Y_hat_M000`).\n"
-        "   - Identify both what `M000` learned internally AND where `M000` itself leaves error on `Y_train` so "
-        "white-box directions can surpass `M000` toward the higher accuracy goal!\n"
-        "   - Write `<work_dir>/commons/problem_anatomy.md` and initialize `<work_dir>/commons/whitebox_ops.py`.\n"
-        "3. **Maximally Disperse `seed_directions` Across Orthogonal Archetypes & Route `inspired_refs`**:\n"
-        f"   - Formulate `{cfg['num_directions']}` **maximally dispersed, non-overlapping** directions spanning "
-        "distinct discovery archetypes:\n"
-        "     * **Archetype I (`first_principles`, `inspired_refs: []`)**: Pure zero-prior data/signal physics, exact "
-        "linear algebra, covariance/subspace or variational estimators derived directly from `train` tensors;\n"
-        "     * **Archetype II (`M000` Weight/Circuit Reverse-Engineering & Progressive Module Stripping)**: "
-        "Decompile `M000`'s learned kernels/SVD/piecewise circuits (or peel `M000` sub-modules step-by-step via "
-        "`is_stepping_stone`), then re-calibrate directly on `Y_train` to beat `M000`;\n"
-        "     * **Archetype III (Symbolic / Spline / Rule Distillation + `Y_train` Residual Boosting)**: Fit explicit "
-        "symbolic/rational/GAM-spline/regime-rule operators on `train` and boost residuals beyond `M000`;\n"
-        "     * **Archetype IV (Closed-Loop Iterative / Robust / Super-Resolution Solvers via `WebSearch`)**: "
-        "Closed-loop uncertainty feedback, off-grid/sparse/non-Gaussian solvers, and structured priors.\n"
-        f"   - Supply at least {width} distinct experiments in total across `hypothesis` and `subhypotheses`.\n"
+        "## Stage-0 evaluation contract and independent questions\n"
+        "1. Inspect the code. Bind Train, Valid and Test commands, metric, model interface and protected paths. "
+        "Never run Test. Keep trial_notes strictly operational (split selection and exclusions).\n"
+        "2. Check the interface on a small Train sample excluding holdouts. In problem_anatomy.md separate "
+        "Interface, Train observations (scope, size, reproduction, limitations) and Open questions. "
+        "Label interpretations as tentative. Leave specialized probes and operators to Explorers.\n"
+        f"3. Give {cfg['num_directions']} distinct seed_directions with at least {width} independent questions "
+        "across hypothesis and subhypotheses. Each must stand alone without your report. State an observable "
+        "comparison, omit findings and prescribed solutions. Include a question that remains useful if your "
+        "leading interpretation is false. Vary the assumptions as well as the operators.\n"
         f"{ref_block}"
         f"Configured hints: eval_cmd={json.dumps(cfg['eval_cmd'])}, primary_metric={json.dumps(cfg['primary_metric'])},"
         f" editable_paths={json.dumps(cfg['editable_paths'])}, fixed_paths={json.dumps(cfg['fixed_paths'])},"
         f" hidden_test_paths={json.dumps(cfg['hidden_test_paths'])}.\n"
-        "Include open-ended `mechanisms`. Supply an isolated `trial_cmd` for Valid or a fixed train_holdout "
+        "Leave `mechanisms` empty when uncertain. Supply an isolated `trial_cmd` for Valid or a fixed train_holdout "
         "unless split_eval_cmds.valid or {split} is available. Use the original split entrypoint when possible. "
         "If combined, also register a Train-only train_cmd. Never run Test inside a trial.\n"
         "Deliver `contract.json` and `problem_anatomy.md` in your task directory, then call `grove_done`."
     )
 
 
-def _epistemology_guidance(
-    ctx: ContextProtocol,
-    *,
-    allow_refs: bool,
-    epistemology: str,
-    targeted_refs: list[str] | None = None,
-) -> str:
-    if not allow_refs:
-        return (
-            "- **Epistemology Track: `first_principles` (Zero-Prior Data, Weight & Teacher Probing Mode)**:\n"
-            "  Keep maximum portfolio diversity: build your interpretable algorithm directly from repository code, "
-            "`train` data, `M000` weight/activation dissection, or `M000` output/residual fitting — zero reference "
-            "template anchoring, and always calibrate against true `Y_train` to surpass `M000`!"
-        )
-    ref_dir = ctx.paths.method_dir / "references"
-    if targeted_refs:
-        routed = ", ".join(f"`{r}`" for r in targeted_refs)
-        return (
-            f"- **Epistemology Track: `{epistemology}` (Targeted Niche Lens Routing + Open `WebSearch`)**:\n"
-            f"  Probe `train` data and `M000` weights/outputs FIRST. Your direction's routed lenses are {routed} "
-            f"(under `{ref_dir}`) — focus on your assigned orthogonal paradigm, pair with `WebSearch`, and "
-            "re-calibrate/boost against true `Y_train` to surpass `M000`!"
-        )
-    return (
-        f"- **Epistemology Track: `{epistemology}` (Goal-Driven Open Search + Diagnostic Lenses)**:\n"
-        f"  Probe `train` data and `M000` weights/outputs FIRST. You may consult diagnostic lenses in `{ref_dir}`, "
-        "**NEVER as a closed menu** — actively use `WebSearch` (mechanistic decompilation, symbolic distillation, rule "
-        "extraction, residual boosting, analytical/inverse solvers) to surpass `M000`!"
-    )
+def question_path(work_dir: Path, cid: str) -> Path:
+    """Legacy hypotheses may contain a diagnosis or a full recipe. Keep them out of initial context."""
+    return work_dir / "commons" / "questions" / f"{cid}.json"
+
+
+def reference_path(work_dir: Path, did: str) -> Path:
+    """Give a direction a separate, optional reading list without exposing the full score ledger."""
+    return work_dir / "commons" / "refs" / f"{did}.json"
 
 
 def _partner_snapshot_line(cands: Mapping[str, Any], iid: str, m_scale: str) -> str:
@@ -163,71 +109,39 @@ def _partner_snapshot_line(cands: Mapping[str, Any], iid: str, m_scale: str) -> 
     )
 
 
-def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any], *, allow_refs: bool) -> str:
+def _mode_directive(state: Mapping[str, Any], cand: Mapping[str, Any]) -> str:
     mode = str(cand.get("mode") or "genesis")
     cands = state.get("candidates") or {}
     _, _, m_scale = st.resolved_metric_info(state)
 
     if mode == "genesis":
-        return (
-            "### Mode: `genesis` (Clean-Slate Orthogonal Direction Root)\n"
-            "- Your worktree is checked out directly from clean baseline `HEAD` (`M000`) with ZERO legacy bias.\n"
-            "- Build a self-contained interpretable white-box algorithm (or an explicit progressive module-replacement "
-            "stepping stone if peeling a multi-block `M000` stage-by-stage) testing your assigned direction."
-        )
+        return "### Mode: `genesis`\nClean M000 checkout. Choose any starting point."
 
     if mode == "paradigm_leap":
-        avoid_ids = cand.get("avoid_ids") or ()
-        avoid_lines = [
-            f"  * `{aid}` (`{(cands.get(aid) or {}).get('paradigm_family')}`: "
-            f"{str((cands.get(aid) or {}).get('equation_summary') or '')[:80]}) "
-            f"plateaued at {charter.fmt_splits_inline(cands.get(aid) or {}, m_scale, include_test=False)}"
-            for aid in avoid_ids
+        comparisons = [
+            f"  * `{aid}` ({prior['stage']}): {str(prior.get('equation_summary') or '')[:80]} "
+            f"{charter.fmt_splits_inline(prior, m_scale, include_test=False)}"
+            for aid in cand.get("avoid_ids") or ()
+            if (prior := cands.get(aid)) and prior["stage"] in ("done", "disproved")
         ]
-        avoid_txt = "\n".join(avoid_lines) if avoid_lines else "  * (Prior incremental basin hit diminishing returns)"
-        search_tip = "use `WebSearch` (and diagnostic lenses if helpful)" if allow_refs else "use `WebSearch`"
         return (
-            "### Mode: `paradigm_leap` (CLEAN-SLATE FRAMEWORK JUMP — STEP OUT OF LOCAL OPTIMUM!)\n"
-            "- Prior incremental tuning hit diminishing returns. Your worktree is RESET to clean `HEAD` (`M000`)!\n"
-            "- Plateaued structures to step away from:\n"
-            f"{avoid_txt}\n"
-            f"- Re-examine `train` residuals & `Train -> Valid` gap, {search_tip}, and architect a **genuinely new "
-            "mathematical/reverse-engineered/distilled framework** (do NOT make minor tweaks to the old approach!)."
+            "### Mode: `paradigm_leap` (independent restart from M000)\n"
+            "A fresh start is available. Prior comparisons in this direction are local evidence. "
+            "Check whether they apply to your question on Train.\n" + "\n".join(comparisons)
         )
 
-    if mode == "synthesis":
-        p_id = str(cand.get("parent") or "M000")
-        p_c = cands.get(p_id) or {}
-        partner_lines = [_partner_snapshot_line(cands, str(iid), m_scale) for iid in (cand.get("inspired_by") or ())]
-        return (
-            "### Mode: `synthesis` (White-Box Ensembling, Regime-Gated Fusion, Residual Boosting & Stage Unification)\n"
-            f"- Anchor Parent in worktree: `{p_id}` ({charter.fmt_splits_inline(p_c, m_scale, include_test=False)}).\n"
-            "- Complementary Elite Partner(s) to combine with (inspect their exact code via "
-            "`git show <git_commit>:<editable_path>`!):\n"
-            + ("\n".join(partner_lines) or "  * (Use the assigned partners)")
-            + "\n- **ALL INTERPRETABLE COMBINATION MODES ARE ENCOURAGED**: explicit `Train`-calibrated linear/convex "
-            "or per-element precision-weighted white-box ensembling (`sum_k W_k(X) * y_k`), SNR/regime-gated expert "
-            "switching, multi-stage residual boosting (`y_A + f_corr(X, y_A, y_B)`), or internal operator unification!"
-        )
-
-    p_id = str(cand.get("parent") or "M000")
-    p_c = cands.get(p_id) or {}
-    rem = max(0, int(state["cfg"]["max_deepen_streak"]) - int(p_c.get("deepen_children") or 0))
-    step_note = (
-        f"\n- **PROGRESSIVE STEPPING-STONE PARENT**: Strip/replace remaining black-box module(s) "
-        f"`{p_c.get('remaining_blackbox')}` with explicit white-box math/distillation toward `100% pure_whitebox`!"
-        if p_c.get("is_stepping_stone")
-        else ""
-    )
-    return (
-        f"### Mode: `deepen` (Parent `{p_id}`, routine child slots={rem}, unlimited local trials)\n"
-        f"- Parent `{p_id}` (`{p_c.get('change_tag')}`): "
-        f"{charter.fmt_splits_inline(p_c, m_scale, include_test=False)}, "
-        f"eq=`{str(p_c.get('equation_summary') or '')[:105]}`.{step_note}\n"
-        "- Diagnose the specific error term remaining in Parent's `train` residuals (`Y_train - Y_hat_parent`) and "
-        "upgrade the operator, add an explicit multi-stage white-box residual booster (`f_parent(X) + f_resid(X)`), "
-        "or refine structured white-box priors/splines/rules to push past `M000`!"
-    )
+    parent = str(cand.get("parent") or "M000")
+    prior = cands.get(parent) or {}
+    lines = [
+        f"### Mode: `{mode}` (suggestion only)",
+        f"Starting snapshot `{parent}`: {charter.fmt_splits_inline(prior, m_scale, include_test=False)}.",
+    ]
+    if prior.get("is_stepping_stone"):
+        lines.append(f"Opaque components in this snapshot: {prior.get('remaining_blackbox')}.")
+    if cand.get("inspired_by"):
+        lines.append("Optional sources. Use any, all or none. Other combinations are equally welcome.")
+        lines.extend(_partner_snapshot_line(cands, str(iid), m_scale) for iid in cand["inspired_by"])
+    return "\n".join(lines)
 
 
 def _trial_instructions(ctx: ContextProtocol, cid: str) -> str:
@@ -241,8 +155,7 @@ def _trial_instructions(ctx: ContextProtocol, cid: str) -> str:
 
     return (
         f"## Local trials for {cid} ({contract.get('trial_split', 'valid')})\n"
-        f"Open mechanism names: {s.get('mechanisms', [])}. New names welcome.\n"
-        f"Holdout contract: {contract.get('trial_notes', 'Use the assigned split only.')}\n"
+        f"Holdout contract: {contract.get('trial_notes', 'Use the configured validation split.')}\n"
         "Use grove_watch in the assigned worktree (omit cwd, supply run_id and task_id from this order). "
         f"Pass resources={json.dumps(s['cfg']['eval_resources'])} and argv={trial}. "
         f"{train_hint}Train and validation attempts are unlimited. Only validation selects a checkpoint. "
@@ -256,51 +169,45 @@ def _trial_instructions(ctx: ContextProtocol, cid: str) -> str:
 
 
 def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_error: str = "") -> str:
-    """Build a single-assignment brief with Train and validation feedback only."""
+    """Give each Explorer independent access to the task and only Train and validation feedback."""
     s = ctx.state
     did = str(cand.get("direction_id") or "")
     d_obj = (s.get("directions") or {}).get(did) or {}
-    epist = str(d_obj.get("epistemology") or "open_literature")
-    targeted_refs = [str(r) for r in (d_obj.get("inspired_refs") or ()) if str(r).strip()]
     mode = str(cand.get("mode") or "genesis")
-    allow_refs = _allow_references_for(s, epistemology=epist, mode=mode)
-    directive = "Repair this snapshot in place." if repair_error else _mode_directive(s, cand, allow_refs=allow_refs)
+    show_refs = show_reading_list(s, d_obj, mode)
+    directive = "Repair this snapshot in place." if repair_error else _mode_directive(s, cand)
     err_block = f"\n## Fix Issue on This Worktree Snapshot\n```\n{repair_error}\n```\n" if repair_error else ""
     sit_txt = charter.render_situation(
         s,
         method_dir=ctx.paths.method_dir,
         work_dir=ctx.paths.work_dir,
-        show_references=allow_refs,
+        show_references=show_refs,
         explorer=True,
-        targeted_refs=targeted_refs if allow_refs else None,
+        reading_list=reference_path(ctx.paths.work_dir, did) if show_refs and d_obj.get("inspired_refs") else None,
     )
     return (
         f"{charter.render_charter(s)}\n\n"
         f"{sit_txt}\n\n"
         f"{_contract_scope_block(s)}\n"
         f"{err_block}\n"
-        f"## Your Candidate Assignment: `{cand['id']}` · Direction `{did}` ({d_obj.get('title', did)})\n"
-        f"- Direction Family: `{d_obj.get('family', 'whitebox')}`\n"
-        f"- Fixed code parent: `{cand['git_parent']}`. Assigned partners: {cand['inspired_by']}.\n"
-        f"- **Your only hypothesis** ({cand['assigned_by']}): {cand['hypothesis']}\n"
-        "Do not select a parent, switch direction, or add another fusion source. Use the supplied worktree. "
-        "Extra observations belong in `proposal.json` as `leads` (list of strings) for the next critic.\n"
-        f"- Max white-box degrees of freedom (scalars / structured operator groups): {_max_params_text(s)}\n"
-        f"- Dispatch Rationale: {cand.get('rationale', '')}\n"
-        f"{_epistemology_guidance(ctx, allow_refs=allow_refs, epistemology=epist, targeted_refs=targeted_refs)}\n\n"
+        f"## Your Candidate Assignment: `{cand['id']}` · Direction `{did}`\n"
+        f"- Starting Git snapshot: `{cand['git_parent']}`. Keep the supplied worktree for reproducibility.\n"
+        f"- Optional starting question: `{question_path(ctx.paths.work_dir, cand['id'])}`. "
+        "Each parallel worker gets a distinct suggestion. Open only if you want a lead or comparison.\n"
+        "You may ignore this question, change direction, start over or combine any approaches. "
+        "Treat every premise as unverified. Record the actual approach, sources and any pivot in derivation.md.\n"
+        f"- White-box parameter budget: {_max_params_text(s)}\n"
         f"{directive}\n\n"
         f"{_trial_instructions(ctx, cand['id'])}\n"
         f"{SELF_AUDIT_CHECKLIST_BLOCK}\n\n"
-        "## Implement and validate the assigned hypothesis on `Train` (`M000` Is a Springboard — Aim Higher!)\n"
-        "1. Read `<work_dir>/commons/problem_anatomy.md`.\n"
-        "2. Freely use ANY discovery path on `train`: reverse-engineer `M000` weights/activations, progressively "
-        "distill `M000` sub-modules, fit structured white-box operators (SVD/KLT/Wiener matrices, GAM splines, "
-        "rational/symbolic formulas, decision rules), ensemble/boost complementary white-box estimators, and ALWAYS "
-        "re-calibrate/boost against true `Y_train` to surpass `M000` (never fit on `valid` or `test`!).\n"
-        "3. Implement clean, self-contained white-box inference code in `editable_paths` (if submitting an intentional "
-        'progressive module-replacement stepping stone, declare `"is_stepping_stone": true` and '
-        '`"remaining_blackbox": "..."` in `proposal.json` with `pure_whitebox: false`; note only `100% '
-        "pure_whitebox` candidates qualify as final champions).\n"
+        "## Independent experiment\n"
+        "1. Start with your own assessment. Consider what evidence could overturn it. "
+        "Choose any technical path or references. No prescribed probe, reference, or search sequence.\n"
+        "2. You may skip all shared research. Consult it only for a specific question. Verify material "
+        "assumptions independently on Train. Record contrary evidence and useful leads. If you disprove "
+        "a premise, you may pivot immediately or return disproved with evidence.\n"
+        "3. Work in editable_paths. For a non-final opaque intermediate, declare is_stepping_stone=true, "
+        "pure_whitebox=false and identify remaining_blackbox. Only pure white-box results qualify for delivery.\n"
         "4. Deliver `proposal.json` (including `change_tag`, `paradigm_family`, `equation_summary`, "
         "`mechanism_rationale`, `physical_constants`, `leads` and five truthful `checklist` booleans) and "
         "`derivation.md`, then call `grove_done`."
@@ -350,31 +257,22 @@ def verifier_brief(ctx: ContextProtocol, cand: Mapping[str, Any], error: str = "
     s = ctx.state
     return (
         f"## Independent review of `{cand['id']}` / {cand['direction_id']} / {cand['mode']}\n"
-        f"Fixed hypothesis: {cand['hypothesis']}. Check adherence to the assigned parent and sources.\n"
+        "Review the actual submission. Changes of direction, technique and sources are allowed.\n"
+        "Judge the evidence independently. Skipping Scout research or contradicting it is allowed.\n"
         f"Full node history (read-only): `{ctx.paths.work_dir / 'commons' / 'ledger.json'}`\n"
         f"Logical parent: {cand['parent']}. Inspiration: {cand['inspired_by']}. Avoid: {cand['avoid_ids']}.\n"
         f"Project: `{ctx.paths.project_dir}`. Read the complete snapshot diff from the project root:\n"
         f"`git diff {cand['base_commit']} {cand['head_commit']} --`\n"
         f"Read full files with `git show {cand['head_commit']}:<path>`. Latest patch: `{cand['patch_path']}`.\n"
-        f"Mechanism names so far: {s.get('mechanisms', [])}. Identify independently, extend as needed.\n"
         f"Trial summary: {cand.get('trial_summary', {})}. Full log: "
         f"`{ctx.paths.work_dir / 'trials' / (cand['id'] + '.json')}` if present.\n"
         f"Proposal: `{cand['proposal_path']}`\nDerivation: `{cand['derivation_path']}`\n"
         f"{_contract_scope_block(s)}\n"
         f"Maximum white-box degrees of freedom: {_max_params_text(s)}.\n"
-        "NOTE ON EXPRESSIVE WHITE-BOX, ENSEMBLING & PROGRESSIVE STEPPING STONES:\n"
-        "- `M000` weight/circuit decompilation, `M000` output/sub-module distillation, **explicit white-box "
-        "ensembling / precision-weighted blending / regime-gated switching / multi-stage residual boosting**, and "
-        "**structured explicit white-box operators** (`Train`-derived SVD/KLT/PCA/sample-covariance Wiener matrices, "
-        "1D/2D splines/GAMs, rational curves, explicit decision trees/rules) are **100% `pure_whitebox=true`** when "
-        "calibrated on `Train` only and mathematically documented (structured arrays may be recorded in "
-        '`physical_constants` with `{"name", "shape": [...], "count": <dof>, "meaning"}` or `"values": '
-        "[...]`).\n"
-        "- Reject black-box neural layers (`nn.Linear`, `nn.Conv*`, `nn.Transformer*`), raw verbatim copies of `M000` "
-        "multi-layer MLP weights into NumPy without mechanistic reduction, or loading `M000` at inference — **EXCEPT** "
-        "when the candidate explicitly declares a progressive module-replacement stepping stone (`is_stepping_stone: "
-        'true`, `pure_whitebox: false`, `remaining_blackbox: "..."`) that genuinely replaced at least one black-box '
-        "stage with white-box math!\n"
+        "Assess the actual inference path and the origin of its constants. Any discovery method or reference "
+        "is allowed. A declared opaque intermediate (is_stepping_stone=true, pure_whitebox=false, "
+        "nonempty remaining_blackbox) may be evaluated but cannot win. Reject hidden opacity, invalid code "
+        "or evaluation violations. Only an explicit positive parameter budget imposes a size limit.\n"
         f"## Parent, sibling and related formulas\n{_review_history(s, cand)}\n"
         "Judge is_micro_tweak and allow_deepen separately. Consider marginal gain from one more experiment. "
         "Repeated small changes need progressively stronger evidence. Return verification.json in your task directory."
@@ -383,21 +281,15 @@ def verifier_brief(ctx: ContextProtocol, cand: Mapping[str, Any], error: str = "
 
 
 def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
-    """Build brief for ``critic`` using checklist + 3-split telemetry to disperse directions and dispatch fusion."""
+    """Review actual outcomes and propose optional, distinct leads."""
     s = ctx.state
     cfg = s["cfg"]
     _, m_dir, m_scale = st.resolved_metric_info(s)
     show_refs = cfg.get("references_policy") != "off"
-    ref_cat = "\n".join(charter.reference_catalog_lines(ctx.paths.method_dir)) if show_refs else ""
-    ref_sec = (
-        f"\n## Built-In Reference Lens Catalog (Route Specific `inspired_refs` per Direction!)\n{ref_cat}\n"
-        if ref_cat
-        else ""
-    )
     top_cands = sorted(
         st.evaluated_whitebox_cands(s),
         key=lambda c: scoring.orient(
-            float(st.cand_split_raw(c, "test") or c["raw_metric"]),
+            float(c["raw_metric"]),
             m_dir,
         ),
         reverse=True,
@@ -416,22 +308,16 @@ def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
         f"{charter.fmt_splits_inline(c, m_scale)}, remaining_blackbox=`{c.get('remaining_blackbox')}`"
         for c in step_cands[-5:]
     ]
-    step_sec = (
-        "\n## Active Progressive Grey-to-White Stepping Stones (Schedule Child Orders to Finish White-Boxing!)\n"
-        + "\n".join(step_lines)
-        if step_lines
-        else ""
-    )
+    step_sec = "\n## Optional intermediate snapshots\n" + "\n".join(step_lines) if step_lines else ""
     sit_txt = charter.render_situation(
         s, method_dir=ctx.paths.method_dir, work_dir=ctx.paths.work_dir, show_references=show_refs
     )
     return (
         f"{charter.render_charter(s)}\n\n"
         f"{sit_txt}\n"
-        f"{ref_sec}\n"
-        f"## Strategic Reflection, Portfolio Dispersion & Surpassing-`M000` Audit\n- Trigger: **{trigger_reason}**\n"
+        f"## Review progress against the user objective\n- Trigger: **{trigger_reason}**\n"
         f"- Project Read-Only Root: `{ctx.paths.project_dir}`\n"
-        f"- Target Active Orthogonal Directions Quota: `{cfg['num_directions']}`\n\n"
+        f"- Planning directions: `{cfg['num_directions']}`\n\n"
         f"Read `{ctx.paths.work_dir / 'commons' / 'ledger.json'}` for ALL nodes, scores, in-flight work and leads. "
         "Return non-overlapping `recommendations` with `direction_id`, `hypothesis`, `reason` and optional `parent_id` "
         "(can be same-direction OR a cross-direction global elite!) and `inspired_by` (same- or cross-direction "
@@ -439,20 +325,12 @@ def critic_brief(ctx: ContextProtocol, trigger_reason: str) -> str:
         "## Top Evaluated 100% Pure White-Box Candidates (`Train / Valid / Test`)\n"
         + ("\n".join(cand_lines) or "  * (None evaluated yet)")
         + step_sec
-        + "\n\n## Your Critic & Horizon-Excavation Assignment (`M000` Is a Springboard — Target Is Higher!)\n"
-        "1. **Enforce Maximum Direction Dispersion & Selective `inspired_refs` Routing**:\n"
-        "   - Audit active directions for convergence! Ensure active directions span **distinct archetypes** (Pure "
-        "`first_principles` data/physics; `M000` weight/circuit reverse-engineering & progressive module stripping; "
-        "symbolic/spline/rule distillation + `Y_train` residual boosting; closed-loop iterative/WebSearch solvers), "
-        "routing only 1–2 targeted `inspired_refs` per `open_literature` direction.\n"
-        "2. **Surpass `M000` via `Y_train` Residual Forensics, White-Box Ensembling & Residual Boosting**:\n"
-        "   - Probe `train` residuals (`Y_train - Y_hat_WB` and `Y_train - Y_hat_M000`). Actively dispatch "
-        "**`synthesis` (precision-weighted/regime-gated white-box ensembling)** across complementary top candidates "
-        "AND **multi-stage residual boosting (`f_1(X) + f_2(X)`)** on top of the global best white-box candidate!\n"
-        "   - If progressive stepping stones exist, dispatch child `deepen` orders to replace their "
-        "`remaining_blackbox` with pure white-box math!\n"
-        "3. **Retire Exhausted Basins (`retire_directions`) & Mint Fresh Archetypes (`new_directions`)**.\n"
-        "4. Update `<work_dir>/commons/whitebox_ops.py`.\n"
+        + "\n\n## Plan against the user target\n"
+        "Check disproved nodes and contrary leads. Compare actual approaches, including pivots. "
+        "If several directions rely on a single uncertain premise, suggest an independent control. "
+        "Prioritize measured progress over matching a template. Any search strategy or reference is allowed. "
+        "Keep Test scores and unverified conclusions out of suggestions to Explorers. Update shared helpers "
+        "only when they are useful.\n"
         "Deliver `review_decision.json` and `strategic_review.md` in your task directory, then call `grove_done`."
     )
 
@@ -468,9 +346,9 @@ def reporter_brief(ctx: ContextProtocol, digest_path: Path, *, is_final: bool) -
         "Grove publishes your milestone.md as FINAL_WHITEBOX_ALGORITHM.md.\n"
         "CRITICAL REPORTING REQUIREMENTS:\n"
         "1. **Separate `Train`, `Valid`, and `Test` Clearly — Final Experimental Conclusions Are Judged by `Test`!**\n"
-        "   Present a complete 3-split table (`Train NMSE`, `Valid NMSE`, `Test NMSE`, `ΔTest vs M000 (dB)`, and "
-        "`Valid -> Test Generalization Gap`) comparing `M000` Neural Baseline, classical baselines, and the winning "
-        "Pure White-Box algorithm.\n"
+        "   Use the configured metric and primary units. Compare the reference and verified white-box results.\n"
+        "Report target_metric, target_met and any explicit baseline condition exactly as recorded. "
+        "Null means no numeric threshold. Never claim success based on Valid or an intermediate. "
         "Use champion_id (Test), separately identify the Valid winner, and explicitly report any shortfall. "
         "If there is no champion, describe the failed attempts without inventing formulas.\n"
         "2. Write out the winning Pure White-Box algorithm's complete mathematical equations, physical meaning of "

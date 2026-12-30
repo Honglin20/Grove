@@ -275,7 +275,7 @@ def _best_wb_stat_item(
     has_test = _split_raw(champ, "test") is not None
     bench = "test" if has_test else "valid"
     bench_lbl = "Test 最终验收" if has_test else "Valid 评测"
-    raw_v = float(_split_raw(champ, bench) or champ["raw_metric"])
+    raw_v = float(_split_raw(champ, bench))
     db_v = _split_db(champ, bench, m_scale)
     gain_v = _split_gain_vs_m0(champ, m0, bench, m_dir=m_dir, m_scale=m_scale)
 
@@ -442,16 +442,26 @@ def _stats_panel(state: Mapping[str, Any]) -> dict[str, Any]:
     if max_cands > 0:
         prog_item["total"] = max_cands
 
+    best_item = _best_wb_stat_item(champ, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
+    hit = st.target_met(state)
+    if hit is not None:
+        sign = "≤" if m_dir == "min" else "≥"
+        goal = f"Test {m_name} {sign} {state['cfg']['target_metric']}"
+        if state["cfg"]["require_beat_baseline"]:
+            goal += " 且优于 M000"
+        verdict = "已达标" if hit else "尚未达标"
+        best_item["compare"] = f"{verdict} · {goal} · {best_item['compare']}"
+
     return {
         "id": "xai-stats",
         "type": "stats",
-        "title": "XAI 纯白盒超越神经网络核心指标 (Valid 搜索选优 · Test 最终验收)",
+        "title": "XAI 白盒算法精度 (Valid 搜索选优 · Test 最终验收)",
         "place": "overview",
         "span": 2,
         "order": 10,
         "data": {
             "items": [
-                _best_wb_stat_item(champ, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale),
+                best_item,
                 prog_item,
                 _gain_nn_stat_item(state, champ, m0, m_dir=m_dir, m_scale=m_scale),
                 _divergence_stat_item(state, wb_all),
@@ -596,9 +606,9 @@ def _orchestration_milestones(
     if repairs > 0:
         scout_det_parts.append(f"自愈×{repairs}")
     scout_title = (
-        f"Stage-0 仓库契约与神经网络误差解剖 · 指标 {m_name} ({m_dir}, {m_scale}) · 开辟 {n_dirs} 条正交方向"
+        f"Stage-0 评测契约与 Train 抽样 · 指标 {m_name} ({m_dir}, {m_scale}) · 开辟 {n_dirs} 条正交方向"
         if scout_state == "done"
-        else "Stage-0 正在勘察评测契约、训练集物理统计特征与神经网络残差…"
+        else "Stage-0 正在核对评测入口、抽查 Train 样本并设计独立问题…"
     )
     milestones: list[dict[str, Any]] = [
         {
@@ -2084,7 +2094,7 @@ def _anatomy_fallback_markdown(state: Mapping[str, Any], work_dir: Path, *, run_
         ),
         f"- **可编辑白盒实现路径**：`{editable}`",
         f"- **只读保护 / 密封测试路径**：`fixed={fixed}` · `hidden_test={hidden}`",
-        f"- **共享已验证白盒算子库**：{ops_disp} ({'已建立' if ops_file.is_file() else '待沉淀'})",
+        f"- **可选白盒算子库（使用前复核）**：{ops_disp} ({'已建立' if ops_file.is_file() else '待沉淀'})",
     ]
 
     if isinstance(m0, Mapping) and scoring.is_num(m0.get("raw_metric")):
@@ -2103,7 +2113,7 @@ def _anatomy_fallback_markdown(state: Mapping[str, Any], work_dir: Path, *, run_
             ]
         )
     else:
-        lines.extend(["", "> Stage-0 `scout` 正在逆向剖析仓库数据张量物理特征与参考神经网络 `M000` 残差分布…"])
+        lines.extend(["", "> 等待评测入口确认及参考模型 `M000` 实测结果…"])
     return "\n".join(lines)
 
 
@@ -2128,7 +2138,7 @@ def _problem_anatomy_panel(ctx: ContextProtocol) -> dict[str, Any]:
     panel: dict[str, Any] = {
         "id": "xai-problem-anatomy",
         "type": "markdown",
-        "title": "问题物理机理与参考神经网络误差解剖 (problem_anatomy.md)",
+        "title": "Scout 可选报告 · 接口、Train 抽样与待验证解释 (problem_anatomy.md)",
         "place": "overview",
         "span": 1,
         "order": 16,
@@ -2136,7 +2146,7 @@ def _problem_anatomy_panel(ctx: ContextProtocol) -> dict[str, Any]:
     }
     if file_md:
         panel["views"] = [
-            {"label": "信号与机理逆向解剖 (problem_anatomy.md)", "data": {"text": file_md}},
+            {"label": "抽样观测与待验证解释 (problem_anatomy.md)", "data": {"text": file_md}},
             {"label": "三集评测契约与 M000 基线档案", "data": {"text": live_md}},
         ]
     return panel
@@ -2618,7 +2628,7 @@ def _node_markdown_card(
         lines.extend(["", "#### 参考文献与理论来源", *[f"- {r}" for r in refs[:8]]])
 
     if is_m0 and state.get("baseline_anatomy"):
-        lines.extend(["", "#### Scout 对参考模型的分析", state["baseline_anatomy"]])
+        lines.extend(["", "#### Scout 抽样观测与待验证解释", state["baseline_anatomy"]])
     elif cand.get("mechanisms"):
         tags = st.canonical_tags(state, cand["mechanisms"])
         lines.extend(["", "#### Verifier 确认的机理", "、".join(tags)])
