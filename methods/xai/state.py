@@ -32,9 +32,9 @@ def clean_tag(raw: Any, fallback: str = "白盒算子探索", max_len: int = 24)
 
 def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize method inputs into primitive JSON-safe config dict."""
-    ref_pol = str(inputs.get("references_policy") or "gated").strip()
+    ref_pol = str(inputs.get("references_policy") or "always").strip()
     if ref_pol not in ("gated", "always", "off"):
-        ref_pol = "gated"
+        ref_pol = "always"
     return {
         "goal": str(inputs.get("goal") or "").strip(),
         "eval_cmd": [str(x) for x in (inputs.get("eval_cmd") or ()) if str(x).strip()],
@@ -44,7 +44,7 @@ def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "metric_scale": str(inputs.get("metric_scale") or "auto").strip() or "auto",
         "references_policy": ref_pol,
         "target_metric": float(inputs.get("target_metric") or 0.0),
-        "require_beat_baseline": bool(inputs.get("require_beat_baseline", True)),
+        "require_beat_baseline": bool(inputs.get("require_beat_baseline", False)),
         "num_directions": max(2, int(inputs.get("num_directions") or 4)),
         "max_candidates": max(0, int(inputs.get("max_candidates") if inputs.get("max_candidates") is not None else 48)),
         "max_concurrent_explorers": max(1, int(inputs.get("max_concurrent_explorers") or 6)),
@@ -53,9 +53,7 @@ def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "editable_paths": [str(p) for p in (inputs.get("editable_paths") or ()) if str(p).strip()],
         "fixed_paths": [str(p) for p in (inputs.get("fixed_paths") or ()) if str(p).strip()],
         "hidden_test_paths": [str(p) for p in (inputs.get("hidden_test_paths") or ()) if str(p).strip()],
-        "max_whitebox_params": max(
-            0, int(inputs.get("max_whitebox_params") if inputs.get("max_whitebox_params") is not None else 256)
-        ),
+        "max_whitebox_params": max(0, int(inputs.get("max_whitebox_params") or 0)),
         "stagnation_patience": max(2, int(inputs.get("stagnation_patience") or 3)),
         "max_deepen_streak": max(1, int(inputs.get("max_deepen_streak") or 100)),
         "min_significant_gain_db": max(0.01, float(inputs.get("min_significant_gain_db") or 0.15)),
@@ -93,19 +91,21 @@ def _constant_dof(entry: Any) -> int | None:
 
 
 def _stepping_stone_status(raw: Mapping[str, Any], checks: Mapping[str, bool]) -> tuple[bool, bool, str]:
-    """Validate pure white-box vs explicit progressive module-replacement stepping stone."""
+    """Distinguish a pure submission from an explicitly declared non-final intermediate."""
     raw_step = raw.get("is_stepping_stone", False)
     if type(raw_step) is not bool:
         raise ValueError("is_stepping_stone must be boolean when provided")
     if not checks["train_only_calibrated"]:
         raise ValueError("ok=true contradicts a purity or data violation")
-    if checks["pure_whitebox"]:
-        return True, False, ""
     rem = raw.get("remaining_blackbox")
+    if checks["pure_whitebox"]:
+        if raw_step or (isinstance(rem, str) and rem.strip()):
+            raise ValueError("A pure submission cannot declare an opaque intermediate or remaining_blackbox")
+        return True, False, ""
     if not raw_step or not isinstance(rem, str) or not rem.strip():
         raise ValueError(
             "ok=true contradicts a purity or data violation "
-            "(progressive stepping stones require is_stepping_stone=true and nonempty remaining_blackbox)"
+            "(intermediate stepping stones require is_stepping_stone=true and nonempty remaining_blackbox)"
         )
     return False, True, rem.strip()
 
@@ -304,6 +304,23 @@ def authoritative_champion_cand(state: Mapping[str, Any]) -> dict[str, Any] | No
     return best_whitebox_cand(state, by_split="valid")
 
 
+def target_met(state: Mapping[str, Any]) -> bool | None:
+    """Use the same verified Test winner for automatic stopping and final reporting."""
+    cfg = state["cfg"]
+    target = float(cfg["target_metric"])
+    if target == 0:
+        return None
+    score = cand_split_raw(authoritative_champion_cand(state) or {}, "test")
+    if score is None:
+        return False
+    _, direction, _ = resolved_metric_info(state)
+    if cfg["require_beat_baseline"]:
+        baseline = cand_split_raw(baseline_cand(state) or {}, "test")
+        if baseline is None or not scoring.is_better(score, baseline, direction=direction):
+            return False
+    return score <= target if direction == "min" else score >= target
+
+
 def register_direction(
     state: dict[str, Any],
     *,
@@ -314,28 +331,14 @@ def register_direction(
     epistemology: str = "",
     inspired_refs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Create and append a new orthogonal mathematical direction niche.
-
-    Honors Scout/Critic's targeted ``epistemology`` and ``inspired_refs`` routing while keeping
-    zero-prior ``first_principles`` anchor diversity under ``gated`` policy.
-    """
+    """Record a planning label and reading suggestions. Neither constrains the actual solution."""
     state["seq"]["dir"] = int(state["seq"]["dir"]) + 1
     idx = int(state["seq"]["dir"])
     did = f"D{idx:02d}"
     clean_title = clean_tag(title, fallback=f"白盒方向 {did}", max_len=36)
     short_lbl = clean_tag(short or clean_title, fallback=did, max_len=12)
-    clean_refs = [str(r).strip() for r in (inspired_refs or ()) if str(r).strip()][:5]
-    pol = state["cfg"].get("references_policy", "gated")
-    if pol == "off":
-        epist = "first_principles"
-    elif pol == "always":
-        epist = epistemology if epistemology in ("first_principles", "open_literature") else "open_literature"
-    elif epistemology in ("first_principles", "open_literature"):
-        epist = epistemology
-    elif clean_refs:
-        epist = "open_literature"
-    else:
-        epist = "first_principles" if idx % 3 == 1 else "open_literature"
+    clean_refs = [str(r).strip() for r in (inspired_refs or ()) if str(r).strip()]
+    epist = epistemology if epistemology in ("first_principles", "open_literature") else "open_literature"
     entry: dict[str, Any] = {
         "id": did,
         "index": idx,

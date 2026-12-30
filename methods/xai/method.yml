@@ -1,13 +1,12 @@
 name: xai
 spec: "3.2"
 description: >-
-  XAI（目标导向多方向可解释白盒算法发现引擎）：完全以最终指标结果为导向，不限探索手段——既可逆向拆解参考模型 M000 的权重与内部激活、
-  也可在训练集上拟合/模仿/符号蒸馏 M000 的输出或子模块（提取显式公式、分段表达式或可读规则），或从数据与物理第一性原理推导解析/闭环算法。
-  并行开辟多条正交方向，由 Explorer 自主试验、Verifier 独立核验推理可解释性、Critic 多轮审视与跳框重构，最终交付高精度且完全可解释的白盒算法。
+  XAI 以用户的精度目标和最终算法可解释性为验收标准。Explorer 自行选择研究方法、资料、组合及演进路径，
+  可使用黑盒中间方案并随证据转向。最终只交付经过独立审核和正式评测的纯白盒算法。
 
 when_to_use:
   - "手头有参考深度学习/神经网络模型 M000、数据与离线评测，希望以目标精度为唯一导向，不限手段（逆向权重、模仿/蒸馏输出、符号拟合、规则提取或解析推导）找到可解释的白盒算法"
-  - "算力（CPU/GPU）充足且单次评测较快，希望高并发多方向发散探索，严防 Agent 在单一框架上无休止小修小补陷入局部最优"
+  - "希望多方向并行搜索，按实测收益决定是否继续微调、融合或改换路线"
   - "要求最终交付的推理代码 100% 透明可解释（不含黑盒神经网络层、推理期不调用 M000 权重），并配备三集收敛、方向归因与历轮 Critic 审视看板"
 
 constraints:
@@ -24,7 +23,7 @@ entry: flow.py:Xai
 inputs:
   goal:
     type: string
-    default: "以最终指标结果为唯一导向，不限探索手段（可分析参考模型权重/激活、拟合/蒸馏参考模型输出、提取符号公式或规则、或从第一性原理推导），多方向高并发探索并跳出局部最优，找到高精度且 100% 可解释的白盒算法"
+    default: "交付完全可解释的白盒算法，达到用户精度目标。探索方法、演进方式及参考资料由 Agent 自选。"
     ask: 本次可解释白盒算法发现的具体目标（无额外补充可直接回车）
   eval_cmd:
     type: array
@@ -53,19 +52,18 @@ inputs:
   references_policy:
     type: string
     enum: ["gated", "always", "off"]
-    default: "gated"
+    default: "always"
     description: >-
-      正交防趋同与定向参考路由策略：gated（默认推荐）保留零先验第一性原理方向以保障最大搜索广度，同时允许
-      scout 与 critic 按正交方向生态位定向指派对应的内置方法论透镜（inspired_refs，含权重逆向、逐模块蒸馏与残差级联手册）
-      并结合开放 WebSearch；off 完全禁用内置 references；always 全方向开放查阅
+      仅控制内置资料提示。always 为所有方向提供可选入口，gated 按方向推荐，off 隐藏入口。
+      所有方向均可自选任意参考资料或完全跳过。
   target_metric:
     type: number
     default: 0.0
-    description: 可选：提前达标收尾的主指标阈值（默认 0.0 表示不设上限，以 M000 为跳板持续冲刺更高精度极限）
+    description: 用户精度目标，按主指标原始尺度和优化方向比较。正式 Test 上纯白盒达到阈值即收尾。0 表示不设置数值阈值。
   require_beat_baseline:
     type: boolean
-    default: true
-    description: 收尾验收时是否要求 100% 纯白盒冠军必须优于参考神经网络跳板 M000（目标精度高于基线时保持 true）
+    default: false
+    description: 显式开启后，达到数值目标时还须在 Test 上严格优于 M000 才自动收尾。
   num_directions:
     type: integer
     default: 4
@@ -100,7 +98,7 @@ inputs:
     description: 可选：测试集文件/目录列表（提示探索与审视角色全程严禁读取测试集分布）
   max_whitebox_params:
     type: integer
-    default: 256
+    default: 0
     description: 可解释白盒算法允许包含的显式命名标量常数/公式系数/规则阈值上限（设为 0 表示不设数量上限，仅禁止暗藏不可解释的黑盒稠密权重矩阵）
   stagnation_patience:
     type: integer

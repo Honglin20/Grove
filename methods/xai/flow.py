@@ -45,12 +45,12 @@ def _init_workspace(ctx: ContextProtocol) -> None:
     ops_file = commons / "whitebox_ops.py"
     if not ops_file.is_file():
         ops_file.write_text(
-            '"""Shared verified pure white-box mathematical operators compounded across XAI directions."""\n\n'
+            '"""Optional shared white-box operators. Verify assumptions before reuse."""\n\n'
             "from __future__ import annotations\n",
             encoding="utf-8",
         )
     for doc_name, header in (
-        ("problem_anatomy.md", "# 任务信号机理与参考神经网络解剖图谱\n\n*(Stage-0 `scout` 勘察生成中…)*\n"),
+        ("problem_anatomy.md", "# Scout 接口核对与 Train 抽样记录\n\n*(Stage-0 `scout` 勘察生成中…)*\n"),
         ("strategic_review.md", "# 全局瓶颈审视、局部最优禁忌表与新方向挖掘\n\n*(等待首轮演化评测…)*\n"),
         ("bulletin.md", "# 跨方向纯白盒实证战报\n"),
     ):
@@ -73,7 +73,7 @@ def _register_m000_slot(state: dict[str, Any]) -> None:
         "title": "参考神经网络基线 M000",
         "change_tag": "参考神经网络基线",
         "paradigm_family": "neural_reference_baseline",
-        "equation_summary": "Pretrained black-box neural network baseline (target to surpass with pure white-box)",
+        "equation_summary": "Pretrained black-box neural network reference",
         "physical_constants": [],
         "is_pure_whitebox": False,
         "is_stepping_stone": False,
@@ -439,6 +439,9 @@ def _final_digest(state: Mapping[str, Any]) -> dict[str, Any]:
         "metric_info": {"primary_metric": metric, "primary_direction": direction, "resolved_scale": scale},
         "authoritative_split": "test",
         "champion_id": champion["id"] if champion else None,
+        "target_metric": state["cfg"]["target_metric"] or None,
+        "target_met": st.target_met(state),
+        "require_beat_baseline": state["cfg"]["require_beat_baseline"],
         "beats_m000_on_test": beats,
         "baseline_m000": baseline,
         "classical_wb_baseline": state["wb_baseline"],
@@ -472,8 +475,23 @@ def _final_digest(state: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _explorer_order(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_error: str = "") -> str:
+    """Publish optional leads separately for initial dispatch and repairs, including resumed runs."""
+    work = ctx.paths.work_dir
+    did = cand["direction_id"]
+    direction = ctx.state["directions"][did]
+    _write_json(
+        briefs.question_path(work, cand["id"]),
+        {"source": cand["assigned_by"], "hypothesis": cand["hypothesis"]},
+    )
+    refs = direction.get("inspired_refs")
+    if refs and briefs.show_reading_list(ctx.state, direction, cand["mode"]):
+        _write_json(briefs.reference_path(work, did), {"inspired_refs": refs})
+    return briefs.explorer_brief(ctx, cand, repair_error=repair_error)
+
+
 class Xai(Method):
-    """Goal-driven divergent pure white-box discovery engine escaping local optima to surpass neural networks."""
+    """Open exploration with verified white-box delivery and a user-defined accuracy goal."""
 
     protected_path_inputs = ("eval_dir",)
 
@@ -563,11 +581,11 @@ class Xai(Method):
             kind="agent",
             name="scout",
             role="scout",
-            title="Stage-0 仓库勘察、数据/模型机理破译与正交方向立项",
+            title="Stage-0 评测契约、Train 抽样与独立问题设计",
             brief=briefs.scout_brief(ctx, error_hint=error_hint),
             deliverables=[
                 "contract.json",
-                {"path": "problem_anatomy.md", "kind": "markdown", "label": "信号机理与参考模型剖析"},
+                {"path": "problem_anatomy.md", "kind": "markdown", "label": "接口、Train 抽样与待验证解释"},
             ],
         )
 
@@ -777,7 +795,7 @@ class Xai(Method):
             name="explore",
             role="explorer",
             title=f"白盒候选返修 · {cid} (第{cand['repairs']}次)",
-            brief=briefs.explorer_brief(ctx, cand, repair_error=err_txt),
+            brief=_explorer_order(ctx, cand, repair_error=err_txt),
             deliverables=[
                 "proposal.json",
                 {"path": "derivation.md", "kind": "markdown", "label": "白盒数学推导"},
@@ -967,23 +985,8 @@ class Xai(Method):
         st.update_map_elites(s, cand)
 
     def _check_goal_convergence(self, s: dict[str, Any]) -> None:
-        tgt = float(s["cfg"]["target_metric"] or 0.0)
-        if tgt == 0.0:
-            return
-        best = st.best_whitebox_cand(s, by_split="valid")
-        if not best:
-            return
-        _, m_dir, _ = st.resolved_metric_info(s)
-        hit_target = (float(best["raw_metric"]) <= tgt) if m_dir == "min" else (float(best["raw_metric"]) >= tgt)
-        if not hit_target:
-            return
-        if s["cfg"]["require_beat_baseline"]:
-            m0 = st.baseline_cand(s) or {}
-            if not scoring.is_num(m0.get("raw_metric")) or not scoring.is_better(
-                best["raw_metric"], m0["raw_metric"], direction=m_dir
-            ):
-                return
-        s["closing"] = True
+        if st.target_met(s):
+            s["closing"] = True
 
     def _handle_critic(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action] | None:
         s = ctx.state
@@ -1071,6 +1074,8 @@ class Xai(Method):
         (ctx.paths.work_dir / "FINAL_WHITEBOX_ALGORITHM.md").write_bytes(report.read_bytes())
         best = st.authoritative_champion_cand(s)
         m_name, _, m_scale = st.resolved_metric_info(s)
+        hit = st.target_met(s)
+        status = {True: "已达标", False: "未达标", None: "未设数值目标"}[hit]
         if best:
             t_raw = st.cand_split_raw(best, "test")
             t_db = st.cand_split_db(best, "test", m_scale)
@@ -1088,11 +1093,11 @@ class Xai(Method):
                 g_str = f"，超越神经网络 {float(g_val):+.2f} dB" if scoring.is_num(g_val) else ""
                 verdict_part = f"Valid {m_name}={charter.fmt_num(best['raw_metric'])} ({v_db}){g_str}"
             summary = (
-                f"XAI 可解释白盒发现完成（最终以 Test 为准）：冠军方案 {best['id']} ({best.get('change_tag')}) "
+                f"XAI 搜索结束（{status}），最佳白盒方案 {best['id']} ({best.get('change_tag')}) "
                 f"{verdict_part}（显式常数 {best.get('n_white_params', 0)} 个）。"
             )
             return [Finish("completed", summary=summary, task_id=str(best["code_task"]))]
-        return [Finish("completed", summary="XAI 搜索结束（无通过核验且完成评测的可解释白盒候选）。")]
+        return [Finish("completed", summary=f"XAI 搜索结束（{status}），无通过核验且完成评测的白盒候选。")]
 
     def _pump(self, ctx: ContextProtocol, *, review: Task | None = None) -> list[Action]:
         s = ctx.state
@@ -1252,13 +1257,12 @@ class Xai(Method):
         else:
             wdir = {"from": "HEAD"}
 
-        d_short = str((s["directions"].get(did) or {}).get("short") or did)
         return Task(
             kind="agent",
             name="explore",
             role="explorer",
-            title=f"{cid} · [{d_short}] {st.MODE_LABELS.get(mode, mode)}",
-            brief=briefs.explorer_brief(ctx, cand),
+            title=f"{cid} · [{did}] 独立探索",
+            brief=_explorer_order(ctx, cand),
             deliverables=[
                 "proposal.json",
                 {"path": "derivation.md", "kind": "markdown", "label": "白盒数学推导"},

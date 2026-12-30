@@ -9,7 +9,7 @@ inputs:
   eval_cmd: ["$GROVE_PYTHON", "evaluate.py", "--split", "{split}"]
   primary_metric: "nmse"
   primary_direction: "min"
-  references_policy: "gated"
+  references_policy: "always"
   editable_paths: ["model.py"]
   fixed_paths: ["evaluate.py"]
   num_directions: 4

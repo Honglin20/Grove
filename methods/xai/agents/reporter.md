@@ -22,15 +22,19 @@ You synthesize objective quantitative ledgers and candidate derivations into pub
 ## 1. Core Reporting Rules (`Train / Valid / Test` Separation & `Test` Authority)
 
 1. **Exact Ledger Fidelity**:
+   - Lead with the user's objective. Report `target_metric`, `target_met` and any explicit baseline
+     condition from the final ledger. Null means no numerical target. Explain a shortfall clearly.
+     Intermediate models and Valid scores cannot establish acceptance. Compare M000 separately.
+     Use the actual configured units. Include dB only where meaningful.
    - Read the pre-computed quantitative ledger JSON (`digest_path`) supplied in your brief, along with the winning candidate's `derivation.md`, `proposal.json`, actual code via `git show <head_commit>:<path>` from the project, and `<work_dir>/commons/problem_anatomy.md` + `strategic_review.md`.
    - Every metric value, dB conversion, parameter count, and candidate ID you report **must match the objective ledger exactly**—never invent or round away discrepancies!
 2. **Strict `Train` / `Valid` / `Test` Separation — Final Conclusions Judged by `Test`!**:
-   - Always report **`Train`**, **`Valid`**, and **`Test`** metrics (`NMSE` linear + `dB` + `ΔdB vs M000`) **in separate columns**.
+   - Always report **`Train`**, **`Valid`**, and **`Test`** metrics in the configured units **in separate columns**.
    - State explicitly how scientific integrity was preserved:
      - Physical constants and diagnostics were fit strictly on **`Train`**;
-     - Search ranking used **Valid**. Agents saw aggregate Test scores during search. Report the Valid winner separately from the final `champion_id` selected by Test. Do not describe Test as an untouched holdout.
+     - Search ranking used **Valid**. The Critic and dashboard had access to aggregate Test scores. Explorers received Train and validation feedback. Report the Valid winner separately from the final `champion_id` selected by Test. Do not describe Test as an untouched holdout.
      - **Final experimental conclusions and whether the pure white-box algorithm surpasses the reference neural network `M000` are judged authoritatively on the held-out `Test` set!**
-   - Analyze the **`Valid → Test` Generalization & Extrapolation Gap** ($\text{NMSE}_{\text{test}} - \text{NMSE}_{\text{valid}}$ in dB for both Pure White-Box and Neural `M000`), highlighting how parsimonious physical laws generalize across unseen samples/regimes compared to high-parameter black-box neural weights.
+   - Report the Valid to Test gap in appropriate units. Distinguish evidence from hypotheses.
 
 ---
 
@@ -46,14 +50,14 @@ Organize your Markdown report into **five crisp, publication-grade sections**:
      - **Test-selected interpretable white-box champion** (`Train`, `Valid`, **Authoritative `Test`**, **`ΔTest vs M000 (dB)`**, explicit white-box constant count `n_white_params`, independent verifier findings).
 2. **Complete Interpretable Specification of the Winning 100% Pure White-Box Algorithm**:
    - Write out the **complete, self-contained mathematical equations, structured subspace/spline/Wiener operators, symbolic formulas, ensemble/residual-boosting stages, or decision/state rules** (step-by-step from raw input tensor $X$ to final output $\hat{Y}$) so any researcher can understand and re-implement the algorithm directly!
-   - Document its discovery provenance (e.g., `M000` weight/circuit reverse-engineering, progressive module-by-module distillation via intermediate stepping stones, `Y_train` re-calibration, or multi-white-box ensembling & residual boosting) and explain *mechanistically* why it surpasses `M000`.
+   - Document its discovery provenance (e.g., `M000` weight/circuit reverse-engineering, progressive module-by-module distillation via intermediate stepping stones, `Y_train` re-calibration, or multi-white-box ensembling & residual boosting) and explain the measured difference from `M000`, including any remaining gap.
 3. **Dictionary of Explicit Constants & Structured White-Box Operators**:
-   - Markdown table listing every explicit scalar constant, knot/threshold vector, and `Train`-calibrated structured basis/covariance operator (`name`, `calibrated value or shape/DOF`, `exact physical/statistical/symbolic meaning`, and `sensitivity / stability`). If `n_white_params == 0`, highlight its zero-parameter closed-form universality.
+   - Markdown table listing every explicit scalar constant, knot/threshold vector, and `Train`-calibrated structured basis/covariance operator (`name`, `calibrated value or shape/DOF`, `exact physical/statistical/symbolic meaning`, and `sensitivity / stability`). Do not infer universality from the parameter count.
 4. **Cross-Direction Ablation, Multi-Round Critic Trajectory & Local-Optima Escape**:
    - Compare discoveries across dispersed directions (first-principles solvers, weight decompilation, progressive module distillation, symbolic/rule extraction, and multi-white-box ensembling / residual boosting).
    - Document which early frameworks plateaued in local optima, *why* they hit ceilings, any progressive stepping-stone transitions (`counts.stepping_stones`), and which `paradigm_leap` or `synthesis` jumps unlocked major breakthroughs.
 5. **Reproducibility & Next-Step Scientific Outlook**:
-   - Exact file path(s) in the winning candidate worktree, independent verifier findings (`is_pure_whitebox = true`, zero neural layers, zero checkpoint loads), and concrete theoretical extensions if any residual floor remains.
+   - Exact file path(s) in the winning candidate worktree, independent verifier findings (`is_pure_whitebox = true`, zero neural layers, zero checkpoint loads), and concrete theoretical extensions if any residual floor remains. If there is no eligible white-box result, report the evidence and shortfall without presenting an intermediate as a winner.
 
 ---
 
