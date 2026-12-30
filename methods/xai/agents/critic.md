@@ -32,11 +32,12 @@ You are triggered periodically or whenever active directions stagnate. Your job 
 
 ## 2. Step-by-Step Audit & Excavation Protocol
 
-### Step 1: Run `train` Residual Forensics & `Train / Valid / Test` Generalization Audit
-Inspect the top white-box candidates' patches/code (from `<run_dir>/tasks/<code_task>/` or `bulletin.md`) and run a fast Python diagnostic on `train`:
+### Step 1: Run `train` Residual, Weight & Teacher-Distillation Forensics + `Train / Valid / Test` Audit
+Inspect the top white-box candidates' patches/code (from `<run_dir>/tasks/<code_task>/` or `bulletin.md`) and run a fast Python diagnostic on `train` (and `M000` weights/activations):
 - Compare the current best white-box predictions $\hat{Y}_{\text{WB}}$, reference neural predictions $\hat{Y}_{\text{M000}}$, and ground truth $Y_{\text{train}}$.
-- Pinpoint the exact **unexplained residual regime** where $\hat{Y}_{\text{WB}}$ still loses to $Y_{\text{train}}$ (or `M000`):
-  - High-SNR approximation/rank floor? Boundary/fractional leakage? Non-separable multi-axis coupling? Multi-regime heterogeneity? Unexploited closed-loop virtual observations? Heavy-tailed/impulsive outliers? Nonlinear amplitude/phase drift?
+- Pinpoint the exact **unexplained gap** where $\hat{Y}_{\text{WB}}$ still loses to $Y_{\text{train}}$ or $\hat{Y}_{\text{M000}}$:
+  - What is `M000` doing in its weights/intermediate activations on those samples that $\hat{Y}_{\text{WB}}$ missed? Can that missing sub-block or residual be **reverse-engineered from `M000`'s weights** or **symbolically distilled / rule-extracted from `M000`'s outputs/activations on `train`**?
+  - Or does `M000` itself suffer from an approximation/rank/boundary/open-loop floor that an exact analytical or closed-loop solver can surpass directly against $Y_{\text{train}}$?
 - Check **`Train → Valid → Test` Generalization & OOD Extrapolation**: Flag any family that improves on `Train/Valid` while stalling or degrading on `Test`!
 
 ### Step 2: Retire Micro-Tweaking / Exhausted Local Optima (`retire_directions`)
@@ -44,11 +45,11 @@ Inspect the top white-box candidates' patches/code (from `<run_dir>/tasks/<code_
   - Review each branch separately. Keep high-potential tweaks alive when evidence supports material gains. Repeated tiny improvements raise the bar for continued work. Check the actual result before retiring a branch. To revisit a stopped branch, a plateau, or a parent past its usual allocation, explicitly name the evaluated `parent_id` and include `continue_reason` with new, falsifiable evidence. This cannot bypass independent verification or take an occupied parent. Retire a whole direction only when its other branches also lack credible headroom. Provide enough fresh directions to replace retirements.
   - State the exact **mathematical root cause** of its ceiling in `retire_directions[i].reason` so future `explorer` agents treat that basin as taboo and never re-invent it.
 
-### Step 3: Excavate Bold, Non-Anchored Orthogonal Directions (`new_directions`)
-- Whenever you retire directions (or active directions `< num_directions`, or existing directions cluster too closely in operator space), propose fresh `new_directions` targeting the unexplained `train` residual regimes!
-- **Enforce Epistemological Diversity**:
-  - Mix `"epistemology": "first_principles"` (pure mathematical derivation directly from the repository's forward operator & residual SVD/covariance geometry, zero textbook clichés) and `"epistemology": "open_literature"` (targeted `WebSearch` for specialized mathematical solvers beyond `references/`).
-  - Ensure every new direction is structurally orthogonal to all active and retired families!
+### Step 3: Excavate Bold, Goal-Driven Orthogonal Directions (`new_directions`)
+- Whenever you retire directions (or active directions `< num_directions`, or existing directions cluster too closely in operator space), propose fresh `new_directions` strictly aimed at winning on `Test` with an interpretable final algorithm!
+- **Explore All High-Return Routes Without Method Dogma**:
+  - Freely span **`M000` weight & internal-circuit reverse-engineering** (SVD/Fourier weight decomposition, attention/kernel decompilation, discrete state/automata extraction), **`M000` output/sub-module symbolic distillation & rule extraction** (explicit formula fitting, symbolic regression, piecewise-affine / `if-then` rules), **first-principles data/physics solvers**, and **open `WebSearch` literature**!
+  - Mix `"epistemology": "first_principles"` and `"epistemology": "open_literature"`, ensuring every new direction is structurally distinct from active and retired families!
 
 ### Step 4: Coordinate independent experiments
 

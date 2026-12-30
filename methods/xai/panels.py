@@ -361,14 +361,15 @@ def _parsimony_stat_item(
     nn_p = (m0 or {}).get("n_neural_params") or (state.get("contract") or {}).get("n_neural_params")
     if champ is None:
         max_p = int(state["cfg"]["max_whitebox_params"])
+        lim_s = f"≤{max_p}" if max_p > 0 else "不限"
         cmp_txt = (
-            f"M000 含 {int(float(nn_p)):,} 参数 · 白盒上限 ≤{max_p}"
+            f"M000 含 {int(float(nn_p)):,} 参数 · 显式常数 {lim_s}"
             if (scoring.is_num(nn_p) and float(nn_p) > 0)
-            else f"显式物理常数核验上限 ≤ {max_p}"
+            else f"显式标量常数上限：{lim_s}"
         )
         return {
             "id": "parsimony_champion",
-            "caption": "最优白盒复杂度与可解释度",
+            "caption": "最优白盒显式常数与范式",
             "value": "待定标",
             "compare": cmp_txt,
         }
@@ -500,11 +501,7 @@ def _cand_node_metrics(
             if rv is not None and sp != "valid":
                 out.append(metric_entry(f"{sp}_{m_name}", round(rv, 6), m_dir))
 
-    if cand.get("id") != "M000" and cand.get("n_white_params") is not None:
-        out.append(metric_entry("n_white_params", int(cand["n_white_params"]), "min", decimals=0))
-    if cand.get("checklist_passed") is not None:
-        out.append(metric_entry("checklist_passed", cand["checklist_passed"], "max", decimals=0))
-    return out[:8]
+    return out[:6]
 
 
 def _cand_badges(cand: Mapping[str, Any], *, direction_id: str = "") -> list[str]:
@@ -606,7 +603,8 @@ def _orchestration_milestones(
         if ret_n or new_n:
             det_parts.append(f"汰{ret_n}/辟{new_n}")
         cr_txt = (
-            cr_map.get("summary")
+            cr_map.get("diagnosis")
+            or cr_map.get("summary")
             or cr_map.get("reason")
             or cr_map.get("trigger_reason")
             or "审计停滞盆地并挖掘正交新方向"
@@ -619,7 +617,7 @@ def _orchestration_milestones(
                 "state": cr_state,
                 "kind": "critic",
                 "title": f"{rid} · Critic 残差审计与方向重塑：{_clip(cr_txt, 96)}",
-                "ref": {"meta": {"critic": rid}},
+                "ref": {"name": "critic", "meta": {"critic": rid}},
             }
         )
     return milestones
@@ -1419,79 +1417,10 @@ def _split_generalization_panel(state: Mapping[str, Any]) -> dict[str, Any] | No
     return panel
 
 
-# ---------------------------------------------------------------------------
-# 5. Verified physical constant count vs accuracy: xai-pareto-novelty
-# ---------------------------------------------------------------------------
-
-
 def _split_axis_label(sp_lbl: str, m_name: str, m_dir: str, *, is_db: bool) -> str:
     if is_db and m_dir == "min":
         return f"{sp_lbl} NMSE (dB)"
     return f"{sp_lbl} {m_name} (dB)" if is_db else f"{sp_lbl} {m_name}"
-
-
-def _pareto_novelty_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
-    done_wb = st.evaluated_whitebox_cands(state)
-    if not done_wb:
-        return None
-    m_name, m_dir, m_scale = st.resolved_metric_info(state)
-    is_db = _is_db_scale(m_scale)
-    m0 = st.baseline_cand(state)
-    auth_sp = _authoritative_split(done_wb, m0)
-    sp_lbl = "Test 最终验收" if auth_sp == "test" else "Valid"
-    y_lbl = _split_axis_label(sp_lbl, m_name, m_dir, is_db=is_db)
-
-    comp_raw: list[dict[str, Any]] = []
-    for c in done_wb:
-        cid = str(c["id"])
-        yv = _split_plot_val(c, auth_sp, m_scale, use_db=is_db)
-        if yv is None:
-            yv = _split_plot_val(c, "valid", m_scale, use_db=is_db)
-        if yv is None:
-            continue
-        did = str(c.get("direction_id") or "")
-        grp = f"{did} · {_direction_short(state, did)}" if did else "纯白盒候选"
-        n_wp = int(c.get("n_white_params") or 0)
-        comp_raw.append({"id": cid, "x": n_wp, "y": yv, "group": grp, "n_wp": n_wp})
-
-    if not comp_raw:
-        return None
-
-    comp_front = scoring.pareto_front_ids(comp_raw, x_key="x", y_key="y", x_dir="min", y_dir=m_dir)
-    comp_pts = [
-        {
-            "id": it["id"],
-            "node": it["id"],
-            "label": f"{it['id']}({it['n_wp']}常数)" if (it["id"] in comp_front or len(comp_raw) <= 10) else "",
-            "x": it["x"],
-            "y": it["y"],
-            "group": it["group"],
-            "front": it["id"] in comp_front,
-        }
-        for it in comp_raw
-    ]
-    m0_y = _split_plot_val(m0, auth_sp, m_scale, use_db=is_db)
-    if m0_y is None:
-        m0_y = _split_plot_val(m0, "valid", m_scale, use_db=is_db)
-    base_refs = (
-        [{"y": round(m0_y, 5), "label": f"神经网络 M000 ({sp_lbl})", "role": "baseline"}] if m0_y is not None else []
-    )
-    view_comp: dict[str, Any] = {
-        "x": {"label": "经核验的显式物理常数个数", "direction": "min"},
-        "y": {"label": y_lbl, "direction": m_dir, **({"unit": "dB"} if is_db else {"metric": m_name})},
-        "points": comp_pts,
-        **({"refs": base_refs} if base_refs else {}),
-    }
-    return {
-        "id": "xai-pareto-novelty",
-        "type": "scatter",
-        "title": "白盒精度与物理常数个数的 Pareto 前沿",
-        "place": "charts",
-        "span": 1,
-        "height": 330,
-        "order": 30,
-        "data": view_comp,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1757,7 +1686,7 @@ def _attribution_panel(state: Mapping[str, Any]) -> dict[str, Any] | None:
         "type": views[0]["type"],
         "title": "正交数学方向精度排行 · 单步跃迁幅度与跳框收益归因",
         "place": "charts",
-        "span": 1,
+        "span": 2,
         "height": 330,
         "order": 40,
         "data": views[0]["data"],
@@ -1981,25 +1910,103 @@ def _strategic_fallback_markdown(state: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _read_critic_round_markdown(work_dir: Path, cr_map: Mapping[str, Any], rid: str) -> str:
+    rel = str(cr_map.get("review_file") or "").strip()
+    candidates: list[Path] = []
+    if rel:
+        candidates.append(work_dir / rel)
+    candidates.append(work_dir / "commons" / "critic_reviews" / f"{rid}.md")
+    tid = str(cr_map.get("task_id") or "").strip()
+    if tid:
+        candidates.append(work_dir.parent / "tasks" / tid / "strategic_review.md")
+    for p in candidates:
+        excerpt = _read_doc_excerpt(p, max_chars=4500)
+        if excerpt:
+            return excerpt
+    return ""
+
+
+def _critic_rounds_history_markdown(work_dir: Path, critic_runs: Sequence[Any]) -> str:
+    total = len(critic_runs)
+    if total == 0:
+        return ""
+    per_round_cap = max(1200, min(4500, _MAX_DOC_CHARS // max(1, total)))
+    blocks: list[str] = [f"### 历轮 Critic 审视完整档案（共 {total} 轮，按最新到最早排列）"]
+    for idx in range(total, 0, -1):
+        raw = critic_runs[idx - 1]
+        cr_map = raw if isinstance(raw, Mapping) else {"diagnosis": str(raw)}
+        raw_rid = str(cr_map.get("id") or f"R{idx:02d}").strip()
+        rid = raw_rid if raw_rid.startswith("R") else f"R{idx:02d}"
+        ev_at = cr_map.get("eval_seq")
+        retired = list(cr_map.get("retired") or cr_map.get("retired_directions") or ())
+        spawned = list(cr_map.get("spawned") or cr_map.get("new_directions") or ())
+        added = cr_map.get("recommendations_added")
+        tid = str(cr_map.get("task_id") or "").strip()
+
+        meta_parts: list[str] = []
+        if ev_at is not None:
+            meta_parts.append(f"触发时刻 `Eval#{ev_at}`")
+        if retired:
+            meta_parts.append(f"淘汰 `{','.join(str(x) for x in retired)}`")
+        if spawned:
+            meta_parts.append(f"新辟 `{','.join(str(x) for x in spawned)}`")
+        if added is not None:
+            meta_parts.append(f"新增假设 `{added}` 条")
+        if tid:
+            meta_parts.append(f"任务 `{tid}`")
+        meta_line = " · ".join(meta_parts)
+
+        blocks.append("")
+        blocks.append("---")
+        blocks.append(f"#### `{rid}` · 第 {idx} 轮全局瓶颈审视" + (f"（{meta_line}）" if meta_line else ""))
+        diag = str(cr_map.get("diagnosis") or "").strip()
+        if diag:
+            blocks.append(f"- **核心瓶颈诊断**：{diag}")
+        body = _read_critic_round_markdown(work_dir, cr_map, rid)
+        if body:
+            if len(body) > per_round_cap:
+                body = f"{body[:per_round_cap].rstrip()}\n\n> *（完整单轮报告见 `commons/critic_reviews/{rid}.md`）*"
+            blocks.append("")
+            blocks.append(body)
+    joined = "\n".join(blocks)
+    if len(joined) > _MAX_DOC_CHARS:
+        tail_note = "\n\n> *（历轮档案较长已截断，完整版位于 `work/commons/critic_reviews/`）*"
+        return f"{joined[:_MAX_DOC_CHARS].rstrip()}{tail_note}"
+    return joined
+
+
 def _strategic_review_panel(ctx: ContextProtocol) -> dict[str, Any]:
-    review_path = Path(ctx.paths.work_dir) / "commons" / "strategic_review.md"
+    work_dir = Path(ctx.paths.work_dir)
+    review_path = work_dir / "commons" / "strategic_review.md"
     file_md = _read_doc_excerpt(review_path)
     live_md = _strategic_fallback_markdown(ctx.state)
+    critic_runs = list(ctx.state.get("critic_runs") or ())
+    history_md = _critic_rounds_history_markdown(work_dir, critic_runs)
 
+    latest_rid = ""
+    if critic_runs:
+        last_cr = critic_runs[-1]
+        latest_rid = str(last_cr.get("id") if isinstance(last_cr, Mapping) else "") or f"R{len(critic_runs):02d}"
+
+    primary_md = file_md or history_md or live_md
     panel: dict[str, Any] = {
         "id": "xai-strategic-review",
         "type": "markdown",
-        "title": "Critic 瓶颈审视 · 局部最优禁忌表与新方向挖掘",
+        "title": "Critic 瓶颈审视 · 局部最优禁忌表与历轮审视档案",
         "place": "overview",
         "span": 1,
         "order": 15,
-        "data": {"text": file_md or live_md},
+        "data": {"text": primary_md},
     }
-    if file_md:
-        panel["views"] = [
-            {"label": "Critic 瓶颈审视 (strategic_review.md)", "data": {"text": file_md}},
+    if file_md or history_md:
+        latest_lbl = f"Critic 最新审视 ({latest_rid})" if latest_rid else "Critic 瓶颈审视"
+        views: list[dict[str, Any]] = [
+            {"label": latest_lbl, "data": {"text": file_md or history_md}},
             {"label": "实时禁忌表与防停滞状态", "data": {"text": live_md}},
         ]
+        if history_md:
+            views.append({"label": f"历轮审视档案 ({len(critic_runs)} 轮)", "data": {"text": history_md}})
+        panel["views"] = views
     return panel
 
 
@@ -2553,7 +2560,6 @@ def build_panels(ctx: ContextProtocol) -> list[dict[str, Any]]:
     ]
     opt_candidates = (
         _split_generalization_panel(state),
-        _pareto_novelty_panel(state),
         _attribution_panel(state),
         _score_heatmap_panel(state),
     )

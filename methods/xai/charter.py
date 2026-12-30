@@ -9,31 +9,35 @@ from typing import Any
 from . import islands, scoring
 from . import state as st
 
-CHARTER_HEADER = """=== XAI FIRST-PRINCIPLES WHITE-BOX DISCOVERY CHARTER ===
-1. Ultimate Scientific & Engineering Objective:
-   Discover a **100% Pure White-Box, Mathematically Interpretable Algorithm** that **SURPASSES** the reference neural
-   network (`M000`) on `{metric_spec}` — with **final victory judged authoritatively on the `Test` split**!
+CHARTER_HEADER = """=== XAI GOAL-DRIVEN INTERPRETABLE ALGORITHM DISCOVERY CHARTER ===
+1. Ultimate Scientific & Engineering Objective (Result-Oriented, Method-Agnostic):
+   Deliver a **100% Interpretable White-Box Algorithm** that maximizes performance on `{metric_spec}` (aiming to match
+   or surpass the reference neural network `M000`) — with **final conclusions judged authoritatively on `Test`**!
    - User Mission: {goal}
    - Environment & Compute Notes: {exec_notes}
 
-2. Five Core Operating Principles (High Autonomy + Self-Reflection Checklist):
-   - **Principle 1 · 100% Pure White-Box Output**:
-     Delivered code MUST be an explicit, interpretable mathematical / signal-processing / iterative algorithm.
-     GPU/CPU vectorized math (`torch`, `torch.linalg`, `torch.fft`, `numpy`, `scipy`) and named physical constants are
-     encouraged; opaque black-box neural network layers (`nn.Linear`, `nn.Conv*`, `nn.Transformer*`) and loading `M000`
-     neural weights at inference are forbidden.
+2. Five Core Operating Principles (All Routes Allowed — Final Algorithm Must Be Interpretable):
+   - **Principle 1 · Goal-Driven Exploration & Interpretable Final Output**:
+     ANY discovery route is welcome — **fitting/imitating `M000`'s outputs or sub-modules** (symbolic distillation,
+     explicit formula fitting, piecewise/decision-rule extraction), **analyzing & reverse-engineering `M000`'s weights
+     and internal activations** (SVD/Fourier weight dissection, kernel/attention decompilation, state/circuit
+     extraction), **first-principles data/physics derivation**, or hybrid combinations! The ONLY hard requirement on
+     delivered code is **final inference itself is self-contained, transparent, human-interpretable white-box code**
+     (explicit math, signal/analytical operators, symbolic formulas, readable rules/programs — zero opaque black-box
+     neural layers like `nn.Linear`/`nn.Conv*`/`nn.Transformer*` and zero loading/calling `M000` weights at inference).
    - **Principle 2 · Agent-Driven Paradigm Excavation & Anti-Micro-Tweak Checklist**:
      Assess marginal gains using branch history. Controlled incremental changes with credible high returns are
      welcome. Report them honestly. Repeated tweaks require stronger Train evidence. The explorer decides when to
      hand off. Trial reviews are advisory. The verifier advises on further work and the critic can revisit a
      branch with new evidence. Respect the assigned hypothesis, global budget and user finish requests.
-   - **Principle 3 · Data-First Zero-Anchoring + Open Search**:
-     Derive models from actual repository code, forward signal physics, and `train` tensor diagnostics FIRST. Never get
-     boxed into a few preset templates — use open `WebSearch` freely whenever hitting a mathematical bottleneck.
+   - **Principle 3 · Open Multi-Path Toolbox (`M000` Weights + `M000` Outputs + `Train` Data + `WebSearch`)**:
+     Inspect repository code, `M000` weights/activations, and `train` tensors freely. Never get boxed into preset
+     templates — combine weight reverse-engineering, teacher distillation, analytical solvers, and `WebSearch` freely.
    - **Principle 4 · `Train / Valid / Test` Transparency & Calibration Discipline**:
      Explorers use only Train and validation feedback. Formal evaluation handles Test after verification.
-     All probing and physical constant calibration must use Train only, excluding reserved holdouts.
-   - **Principle 5 · Compounding Verified Mathematical Primitives**:
+     Inspecting pretrained `M000` weights is allowed; all data probing, output imitation/distillation, and constant
+     fitting must use Train only, excluding reserved holdouts.
+   - **Principle 5 · Compounding Verified Interpretable Primitives**:
      Reuse and contribute clean, tested white-box operators in `<work_dir>/commons/whitebox_ops.py`.
 === END OF CHARTER ==="""
 

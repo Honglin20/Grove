@@ -53,7 +53,9 @@ def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "editable_paths": [str(p) for p in (inputs.get("editable_paths") or ()) if str(p).strip()],
         "fixed_paths": [str(p) for p in (inputs.get("fixed_paths") or ()) if str(p).strip()],
         "hidden_test_paths": [str(p) for p in (inputs.get("hidden_test_paths") or ()) if str(p).strip()],
-        "max_whitebox_params": max(0, int(inputs.get("max_whitebox_params") or 64)),
+        "max_whitebox_params": max(
+            0, int(inputs.get("max_whitebox_params") if inputs.get("max_whitebox_params") is not None else 256)
+        ),
         "stagnation_patience": max(2, int(inputs.get("stagnation_patience") or 3)),
         "max_deepen_streak": max(1, int(inputs.get("max_deepen_streak") or 100)),
         "min_significant_gain_db": max(0.01, float(inputs.get("min_significant_gain_db") or 0.15)),

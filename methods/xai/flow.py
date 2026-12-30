@@ -961,11 +961,6 @@ class Xai(Method):
         if isinstance(ev, TaskFailed):
             return None
         rev_md = ev.task.dir / "strategic_review.md"
-        if rev_md.is_file():
-            (ctx.paths.work_dir / "commons" / "strategic_review.md").write_text(
-                rev_md.read_text(encoding="utf-8", errors="ignore"),
-                encoding="utf-8",
-            )
         dec = ev.json("review_decision.json", default={})
         if not isinstance(dec, Mapping):
             dec = {}
@@ -1007,16 +1002,31 @@ class Xai(Method):
         added = islands.enqueue(s, orders if isinstance(orders, list) else [], source="critic")
 
         s["seq"]["critic"] = int(s["seq"]["critic"]) + 1
+        raw_rid = str((ev.task.meta or {}).get("critic") or "").strip()
+        rid = raw_rid if raw_rid.startswith("R") else f"R{s['seq']['critic']:02d}"
+        reviews_dir = ctx.paths.work_dir / "commons" / "critic_reviews"
+        reviews_dir.mkdir(parents=True, exist_ok=True)
+        review_rel = ""
+        if rev_md.is_file():
+            md_text = rev_md.read_text(encoding="utf-8", errors="ignore")
+            (ctx.paths.work_dir / "commons" / "strategic_review.md").write_text(md_text, encoding="utf-8")
+            (reviews_dir / f"{rid}.md").write_text(md_text, encoding="utf-8")
+            review_rel = f"commons/critic_reviews/{rid}.md"
+        dec_src = ev.task.dir / "review_decision.json"
+        if dec_src.is_file():
+            (reviews_dir / f"{rid}_decision.json").write_bytes(dec_src.read_bytes())
+
         s["critic_runs"].append(
             {
-                "id": f"R{s['seq']['critic']:02d}",
+                "id": rid,
                 "task_id": ev.task.id,
                 "eval_seq": int(s["seq"]["eval"]),
-                "stopped_branches": list(ev.task.meta["stopped_branches"]),
+                "stopped_branches": list((ev.task.meta or {}).get("stopped_branches") or ()),
                 "recommendations_added": added,
                 "retired": retired_ids,
                 "spawned": spawned_ids,
                 "diagnosis": str(dec.get("bottleneck_diagnosis") or "")[:240],
+                "review_file": review_rel,
             }
         )
         return None
@@ -1048,11 +1058,11 @@ class Xai(Method):
                 g_str = f"，超越神经网络 {float(g_val):+.2f} dB" if scoring.is_num(g_val) else ""
                 verdict_part = f"Valid {m_name}={charter.fmt_num(best['raw_metric'])} ({v_db}){g_str}"
             summary = (
-                f"XAI 纯白盒发现完成（最终以 Test 为准）：冠军方案 {best['id']} ({best.get('change_tag')}) "
-                f"{verdict_part}，仅含 {best.get('n_white_params', 0)} 个显式物理常数。"
+                f"XAI 可解释白盒发现完成（最终以 Test 为准）：冠军方案 {best['id']} ({best.get('change_tag')}) "
+                f"{verdict_part}（显式常数 {best.get('n_white_params', 0)} 个）。"
             )
             return [Finish("completed", summary=summary, task_id=str(best["code_task"]))]
-        return [Finish("completed", summary="XAI 搜索结束（无通过核验且完成评测的纯白盒候选）。")]
+        return [Finish("completed", summary="XAI 搜索结束（无通过核验且完成评测的可解释白盒候选）。")]
 
     def _pump(self, ctx: ContextProtocol, *, review: Task | None = None) -> list[Action]:
         s = ctx.state
@@ -1076,14 +1086,15 @@ class Xai(Method):
             s["last_planning_cand"] = s["seq"]["cand"]
             flagged = s["pending_branch_reviews"]
             s["pending_branch_reviews"] = []
+            next_rid = f"R{int(s['seq']['critic']) + 1:02d}"
             actions.append(
                 Task(
                     kind="agent",
                     name="critic",
                     role="critic",
-                    title="全局瓶颈审视、淘汰局部最优与新白盒方向挖掘",
+                    title=f"{next_rid} · 全局瓶颈审视、淘汰局部最优与新方向挖掘",
                     brief=briefs.critic_brief(ctx, c_reason),
-                    meta={"stopped_branches": flagged, "eval_seq": s["seq"]["eval"]},
+                    meta={"critic": next_rid, "stopped_branches": flagged, "eval_seq": s["seq"]["eval"]},
                     deliverables=[
                         "review_decision.json",
                         {"path": "strategic_review.md", "kind": "markdown", "label": "瓶颈审视与新方向蓝图"},

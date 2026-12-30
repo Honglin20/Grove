@@ -99,15 +99,13 @@ def mdl_score(
     scale: str,
     n_white_params: int = 0,
 ) -> float:
-    """Compute accuracy-first MDL score (dB gain when available, with mild Occam parsimony tie-break)."""
+    """Compute purely result-oriented accuracy score (dB gain when available; zero constant-count penalty)."""
+    _ = n_white_params
     if base_val is not None and is_num(base_val):
         g_db = gain_db(raw_val, base_val, direction=direction, scale=scale)
-        primary = float(g_db) if g_db is not None else orient(raw_val, direction)
-    else:
-        db_v = to_db(raw_val, scale)
-        primary = (-db_v if direction == "min" else db_v) if db_v is not None else orient(raw_val, direction)
-    penalty = 0.006 * n_white_params
-    return primary - penalty
+        return float(g_db) if g_db is not None else orient(raw_val, direction)
+    db_v = to_db(raw_val, scale)
+    return (-db_v if direction == "min" else db_v) if db_v is not None else orient(raw_val, direction)
 
 
 def pareto_front_ids(

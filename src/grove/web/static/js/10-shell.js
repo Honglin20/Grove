@@ -32,6 +32,8 @@
     navQuery: "",
     // Legend layers switched off, as "<run>|<panel>|<layer>": they last for the tab's session
     legendOff: new Set(),
+    // Active sub-view index chosen inside a multi-view .gcard, as "<run>|<panel>" -> "<idx>"
+    panelViews: new Map(),
     autoRefresh: true,
   };
   try {
@@ -39,6 +41,13 @@
       .split("\n")
       .filter(Boolean)
       .forEach((k) => ui.legendOff.add(k));
+    (sessionStorage.getItem("grove-panel-views") || "")
+      .split("\n")
+      .filter(Boolean)
+      .forEach((line) => {
+        const sep = line.lastIndexOf("=");
+        if (sep > 0) ui.panelViews.set(line.slice(0, sep), line.slice(sep + 1));
+      });
   } catch {
     /* no storage */
   }

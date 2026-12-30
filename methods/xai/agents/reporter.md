@@ -42,16 +42,16 @@ Organize your Markdown report into **five crisp, publication-grade sections**:
    - Side-by-side comparison of:
      - Reference Neural Network `M000` (parameter count, `Train`, `Valid`, **`Test`**, `Valid→Test` gap);
      - Classical Built-in Baseline `WB0` (if present);
-     - Top Pure White-Box Elites across orthogonal directions & Parsimony Pareto tiers (`0`-constant closed-form vs calibrated champion);
-     - **Test-selected pure white-box champion** (`Train`, `Valid`, **Authoritative `Test`**, **`ΔTest vs M000 (dB)`**, explicit white-box constant count `n_white_params`, independent verifier findings).
-2. **Complete Mathematical Specification of the Winning Pure White-Box Algorithm**:
-   - Write out the **complete, self-contained mathematical equations** (step-by-step from raw input tensor $X$ to final output $\hat{Y}$, with exact matrix dimensions, complex conjugations, regularization/shrinkage terms, and iteration updates) so any researcher can re-implement the algorithm directly from the equations!
-   - Explain *mechanistically* why each operator stage outperforms `M000`'s neural approximation.
-3. **Physical Dictionary of Every Explicit Constant**:
-   - Markdown table listing every explicit constant (`name`, `calibrated value`, `units / dimensionless range`, `exact physical/statistical meaning`, and `sensitivity / stability`). If `n_white_params == 0`, highlight its zero-parameter closed-form universality.
-4. **Cross-Direction Ablation, Anti-Anchoring & Local-Optima Escape Trajectory**:
-   - Compare discoveries across `first_principles` directions vs `open_literature` (`WebSearch` + diagnostic lens) directions.
-   - Document which early frameworks plateaued in local optima, *why* they hit mathematical ceilings, and which `paradigm_leap` or `synthesis` jumps unlocked major dB breakthroughs.
+     - Top Interpretable White-Box Elites across orthogonal directions;
+     - **Test-selected interpretable white-box champion** (`Train`, `Valid`, **Authoritative `Test`**, **`ΔTest vs M000 (dB)`**, explicit white-box constant count `n_white_params`, independent verifier findings).
+2. **Complete Interpretable Specification of the Winning White-Box Algorithm**:
+   - Write out the **complete, self-contained mathematical equations, symbolic formulas, or decision/state rules** (step-by-step from raw input tensor $X$ to final output $\hat{Y}$) so any researcher can understand and re-implement the algorithm directly!
+   - Document its discovery provenance (e.g., `M000` weight/circuit reverse-engineering, `M000` output/sub-module symbolic distillation, or first-principles analytical derivation) and explain *mechanistically* why each stage works.
+3. **Dictionary of Every Explicit Constant / Coefficient / Threshold**:
+   - Markdown table listing every explicit constant (`name`, `calibrated value`, `exact physical/statistical/symbolic meaning`, and `sensitivity / stability`). If `n_white_params == 0`, highlight its zero-parameter closed-form universality.
+4. **Cross-Direction Ablation, Multi-Round Critic Trajectory & Local-Optima Escape**:
+   - Compare discoveries across directions (weight analysis, teacher distillation/rule extraction, first-principles & literature solvers).
+   - Document which early frameworks plateaued in local optima, *why* they hit ceilings, and which `paradigm_leap` or `synthesis` jumps unlocked major breakthroughs.
 5. **Reproducibility & Next-Step Scientific Outlook**:
    - Exact file path(s) in the winning candidate worktree, independent verifier findings (`is_pure_whitebox = true`, zero neural layers, zero checkpoint loads), and concrete theoretical extensions if any residual floor remains.
 
