@@ -832,6 +832,202 @@ class TestReadOnlySqliteAndMultiProjectServer:
             srv.shutdown()
             srv.server_close()
 
+    def test_file_patch_work_and_run_doc_download_endpoints(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Raw attachment downloads work for task deliverables, Git snapshots, unified patches, shared work files,
+        and run input documents while enforcing symlink (403) and path-traversal (400) boundaries."""
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
+        proj = tmp_path / "dl_proj"
+        proj.mkdir(parents=True, exist_ok=True)
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "init"], cwd=proj, env=git_env, check=True, capture_output=True)
+        (proj / "solver.py").write_text("SCALE = 1\n", encoding="utf-8")
+        (proj / "README.md").write_text("# Repo README\n", encoding="utf-8")
+        subprocess.run(["git", "add", "solver.py", "README.md"], cwd=proj, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=proj, env=git_env, check=True, capture_output=True)
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=proj, text=True).strip()
+
+        wt_dir = proj / ".grove" / "wt" / "r-dl" / "t-0001"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt_dir), base_sha],
+            cwd=proj,
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        (wt_dir / "solver.py").write_text("SCALE = 16\n", encoding="utf-8")
+        raw_weights = b"\x89BIN\x00\xff\x10\x42"
+        (wt_dir / "weights.bin").write_bytes(raw_weights)
+        subprocess.run(
+            ["git", "add", "solver.py", "weights.bin"], cwd=wt_dir, env=git_env, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "agent commit"], cwd=wt_dir, env=git_env, check=True, capture_output=True
+        )
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt_dir, text=True).strip()
+        subprocess.run(
+            ["git", "update-ref", "refs/grove/r-dl/t-0001", head_sha],
+            cwd=proj,
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt_dir)],
+            cwd=proj,
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+
+        run_dir = proj / ".grove" / "runs" / "r-dl"
+        _init_sqlite_run_db(
+            run_dir / "grove.db",
+            run_id="r-dl",
+            project_dir=proj,
+            status="finished",
+            base_commit=base_sha,
+            head_commit=head_sha,
+        )
+
+        # Configure a run input document (with non-ASCII filename) and extra declared deliverables
+        (proj / "docs").mkdir(parents=True, exist_ok=True)
+        doc_bytes = ("# 需求规格说明\n" + "约束条目\n" * 50).encode("utf-8")
+        (proj / "docs" / "需求规格.md").write_bytes(doc_bytes)
+
+        task_dir = run_dir / "tasks" / "t-0001"
+        (task_dir / "README.md").write_text("# Task Deliverable README\n", encoding="utf-8")
+        (task_dir / "阶段报告.md").write_text("# 阶段报告\n达标\n", encoding="utf-8")
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03"
+        (task_dir / "plots").mkdir(parents=True, exist_ok=True)
+        (task_dir / "plots" / "curve.png").write_bytes(png_bytes)
+
+        work_report = run_dir / "work" / "reports" / "FINAL_REPORT.md"
+        work_report.parent.mkdir(parents=True, exist_ok=True)
+        work_report.write_text("# 最终交付总报告\n", encoding="utf-8")
+
+        outside_secret = tmp_path / "outside_secret.txt"
+        outside_secret.write_text("SECRET", encoding="utf-8")
+        (task_dir / "evil_link.md").symlink_to(outside_secret)
+        (run_dir / "work" / "evil_work.md").symlink_to(outside_secret)
+
+        conn = sqlite3.connect(str(run_dir / "grove.db"))
+        try:
+            cfg = {"method": "demo_method", "inputs": {"goal": "Test downloads", "research": "docs/需求规格.md"}}
+            conn.execute(
+                "UPDATE runs SET config_json = ? WHERE run_id = 'r-dl'",
+                (json.dumps(cfg, ensure_ascii=False),),
+            )
+            conn.execute(
+                "UPDATE tasks SET deliverables_json = ? WHERE task_id = 't-0001'",
+                (json.dumps(["result.json", "README.md", "阶段报告.md", "plots/curve.png"], ensure_ascii=False),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        srv = create_server(project_dir=proj, host="127.0.0.1", port=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # 1. Task deliverable download vs Git blob priority when filenames collide (README.md)
+            with urllib.request.urlopen(
+                f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&path=README.md&source=deliverable&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Disposition"] == 'attachment; filename="README.md"'
+                assert resp.headers["Content-Security-Policy"] == "default-src 'none'"
+                assert resp.headers["X-Content-Type-Options"] == "nosniff"
+                assert resp.read().decode("utf-8") == "# Task Deliverable README\n"
+
+            with urllib.request.urlopen(
+                f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&path=README.md&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.read().decode("utf-8") == "# Repo README\n"
+
+            # 2. Binary Git blob and binary task deliverable downloads preserve exact bytes
+            with urllib.request.urlopen(
+                f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&path=weights.bin&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.read() == raw_weights
+                assert resp.headers["Content-Disposition"] == 'attachment; filename="weights.bin"'
+
+            with urllib.request.urlopen(
+                f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&path=plots%2Fcurve.png&source=deliverable&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.read() == png_bytes
+                assert resp.headers["Content-Type"].startswith("image/png")
+                assert resp.headers["Content-Disposition"] == 'attachment; filename="curve.png"'
+
+            # 3. Non-ASCII filename emits RFC 5987 Content-Disposition without latin-1 header crash
+            cn_path = urllib.parse.quote("阶段报告.md")
+            with urllib.request.urlopen(
+                f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&path={cn_path}&source=deliverable&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.status == 200
+                cd = resp.headers["Content-Disposition"]
+                assert "filename*=UTF-8''%E9%98%B6%E6%AE%B5%E6%8A%A5%E5%91%8A.md" in cd
+                assert "达标" in resp.read().decode("utf-8")
+
+            # 4. Unified Git patch download (even without patch.diff on disk, synthesized from base..refs/grove/*)
+            with urllib.request.urlopen(
+                f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&patch=1&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Disposition"] == 'attachment; filename="r-dl-t-0001.patch"'
+                patch_dl = resp.read().decode("utf-8")
+                assert "diff --git a/solver.py b/solver.py" in patch_dl
+                assert "+SCALE = 16" in patch_dl
+
+            # 5. Shared run workspace (<run_dir>/work/...) download
+            with urllib.request.urlopen(
+                f"{srv.url}/api/file?run_id=r-dl&source=work&path=reports%2FFINAL_REPORT.md&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Disposition"] == 'attachment; filename="FINAL_REPORT.md"'
+                assert resp.read().decode("utf-8") == "# 最终交付总报告\n"
+
+            # 6. Run input document raw download
+            with urllib.request.urlopen(
+                f"{srv.url}/api/run-doc?run_id=r-dl&doc=research&raw=1",
+                timeout=5.0,
+            ) as resp:
+                assert resp.status == 200
+                assert "filename*=UTF-8''%E9%9C%80%E6%B1%82%E8%A7%84%E6%A0%BC.md" in resp.headers["Content-Disposition"]
+                assert resp.read() == doc_bytes
+
+            # 7. Security boundaries: symlinks -> 403, path traversal -> 400, missing -> 404
+            for url, expected_code in (
+                (f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&path=evil_link.md&source=deliverable&raw=1", 403),
+                (f"{srv.url}/api/file?run_id=r-dl&source=work&path=evil_work.md&raw=1", 403),
+                (f"{srv.url}/api/file?run_id=r-dl&task_id=t-0001&path=..%2Foutside_secret.txt&raw=1", 400),
+                (f"{srv.url}/api/file?run_id=r-dl&source=work&path=..%2Fgrove.db&raw=1", 400),
+                (f"{srv.url}/api/file?run_id=r-dl&source=work&path=missing.md&raw=1", 404),
+            ):
+                with pytest.raises(urllib.error.HTTPError) as exc:
+                    urllib.request.urlopen(url, timeout=5.0)
+                assert exc.value.code == expected_code, f"{url} returned {exc.value.code}, expected {expected_code}"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 8. Offline HTML archive embeds the task deliverable README.md rather than the repo README.md
+        archive_html = WebExporter().export_run_archive(run_dir).read_text(encoding="utf-8")
+        assert "Task Deliverable README" in archive_html
+
     def test_connections_a_page_opens_at_once_all_wait_for_the_server(self) -> None:
         """A page asks for its scripts, styles and fonts over connections of their own, several at a time. One the
         server has not taken yet waits in its queue; past the queue's end it is refused on Windows, and the page

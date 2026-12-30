@@ -84,7 +84,8 @@
       const toggle = isFull
         ? `<button type="button" class="btn-ctl on" data-close-full-file="1" title="返回差异视图">${icon("chevron-left", 14)}返回差异</button>`
         : `<button type="button" class="btn-ctl" data-open-full-file="${esc(f.path)}" data-task="${esc(taskId)}" title="看这个文件改完之后的全文">${icon("file", 14)}完整文件</button>`;
-      action = `<span class="df-n"><span class="add-num">+${esc(f.additions)}</span> <span class="del-num">−${esc(f.deletions)}</span></span>${toggle}`;
+      const dl = G.fileDownloadLink(taskId, f.path);
+      action = `<span class="df-n"><span class="add-num">+${esc(f.additions)}</span> <span class="del-num">−${esc(f.deletions)}</span></span>${toggle}${dl}`;
     }
     return `<div class="diff-pane-h" data-file-head="${esc(f.path)}">
       <span class="df-path mono">${icon("file", 14)}${esc(f.path)}</span>
@@ -109,11 +110,12 @@
 
   // Full texts of delivered files, read when a person asks for one
   const fullFiles = new Map();
+  const fk = (taskId, path, source) => k(`${taskId}|${source || ""}|${path}`);
 
-  async function ensureFullFile(taskId, path, seq) {
-    const key = k(`${taskId}|${path}`);
+  async function ensureFullFile(taskId, path, seq, source) {
+    const key = fk(taskId, path, source);
     if (fullFiles.has(key)) return fullFiles.get(key);
-    const res = await api.file(taskId, path);
+    const res = await api.file(taskId, path, source);
     if (store.loadSeq !== seq) return null;
     const content = res && res.content !== undefined ? res.content : "";
     fullFiles.set(key, res && res.archived && !content ? "（离线归档没有带上这个文件）" : content);
@@ -121,14 +123,15 @@
   }
 
   detail.loadFullFile = ensureFullFile;
-  detail.fullFileOf = (taskId, path) => fullFiles.get(k(`${taskId}|${path}`));
+  detail.fullFileOf = (taskId, path, source) => fullFiles.get(fk(taskId, path, source));
   // How many files were read whole, for the page to know whether a load read anything
   detail.filesRead = () => fullFiles.size;
 
   // A delivered file, whole
   function fullFilePane(taskId, path) {
-    const content = fullFiles.get(k(`${taskId}|${path}`)) ?? "";
-    return `<div class="diff-pane-h"><span class="df-path mono">${icon("file", 14)}${esc(path)}</span><span class="df-n">${fmtNum(String(content).split("\n").length)} 行</span></div><div class="full-file"><pre class="code-full">${detail.highlight(String(content), detail.langOf(path))}</pre></div>`;
+    const content = fullFiles.get(fk(taskId, path, "deliverable")) ?? "";
+    const dl = G.fileDownloadLink(taskId, path, { source: "deliverable" });
+    return `<div class="diff-pane-h"><span class="df-path mono">${icon("file", 14)}${esc(path)}</span><span class="df-n">${fmtNum(String(content).split("\n").length)} 行</span>${dl}</div><div class="full-file"><pre class="code-full">${detail.highlight(String(content), detail.langOf(path))}</pre></div>`;
   }
 
   // One file of the diff: its header, then its hunks, or its whole new text where that was asked for and read
@@ -157,7 +160,7 @@
     return shown
       .map((f) => {
         const wholeText =
-          opening.full && f.path === opening.current ? fullFiles.get(k(`${taskId}|${f.path}`)) : undefined;
+          opening.full && f.path === opening.current ? fullFiles.get(fk(taskId, f.path, null)) : undefined;
         return diffFileSection(f, taskId, opening, wholeText);
       })
       .join("");
@@ -171,7 +174,7 @@
   function diffPaneCached(d, taskId, files, opening) {
     const whole =
       opening.current && (opening.full || opening.fileOnly)
-        ? fullFiles.get(k(`${taskId}|${opening.current}`))
+        ? fullFiles.get(fk(taskId, opening.current, opening.fileOnly ? "deliverable" : null))
         : undefined;
     const openingKey = JSON.stringify(opening);
     if (paneCache.task === d && paneCache.opening === openingKey && paneCache.whole === whole) return paneCache.html;
@@ -180,6 +183,16 @@
     paneCache.whole = whole;
     paneCache.html = region(diffPane(d, taskId, files, opening), 'data-key="diff-pane"');
     return paneCache.html;
+  }
+
+  function topDownloadControls(taskId, files, opening) {
+    if (opening.fileOnly && opening.current) {
+      return G.fileDownloadLink(taskId, opening.current, { source: "deliverable", label: "下载文件" });
+    }
+    const patchUrl = files.length ? api.patchDownloadUrl(taskId) : "";
+    return patchUrl
+      ? `<a class="btn-ctl" href="${esc(patchUrl)}" download="${esc(`${taskId}.patch`)}" title="下载整个任务的 Git 差异补丁">${icon("download", 14)}下载补丁</a>`
+      : "";
   }
 
   function diffOverlayHTML() {
@@ -209,6 +222,7 @@
         <div class="ov-ctl">
           ${opening.fileOnly ? "" : detail.choice("差异的显示方式", "统一", 'data-diff-mode="unified"', "并排", 'data-diff-mode="split"', split)}
           ${many ? `<button type="button" class="btn-ctl${opening.showAll ? " on" : ""}" data-diff-all="${opening.showAll ? "0" : "1"}" aria-pressed="${opening.showAll}">${opening.showAll ? "逐个文件" : "全部文件"}</button>` : ""}
+          ${topDownloadControls(taskId, files, opening)}
           ${detail.copyLinkBtn()}
         </div>
       </div>
@@ -229,7 +243,7 @@
     const taskId = route.current.taskId;
     const clickedOn = store.loadSeq;
     if (relPath && taskId) {
-      await ensureFullFile(taskId, relPath, clickedOn);
+      await ensureFullFile(taskId, relPath, clickedOn, "deliverable");
       if (store.loadSeq === clickedOn)
         detail.openView({ view: "diff", diff: relPath, file: "1", full: null, mode: null, dispatch: null });
     }

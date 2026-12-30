@@ -1317,3 +1317,40 @@ def test_structured_operators_stepping_stones_ensembling_and_targeted_refs(tmp_p
     # 5. Generic bounded metric significance check (e.g. Accuracy 0.90 -> 0.92 is significant!)
     assert flow.scoring.is_significant_gain(0.92, 0.90, direction="max", scale="generic", min_gain_db=0.15) is True
     assert flow.scoring.is_significant_gain(0.9001, 0.90, direction="max", scale="generic", min_gain_db=0.15) is False
+
+
+def test_xai_overview_panels_surface_final_report_and_work_download_links(tmp_path: Path) -> None:
+    run_dir = tmp_path / "runs" / "r-xai-dl"
+    work_dir = run_dir / "work"
+    work_dir.mkdir(parents=True)
+    flow, ctx = _portfolio(work_dir, directions=2)
+    ctx.paths.run_dir = run_dir
+    flow._init_workspace(ctx)
+
+    (work_dir / "commons" / "problem_anatomy.md").write_text("# 问题解剖\n信道矩阵分解。\n", encoding="utf-8")
+    (work_dir / "commons" / "strategic_review.md").write_text("# 战略审视\n收敛至低秩修正。\n", encoding="utf-8")
+    (work_dir / "commons" / "whitebox_ops.py").write_text("def op(x): return x\n", encoding="utf-8")
+    (work_dir / "reports").mkdir(parents=True, exist_ok=True)
+    (work_dir / "FINAL_WHITEBOX_ALGORITHM.md").write_text(
+        "# 最终纯白盒闭式算法报告\n\n验收超越基线 1.8 dB。\n",
+        encoding="utf-8",
+    )
+    (work_dir / "reports" / "final_digest.json").write_text('{"champion_id": "C001"}', encoding="utf-8")
+
+    panels = flow.panels.build_panels(ctx)
+    _, issues = PanelValidator().validate_panels(panels)
+    assert not issues, issues
+    by_id = {p["id"]: p for p in panels}
+    assert "xai-final-report" in by_id
+    final_txt = by_id["xai-final-report"]["data"]["text"]
+    assert "验收超越基线 1.8 dB" in final_txt
+    assert "/api/file?run_id=r-xai-dl&source=work&path=FINAL_WHITEBOX_ALGORITHM.md&raw=1" in final_txt
+    assert "/api/file?run_id=r-xai-dl&source=work&path=commons%2Fwhitebox_ops.py&raw=1" in final_txt
+    assert (
+        "/api/file?run_id=r-xai-dl&source=work&path=commons%2Fproblem_anatomy.md&raw=1"
+        in by_id["xai-problem-anatomy"]["views"][0]["data"]["text"]
+    )
+    assert (
+        "/api/file?run_id=r-xai-dl&source=work&path=commons%2Fstrategic_review.md&raw=1"
+        in by_id["xai-strategic-review"]["views"][0]["data"]["text"]
+    )

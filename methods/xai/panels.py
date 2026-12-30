@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
 from grove.api import ContextProtocol, metric_entry
@@ -96,7 +97,28 @@ def _opt_round(val: Any, ndigits: int = 4) -> float | None:
     return round(float(val), ndigits) if scoring.is_num(val) else None
 
 
-def _read_doc_excerpt(path: Path, *, max_chars: int = _MAX_DOC_CHARS) -> str:
+def _run_id_of(ctx: ContextProtocol) -> str:
+    run_dir = getattr(getattr(ctx, "paths", None), "run_dir", None)
+    return run_dir.name if isinstance(run_dir, Path) and run_dir.name else ""
+
+
+def _work_dl_url(run_id: str, rel_path: str) -> str:
+    if not run_id or not rel_path:
+        return ""
+    qs = urllib.parse.urlencode({"run_id": run_id, "source": "work", "path": rel_path, "raw": 1})
+    return f"/api/file?{qs}"
+
+
+def _work_dl_link(work_dir: Path, run_id: str, rel_path: str, label: str | None = None) -> str:
+    target = work_dir / rel_path
+    if not target.is_file():
+        return ""
+    disp = label or f"下载 `{PurePosixPath(rel_path).name}`"
+    url = _work_dl_url(run_id, rel_path)
+    return f"[⬇ {disp}]({url})" if url else f"`{rel_path}`"
+
+
+def _read_doc_excerpt(path: Path, *, max_chars: int = _MAX_DOC_CHARS, dl_url: str = "") -> str:
     try:
         if not path.is_file():
             return ""
@@ -106,7 +128,8 @@ def _read_doc_excerpt(path: Path, *, max_chars: int = _MAX_DOC_CHARS) -> str:
     if not text:
         return ""
     if len(text) > max_chars:
-        return f"{text[:max_chars].rstrip()}\n\n> *（文档较长已截断展示，完整版位于 `{path}`）*"
+        tail = f"[⬇ 下载完整 `{path.name}`]({dl_url})" if dl_url else f"完整版位于 `{path}`"
+        return f"{text[:max_chars].rstrip()}\n\n> *（文档较长已截断展示，{tail}）*"
     return text
 
 
@@ -1928,7 +1951,7 @@ def _read_critic_round_markdown(work_dir: Path, cr_map: Mapping[str, Any], rid: 
     return ""
 
 
-def _critic_rounds_history_markdown(work_dir: Path, critic_runs: Sequence[Any]) -> str:
+def _critic_rounds_history_markdown(work_dir: Path, critic_runs: Sequence[Any], *, run_id: str = "") -> str:
     total = len(critic_runs)
     if total == 0:
         return ""
@@ -1956,6 +1979,12 @@ def _critic_rounds_history_markdown(work_dir: Path, critic_runs: Sequence[Any]) 
             meta_parts.append(f"新增假设 `{added}` 条")
         if tid:
             meta_parts.append(f"任务 `{tid}`")
+        round_rel = f"commons/critic_reviews/{rid}.md"
+        dec_rel = f"commons/critic_reviews/{rid}_decision.json"
+        for rel, lbl in ((round_rel, f"下载 `{rid}.md`"), (dec_rel, f"下载 `{rid}_decision.json`")):
+            dl = _work_dl_link(work_dir, run_id, rel, lbl)
+            if dl and run_id:
+                meta_parts.append(dl)
         meta_line = " · ".join(meta_parts)
 
         blocks.append("")
@@ -1967,7 +1996,9 @@ def _critic_rounds_history_markdown(work_dir: Path, critic_runs: Sequence[Any]) 
         body = _read_critic_round_markdown(work_dir, cr_map, rid)
         if body:
             if len(body) > per_round_cap:
-                body = f"{body[:per_round_cap].rstrip()}\n\n> *（完整单轮报告见 `commons/critic_reviews/{rid}.md`）*"
+                dl_round = _work_dl_link(work_dir, run_id, round_rel, f"下载完整 `{rid}.md`")
+                hint = dl_round if (dl_round and run_id) else f"完整单轮报告见 `{round_rel}`"
+                body = f"{body[:per_round_cap].rstrip()}\n\n> *（{hint}）*"
             blocks.append("")
             blocks.append(body)
     joined = "\n".join(blocks)
@@ -1977,13 +2008,32 @@ def _critic_rounds_history_markdown(work_dir: Path, critic_runs: Sequence[Any]) 
     return joined
 
 
+def _prepend_dl_bar(links: Sequence[str], body: str) -> str:
+    active = [lnk for lnk in links if lnk]
+    if not active or not body:
+        return body
+    return f"{' · '.join(active)}\n\n{body}"
+
+
 def _strategic_review_panel(ctx: ContextProtocol) -> dict[str, Any]:
     work_dir = Path(ctx.paths.work_dir)
-    review_path = work_dir / "commons" / "strategic_review.md"
-    file_md = _read_doc_excerpt(review_path)
-    live_md = _strategic_fallback_markdown(ctx.state)
+    run_id = _run_id_of(ctx)
+    review_rel = "commons/strategic_review.md"
+    review_path = work_dir / review_rel
+    raw_file_md = _read_doc_excerpt(review_path, dl_url=_work_dl_url(run_id, review_rel))
+    dl_links = (
+        [
+            _work_dl_link(work_dir, run_id, review_rel, "下载 `strategic_review.md`"),
+            _work_dl_link(work_dir, run_id, "commons/whitebox_ops.py", "下载 `whitebox_ops.py`"),
+            _work_dl_link(work_dir, run_id, "commons/bulletin.md", "下载 `bulletin.md`"),
+        ]
+        if run_id
+        else []
+    )
+    file_md = _prepend_dl_bar(dl_links, raw_file_md) if raw_file_md else ""
+    live_md = _prepend_dl_bar(dl_links, _strategic_fallback_markdown(ctx.state))
     critic_runs = list(ctx.state.get("critic_runs") or ())
-    history_md = _critic_rounds_history_markdown(work_dir, critic_runs)
+    history_md = _critic_rounds_history_markdown(work_dir, critic_runs, run_id=run_id)
 
     latest_rid = ""
     if critic_runs:
@@ -2012,13 +2062,15 @@ def _strategic_review_panel(ctx: ContextProtocol) -> dict[str, Any]:
     return panel
 
 
-def _anatomy_fallback_markdown(state: Mapping[str, Any], work_dir: Path) -> str:
+def _anatomy_fallback_markdown(state: Mapping[str, Any], work_dir: Path, *, run_id: str = "") -> str:
     cfg = state["cfg"]
     contract = state.get("contract") or {}
     m_name, m_dir, m_scale = st.resolved_metric_info(state)
     is_db = _is_db_scale(m_scale)
     m0 = st.baseline_cand(state)
     ops_file = work_dir / "commons" / "whitebox_ops.py"
+    ops_dl = _work_dl_link(work_dir, run_id, "commons/whitebox_ops.py", "下载 `whitebox_ops.py`") if run_id else ""
+    ops_disp = f"`{ops_file}` · {ops_dl}" if ops_dl else f"`{ops_file}`"
 
     editable = contract.get("editable_paths") or cfg["editable_paths"] or ["(由 Stage-0 scout 自动锁定算法实现层)"]
     fixed = contract.get("fixed_paths") or cfg["fixed_paths"] or ["(评测脚本与数据加载器只读保护)"]
@@ -2032,7 +2084,7 @@ def _anatomy_fallback_markdown(state: Mapping[str, Any], work_dir: Path) -> str:
         ),
         f"- **可编辑白盒实现路径**：`{editable}`",
         f"- **只读保护 / 密封测试路径**：`fixed={fixed}` · `hidden_test={hidden}`",
-        f"- **共享已验证白盒算子库**：`{ops_file}` ({'已建立' if ops_file.is_file() else '待沉淀'})",
+        f"- **共享已验证白盒算子库**：{ops_disp} ({'已建立' if ops_file.is_file() else '待沉淀'})",
     ]
 
     if isinstance(m0, Mapping) and scoring.is_num(m0.get("raw_metric")):
@@ -2057,9 +2109,21 @@ def _anatomy_fallback_markdown(state: Mapping[str, Any], work_dir: Path) -> str:
 
 def _problem_anatomy_panel(ctx: ContextProtocol) -> dict[str, Any]:
     work_dir = Path(ctx.paths.work_dir)
-    anatomy_path = work_dir / "commons" / "problem_anatomy.md"
-    file_md = _read_doc_excerpt(anatomy_path)
-    live_md = _anatomy_fallback_markdown(ctx.state, work_dir)
+    run_id = _run_id_of(ctx)
+    anat_rel = "commons/problem_anatomy.md"
+    anatomy_path = work_dir / anat_rel
+    raw_file_md = _read_doc_excerpt(anatomy_path, dl_url=_work_dl_url(run_id, anat_rel))
+    dl_links = (
+        [
+            _work_dl_link(work_dir, run_id, anat_rel, "下载 `problem_anatomy.md`"),
+            _work_dl_link(work_dir, run_id, "commons/whitebox_ops.py", "下载 `whitebox_ops.py`"),
+            _work_dl_link(work_dir, run_id, "commons/trial_spec.json", "下载 `trial_spec.json`"),
+        ]
+        if run_id
+        else []
+    )
+    file_md = _prepend_dl_bar(dl_links, raw_file_md) if raw_file_md else ""
+    live_md = _anatomy_fallback_markdown(ctx.state, work_dir, run_id=run_id)
 
     panel: dict[str, Any] = {
         "id": "xai-problem-anatomy",
@@ -2076,6 +2140,34 @@ def _problem_anatomy_panel(ctx: ContextProtocol) -> dict[str, Any]:
             {"label": "三集评测契约与 M000 基线档案", "data": {"text": live_md}},
         ]
     return panel
+
+
+def _final_report_panel(ctx: ContextProtocol) -> dict[str, Any] | None:
+    work_dir = Path(ctx.paths.work_dir)
+    run_id = _run_id_of(ctx)
+    report_rel = "FINAL_WHITEBOX_ALGORITHM.md"
+    report_path = work_dir / report_rel
+    raw_md = _read_doc_excerpt(report_path, dl_url=_work_dl_url(run_id, report_rel))
+    if not raw_md:
+        return None
+    dl_links = (
+        [
+            _work_dl_link(work_dir, run_id, report_rel, "下载最终总报告 `FINAL_WHITEBOX_ALGORITHM.md`"),
+            _work_dl_link(work_dir, run_id, "reports/final_digest.json", "下载定量验收台账 `final_digest.json`"),
+            _work_dl_link(work_dir, run_id, "commons/whitebox_ops.py", "下载白盒算子库 `whitebox_ops.py`"),
+        ]
+        if run_id
+        else []
+    )
+    return {
+        "id": "xai-final-report",
+        "type": "markdown",
+        "title": "纯白盒算法最终 Test 权威验收总报告 (FINAL_WHITEBOX_ALGORITHM.md)",
+        "place": "overview",
+        "span": 2,
+        "order": 17,
+        "data": {"text": _prepend_dl_bar(dl_links, raw_md)},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2590,6 +2682,7 @@ def build_panels(ctx: ContextProtocol) -> list[dict[str, Any]]:
         _nmse_progress_panel(state),
     ]
     opt_candidates = (
+        _final_report_panel(ctx),
         _split_generalization_panel(state),
         _attribution_panel(state),
         _score_heatmap_panel(state),

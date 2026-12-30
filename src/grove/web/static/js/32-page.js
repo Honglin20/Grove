@@ -326,8 +326,9 @@
 
   // ---------- what there is to read of the task ----------
 
-  function fileRow(path, meta, attrs, extraCls) {
-    return `<button type="button" class="file-row${extraCls || ""}" ${attrs} title="${esc(path)}"><span class="file-ic">${icon("file", 14)}</span><span class="file-name">${esc(path)}</span><span class="file-meta">${meta}</span></button>`;
+  function fileRow(path, meta, attrs, extraCls, dlHtml) {
+    const btn = `<button type="button" class="file-row${extraCls || ""}" ${attrs} title="${esc(path)}"><span class="file-ic">${icon("file", 14)}</span><span class="file-name" title="${esc(path)}">${esc(path)}</span><span class="file-meta">${meta}</span></button>`;
+    return dlHtml ? `<div class="file-row-wrap">${btn}${dlHtml}</div>` : btn;
   }
 
   const firstLine = (text) =>
@@ -351,19 +352,25 @@
       </button>`;
   }
 
-  // The files the task promised; one that is there opens in full
-  function deliverablesList(deliverables) {
+  // The files the task promised; one that is there opens in full and can be downloaded directly
+  function deliverablesList(taskId, deliverables) {
     if (!deliverables.length) return '<div class="sec-empty">这个任务没有约定交付文件。</div>';
     return `<div class="file-list">${deliverables
       .map((d) =>
         d.exists
-          ? fileRow(d.path, esc(fmtBytes(d.size_bytes)), `data-open-file="${esc(d.path)}"`)
-          : `<div class="file-row is-missing" title="${esc(d.path)}"><span class="file-ic">${icon("file", 14)}</span><span class="file-name">${esc(d.path)}</span><span class="file-meta neg">没有生成</span></div>`,
+          ? fileRow(
+              d.path,
+              esc(fmtBytes(d.size_bytes)),
+              `data-open-file="${esc(d.path)}"`,
+              "",
+              G.fileDownloadLink(taskId, d.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" }),
+            )
+          : `<div class="file-row is-missing" title="${esc(d.path)}"><span class="file-ic">${icon("file", 14)}</span><span class="file-name" title="${esc(d.path)}">${esc(d.path)}</span><span class="file-meta neg">没有生成</span></div>`,
       )
       .join("")}</div>`;
   }
 
-  // The files the task changed, each with how much was added and removed; one opens its diff
+  // The files the task changed, each with how much was added and removed; one opens its diff or downloads whole
   function changedFilesList(d, deliverables) {
     const changed = d.changed_files || [];
     const hint = d.apply_command ? `<div class="sec-empty mono">${esc(d.apply_command)}</div>` : "";
@@ -374,6 +381,8 @@
             f.path,
             `<span class="add-num">+${esc(f.additions)}</span> <span class="del-num">−${esc(f.deletions)}</span>`,
             `data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}"`,
+            "",
+            G.fileDownloadLink(d.task_id, f.path, { cls: "btn-ctl nd-act-btn" }),
           ),
         )
         .join("")}</div>${hint}`;
@@ -391,8 +400,8 @@
     return `<div class="page-sec"><div class="page-sec-t">日志输出<span class="sec-n">${said}</span></div><pre class="code-box">${esc(d.log_tail || "（暂无输出）")}</pre></div>`;
   }
 
-  const part = (title, count, body) =>
-    `<div class="page-sec"><div class="page-sec-t">${title}<span class="sec-n">${count}</span></div>${body}</div>`;
+  const part = (title, count, body, extra = "") =>
+    `<div class="page-sec"><div class="page-sec-t">${title}<span class="sec-n">${count}</span>${extra}</div>${body}</div>`;
 
   // What there is to read: the entries that open the reading view, then the task's files, then its log
   function readingCard(d) {
@@ -400,11 +409,15 @@
     const deliverables = d.deliverables || [];
     const changed = d.changed_files || [];
     const files = deliverables.length
-      ? part("交付文件", `${deliverables.length} 个`, deliverablesList(deliverables))
+      ? part("交付文件", `${deliverables.length} 个`, deliverablesList(d.task_id, deliverables))
+      : "";
+    const patchUrl = changed.length ? G.api.patchDownloadUrl(d.task_id) : "";
+    const patchDl = patchUrl
+      ? `<a class="btn-ctl nd-act" href="${esc(patchUrl)}" download="${esc(`${d.task_id}.patch`)}" title="下载 Git 差异补丁">${icon("download", 13)}下载补丁</a>`
       : "";
     const diff =
       d.kind === "agent"
-        ? part("改动文件", changed.length ? `${changed.length} 个` : "", changedFilesList(d, deliverables))
+        ? part("改动文件", changed.length ? `${changed.length} 个` : "", changedFilesList(d, deliverables), patchDl)
         : "";
     const entries = items.length
       ? `<div class="entry-list">${items.map((it) => entryCard(d, it)).join("")}</div>`

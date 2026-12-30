@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import urllib.parse
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from grove.api import ContextProtocol
@@ -115,7 +116,29 @@ def _fmt_lat_badge(lat_ms: Any, base_lat: float | None) -> str:
     return f"{lv:.3g}ms"
 
 
-def _read_doc_excerpt(path: Path, *, max_chars: int = _MAX_DOC_CHARS) -> str:
+def _run_id_of(ctx: ContextProtocol) -> str:
+    run_id = getattr(getattr(ctx, "paths", None), "run_dir", None)
+    return run_id.name if isinstance(run_id, Path) and run_id.name else ""
+
+
+def _work_dl_url(ctx: ContextProtocol, rel_path: str) -> str:
+    rid = _run_id_of(ctx)
+    if not rid or not rel_path:
+        return ""
+    qs = urllib.parse.urlencode({"run_id": rid, "source": "work", "path": rel_path, "raw": 1})
+    return f"/api/file?{qs}"
+
+
+def _work_dl_link(ctx: ContextProtocol, rel_path: str, label: str | None = None) -> str:
+    work_dir = getattr(getattr(ctx, "paths", None), "work_dir", None)
+    if not isinstance(work_dir, Path) or not (work_dir / rel_path).is_file():
+        return ""
+    disp = label or f"下载 `{PurePosixPath(rel_path).name}`"
+    url = _work_dl_url(ctx, rel_path)
+    return f"[⬇ {disp}]({url})" if url else ""
+
+
+def _read_doc_excerpt(path: Path, *, max_chars: int = _MAX_DOC_CHARS, dl_url: str = "") -> str:
     """Safely read a run-local Markdown artifact (trimmed cleanly if very large)."""
     try:
         if not path.is_file():
@@ -126,7 +149,8 @@ def _read_doc_excerpt(path: Path, *, max_chars: int = _MAX_DOC_CHARS) -> str:
     if not text:
         return ""
     if len(text) > max_chars:
-        return text[:max_chars].rstrip() + "\n\n> *（文档过长已截断显示，完整文件位于上方链接节点产物中）*"
+        tail = f"[⬇ 下载完整 `{path.name}`]({dl_url})" if dl_url else "完整文件位于上方链接节点产物中"
+        return text[:max_chars].rstrip() + f"\n\n> *（文档过长已截断显示，{tail}）*"
     return text
 
 
@@ -146,8 +170,7 @@ def _has_real_bulletin_entries(text: str) -> bool:
 
 
 def _node_href(ctx: ContextProtocol, node_id: str) -> str:
-    run_id = getattr(getattr(ctx, "paths", None), "run_dir", None)
-    rid = run_id.name if isinstance(run_id, Path) and run_id.name else ""
+    rid = _run_id_of(ctx)
     return f"#/run/{rid}/node/{node_id}" if rid else f"#/node/{node_id}"
 
 
@@ -1068,6 +1091,9 @@ def _knowledge_summary_markdown(ctx: ContextProtocol, *, has_bulletin: bool, has
     if ms_order:
         latest_r = str(ms_order[-1])
         links.append(f"[最新阶段汇报 {latest_r} ↗]({_node_href(ctx, latest_r)})")
+    bul_dl = _work_dl_link(ctx, "commons/bulletin.md", "下载 `bulletin.md`")
+    if bul_dl:
+        links.append(bul_dl)
     if has_bulletin:
         links.append("上方标签可直阅 `bulletin.md` 原文")
     if has_report:
@@ -1110,9 +1136,13 @@ def _knowledge_summary_markdown(ctx: ContextProtocol, *, has_bulletin: bool, has
 def _knowledge_panel(ctx: ContextProtocol) -> dict[str, Any]:
     """Direct Overview experience & lessons panel (like EvoTrias Notes), with switchable bulletin & milestone views."""
     s = ctx.state
-    bulletin_path = Path(ctx.paths.work_dir) / "commons" / "bulletin.md"
-    raw_bulletin = _read_doc_excerpt(bulletin_path)
+    bulletin_rel = "commons/bulletin.md"
+    bulletin_path = Path(ctx.paths.work_dir) / bulletin_rel
+    raw_bulletin = _read_doc_excerpt(bulletin_path, dl_url=_work_dl_url(ctx, bulletin_rel))
     bulletin_md = raw_bulletin if _has_real_bulletin_entries(raw_bulletin) else ""
+    bul_dl = _work_dl_link(ctx, bulletin_rel, "下载 `bulletin.md`")
+    if bulletin_md and bul_dl:
+        bulletin_md = f"{bul_dl}\n\n{bulletin_md}"
     report_md = str(s.get("latest_report_md") or "").strip()
 
     summary_md = _knowledge_summary_markdown(ctx, has_bulletin=bool(bulletin_md), has_report=bool(report_md))
@@ -1148,6 +1178,13 @@ def _domain_background_summary_markdown(ctx: ContextProtocol, *, has_full_doc: b
     dom_path = dom.get("path") or (Path(ctx.paths.work_dir) / "commons" / "domain_background.md")
 
     head_links = [f"[打开 `domain_bg` 节点与下载文件 ↗]({_node_href(ctx, 'domain_bg')})"]
+    for rel, lbl in (
+        ("commons/domain_background.md", "下载 `domain_background.md`"),
+        ("commons/domain_map.json", "下载 `domain_map.json`"),
+    ):
+        dl = _work_dl_link(ctx, rel, lbl)
+        if dl:
+            head_links.append(dl)
     if has_full_doc:
         head_links.append("上方标签可直阅 `domain_background.md` 原文")
     lines: list[str] = [" · ".join(head_links), ""]
@@ -1186,8 +1223,12 @@ def _domain_background_summary_markdown(ctx: ContextProtocol, *, has_full_doc: b
 def _domain_background_panel(ctx: ContextProtocol) -> dict[str, Any]:
     """Direct Overview business & physics background panel with switchable full ``domain_background.md`` view."""
     dom = ctx.state.get("domain_bg") or {}
-    raw_path = dom.get("path") or (Path(ctx.paths.work_dir) / "commons" / "domain_background.md")
-    full_md = _read_doc_excerpt(Path(str(raw_path)))
+    dom_rel = "commons/domain_background.md"
+    raw_path = dom.get("path") or (Path(ctx.paths.work_dir) / dom_rel)
+    full_md = _read_doc_excerpt(Path(str(raw_path)), dl_url=_work_dl_url(ctx, dom_rel))
+    dom_dl = _work_dl_link(ctx, dom_rel, "下载 `domain_background.md`")
+    if full_md and dom_dl:
+        full_md = f"{dom_dl}\n\n{full_md}"
     summary_md = _domain_background_summary_markdown(ctx, has_full_doc=bool(full_md))
 
     panel: dict[str, Any] = {
@@ -1885,11 +1926,15 @@ def _publish_domain_node_panels(ctx: ContextProtocol, pub_node: Any) -> None:
             }
         )
     sents = st.pick_sentinel_cases(ctx.state)
-    dom_path = Path(str(dom.get("path") or (ctx.paths.work_dir / "commons" / "domain_background.md")))
-    full_md = _read_doc_excerpt(dom_path)
+    dom_rel = "commons/domain_background.md"
+    dom_path = Path(str(dom.get("path") or (ctx.paths.work_dir / dom_rel)))
+    full_md = _read_doc_excerpt(dom_path, dl_url=_work_dl_url(ctx, dom_rel))
+    dom_dl = _work_dl_link(ctx, dom_rel, "下载 `domain_background.md`")
+    if full_md and dom_dl:
+        full_md = f"{dom_dl}\n\n{full_md}"
     summary_lines = [
         f"### 共享业务与物理背景 (`v{max(1, int(dom.get('version') or 1))}`)",
-        f"- **共享文件路径**：`{dom_path}`",
+        f"- **共享文件路径**：`{dom_path}`" + (f" · {dom_dl}" if dom_dl else ""),
         f"- **核心摘要**：{dom.get('summary') or '正在梳理双库代码…'}",
         f"- **推荐一级哨兵场景**：`{sents or '待定标'}`",
     ]

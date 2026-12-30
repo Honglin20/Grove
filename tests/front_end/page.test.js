@@ -1230,3 +1230,144 @@ test("a node with no script task revalidates its custom panels while the agent w
   assert.equal(await G.detail.refresh(), false);
   assert.equal(G.detail.nodePanelsOf("C001").panels[0].html, "trial 2");
 });
+
+describe("deliverable download links across views and offline archive", () => {
+  test("api download URL builders include project, source, raw=1, and patch=1 even before renderRoute", () => {
+    const { G } = loadPage({ hash: "#/run/r-1/overview?project=p-1" });
+    assert.equal(
+      G.api.fileDownloadUrl("t-1", "out/报告.md", "deliverable"),
+      "/api/file?run_id=r-1&project=p-1&task_id=t-1&path=out%2F%E6%8A%A5%E5%91%8A.md&source=deliverable&raw=1",
+    );
+    assert.equal(
+      G.api.workFileDownloadUrl("reports/FINAL.md"),
+      "/api/file?run_id=r-1&project=p-1&source=work&path=reports%2FFINAL.md&raw=1",
+    );
+    assert.equal(
+      G.api.patchDownloadUrl("t-1"),
+      "/api/file?run_id=r-1&project=p-1&task_id=t-1&patch=1&raw=1",
+    );
+    assert.equal(
+      G.api.runDocDownloadUrl("research"),
+      "/api/run-doc?run_id=r-1&project=p-1&doc=research&raw=1",
+    );
+  });
+
+  test("node artifacts, drawer, records tab, and diff/full-file overlay render clickable download links", async () => {
+    const { G } = loadPage({ hash: "#/run/r-1/node/n1?project=p-1" });
+    G.route.current = G.route.parse();
+    const taskObj = {
+      task_id: "t-0001",
+      name: "explore",
+      kind: "agent",
+      role: "scientist",
+      display_title: "生成白盒算子",
+      status: "done",
+      head_commit: "abcdef1234567",
+      deliverables: [
+        { path: "reports/summary.md", exists: true, size_bytes: 2048, is_image: false },
+        { path: "plots/fit.png", exists: true, size_bytes: 4096, is_image: true },
+      ],
+      changed_files: ["solver.py"],
+      parsed_diff: [{ path: "solver.py", status: "M", additions: 12, deletions: 3, hunks: [] }],
+      has_diff: true,
+    };
+    const run = {
+      run_id: "r-1",
+      project_id: "p-1",
+      status: "running",
+      goal: "提炼纯白盒公式",
+      method_name: "xai",
+      budget: { unset: true },
+      resources: [],
+      dropped_panel_issues: [],
+      nodes: [
+        {
+          id: "n1",
+          label: "n1",
+          title: "白盒候选 n1",
+          state: "done",
+          metrics: [],
+          task_ids: ["t-0001"],
+          code_task_id: "t-0001",
+        },
+      ],
+      all_tasks: [taskObj],
+    };
+    G.store.run = run;
+    G.store.runKey = "r-1@p-1";
+
+    // 1. Node artifacts card
+    const nodeCardHtml = G.detail.nodeArtifactsCard(run.nodes[0], [taskObj]);
+    assert.match(nodeCardHtml, /download="summary\.md"/);
+    assert.match(nodeCardHtml, /download="fit\.png"/);
+    assert.match(nodeCardHtml, /download="t-0001\.patch"/);
+
+    // 2. Slide-out drawer preserves drawer:* data-key contract while exposing download buttons
+    G.route.current = G.route.parse("#/run/r-1/process?project=p-1&inspect=n1");
+    const drawerHtml = G.drawer.html();
+    assert.match(drawerHtml, /download="summary\.md"/);
+    assert.match(drawerHtml, /download="t-0001\.patch"/);
+    const drawerKeys = [...drawerHtml.matchAll(/data-key="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(drawerKeys.every((k) => k.startsWith("drawer:")), drawerKeys.join(", "));
+
+    // 3. Records tab aggregates agent deliverables with direct preview & download links
+    G.route.current = G.route.parse("#/run/r-1/records?project=p-1");
+    const recordsHtml = G.views.runTab.records(run);
+    assert.match(recordsHtml, /交付文件/);
+    assert.match(recordsHtml, /data-open-record-file="t-0001\|reports\/summary\.md"/);
+    assert.match(recordsHtml, /download="summary\.md"/);
+
+    // 4. Full-file & Diff overlay renders top-bar and per-file download controls (and isolates deliverable vs git cache)
+    G.detail.taskOf = () => taskObj;
+    G.api.file = async (_tid, _p, source) => ({
+      content: source === "deliverable" ? "# 交付全文\n通过" : "SCALE = 16\n",
+    });
+    await G.detail.loadFullFile("t-0001", "reports/summary.md", G.store.loadSeq, "deliverable");
+    await G.detail.loadFullFile("t-0001", "reports/summary.md", G.store.loadSeq, null);
+    assert.equal(G.detail.fullFileOf("t-0001", "reports/summary.md", "deliverable"), "# 交付全文\n通过");
+    assert.equal(G.detail.fullFileOf("t-0001", "reports/summary.md", null), "SCALE = 16\n");
+
+    G.route.current = G.route.parse("#/run/r-1/task/t-0001?project=p-1&view=diff&diff=reports%2Fsummary.md&file=1");
+    const fileOverlayHtml = G.views.diffOverlay();
+    assert.match(fileOverlayHtml, /下载文件/);
+    assert.match(fileOverlayHtml, /download="summary\.md"/);
+
+    G.route.current = G.route.parse("#/run/r-1/task/t-0001?project=p-1&view=diff&diff=solver.py");
+    const diffOverlayHtml = G.views.diffOverlay();
+    assert.match(diffOverlayHtml, /下载补丁/);
+    assert.match(diffOverlayHtml, /download="t-0001\.patch"/);
+    assert.match(diffOverlayHtml, /download="solver\.py"/);
+  });
+
+  test("markdown /api/file download links inherit project query in live mode and disable cleanly in offline archive", () => {
+    const { G, document } = loadPage({ hash: "#/run/r-1/overview?project=proj-9" });
+    G.route.current = G.route.parse();
+    G.store.run = { run_id: "r-1", project_id: "proj-9" };
+    const anchor = document.createElement("a");
+    anchor.setAttribute("href", "/api/file?run_id=r-1&source=work&path=reports%2FFINAL.md&raw=1");
+    const root = {
+      querySelectorAll: (sel) => (sel === '.md a[href^="/api/file?"]' ? [anchor] : []),
+    };
+    G.resolveMarkdownDownloads(root);
+    assert.match(anchor.getAttribute("href"), /project=proj-9/);
+    assert.equal(anchor.getAttribute("download"), "");
+
+    // Offline archive mode disables live-only /api/file?source=work links and uses #archive-dl on [data-file-dl]
+    const offline = loadPage({
+      hash: "#/run/r-1/overview",
+      archive: { run: { run_id: "r-1" }, tasks_detail: {}, files: { "t-1": { "a.md": "hi" } }, media_data: {} },
+    });
+    const archiveLinkHtml = offline.G.fileDownloadLink("t-1", "a.md", { source: "deliverable" });
+    assert.match(archiveLinkHtml, /href="#archive-dl"/);
+    assert.match(archiveLinkHtml, /data-file-dl="t-1\|a\.md"/);
+
+    const offAnchor = offline.document.createElement("a");
+    offAnchor.setAttribute("href", "/api/file?run_id=r-1&source=work&path=reports%2FFINAL.md&raw=1");
+    offline.G.resolveMarkdownDownloads({
+      querySelectorAll: (sel) => (sel === '.md a[href^="/api/file?"]' ? [offAnchor] : []),
+    });
+    assert.equal(offAnchor.getAttribute("aria-disabled"), "true");
+    assert.equal(offAnchor.hasAttribute("href"), false);
+  });
+});
+
