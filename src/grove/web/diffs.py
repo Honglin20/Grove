@@ -7,11 +7,13 @@ from __future__ import annotations
 import difflib
 import re
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from grove.runtime import NO_WINDOW
 from grove.web.files import open_db_readonly, validate_safe_rel_path
+from grove.web.media import MediaForbiddenError
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(?P<old_start>[0-9]+)(?:,[0-9]+)? \+(?P<new_start>[0-9]+)(?:,[0-9]+)? @@")
 
@@ -200,61 +202,179 @@ def read_raw_diff_for_task(
     return ""
 
 
-def read_task_file(run_dir: Path, project_dir: Path, run_id: str, task_id: str, rel_path: str) -> dict[str, Any]:
-    """Read a full file snapshot from ``refs/grove/<run_id>/<task_id>`` (surviving worktree pruning)."""
-    norm_path = validate_safe_rel_path(rel_path)
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
-    head_commit: str | None = None
+
+def _validate_task_id(task_id: str) -> str:
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("Missing task_id")
+    cleaned = task_id.strip()
+    if ".." in cleaned or _SAFE_TASK_ID_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"Unsafe task_id: {task_id!r}")
+    return cleaned
+
+
+def _resolve_no_symlinks(root_dir: Path, parts: Sequence[str]) -> Path:
+    """Resolve ``parts`` below ``root_dir``, rejecting symlinks and root escapes."""
+    if root_dir.is_symlink():
+        raise MediaForbiddenError("Symlinked root directory is forbidden")
+    cur = root_dir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise MediaForbiddenError(f"Symlink forbidden in path segment: {part!r}")
+    resolved_root = root_dir.resolve()
+    resolved_target = cur.resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise MediaForbiddenError("Resolved path escapes allowed directory")
+    return resolved_target
+
+
+def _lookup_task_commit_meta(run_dir: Path, task_id: str) -> dict[str, Any] | None:
     db_path = run_dir / "grove.db"
-    if db_path.is_file():
-        conn = open_db_readonly(db_path)
+    if not db_path.is_file():
+        return None
+    conn = open_db_readonly(db_path)
+    try:
+        row = conn.execute(
+            "SELECT base_commit, head_commit, patch_path FROM tasks WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def _read_git_blob_bytes(
+    project_dir: Path, run_id: str, task_id: str, norm_path: str, head_commit: str | None
+) -> bytes | None:
+    if not (project_dir / ".git").exists():
+        return None
+    refs_to_try = [f"refs/grove/{run_id}/{task_id}"]
+    if head_commit:
+        refs_to_try.append(head_commit)
+    for git_ref in refs_to_try:
         try:
-            row = conn.execute("SELECT head_commit FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            if row is not None:
-                head_commit = dict(row).get("head_commit")
-        finally:
-            conn.close()
+            res = subprocess.run(
+                ["git", "-C", str(project_dir), "show", f"{git_ref}:{norm_path}"],
+                creationflags=NO_WINDOW,
+                capture_output=True,
+                text=False,
+                timeout=5.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return res.stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
 
-    if (project_dir / ".git").exists():
-        refs_to_try = [f"refs/grove/{run_id}/{task_id}"]
-        if head_commit:
-            refs_to_try.append(head_commit)
-        for git_ref in refs_to_try:
-            try:
-                res = subprocess.run(
-                    ["git", "-C", str(project_dir), "show", f"{git_ref}:{norm_path}"],
-                    creationflags=NO_WINDOW,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5.0,
-                    check=False,
-                )
-                if res.returncode == 0:
-                    return {"task_id": task_id, "path": norm_path, "content": res.stdout, "source": "git_ref"}
-            except (OSError, subprocess.SubprocessError):
-                continue
 
-    # Fallback to task directory deliverable
-    task_dir = (run_dir / "tasks" / task_id).resolve()
-    raw_candidate = task_dir / norm_path
-    if raw_candidate.is_symlink():
-        raise FileNotFoundError(f"Snapshot file {norm_path!r} not found for task {task_id!r}")
-    candidate = raw_candidate.resolve()
-    if candidate.is_relative_to(task_dir) and candidate.is_file():
-        return {
-            "task_id": task_id,
-            "path": norm_path,
-            "content": candidate.read_text(encoding="utf-8", errors="replace"),
-            "source": "task_dir",
-        }
+def _read_task_dir_bytes(run_dir: Path, safe_tid: str, norm_path: str) -> bytes | None:
+    tasks_root = Path(run_dir) / "tasks"
+    if tasks_root.is_symlink():
+        raise MediaForbiddenError("Symlinked tasks directory is forbidden")
+    target = _resolve_no_symlinks(tasks_root, (safe_tid, *norm_path.split("/")))
+    return target.read_bytes() if target.is_file() else None
 
-    raise FileNotFoundError(f"Snapshot file {norm_path!r} not found for task {task_id!r}")
+
+def read_task_file_bytes(
+    run_dir: Path,
+    project_dir: Path,
+    run_id: str,
+    task_id: str,
+    rel_path: str,
+    *,
+    prefer_task_dir: bool = False,
+) -> tuple[bytes, str, str]:
+    """Read raw bytes of a task deliverable or Git snapshot file as ``(data, norm_path, source)``."""
+    safe_tid = _validate_task_id(task_id)
+    norm_path = validate_safe_rel_path(rel_path)
+    meta = _lookup_task_commit_meta(run_dir, safe_tid) or {}
+    head_commit = meta.get("head_commit")
+
+    if prefer_task_dir:
+        task_bytes = _read_task_dir_bytes(run_dir, safe_tid, norm_path)
+        if task_bytes is not None:
+            return task_bytes, norm_path, "task_dir"
+        git_bytes = _read_git_blob_bytes(project_dir, run_id, safe_tid, norm_path, head_commit)
+        if git_bytes is not None:
+            return git_bytes, norm_path, "git_ref"
+    else:
+        git_bytes = _read_git_blob_bytes(project_dir, run_id, safe_tid, norm_path, head_commit)
+        if git_bytes is not None:
+            return git_bytes, norm_path, "git_ref"
+        task_bytes = _read_task_dir_bytes(run_dir, safe_tid, norm_path)
+        if task_bytes is not None:
+            return task_bytes, norm_path, "task_dir"
+
+    raise FileNotFoundError(f"Snapshot file {norm_path!r} not found for task {safe_tid!r}")
+
+
+def read_task_file(
+    run_dir: Path,
+    project_dir: Path,
+    run_id: str,
+    task_id: str,
+    rel_path: str,
+    *,
+    prefer_task_dir: bool = False,
+) -> dict[str, Any]:
+    """Read a full file snapshot from ``refs/grove/<run_id>/<task_id>`` or the task directory."""
+    data, norm_path, source = read_task_file_bytes(
+        run_dir,
+        project_dir,
+        run_id,
+        task_id,
+        rel_path,
+        prefer_task_dir=prefer_task_dir,
+    )
+    return {
+        "task_id": task_id,
+        "path": norm_path,
+        "content": data.decode("utf-8", errors="replace"),
+        "source": source,
+    }
+
+
+def read_work_file_bytes(run_dir: Path, rel_path: str) -> tuple[bytes, str]:
+    """Read raw bytes of a shared run deliverable strictly inside ``<run_dir>/work/<rel_path>``."""
+    norm_path = validate_safe_rel_path(rel_path)
+    work_dir = Path(run_dir) / "work"
+    if Path(run_dir).is_symlink():
+        raise MediaForbiddenError("Symlinked run directory is forbidden")
+    target = _resolve_no_symlinks(work_dir, tuple(norm_path.split("/")))
+    if not target.is_file():
+        raise FileNotFoundError(f"Work file {norm_path!r} not found")
+    return target.read_bytes(), norm_path
+
+
+def read_task_patch_text(run_dir: Path, project_dir: Path, run_id: str, task_id: str) -> str:
+    """Read the raw unified Git patch for ``task_id``, raising ``FileNotFoundError`` when none exists."""
+    safe_tid = _validate_task_id(task_id)
+    meta = _lookup_task_commit_meta(run_dir, safe_tid)
+    if (run_dir / "grove.db").is_file() and meta is None:
+        raise KeyError(f"Unknown task_id {safe_tid!r}")
+    info = meta or {}
+    raw = read_raw_diff_for_task(
+        run_dir,
+        project_dir,
+        run_id,
+        safe_tid,
+        patch_path_str=info.get("patch_path"),
+        base_commit=info.get("base_commit"),
+        head_commit=info.get("head_commit"),
+    )
+    if not raw.strip():
+        raise FileNotFoundError(f"No diff patch for task {safe_tid!r}")
+    return raw
 
 
 __all__ = [
     "parse_unified_diff",
     "read_raw_diff_for_task",
     "read_task_file",
+    "read_task_file_bytes",
+    "read_task_patch_text",
+    "read_work_file_bytes",
 ]

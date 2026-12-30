@@ -238,7 +238,7 @@
     if (view === "transcript") await ensureTranscript(taskId, r.get("dispatch"), seq);
     else if (view === "log") await ensureLog(taskId, seq);
     else if (view === "diff" && r.get("diff") && (r.get("file") === "1" || r.get("full") === "1"))
-      await detail.loadFullFile(taskId, r.get("diff"), seq);
+      await detail.loadFullFile(taskId, r.get("diff"), seq, r.get("file") === "1" ? "deliverable" : null);
   }
 
   // Reads a source again and keeps what it says. Whether that is new: an answer the server did not change is

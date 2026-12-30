@@ -171,21 +171,24 @@
           .map(({ task, d }) => {
             const src = G.api.mediaSrc(task.task_id, d.path);
             const cap = d.caption || d.label || d.path;
-            return `<button type="button" class="img-thumb-btn" data-lightbox-open="${esc(src)}" data-lightbox-caption="${esc(cap)}" title="放大查看 ${esc(cap)}"><img class="img-thumb" src="${esc(src)}" data-media-task="${esc(task.task_id)}" data-media-path="${esc(d.path)}" alt="${esc(cap)}"></button>`;
+            return `<button type="button" class="img-thumb-btn" data-lightbox-open="${esc(src)}" data-lightbox-caption="${esc(cap)}" data-lightbox-task="${esc(task.task_id)}" data-lightbox-path="${esc(d.path)}" title="放大查看 ${esc(cap)}"><img class="img-thumb" src="${esc(src)}" data-media-task="${esc(task.task_id)}" data-media-path="${esc(d.path)}" alt="${esc(cap)}"></button>`;
           })
           .join("")}</div>`
       : "";
     const linksHtml = [
-      ...codeTasks
-        .slice(0, 2)
-        .map(
-          (t) =>
-            `<button type="button" class="dr-file-link" data-open-diff="${esc(t.task_id)}">${icon("compare", 13)}<span>代码改动 · ${esc(t.task_id)}</span></button>`,
-        ),
-      ...docs.map(
-        ({ task, d }) =>
-          `<a class="dr-file-link" href="${esc(detail.nodeHref(node.id))}" data-open-node="${esc(node.id)}" title="${esc(task.task_id)}/${esc(d.path)}">${icon("file", 13)}<span>${esc(d.label || d.path)}</span></a>`,
-      ),
+      ...codeTasks.slice(0, 2).map((t) => {
+        const patchUrl = G.api.patchDownloadUrl(t.task_id);
+        const dl = patchUrl
+          ? `<a class="btn-ic" href="${esc(patchUrl)}" download="${esc(`${t.task_id}.patch`)}" title="下载 ${esc(t.task_id)} 的差异补丁" aria-label="下载 ${esc(t.task_id)} 的差异补丁">${icon("download", 14)}</a>`
+          : "";
+        const label = `代码改动 · ${t.task_id}`;
+        return `<div class="dr-file-row"><button type="button" class="dr-file-link" data-open-diff="${esc(t.task_id)}" title="查看 ${esc(t.task_id)} 的代码改动">${icon("compare", 13)}<span title="${esc(label)}">${esc(label)}</span></button>${dl}</div>`;
+      }),
+      ...docs.map(({ task, d }) => {
+        const label = d.label || d.path;
+        const dl = G.fileDownloadLink(task.task_id, d.path, { source: "deliverable", iconOnly: true, cls: "btn-ic" });
+        return `<div class="dr-file-row"><a class="dr-file-link" href="${esc(detail.nodeHref(node.id))}" data-open-node="${esc(node.id)}" title="${esc(task.task_id)}/${esc(d.path)}">${icon("file", 13)}<span title="${esc(label)}">${esc(label)}</span></a>${dl}</div>`;
+      }),
     ].join("");
     return `<section class="dr-sec" data-key="drawer:deliv"><h3 class="dr-sec-t">交付与改动</h3>${thumbHtml}${linksHtml ? `<div class="dr-links">${linksHtml}</div>` : ""}</section>`;
   }
@@ -252,18 +255,23 @@
   function lightboxHTML() {
     const lb = state.lightbox;
     if (!lb) return '<div id="lightbox" class="lightbox" data-key="drawer:lb" hidden></div>';
+    const cap = lb.caption || "图片预览";
+    const dl =
+      lb.taskId && lb.relPath
+        ? G.fileDownloadLink(lb.taskId, lb.relPath, { source: "deliverable", cls: "btn-ctl nd-act-btn" })
+        : `<a class="btn-ctl nd-act-btn" href="${esc(lb.src)}" download title="下载图片">${icon("download", 13)}下载</a>`;
     return `<div id="lightbox" class="lightbox" data-key="drawer:lb" role="dialog" aria-modal="true" aria-label="图片预览">
       <div class="lb-backdrop" data-lightbox-close="1"></div>
       <div class="lb-panel">
-        <div class="lb-head"><span class="lb-cap">${esc(lb.caption || "图片预览")}</span><button type="button" class="btn-ic" data-lightbox-close="1" aria-label="关闭预览">${icon("x", 16)}</button></div>
+        <div class="lb-head"><span class="lb-cap" title="${esc(cap)}">${esc(cap)}</span><div class="lb-acts">${dl}<button type="button" class="btn-ic" data-lightbox-close="1" aria-label="关闭预览">${icon("x", 16)}</button></div></div>
         <div class="lb-body"><img src="${esc(lb.src)}" alt="${esc(lb.caption || "")}"></div>
       </div>
     </div>`;
   }
 
-  function openLightbox(src, caption) {
+  function openLightbox(src, caption, taskId, relPath) {
     if (!src) return;
-    state.lightbox = { src, caption: caption || "" };
+    state.lightbox = { src, caption: caption || "", taskId: taskId || "", relPath: relPath || "" };
     G.redraw();
   }
 
@@ -345,7 +353,13 @@
     ["[data-drawer-copy]", onCopyApply],
     [
       "[data-lightbox-open]",
-      (el) => openLightbox(el.getAttribute("data-lightbox-open"), el.getAttribute("data-lightbox-caption")),
+      (el) =>
+        openLightbox(
+          el.getAttribute("data-lightbox-open"),
+          el.getAttribute("data-lightbox-caption"),
+          el.getAttribute("data-lightbox-task"),
+          el.getAttribute("data-lightbox-path"),
+        ),
     ],
     [
       ".gimg-fig img",

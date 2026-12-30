@@ -231,11 +231,23 @@ def read_run_document(config: Mapping[str, Any], project_dir: Path, doc_id: str)
     }
 
 
+def read_raw_run_document(config: Mapping[str, Any], project_dir: Path, doc_id: str) -> tuple[bytes, str] | None:
+    """Raw bytes and filename of one of ``run_documents`` for downloading whole; ``None`` when absent."""
+    doc = next((item for item in _documents(config, project_dir) if item.doc_id == doc_id), None)
+    if doc is None:
+        return None
+    try:
+        return doc.content(), ("goal.md" if doc.path is None else doc.name)
+    except OSError:
+        return None
+
+
 __all__ = [
     "GOAL_SHORT_LIMIT",
     "RUN_DOC_LIMIT",
     "goal_short",
     "goal_text",
+    "read_raw_run_document",
     "read_run_document",
     "research_goal_text",
     "run_documents",
