@@ -95,7 +95,7 @@
         return `<div class="nd-preview" data-key="nd-preview:${esc(taskId)}:${esc(path)}">${detail.skeleton(3, [70, 45])}</div>`;
       }
     }
-    const loaded = detail.fullFileOf ? detail.fullFileOf(taskId, path) : undefined;
+    const loaded = detail.fullFileOf ? detail.fullFileOf(taskId, path, "deliverable") : undefined;
     if (loaded === undefined) {
       return `<div class="nd-preview" data-key="nd-preview:${esc(taskId)}:${esc(path)}">${detail.skeleton(3, [70, 45])}</div>`;
     }
@@ -108,17 +108,21 @@
     const files = Array.isArray(t.changed_files) ? t.changed_files : [];
     const sha = t.head_commit ? `<span class="mono dim">${esc(String(t.head_commit).slice(0, 7))}</span>` : "";
     const stat = t.diff_stat ? `<span class="nd-stat mono">${esc(t.diff_stat)}</span>` : "";
+    const patchUrl = G.api.patchDownloadUrl(t.task_id);
+    const patchLink = patchUrl
+      ? `<a class="btn-ctl nd-act-btn" href="${esc(patchUrl)}" download="${esc(`${t.task_id}.patch`)}" title="下载 ${esc(t.task_id)} 的 Git 差异补丁">${icon("download", 13)}下载补丁</a>`
+      : "";
     const pills = files
       .slice(0, 8)
       .map(
         (f) =>
-          `<button type="button" class="nd-file-pill mono" data-open-diff="${esc(t.task_id)}" data-diff-file="${esc(f)}" title="查看 ${esc(f)} 的差异">${icon("file", 12)}<span>${esc(f)}</span></button>`,
+          `<button type="button" class="nd-file-pill mono" data-open-diff="${esc(t.task_id)}" data-diff-file="${esc(f)}" title="查看 ${esc(f)} 的差异">${icon("file", 12)}<span title="${esc(f)}">${esc(f)}</span></button>`,
       );
     const more = files.length > 8 ? `<span class="dim mono">+${files.length - 8} 个文件</span>` : "";
     return `<div class="nd-item" data-key="deliv-code:${esc(t.task_id)}">
       <div class="nd-item-head">
         <span class="nd-item-title">${esc(views.taskLabel(t))}</span>${sha}${stat}
-        <button type="button" class="btn-ctl nd-act" data-open-diff="${esc(t.task_id)}">查看差异</button>
+        <div class="nd-acts">${patchLink}<button type="button" class="btn-ctl nd-act-btn" data-open-diff="${esc(t.task_id)}">查看差异</button></div>
       </div>
       ${pills.length ? `<div class="nd-pills">${pills.join("")}${more}</div>` : ""}
     </div>`;
@@ -128,15 +132,17 @@
     const cards = imgEntries
       .map(({ task, doc }) => {
         const cap = doc.caption || doc.label || doc.path;
+        const dl = G.fileDownloadLink(task.task_id, doc.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" });
+        const foot = `<figcaption><span class="nd-img-cap" title="${esc(cap)}">${esc(cap)}</span><span class="nd-img-meta"><span class="dim mono">${esc(fmtBytes(doc.size_bytes))}</span>${dl}</span></figcaption>`;
         if (doc.too_large) {
-          return `<figure class="nd-img-card is-too-large" data-key="deliv-img:${esc(task.task_id)}:${esc(doc.path)}"><div class="nd-img-ph dim">图片过大（${esc(fmtBytes(doc.size_bytes))}）</div><figcaption>${esc(cap)}</figcaption></figure>`;
+          return `<figure class="nd-img-card is-too-large" data-key="deliv-img:${esc(task.task_id)}:${esc(doc.path)}"><div class="nd-img-ph dim">图片过大（${esc(fmtBytes(doc.size_bytes))}）</div>${foot}</figure>`;
         }
         const src = G.api.mediaSrc(task.task_id, doc.path);
         return `<figure class="nd-img-card" data-key="deliv-img:${esc(task.task_id)}:${esc(doc.path)}">
-          <button type="button" class="img-thumb-btn" data-lightbox-open="${esc(src)}" data-lightbox-caption="${esc(cap)}" title="点击放大 ${esc(cap)}">
+          <button type="button" class="img-thumb-btn" data-lightbox-open="${esc(src)}" data-lightbox-caption="${esc(cap)}" data-lightbox-task="${esc(task.task_id)}" data-lightbox-path="${esc(doc.path)}" title="点击放大 ${esc(cap)}">
             <img class="img-thumb" src="${esc(src)}" data-media-task="${esc(task.task_id)}" data-media-path="${esc(doc.path)}" alt="${esc(cap)}">
           </button>
-          <figcaption><span class="nd-img-cap">${esc(cap)}</span><span class="dim mono">${esc(fmtBytes(doc.size_bytes))}</span></figcaption>
+          ${foot}
         </figure>`;
       })
       .join("");
@@ -146,13 +152,19 @@
   function deliverableDocRow(t, d, activePair) {
     const pair = `${t.task_id}|${d.path}`;
     const isOpen = activePair === pair;
+    const name = d.label || d.path;
+    const from = views.taskLabel(t);
+    const dl = G.fileDownloadLink(t.task_id, d.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" });
     return `<div class="nd-doc-wrap" data-key="deliv-doc:${esc(t.task_id)}:${esc(d.path)}">
-      <button type="button" class="file-row nd-doc-btn${isOpen ? " on" : ""}" data-node-preview="${esc(pair)}" aria-expanded="${isOpen}" title="${esc(d.path)}">
-        <span class="file-ic">${icon("file", 14)}</span>
-        <span class="file-name">${esc(d.label || d.path)}</span>
-        <span class="nd-doc-from">${esc(views.taskLabel(t))}</span>
-        <span class="file-meta">${esc(fmtBytes(d.size_bytes))} · ${isOpen ? "收起预览" : "预览"}</span>
-      </button>
+      <div class="file-row-wrap">
+        <button type="button" class="file-row nd-doc-btn${isOpen ? " on" : ""}" data-node-preview="${esc(pair)}" aria-expanded="${isOpen}" title="${esc(d.path)}">
+          <span class="file-ic">${icon("file", 14)}</span>
+          <span class="file-name" title="${esc(name)}">${esc(name)}</span>
+          <span class="nd-doc-from" title="${esc(from)}">${esc(from)}</span>
+          <span class="file-meta">${esc(fmtBytes(d.size_bytes))} · ${isOpen ? "收起预览" : "预览"}</span>
+        </button>
+        ${dl}
+      </div>
       ${isOpen ? inlinePreviewBox(t.task_id, d.path) : ""}
     </div>`;
   }
@@ -162,12 +174,16 @@
       .slice(0, 3)
       .map((r) => `${r.label || r.id}=${fmtScore(r.value)}`)
       .join(" · ");
+    const logUrl = G.api.logDownloadUrl(t.task_id);
+    const logDl = logUrl
+      ? `<a class="btn-ctl nd-act-btn" href="${esc(logUrl)}" download title="下载完整日志文件">${icon("download", 13)}下载</a>`
+      : "";
     return `<div class="nd-item" data-key="deliv-log:${esc(t.task_id)}">
       <div class="nd-item-head">
         <span class="nd-item-title">${esc(views.taskLabel(t))}</span>
         ${readings ? `<span class="nd-stat mono">${esc(readings)}</span>` : ""}
         ${chip(t.status)}
-        <button type="button" class="btn-ctl nd-act" data-open-log="${esc(t.task_id)}">查看日志</button>
+        <div class="nd-acts">${logDl}<button type="button" class="btn-ctl nd-act-btn" data-open-log="${esc(t.task_id)}">查看日志</button></div>
       </div>
     </div>`;
   }
@@ -268,7 +284,7 @@
       .slice(0, 6)
       .map(
         (f) =>
-          `<div class="nd-item"><div class="nd-item-head"><span class="mono nd-diff-path" title="${esc(f.path)}">${esc(f.path)}</span><span class="add-num">+${esc(f.additions)}</span><span class="del-num">−${esc(f.deletions)}</span><button type="button" class="btn-ctl nd-act" data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}">全屏查看</button></div></div>`,
+          `<div class="nd-item"><div class="nd-item-head"><span class="mono nd-diff-path" title="${esc(f.path)}">${esc(f.path)}</span><span class="add-num">+${esc(f.additions)}</span><span class="del-num">−${esc(f.deletions)}</span><div class="nd-acts">${G.fileDownloadLink(d.task_id, f.path, { cls: "btn-ctl nd-act-btn" })}<button type="button" class="btn-ctl nd-act-btn" data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}">全屏查看</button></div></div></div>`,
       )
       .join("");
   }
@@ -384,7 +400,7 @@
     G.redraw();
     const seq = store.loadSeq;
     if (isStructured(path) && detail.ensurePreview) await detail.ensurePreview(taskId, path, seq);
-    else if (detail.loadFullFile) await detail.loadFullFile(taskId, path, seq);
+    else if (detail.loadFullFile) await detail.loadFullFile(taskId, path, seq, "deliverable");
     if (store.loadSeq === seq) G.redraw();
   }
 

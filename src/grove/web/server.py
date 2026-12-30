@@ -24,7 +24,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from grove.plot.tokens import STATIC_DIR, chart_css
@@ -39,8 +39,8 @@ from grove.web.detail import (
     read_full_task_log,
     task_log_file,
 )
-from grove.web.diffs import read_task_file
-from grove.web.documents import read_run_document
+from grove.web.diffs import read_task_file, read_task_file_bytes, read_task_patch_text, read_work_file_bytes
+from grove.web.documents import read_raw_run_document, read_run_document
 from grove.web.files import atomic_write_text, file_stamp
 from grove.web.media import (
     MediaForbiddenError,
@@ -213,8 +213,71 @@ def _locate(reg: ProjectRegistryReader, request: _Request, run_id: str) -> tuple
     return reg.locate_run_dir(run_id, project_filter=request.param("project"))
 
 
+_DOWNLOAD_MIME_TYPES: dict[str, str] = {
+    ".md": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".jsonl": "application/x-ndjson; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".diff": "text/x-diff; charset=utf-8",
+    ".patch": "text/x-diff; charset=utf-8",
+    ".py": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".toml": "text/plain; charset=utf-8",
+    ".ini": "text/plain; charset=utf-8",
+    ".cfg": "text/plain; charset=utf-8",
+    ".sh": "text/plain; charset=utf-8",
+    ".js": "text/plain; charset=utf-8",
+    ".ts": "text/plain; charset=utf-8",
+    ".c": "text/plain; charset=utf-8",
+    ".h": "text/plain; charset=utf-8",
+    ".cc": "text/plain; charset=utf-8",
+    ".cpp": "text/plain; charset=utf-8",
+    ".hpp": "text/plain; charset=utf-8",
+    ".rs": "text/plain; charset=utf-8",
+    ".go": "text/plain; charset=utf-8",
+    ".sql": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+}
+
+_DOWNLOAD_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Content-Security-Policy", "default-src 'none'"),
+    ("X-Content-Type-Options", "nosniff"),
+)
+
+
 def _download_name(stem: str, suffix: str) -> str:
     return f"grove-{_ARCHIVE_NAME_RE.sub('-', stem)}.{suffix}"
+
+
+def _content_disposition(raw_name: str) -> str:
+    """Format an ASCII-safe RFC 5987 ``Content-Disposition: attachment`` header value."""
+    leaf = PurePosixPath(str(raw_name or "download").replace("\\", "/")).name or "download"
+    cleaned = "".join(ch for ch in leaf if ord(ch) >= 32 and ord(ch) != 127).strip() or "download"
+    suffix = PurePosixPath(cleaned).suffix
+    stem = cleaned[: len(cleaned) - len(suffix)] if suffix else cleaned
+    ascii_stem = _ARCHIVE_NAME_RE.sub("_", stem).strip("._-") or "file"
+    ascii_suffix = _ARCHIVE_NAME_RE.sub("", suffix) if suffix else ""
+    ascii_name = f"{ascii_stem}{ascii_suffix}"
+    if ascii_name == cleaned:
+        return f'attachment; filename="{ascii_name}"'
+    encoded = urllib.parse.quote(cleaned, safe="")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
+
+
+def _download_reply(data: bytes, filename: str) -> _Reply:
+    suffix = PurePosixPath(filename).suffix.lower()
+    mime = _DOWNLOAD_MIME_TYPES.get(suffix, "application/octet-stream")
+    return _Reply(data, mime, download=filename, extra_headers=_DOWNLOAD_HEADERS)
 
 
 def _api_health(reg: ProjectRegistryReader, _request: _Request) -> _Reply:
@@ -278,7 +341,15 @@ def _api_run_doc(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     # One of the documents a run was started from: what it is for, its research note, spec, evaluator, config
     (run_id, doc_id) = request.require("run_id", "doc")
     run_dir, proj_dir, _, _ = _locate(reg, request, run_id)
-    document = read_run_document(run_config(run_dir), proj_dir, doc_id)
+    cfg = run_config(run_dir)
+    if request.param("raw") is not None:
+        raw_doc = read_raw_run_document(cfg, proj_dir, doc_id)
+        if raw_doc is None:
+            raise KeyError(f"Run {run_id} has no document {doc_id!r}")
+        data, name = raw_doc
+        dl_name = f"{_ARCHIVE_NAME_RE.sub('-', run_id)}-goal.md" if doc_id == "goal" else name
+        return _download_reply(data, dl_name)
+    document = read_run_document(cfg, proj_dir, doc_id)
     if document is None:
         raise KeyError(f"Run {run_id} has no document {doc_id!r}")
     return _Reply.json(document)
@@ -334,9 +405,40 @@ def _api_agent_transcript(reg: ProjectRegistryReader, request: _Request) -> _Rep
 
 
 def _api_file(reg: ProjectRegistryReader, request: _Request) -> _Reply:
-    run_id, task_id, rel_file = request.require("run_id", "task_id", "path")
+    (run_id,) = request.require("run_id")
     run_dir, proj_dir, _, _ = _locate(reg, request, run_id)
-    return _Reply.json(read_task_file(run_dir, proj_dir, run_id, task_id, rel_file))
+    source = (request.param("source") or "").strip().lower()
+    is_raw = request.param("raw") is not None
+
+    if request.param("patch") is not None:
+        (task_id,) = request.require("task_id")
+        patch_text = read_task_patch_text(run_dir, proj_dir, run_id, task_id)
+        if is_raw:
+            safe_run = _ARCHIVE_NAME_RE.sub("-", run_id)
+            safe_tid = _ARCHIVE_NAME_RE.sub("-", task_id)
+            return _download_reply(patch_text.encode("utf-8"), f"{safe_run}-{safe_tid}.patch")
+        return _Reply.json({"task_id": task_id, "patch": patch_text})
+
+    if source == "work":
+        (rel_file,) = request.require("path")
+        data, norm_path = read_work_file_bytes(run_dir, rel_file)
+        if is_raw:
+            return _download_reply(data, PurePosixPath(norm_path).name)
+        return _Reply.json({"path": norm_path, "content": data.decode("utf-8", errors="replace"), "source": "work"})
+
+    task_id, rel_file = request.require("task_id", "path")
+    prefer_task = source in ("deliverable", "task", "task_dir")
+    if is_raw:
+        data, norm_path, _ = read_task_file_bytes(
+            run_dir,
+            proj_dir,
+            run_id,
+            task_id,
+            rel_file,
+            prefer_task_dir=prefer_task,
+        )
+        return _download_reply(data, PurePosixPath(norm_path).name)
+    return _Reply.json(read_task_file(run_dir, proj_dir, run_id, task_id, rel_file, prefer_task_dir=prefer_task))
 
 
 _SAFE_PREVIEW_TID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -456,7 +558,7 @@ class _GroveRequestHandler(BaseHTTPRequestHandler):
             self.send_header("ETag", reply.etag)
         self.send_header("Cache-Control", reply.cache)
         if reply.download:
-            self.send_header("Content-Disposition", f'attachment; filename="{reply.download}"')
+            self.send_header("Content-Disposition", _content_disposition(reply.download))
         self.end_headers()
         if body:
             self.wfile.write(body)

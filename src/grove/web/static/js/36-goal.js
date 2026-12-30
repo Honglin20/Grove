@@ -34,14 +34,19 @@
     return `<pre class="code-full doc-code">${detail.highlight(read.content, detail.langOf(read.name))}</pre>`;
   }
 
-  // What is read of the document on the right: its name and size above it, then the text
+  // What is read of the document on the right: its name, size and download link above it, then the text
   function docPane(doc) {
     if (!doc)
       return detail.readPad(`<div class="state state-in-card">${icon("file", 32)}<h2>没有可读的文档</h2></div>`);
     const read = detail.docOf(doc.id);
     if (!read) return detail.readPad(detail.skeleton(10, [70, 30]));
     const cut = read.truncated ? "<span>文件较长，只显示前面的一部分</span>" : "";
-    const head = `<div class="doc-head"><span class="mono">${esc(read.name)}</span><span>${esc(fmtBytes(read.size))}</span>${cut}</div>`;
+    const dlUrl = G.api.runDocDownloadUrl(doc.id);
+    const dlName = doc.id === "goal" ? "goal.md" : read.name;
+    const dl = dlUrl
+      ? `<a class="btn-ctl nd-act-btn doc-head-act" href="${esc(dlUrl)}" download="${esc(dlName)}" data-doc-dl="${esc(doc.id)}" title="下载 ${esc(dlName)}">${icon("download", 13)}下载</a>`
+      : "";
+    const head = `<div class="doc-head"><span class="mono">${esc(read.name)}</span><span>${esc(fmtBytes(read.size))}</span>${cut}${dl}</div>`;
     return detail.readPad(`${head}${docText(read)}`);
   }
 

@@ -634,6 +634,9 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
         },
     )
     assert any(isinstance(a, Task) and a.name == "cache_sync" for a in dom_sync_acts)
+    comm_dom = drv.paths.work_dir / "commons" / "domain_background.md"
+    comm_dom.parent.mkdir(parents=True, exist_ok=True)
+    comm_dom.write_text("# Multi-Block Wireless Domain Background\n- Block1: Pilot conv\n", encoding="utf-8")
     for cs_tv in list(drv.tasks.list(status="running", name="cache_sync")):
         drv.done(cs_tv.id, output_json={"ok": True})
     assert drv.state["domain_bg"]["version"] == 1
@@ -1086,6 +1089,7 @@ def test_state_machine_seven_islands_customs_loop_and_panels(tmp_path: Path) -> 
     dom_panel = panel_by_id["simbridge-domain-bg"]
     assert dom_panel["place"] == "overview"
     assert "/node/domain_bg" in dom_panel["data"]["text"]
+    assert "/api/file?run_id=run&source=work&path=commons%2Fdomain_background.md&raw=1" in dom_panel["data"]["text"]
     assert "LLR 软解调温度敏感度矩阵" in dom_panel["data"]["text"]
     assert "pilot_conv" in dom_panel["data"]["text"]
 

@@ -68,7 +68,7 @@
 
   // The address of a read about the run the page is on
   function runParams(extra) {
-    const r = G.route.current;
+    const r = G.route.current || G.route.parse();
     return qs({ run_id: r.runId, project: r.project, ...extra });
   }
 
@@ -161,12 +161,12 @@
       }
       return getJSON(`/api/agent-transcript?${runParams({ task_id: taskId, dispatch })}`);
     },
-    file(taskId, path) {
+    file(taskId, path, source) {
       if (G.ARCHIVE) {
         const byTask = (G.ARCHIVE.files || {})[taskId] || {};
         return Promise.resolve({ path, content: byTask[path] || "", archived: path in byTask });
       }
-      return getJSON(`/api/file?${runParams({ task_id: taskId, path })}`);
+      return getJSON(`/api/file?${runParams({ task_id: taskId, path, source: source || null })}`);
     },
     nodePanels(nodeId) {
       if (G.ARCHIVE) {
@@ -195,6 +195,36 @@
       }
       return `/api/task-media?${runParams({ task_id: taskId, path: relPath })}`;
     },
+    fileNameOf(relPath) {
+      const parts = String(relPath || "")
+        .replace(/\\/g, "/")
+        .split("/")
+        .filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : "download";
+    },
+    fileDownloadUrl(taskId, relPath, source) {
+      if (!taskId || !relPath) return "";
+      if (G.ARCHIVE) {
+        const media = (G.ARCHIVE.media_data || {})[`${taskId}|${relPath}`];
+        if (media && media.data_uri) return media.data_uri;
+        const byTask = (G.ARCHIVE.files || {})[taskId] || {};
+        return Object.hasOwn(byTask, relPath) ? "#archive-dl" : "";
+      }
+      return `/api/file?${runParams({ task_id: taskId, path: relPath, source: source || null, raw: 1 })}`;
+    },
+    workFileDownloadUrl(relPath) {
+      if (!relPath || G.ARCHIVE) return "";
+      return `/api/file?${runParams({ source: "work", path: relPath, raw: 1 })}`;
+    },
+    patchDownloadUrl(taskId) {
+      if (!taskId || G.ARCHIVE) return "";
+      return `/api/file?${runParams({ task_id: taskId, patch: 1, raw: 1 })}`;
+    },
+    runDocDownloadUrl(docId) {
+      if (!docId) return "";
+      if (G.ARCHIVE) return Object.hasOwn(G.ARCHIVE.run_docs || {}, docId) ? "#archive-doc-dl" : "";
+      return `/api/run-doc?${runParams({ doc: docId, raw: 1 })}`;
+    },
     compare(specs) {
       return getJSON(`/api/compare?${qs({ runs: specs.join(",") })}`);
     },
@@ -205,6 +235,78 @@
       return G.ARCHIVE ? "" : `/api/job-log?${runParams({ task_id: taskId, raw: 1 })}`;
     },
   };
+
+  function fileDownloadLink(taskId, relPath, opts = {}) {
+    const url = api.fileDownloadUrl(taskId, relPath, opts.source);
+    if (!url) return "";
+    const name = api.fileNameOf(relPath);
+    const tip = opts.title || `下载 ${relPath}`;
+    const iconOnly = Boolean(opts.iconOnly);
+    const label = opts.label === undefined ? "下载" : opts.label;
+    const inner = iconOnly ? G.icon("download", 14) : `${G.icon("download", 13)}${G.esc(label)}`;
+    const aria = iconOnly ? ` aria-label="${G.esc(tip)}"` : "";
+    return `<a class="${opts.cls || "btn-ctl"}" href="${G.esc(url)}" download="${G.esc(name)}" data-file-dl="${G.esc(`${taskId}|${relPath}`)}" title="${G.esc(tip)}"${aria}>${inner}</a>`;
+  }
+
+  function triggerBlobDownload(name, text) {
+    const blob = new Blob([String(text ?? "")], { type: "application/octet-stream" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name || "download";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(a.href);
+      a.remove();
+    }, 1000);
+  }
+
+  function onArchiveFileDownload(el, _t, ev) {
+    if (!G.ARCHIVE) return;
+    const href = el.getAttribute("href") || "";
+    if (href.startsWith("data:")) return;
+    ev.preventDefault();
+    const raw = el.getAttribute("data-file-dl") || "";
+    const sep = raw.indexOf("|");
+    if (sep <= 0) return;
+    const taskId = raw.slice(0, sep);
+    const relPath = raw.slice(sep + 1);
+    const byTask = (G.ARCHIVE.files || {})[taskId] || {};
+    if (!Object.hasOwn(byTask, relPath)) return;
+    triggerBlobDownload(api.fileNameOf(relPath), byTask[relPath]);
+  }
+
+  function onArchiveDocDownload(el, _t, ev) {
+    if (!G.ARCHIVE) return;
+    ev.preventDefault();
+    const docId = el.getAttribute("data-doc-dl") || "";
+    const doc = (G.ARCHIVE.run_docs || {})[docId];
+    if (!doc) return;
+    triggerBlobDownload(doc.name || `${docId}.txt`, doc.content || "");
+  }
+
+  // Normalize Markdown panel /api/file download links (injecting active project filter or hiding in offline archive)
+  function resolveMarkdownDownloads(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    const cur = G.route.current || G.route.parse();
+    const project = (cur && cur.project) || (store.run && store.run.project_id) || "";
+    scope.querySelectorAll('.md a[href^="/api/file?"]').forEach((a) => {
+      if (G.ARCHIVE) {
+        a.removeAttribute("href");
+        a.removeAttribute("target");
+        a.classList.add("dim");
+        a.setAttribute("aria-disabled", "true");
+        a.setAttribute("title", "离线归档不支持服务端原始文件直链");
+        return;
+      }
+      const href = a.getAttribute("href") || "";
+      if (project && !/[?&]project=/.test(href)) {
+        a.setAttribute("href", `${href}&project=${encodeURIComponent(project)}`);
+      }
+      a.removeAttribute("target");
+      if (!a.hasAttribute("download")) a.setAttribute("download", "");
+    });
+  }
 
   // Resolve <img data-media-task data-media-path> sources in both live and offline archive modes
   function resolveMediaImages(root) {
@@ -234,8 +336,23 @@
       parent.appendChild(note);
     });
   }
-  G.finishMarkup(resolveMediaImages);
-  G.afterDraw(() => resolveMediaImages(document));
+  G.finishMarkup((root) => {
+    resolveMediaImages(root);
+    resolveMarkdownDownloads(root);
+  });
+  G.afterDraw(() => {
+    resolveMediaImages(document);
+    resolveMarkdownDownloads(document);
+  });
+
+  for (const [selector, action] of [
+    ["[data-file-dl]", onArchiveFileDownload],
+    ["[data-doc-dl]", onArchiveDocDownload],
+  ]) {
+    G.onClick(selector, action);
+  }
+  G.fileDownloadLink = fileDownloadLink;
+  G.resolveMarkdownDownloads = resolveMarkdownDownloads;
 
   // ---------- polling ----------
 

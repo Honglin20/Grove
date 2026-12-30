@@ -126,12 +126,27 @@ def _task_transcripts(task_id: str, detail: Mapping[str, Any]) -> dict[str, dict
     return out
 
 
-def _read_files(run_dir: Path, project_dir: Path, run_id: str, task_id: str, paths: Iterable[str]) -> dict[str, str]:
+def _read_files(
+    run_dir: Path,
+    project_dir: Path,
+    run_id: str,
+    task_id: str,
+    paths: Iterable[str],
+    *,
+    deliverable_paths: frozenset[str] = frozenset(),
+) -> dict[str, str]:
     """The text of these files as a task left them: at most ``ARCHIVE_FILES_PER_TASK``, none too long."""
     out: dict[str, str] = {}
     for rel in list(paths)[:ARCHIVE_FILES_PER_TASK]:
         try:
-            snapshot = read_task_file(run_dir, project_dir, run_id, task_id, rel)
+            snapshot = read_task_file(
+                run_dir,
+                project_dir,
+                run_id,
+                task_id,
+                rel,
+                prefer_task_dir=rel in deliverable_paths,
+            )
         except (OSError, ValueError, KeyError):
             continue
         if len(snapshot["content"]) <= ARCHIVE_FILE_CHARS:
@@ -178,10 +193,11 @@ def build_archive_bundle(
         if transcripts:
             transcripts_by_task[tid] = transcripts
         # Both Git-changed files and task deliverables (deduplicated) stay readable offline
+        deliv_set = frozenset(str(entry["path"]) for entry in detail["deliverables"] if entry.get("exists"))
         changed = list(
             dict.fromkeys(str(entry["path"]) for entry in [*detail["parsed_diff"], *detail["deliverables"]])
         )
-        files = _read_files(run_dir, project_dir, run_id, tid, changed)
+        files = _read_files(run_dir, project_dir, run_id, tid, changed, deliverable_paths=deliv_set)
 
         if files:
             files_by_task[tid] = files
