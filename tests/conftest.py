@@ -38,6 +38,8 @@ def _private_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home.mkdir()
     for var in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(var, str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("GROVE_CODEX_HOST", raising=False)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(_GLOBAL_GITCONFIG) if _GLOBAL_GITCONFIG is not None else os.devnull)
 
 

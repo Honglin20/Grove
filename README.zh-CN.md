@@ -35,6 +35,18 @@ pip install .
 grove install
 ```
 
+**使用 Codex 时**，在 `pip install .` 后明确指定宿主。以下命令二选一。
+
+```bash
+grove install --host codex
+grove install --host codex --scope project --project-dir <目标项目>
+```
+
+第一条在 `CODEX_HOME`（默认 `~/.codex`）安装一次。第二条只配置目标项目，可加 `--method greedy` 预装角色。
+在目标项目中重开 Codex，确认项目信任，在 `/hooks` 审阅 Grove 的三个命令，在 `/mcp` 检查 `grove`。
+使用 `$grove-prepare` 准备基线，使用 `$grove` 选择或续行方法。用 `grove doctor` 检查安装文件。
+Codex 有自己的安装记录和角色清单，与 Claude Code、CAC 共用同一项目时仍然只允许一个进行中的运行。
+
 在目标 Git 项目目录下打开 **Claude Code**（或对应编码智能体）：
 
 1. **`/grove-prepare`** — 交互式初始化：自动探测基线耗时与噪声，与你确认训练预算及时延/精度目标，并生成 `grove.yml`。

@@ -145,8 +145,8 @@ def _is_dynamic_method_role_path(rel_str: str) -> bool:
         len(parts) >= 3
         and parts[-2] == "agents"
         and parts[-1].startswith("grove-")
-        and parts[-1].endswith(".md")
-        and parts[-1] != "grove-waiter.md"
+        and parts[-1].endswith((".md", ".toml"))
+        and parts[-1] not in ("grove-waiter.md", "grove-waiter.toml")
     )
 
 
@@ -291,7 +291,7 @@ def _check_project_host(
     )
 
 
-def _expected_role_files(project_dir: Path) -> list[str]:
+def _expected_role_files(project_dir: Path, host: HostName | None = None) -> list[str]:
     """File names of the role files the project's ``grove.yml`` method compiles to (``[]`` when unknown)."""
     from grove.host.templates import split_agent_frontmatter
     from grove.runtime.loader import load_project_config, parse_method_manifest, resolve_method_dir
@@ -303,10 +303,35 @@ def _expected_role_files(project_dir: Path) -> list[str]:
         for agent_src in manifest.get("agent_files", ()):
             src_path = Path(agent_src)
             parsed = split_agent_frontmatter(src_path.read_text(encoding="utf-8"), fallback_name=src_path.stem)
-            names.append(f"grove-{manifest['name']}-{parsed.role_name}.md")
+            suffix = "toml" if host == HostName.CODEX else "md"
+            names.append(f"grove-{manifest['name']}-{parsed.role_name}.{suffix}")
     except Exception:
         return []
     return sorted(names)
+
+
+def _check_codex_install(receipt_path: Path, project_dir: Path | None, name: str) -> dict[str, Any]:
+    from grove.host.codex import HOOK_EVENTS, codex_home, is_codex_hook
+
+    receipt = _read_json_dict(receipt_path)
+    scope = "project" if project_dir else "user"
+    if _parse_receipt_host(receipt) != HostName.CODEX or receipt.get("scope") != scope:
+        return _result(name, "error", f"Invalid Codex receipt {receipt_path}")
+    if missing := _missing_written_files(project_dir or Path.home(), receipt):
+        return _result(name, "error", f"Codex {scope} installation is missing files: {missing}")
+    directory = project_dir / ".codex" if project_dir else codex_home()
+    hooks = _read_json_dict(directory / "hooks.json").get("hooks")
+    for event in HOOK_EVENTS:
+        groups = hooks.get(event) if isinstance(hooks, dict) else None
+        if not isinstance(groups, list) or not any(
+            is_codex_hook(item, event)
+            for group in groups if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            for item in group["hooks"]
+        ):
+            return _result(name, "error", f"{directory / 'hooks.json'} missing Grove {event}")
+    if name != "host" and (problem := _host_mcp_problem(directory, HostName.CODEX, codex_config=True)):
+        return _result(name, "error", problem)
+    return _result(name, "ok", f"Codex {scope} installation in {directory}. Check trust in /hooks.")
 
 
 def _check_host(project_dir: Path) -> tuple[list[dict[str, Any]], HostName | None, Path | None]:
@@ -328,7 +353,16 @@ def _check_host(project_dir: Path) -> tuple[list[dict[str, Any]], HostName | Non
         checks.append(project_check)
         host = project_host or host
 
-    if user_check is None and project_check is None:
+    for receipt_path, project in (
+        (resolve_grove_home() / "install-codex.json", None),
+        (project_dir / ".grove/install-codex.json", project_dir),
+    ):
+        if receipt_path.is_file():
+            name = "host" if host is None else "codex_user" if project is None else "codex_project"
+            checks.append(_check_codex_install(receipt_path, project, name))
+            host = host or HostName.CODEX
+
+    if not checks:
         checks.append(
             _result(
                 "host",
@@ -339,14 +373,15 @@ def _check_host(project_dir: Path) -> tuple[list[dict[str, Any]], HostName | Non
         )
 
     if (project_dir / "grove.yml").is_file():
-        agents_receipt = _read_json_dict(project_dir / ".grove" / "agents.json")
+        receipt_name = "agents-codex.json" if host == HostName.CODEX else "agents.json"
+        agents_receipt = _read_json_dict(project_dir / ".grove" / receipt_name)
         receipt_host = agents_receipt.get("host")
         cfg_dirname = ""
         if host is None or receipt_host == str(host):
             cfg_dirname = str(agents_receipt.get("agents_dir") or "").replace("\\", "/").removesuffix("/agents")
         if not cfg_dirname:
             cfg_dirname = ".claude" if host in (None, HostName.CLAUDE) else f".{host}"
-        expected = _expected_role_files(project_dir)
+        expected = _expected_role_files(project_dir, host)
         missing = [name for name in expected if not (project_dir / cfg_dirname / "agents" / name).is_file()]
         if expected and missing:
             checks.append(
@@ -388,11 +423,13 @@ _HOST_MCP_FILES: dict[HostName, tuple[str, str, str]] = {
 }
 
 
-def _host_mcp_problem(project_dir: Path, host: HostName | None) -> str | None:
+def _host_mcp_problem(project_dir: Path, host: HostName | None, *, codex_config: bool = False) -> str | None:
     """Why the ``grove`` server entry of the host's MCP file cannot be started, or ``None`` when all is well."""
     if host is None or host not in _HOST_MCP_FILES:
         return None
     rel, table, entry_name = _HOST_MCP_FILES[host]
+    if codex_config:
+        rel = "config.toml"
     path = project_dir / rel
     if not path.is_file():
         return f"{rel} missing for installed host '{host}'"
@@ -406,6 +443,12 @@ def _host_mcp_problem(project_dir: Path, host: HostName | None) -> str | None:
     entry = servers.get("grove") if isinstance(servers, Mapping) else None
     if not isinstance(entry, Mapping) or not entry.get("command"):
         return f"{rel} does not define {entry_name} command"
+    if codex_config:
+        if problem := _mcp_entry_problem(entry):
+            return f"{entry_name} {problem}"
+        env = entry.get("env")
+        if not isinstance(env, dict) or env.get("GROVE_CODEX_HOST") != "1" or entry.get("enabled") is False:
+            return f"{entry_name} is disabled or missing GROVE_CODEX_HOST"
     return None
 
 
@@ -425,6 +468,13 @@ def _check_mcp(
         return _result("mcp", "error", f"Expected MCPServer instance, got {type(srv).__name__}")
 
     ready = f"MCPServer('grove') ready with {len(MCP_TOOL_NAMES)} canonical tools"
+    if installed_host == HostName.CODEX and not project_scope:
+        from grove.host.codex import codex_home
+
+        project = (project_dir / ".grove/install-codex.json").is_file()
+        directory = project_dir / ".codex" if project else codex_home()
+        problem = _host_mcp_problem(directory, HostName.CODEX, codex_config=True)
+        return _result("mcp", "error", problem) if problem else _result("mcp", "ok", f"{ready} ({directory})")
 
     if user_root is not None and (not project_scope) and installed_host in (None, HostName.CLAUDE):
         return _user_level_mcp_result(user_root, ready)

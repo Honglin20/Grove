@@ -493,7 +493,8 @@ class TestManifestPurityAndHostInstall:
             assert "nas_agent" in receipt.method_names
             written_str = "\n".join(receipt.written_files)
             for role in expected_roles:
-                assert f"grove-nas_agent-{role}.md" in written_str
+                suffix = "toml" if host == HostName.CODEX else "md"
+                assert f"grove-nas_agent-{role}.{suffix}" in written_str
 
 
 # ---------------------------------------------------------------------------

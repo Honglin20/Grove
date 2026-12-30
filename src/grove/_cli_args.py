@@ -146,7 +146,7 @@ def cfg_install(p: argparse.ArgumentParser) -> None:
         choices=[INSTALL_SCOPE_USER, INSTALL_SCOPE_PROJECT],
         default=None,
         help=(
-            "user: install once for every project (the default for Claude Code); "
+            "user: install once for every project (the default for Claude Code and Codex); "
             "project: install into --project-dir (the default for the other hosts)"
         ),
     )

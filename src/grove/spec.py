@@ -460,17 +460,29 @@ PROJECT_DIR_ENV: Final[str] = "CLAUDE_PROJECT_DIR"
 def resolve_session_project_dir(explicit: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
     """Project directory of the session that invoked Grove.
 
-    The explicit argument wins, then the host's ``CLAUDE_PROJECT_DIR``, then the working directory.
+    An explicit argument wins. Codex uses its session cwd. Other hosts check
+    ``CLAUDE_PROJECT_DIR`` before falling back to the working directory.
     Claude Code exports that variable to the processes it spawns for a session (hooks, MCP servers),
     which is what lets one user-level installation serve every project without naming any of them.
     """
     if explicit is not None and str(explicit).strip():
         return Path(explicit).expanduser().resolve()
     source = os.environ if env is None else env
+    if source.get("GROVE_CODEX_HOST") == "1":
+        return resolve_codex_project_dir(Path.cwd())
     from_host = source.get(PROJECT_DIR_ENV, "").strip()
     if from_host:
         return Path(from_host).expanduser().resolve()
     return Path.cwd().resolve()
+
+
+def resolve_codex_project_dir(cwd: Path) -> Path:
+    """Locate the session's Grove project without crossing a repository boundary."""
+    here = cwd.resolve()
+    for parent in (here, *here.parents):
+        if (parent / "grove.yml").is_file() or (parent / ".git").exists() or (parent / ".grove/runs").is_dir():
+            return parent
+    return here
 
 
 def parse_hook_stdin(stdin_text: str) -> dict[str, Any]:
@@ -489,12 +501,18 @@ def guard_is_on(project_dir: Path) -> bool:
     return (Path(project_dir) / ".grove" / GUARD_SENTINEL_NAME).is_file()
 
 
-def resolve_hook_project_dir(explicit: Path | None, payload: Mapping[str, Any]) -> Path:
+def resolve_hook_project_dir(
+    explicit: Path | None, payload: Mapping[str, Any], *, host: HostName | str | None = None
+) -> Path:
     """Project directory of a host hook call.
 
     ``resolve_session_project_dir`` first; when that directory holds no ``.grove``, the nearest
     ancestor of the session's current directory (``payload['cwd']``) that does.
     """
+    if host == HostName.CODEX:
+        if explicit is not None:
+            return Path(explicit).resolve()
+        return resolve_codex_project_dir(Path(payload.get("cwd") or Path.cwd()))
     resolved = resolve_session_project_dir(explicit)
     if (resolved / ".grove").exists():
         return resolved

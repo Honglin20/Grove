@@ -6,6 +6,7 @@ into a project."""
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -104,11 +105,15 @@ def install_default_scope(
 def resolve_project_host(project_dir: Path, host: HostName | str | None = None) -> HostName:
     """Pick the host for a project.
 
-    The caller's choice wins, then a project-scope install receipt, then the user-level one (the host
-    the developer installed Grove for), and only then markers and installed binaries.
+    The caller's choice wins, followed by a host-specific MCP launch. Outside
+    Codex, preserve the original receipt precedence when several hosts coexist.
     """
     if host is not None:
         return host if isinstance(host, HostName) else HostName(str(host))
+    # Only the Codex MCP registration sets this. An ambient CODEX_HOME or an
+    # installed CLI must never take over a Claude/CAC session.
+    if os.environ.get("GROVE_CODEX_HOST") == "1":
+        return HostName.CODEX
     for receipt_path in (
         Path(project_dir) / ".grove" / "install.json",
         resolve_grove_home() / "install.json",
@@ -119,6 +124,10 @@ def resolve_project_host(project_dir: Path, host: HostName | str | None = None) 
                 return HostName(recorded)
             except ValueError:
                 continue
+    if not os.environ.get("CLAUDE_PROJECT_DIR"):
+        for root in (Path(project_dir) / ".grove", resolve_grove_home()):
+            if read_json_object(root / "install-codex.json").get("host") == HostName.CODEX:
+                return HostName.CODEX
     return detect_host(project_dir)
 
 

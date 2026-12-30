@@ -3,14 +3,15 @@
 Built strictly on ``mcp.server.mcpserver.MCPServer`` and ``ToolError`` (MCP 2.x standard),
 sharing the exact ``RuntimeEngine`` kernel with ``grove.cli``.
 
-One server entry serves every project: without ``--project-dir`` the project is taken from
-``CLAUDE_PROJECT_DIR``, which Claude Code exports to the servers it spawns for a session.
+One user-level entry serves every project via the Codex session cwd or Claude's
+``CLAUDE_PROJECT_DIR``. A project-level entry pins the project with ``--project-dir``.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
@@ -34,15 +35,25 @@ from grove.spec import (
 
 _T = TypeVar("_T")
 
-_SERVER_INSTRUCTIONS = (
+_SERVER_PREAMBLE = (
     "Grove Spec 3.2 atomic scheduling server. "
     "Before every new run call grove_prepare, show the full proposed configuration and end the turn "
     "for explicit user confirmation before writing grove.yml or calling grove_start. "
-    "Resume an existing run with grove_start(run_id). Drive runs via grove_next + background CLI patrol: "
+    "Resume an existing run with grove_start(run_id). "
+)
+_CODEX_NEXT = (
+    "Use spawn_agent for each dispatch with agent_type=agent_name and message=prompt. "
+    "Wait for workers with the native agent wait tool. Pass exited task IDs to grove_next. "
+    "When only scripts or timers remain call grove_wait, then grove_next. Continue until finished or attention."
+)
+_BACKGROUND_NEXT = (
+    "Drive runs via grove_next + background CLI patrol: "
     "launch dispatched subagents in the background, arm the returned wait_command via Bash with "
     f"run_in_background=true (default patrol window {DEFAULT_WAIT_SECONDS}s, configurable via run.patrol_interval "
     "in grove.yml), and end your turn immediately so the main session stays idle for smooth user chat "
     "(never block the main session on foreground grove_wait). "
+)
+_WORKER_INSTRUCTIONS = (
     "Background worker subagents execute order.md, optionally monitor child processes via grove_watch, "
     "and MUST call grove_done before ending their turn. "
     "Whenever grove_watch returns terminal == false (must_continue == true), "
@@ -107,12 +118,13 @@ def create_mcp_server(
     """Construct the ``MCPServer("grove")`` instance with all Grove tools."""
     resolved_dir = resolve_session_project_dir(project_dir)
     active_engine = engine if engine is not None else RuntimeEngine(resolved_dir)
+    codex = os.environ.get("GROVE_CODEX_HOST") == "1"
 
     server = MCPServer(
         "grove",
         version=PACKAGE_VERSION,
         description=f"Grove v{PACKAGE_VERSION} (Spec {SPEC_VERSION}) domain-agnostic scheduling server",
-        instructions=_SERVER_INSTRUCTIONS,
+        instructions=_SERVER_PREAMBLE + (_CODEX_NEXT + " " if codex else _BACKGROUND_NEXT) + _WORKER_INSTRUCTIONS,
     )
 
     @server.tool(
@@ -162,18 +174,31 @@ def create_mcp_server(
             "machine, launch ready script tasks, claim up to max_parallel agent work orders, and return "
             "{run_id, status, dispatch, spawn_waiter, wait_needed, waiter_alive, patrol_seconds, wait_command?, "
             "headline?, active_summary?, attention?, finished?, instruction}. "
-            "Always follow the returned instruction: launch dispatched tasks in the background, arm wait_command "
-            "via Bash with run_in_background=true when wait_needed and not waiter_alive, and end your turn "
-            "immediately so the main session stays idle for user chat."
+            + (_CODEX_NEXT if codex else (
+                "Always follow the returned instruction: launch dispatched tasks in the background, arm wait_command "
+                "via Bash with run_in_background=true when wait_needed and not waiter_alive, and end your turn "
+                "immediately so the main session stays idle for user chat."
+            ))
         ),
     )
     async def grove_next(
         run_id: str | None = None,
         exited: list[str] | None = None,
     ) -> dict[str, Any]:
-        return await _run_engine_call(
+        result = await _run_engine_call(
             lambda: active_engine.next_step(run_id, exited=tuple(exited or ()))
         )
+        if codex and result.get("status") in ("running", "stalled") and not result.get("attention"):
+            result["instruction"] = _CODEX_NEXT
+            for item in result["dispatch"]:
+                order = (resolved_dir / item["order_path"]).as_posix()
+                reader = "Get-Content -LiteralPath" if os.name == "nt" else "cat"
+                quoted = order.replace("'", "''" if os.name == "nt" else "'\"'\"'")
+                item["prompt"] = (
+                    f"grove-work-order: {order}\nFirst run only: {reader} '{quoted}'\n"
+                    "Execute this order and call grove_done before ending your response."
+                )
+        return result
 
     @server.tool(
         name="grove_done",
@@ -203,7 +228,7 @@ def create_mcp_server(
 
     @server.tool(
         name="grove_wait",
-        description=(
+        description="Wait for a run change. On timeout continue monitoring. On change call grove_next." if codex else (
             "Block zero-token on background script completion, running subagent progress, failure, or stall "
             f"backoff wakeup for run_id (default: run.patrol_interval or {DEFAULT_WAIT_SECONDS}s, up to "
             f"{MAX_WAIT_SECONDS}s per window). Intended for dedicated grove-waiter subagents or fallback hosts "
@@ -217,9 +242,12 @@ def create_mcp_server(
         run_id: str,
         seconds: int | None = None,
     ) -> dict[str, Any]:
-        return await _run_engine_call(
+        result = await _run_engine_call(
             lambda: active_engine.wait_for_change(run_id, seconds=seconds)
         )
+        if codex and not result["terminal"]:
+            result["instruction"] = "Check progress and call grove_wait again until the run changes."
+        return result
 
     @server.tool(
         name="grove_watch",

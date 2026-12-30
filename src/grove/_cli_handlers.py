@@ -11,6 +11,7 @@ from typing import Any
 
 from grove.spec import (
     INSTALL_SCOPE_USER,
+    HostName,
     guard_is_on,
     parse_hook_stdin,
     resolve_hook_project_dir,
@@ -85,6 +86,10 @@ def handle_install(args: argparse.Namespace) -> int:
         payload = receipt.to_dict()
         if args.scope is None and not adapter.supports_user_scope:
             payload["notice"] = f"Host {adapter.host_name} has no user-level installation; installed for this project"
+        if adapter.host_name == HostName.CODEX:
+            payload["notice"] = (
+                "Reopen Codex in the trusted project. Review Grove commands in /hooks before using $grove."
+            )
 
         def _format(d: dict[str, Any]) -> str:
             if d["scope"] == INSTALL_SCOPE_USER:
@@ -379,7 +384,7 @@ def handle_hook(args: argparse.Namespace) -> int:
     event_name = str(args.event).strip()
     if event_name in ("PreToolUse", "Stop", "SubagentStop"):
         payload = parse_hook_stdin(stdin_text)
-        if not guard_is_on(resolve_hook_project_dir(args.project_dir, payload)):
+        if not guard_is_on(resolve_hook_project_dir(args.project_dir, payload, host=args.host)):
             # With no unfinished run in the project there is nothing to guard or keep alive,
             # so exit 0 before importing the rest of Grove.
             return 0
@@ -389,7 +394,7 @@ def handle_hook(args: argparse.Namespace) -> int:
     from grove.host import execute_hook_event
 
     rc, out_str, err_str = execute_hook_event(
-        project_dir=resolve_hook_project_dir(args.project_dir, payload),
+        project_dir=resolve_hook_project_dir(args.project_dir, payload, host=args.host),
         host=args.host,
         event=args.event,
         stdin_text=stdin_text,

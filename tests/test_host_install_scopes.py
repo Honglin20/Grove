@@ -263,7 +263,7 @@ def test_user_scope_retires_the_project_level_hooks_of_the_project_it_runs_in(
     assert len(_user_settings()["hooks"]["PreToolUse"]) == 1
 
 
-@pytest.mark.parametrize("host", ["codex", "opencode", "cac"])
+@pytest.mark.parametrize("host", ["opencode", "cac"])
 def test_hosts_without_a_user_level_installation_stay_project_scoped(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], host: str
 ) -> None:

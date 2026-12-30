@@ -161,7 +161,7 @@ def _seed_prepared_project(proj: Path, dataset_dir: Path, *, pollute_worktree: b
     [
         (HostName.CLAUDE, ".claude"),
         (HostName.CAC, ".cac"),
-        (HostName.CODEX, ".codex"),
+        (HostName.CODEX, ".agents"),
         (HostName.OPENCODE, ".opencode"),
     ],
 )

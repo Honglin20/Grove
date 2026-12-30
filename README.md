@@ -35,6 +35,19 @@ pip install .
 grove install
 ```
 
+**For Codex**, explicitly select the host after `pip install .`. Choose one scope.
+
+```bash
+grove install --host codex
+grove install --host codex --scope project --project-dir <project>
+```
+
+The first command installs once in `CODEX_HOME` (default `~/.codex`). The second configures one project
+and accepts `--method greedy` to preload roles. Reopen Codex in the trusted project, review Grove's
+three commands in `/hooks`, and check `grove` in `/mcp`. Use `$grove-prepare` to calibrate a baseline
+and `$grove` to choose or resume a method. Run `grove doctor` to verify the files. Codex has separate
+installation and role records. A project still has one active run across all hosts.
+
 Open **Claude Code** (or your configured coding agent) inside your target Git repository:
 
 1. **`/grove-prepare`** — Interactive onboarding: probes baseline runtime and noise, aligns with you on training budget & latency targets, and generates `grove.yml`.

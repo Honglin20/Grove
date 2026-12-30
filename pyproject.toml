@@ -12,6 +12,7 @@ dependencies = [
     "markdown-it-py>=4.0",
     "mcp>=2.0",
     "PyYAML>=6.0",
+    "tomlkit>=0.13",
 ]
 
 [project.scripts]

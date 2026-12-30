@@ -308,6 +308,7 @@ def handle_stop_event(
     *,
     project_dir: Path,
     payload: Mapping[str, Any],
+    codex: bool = False,
     load_binding_fn: Callable[[Path, str], dict[str, Any] | None],
     clear_bindings_fn: Callable[..., int],
 ) -> tuple[int, str, str]:
@@ -333,7 +334,10 @@ def handle_stop_event(
     driver = read_driver_session(project_dir)
     driver_sid = str(driver.get("session_id") or "").strip()
     driver_rid = str(driver.get("run_id") or "").strip()
-    if driver_sid and (not driver_rid or driver_rid == run_row.run_id) and session_id and session_id != driver_sid:
+    # A user-level Codex hook must not take over an unrelated Claude or CAC run.
+    driver_matches_run = not driver_rid or driver_rid == run_row.run_id
+    unrelated = driver_sid and driver_matches_run and session_id and session_id != driver_sid
+    if unrelated or (codex and (not driver_sid or not session_id or not driver_matches_run)):
         return (0, "", "")
 
     # Honour explicit yield (e.g. SKILL.md Section 4 agent checkpoint waiting for user to send "继续").
@@ -364,8 +368,14 @@ def handle_stop_event(
     ):
         return (0, "", "")
 
-    if has_disp:
-        return _block_response(
+    if codex:
+        reason = (
+            f"Grove run {run_row.run_id!r} is still {str(run_row.status).upper()}. "
+            "Call grove_next, spawn returned agent_name roles with spawn_agent, then wait for the workers "
+            "or use grove_wait for scripts. Continue until finished or attention."
+        )
+    elif has_disp:
+        reason = (
             f"Grove run {run_row.run_id!r} is still {str(run_row.status).upper()} "
             f"({ready_cnt} ready agent task(s), {pending_cnt} pending event(s)). "
             f"Immediately call grove_next(run_id={run_row.run_id!r}), launch any returned dispatch items in the "
@@ -373,15 +383,17 @@ def handle_stop_event(
             f"(patrol window seconds={patrol_s}; fallback: grove_wait(run_id={run_row.run_id!r}, seconds={patrol_s})), "
             "and then end your turn."
         )
-
-    return _block_response(
-        f"Grove run {run_row.run_id!r} is still {str(run_row.status).upper()} "
-        f"(running_agents={running_cnt}, active_scripts={script_cnt}), and no background patrol process is active. "
-        f"Call grove_next(run_id={run_row.run_id!r}) first if a previous task or patrol just completed, then launch "
-        f"background patrol via Bash(`{wait_cmd}`, run_in_background: true) (patrol window seconds={patrol_s}; "
-        f"fallback: grove_wait(run_id={run_row.run_id!r}, seconds={patrol_s})) and end your turn so the session "
-        "stays idle for user chat."
-    )
+    else:
+        reason = (
+            f"Grove run {run_row.run_id!r} is still {str(run_row.status).upper()} "
+            f"(running_agents={running_cnt}, active_scripts={script_cnt}), and no background patrol process is active. "
+            f"Call grove_next(run_id={run_row.run_id!r}) first if a previous task or patrol just completed, "
+            "then launch "
+            f"background patrol via Bash(`{wait_cmd}`, run_in_background: true) (patrol window seconds={patrol_s}; "
+            f"fallback: grove_wait(run_id={run_row.run_id!r}, seconds={patrol_s})) and end your turn so the session "
+            "stays idle for user chat."
+        )
+    return _block_response(reason)
 
 
 __all__ = [

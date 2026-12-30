@@ -1,17 +1,17 @@
 """What every host adapter shares (``HostAdapter``), and the two scopes an installation has (Spec v3.2 §6):
 
-- ``user`` (Claude Code and CAC): the parts that never change between runs — the skill, the waiter
+- ``user`` (Claude Code and Codex): the parts that never change between runs — the skill, the waiter
   agent, the MCP server entry, permissions and the ``PreToolUse`` hook — are installed once under the
   home directory and serve every project. Nothing in them names a project; the hook and the MCP
-  server locate the project through ``CLAUDE_PROJECT_DIR``.
+  server locate the project through the session's working directory or ``CLAUDE_PROJECT_DIR``.
 - ``project``: the same parts are written into one project.
 
 Role files of a method belong to neither: ``grove.host.registry.refresh_method_agents`` compiles them into the
 project's agents directory on every ``grove_start``, so a project carries exactly the roles of the method it is
 running and nothing from earlier methods.
 
-Edits are merge-only, every file Grove modifies gets a one-time ``.bak``, and the Markdown body of
-``methods/<name>/agents/<role>.md`` is kept byte for byte; only the YAML frontmatter is compiled."""
+Shared configuration edits are merge-only with a one-time ``.bak``. Adapters preserve each role's
+Markdown body when translating metadata into the host format."""
 
 from __future__ import annotations
 
@@ -41,6 +41,9 @@ class HostAdapter(ABC):
     config_dirname: str = ".claude"
     background_dispatch_param: str = "run_in_background"
     supports_user_scope: bool = False
+    install_default_shim: bool = True
+    install_receipt_name: str = "install.json"
+    agents_receipt_name: str = "agents.json"
     # Files Grove merges into but leaves visible to ``git status``: they belong to the project.
     shared_config_files: tuple[str, ...] = ()
 
@@ -100,14 +103,12 @@ class HostAdapter(ABC):
 
         agents_dir = resolved_proj / self.config_dirname / "agents"
         agents_rel = agents_dir.relative_to(resolved_proj).as_posix()
-        receipt_path = resolved_proj / ".grove" / "agents.json"
+        receipt_path = resolved_proj / ".grove" / self.agents_receipt_name
         previous = read_json_object(receipt_path)
         previous_files = previous.get("files")
         previous_files = previous_files if isinstance(previous_files, Mapping) else {}
-        previous_dir = previous.get("agents_dir")
-        previous_agents_dir = (
-            resolved_proj / str(previous_dir) if isinstance(previous_dir, str) and previous_dir else agents_dir
-        )
+        if previous.get("agents_dir") != agents_rel:
+            previous_files = {}
 
         changed = False
         keep = {name for name, _ in compiled}
@@ -115,7 +116,7 @@ class HostAdapter(ABC):
             # The receipt is Grove's own record, yet never let an edited entry point outside the agents directory.
             if "/" in stale_name or "\\" in stale_name or stale_name in (".", ".."):
                 continue
-            stale_path = previous_agents_dir / stale_name
+            stale_path = agents_dir / stale_name
             if stale_path.is_file():
                 stale_path.unlink()
                 changed = True
@@ -151,7 +152,7 @@ class HostAdapter(ABC):
             host=self.host_name,
             agents_dir=agents_dir,
             files=tuple(sorted(keep)),
-            agents=tuple(name.removesuffix(".md") for name, _ in compiled),
+            agents=tuple(Path(name).stem for name, _ in compiled),
             changed=changed,
         )
 
@@ -263,7 +264,8 @@ class HostAdapter(ABC):
         written: list[str] = []
         backups: list[str] = []
 
-        install_cli_shim(resolved_proj, written)
+        if self.install_default_shim:
+            install_cli_shim(resolved_proj, written)
         self.install_host_files(
             resolved_proj,
             manifests,
@@ -286,7 +288,7 @@ class HostAdapter(ABC):
 
         return self.write_install_receipt(
             resolved_proj,
-            receipt_path=resolved_proj / ".grove" / "install.json",
+            receipt_path=resolved_proj / ".grove" / self.install_receipt_name,
             written=written,
             backups=backups,
             method_names=[str(m["name"]) for m in manifests],

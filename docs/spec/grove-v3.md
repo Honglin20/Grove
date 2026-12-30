@@ -489,19 +489,21 @@ tools: [read, write, edit, bash, glob, grep]
 
 | 作用域 | 装到哪里 | 写什么 |
 |---|---|---|
-| `user` | 用户主目录。Claude Code 的默认值，目前也只有它支持 | 不随方法变的部分：`~/.claude/skills/grove/SKILL.md`、`~/.claude/agents/grove-waiter.md`、`~/.claude/settings.json`（权限白名单、一条 `PreToolUse` Hook）、`~/.claude.json` 的 `mcpServers.grove`。都不带项目路径：Hook 和 MCP 服务从 `CLAUDE_PROJECT_DIR` 取项目目录（`grove mcp --project-dir` 优先于它）。收据在 `$GROVE_HOME/install.json` |
+| `user` | Claude Code 和 Codex 默认使用 | 安装两个技能、等待角色、MCP 和钩子。Claude Code 使用 `CLAUDE_PROJECT_DIR` 定位项目，收据在 `$GROVE_HOME/install.json`。Codex 从会话工作目录定位项目，收据在 `$GROVE_HOME/install-codex.json` |
 | `project` | 一个项目。其余宿主的默认值 | 上面这些写到项目里（`.claude/`、`.mcp.json`），MCP 条目带 `--project-dir`；另外装方法的角色文件和 `.grove/bin/grove` 命令行垫片。收据在 `<项目>/.grove/install.json` |
 
 用户级安装之后，方法的角色文件由 `grove_prepare` 和 `grove_start` 刷新进项目（§5.7），所以 `--method` 只对 `--scope project` 有意义。在某个项目里执行用户级安装时，会顺带移除该项目 `.claude/settings.json` 里 Grove 的 Hook：用户级那一条已经覆盖它，留着只会让同一个 Hook 跑两遍。
 
-无论哪个作用域，安装方法角色时**保持 Markdown 正文原样不动，仅由宿主适配器编译 YAML Frontmatter 并合并宿主权限配置**：
+安装方法角色时，宿主适配器保留角色正文，按宿主格式编译元数据。Codex 将正文存为 TOML 的 `developer_instructions`。
 
 | 宿主 | 落点目录 | Frontmatter 与工具名编译 | 后台派发与免弹窗权限预配置 |
 |---|---|---|---|
 | **Claude Code** | 用户级：`~/.claude/{skills,agents,settings.json}` + `~/.claude.json`；项目级：`.claude/{skills,agents,settings.json}` + `.mcp.json` | `grove-<method>-<role>.md`；自动追加 `mcp__grove__grove_done`、`mcp__grove__grove_watch` | `run_in_background: true`；合并 `permissions.allow: ["mcp__grove__*", "Skill(grove)", "Agent(grove-*)"]`（防止后台子代理因无法弹窗授权被静默拒权）；项目级安装另外把 `grove` 加进 `enabledMcpjsonServers`。不写 `enableAllProjectMcpServers`：那个开关会批准所有项目的所有 MCP 服务，不是 Grove 该动的 |
 | **CAC** | 项目级：`.cac/{skills,agents,settings.json}` + `.mcp.json` | 与 Claude Code 同构；因 CAC 无内置 `Monitor` 工具，子代理监控子进程统一走自动注入的 `mcp__grove__grove_watch` | `run_in_background: true`；同样合并 `.cac/settings.json` 免弹窗白名单与 `PreToolUse` Hook。用户级的目录布局没有在真实安装上核实过，所以不提供 |
 | **OpenCode** | `.opencode/{skills,agents,plugins}` + `opencode.json` | 编译 `mode: subagent`、小写工具映射表及 `grove_grove_done`、`grove_grove_watch` | `background: true`（注入 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`） |
-| **Codex CLI** | `.codex/` + `config.toml` + `.grove/bin/grove` | 编译 Codex 子代理配置与 MCP `grove` 服务；同时就绪 CLI 垫片兜底 | 支持原生 MCP 调用及 `.grove/bin/grove done / watch` 命令行等价调用 |
+| **Codex CLI** | 用户级 `$CODEX_HOME`（默认 `~/.codex`），项目级 `.codex/` 和 `.agents/skills/` | 在 `config.toml` 合并 `mcp_servers.grove`，在 `hooks.json` 合并 `PreToolUse`、`Stop`、`SubagentStop`。项目角色写入 `.codex/agents/grove-<method>-<role>.toml` | 用 `spawn_agent` 和原生等待工具派工、回收。只有脚本或计时器时用 `grove_wait`。新钩子须在 `/hooks` 审阅 |
+
+在多宿主机器上用 `grove install --host codex`，只装一个项目时加 `--scope project`。两种作用域选一种。项目级配置需要受信任的项目。安装器不写信任记录。Codex 的 MCP 进程通过自己的 `GROVE_CODEX_HOST=1` 选择适配器，项目级收据和角色清单分别为 `.grove/install-codex.json` 和 `.grove/agents-codex.json`。重开 Codex 后用 `$grove-prepare`、`$grove`。子代理用派工消息中的单条 `cat` 或 `Get-Content` 命令读取工单，钩子按 `agent_id` 绑定任务并检查后续工具调用。不同宿主仍共用同一项目的运行状态。
 
 安装铁律：**只合并、不覆盖**。修改已有的配置文件之前先备份成 `.bak`；`.bak` 已经存在就不动它，留在那里的是用户装 Grove 之前的版本。用户级的 `~/.claude.json`、`~/.claude/settings.json` 读不出合法 JSON 时拒绝安装，而不是用一份只有 Grove 键的文件去替换。写入的路径和备份记进收据（`install.json`）；项目级安装写进项目的文件和备份登记到 `.git/info/exclude`。没有卸载命令，要撤掉安装得按收据手动删除，或从 `.bak` 恢复。
 
@@ -557,7 +559,7 @@ Web 界面的完整规范以 **[docs/web/](../web/README.md)**（[pages.md](../w
 
 **安装与宿主**
 
-10. 用户级安装只有 Claude Code。CAC 的用户级目录布局没有在真实安装上核实；Codex、OpenCode 两个适配器都没有在真实宿主上跑过。三者只提供项目级安装。
+10. Claude Code 和 Codex 支持用户级安装。CAC、OpenCode 只提供项目级安装。
 11. 没有卸载命令。
 12. Claude Code 2.1.333 的无头实测中，新角色到第三轮才可用。准备和确认分轮后仍需检查宿主是否已识别角色（§5.7）。
 

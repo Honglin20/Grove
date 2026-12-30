@@ -1559,7 +1559,8 @@ class TestHostInstallation:
 
         receipt = install_host(proj, host=host_name, method_ref="greedy")
         assert receipt.host.value == host_name
-        assert (proj / ".grove" / "install.json").is_file()
+        receipt_name = "install-codex.json" if host_name == "codex" else "install.json"
+        assert (proj / ".grove" / receipt_name).is_file()
 
         if host_name in ("claude", "cac"):
             dot_dir = ".claude" if host_name == "claude" else ".cac"

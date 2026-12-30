@@ -471,6 +471,11 @@ def _handle_pre_tool_use(
 
     # 2. Enforce Layer-1 GuardProtocol.check_tool_access for bound subagents
     if task is None:
+        role = str(payload.get("agent_type") or "")
+        if host == HostName.CODEX and role.startswith("grove-") and role != "grove-waiter":
+            return _deny_tool_response(
+                tool_name, "Read the active order.md first using just the literal shell command in the dispatch."
+            )
         return (0, "", "")
     return _guard_verdict(resolved_proj, task, tool_name, tool_input, guard)
 
@@ -496,9 +501,14 @@ def execute_hook_event(
         return (0, "", "")
 
     payload = parse_hook_stdin(stdin_text)
-    resolved_proj = resolve_hook_project_dir(project_dir, payload)
+    resolved_proj = resolve_hook_project_dir(project_dir, payload, host=host)
     if not guard_is_on(resolved_proj):
         return (0, "", "")
+
+    if host == HostName.CODEX and event_name == "PreToolUse":
+        from grove.host._codex_tools import normalize_codex_tool
+
+        payload = normalize_codex_tool(payload, resolved_proj)
 
     if event_name == "Stop":
         from grove.host._stop_hooks import handle_stop_event
@@ -506,6 +516,7 @@ def execute_hook_event(
         return handle_stop_event(
             project_dir=resolved_proj,
             payload=payload,
+            codex=host == HostName.CODEX,
             load_binding_fn=load_hook_binding,
             clear_bindings_fn=clear_hook_bindings,
         )
