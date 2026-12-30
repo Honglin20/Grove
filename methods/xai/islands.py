@@ -84,18 +84,26 @@ def needs_assignment_refill(state: Mapping[str, Any]) -> tuple[bool, str]:
     return False, ""
 
 
+def _busy_git_parents(state: Mapping[str, Any]) -> set[str]:
+    return {
+        str(c.get("git_parent"))
+        for c in state["candidates"].values()
+        if c.get("stage") in _ACTIVE_STAGES and c.get("git_parent")
+    }
+
+
 def _eligible_deepen_parents(
     state: Mapping[str, Any], direction_id: str, *, reconsider: bool = False
 ) -> list[dict[str, Any]]:
     """Only an explicit critic argument can reopen a low-priority or exhausted parent."""
     max_streak = int(state["cfg"]["max_deepen_streak"])
     cands = direction_candidates(state, direction_id)
-    busy = {c.get("git_parent") for c in state["candidates"].values() if c.get("stage") in _ACTIVE_STAGES}
+    busy = _busy_git_parents(state)
     return [
         c
         for c in cands
         if c.get("stage") == "done"
-        and c.get("is_pure_whitebox") is True
+        and (c.get("is_pure_whitebox") is True or c.get("is_stepping_stone") is True)
         and scoring.is_num(c.get("raw_metric"))
         and c["id"] not in busy
         and (
@@ -158,13 +166,13 @@ def hypothesis_key(text: str) -> str:
 
 
 def enqueue(state: dict[str, Any], recommendations: list[Any], *, source: str) -> int:
-    """Admit one-shot hypotheses. A named parent or partner is never silently substituted."""
+    """Admit one-shot hypotheses across pure white-box nodes, stepping stones, and cross-direction fusion."""
     known = {
         hypothesis_key(item.get("hypothesis", ""))
         for item in [*state["recommendations"], *state["candidates"].values()]
     }
     active = {d["id"] for d in active_directions(state)}
-    done = {c["id"]: c for c in st.evaluated_whitebox_cands(state)}
+    parentable = {c["id"]: c for c in st.evaluated_parentable_cands(state)}
     additions = []
     for item in recommendations:
         if not isinstance(item, Mapping):
@@ -175,13 +183,13 @@ def enqueue(state: dict[str, Any], recommendations: list[Any], *, source: str) -
             continue
         parent = str(item.get("parent_id") or "")
         partners = item.get("inspired_by", [])
-        if parent and parent != "M000" and (parent not in done or done[parent]["direction_id"] != did):
+        if parent and parent != "M000" and parent not in parentable:
             continue
         if not isinstance(partners, list) or any(
-            not isinstance(pid, str) or pid not in done or done[pid]["direction_id"] == did for pid in partners
+            not isinstance(pid, str) or pid not in parentable or pid == parent for pid in partners
         ):
             continue
-        if partners and parent not in done:
+        if partners and parent not in parentable:
             continue
         known.add(hypothesis_key(text))
         additions.append(
@@ -206,6 +214,22 @@ def enqueue(state: dict[str, Any], recommendations: list[Any], *, source: str) -
     return len(additions)
 
 
+def _order_parent_ready(
+    item: Mapping[str, Any],
+    *,
+    forced: bool,
+    eligible: set[str],
+    reconsider: set[str],
+    cross_eligible: set[str],
+) -> bool:
+    pid = item["parent_id"]
+    if pid in ("", "M000") or pid in eligible:
+        return True
+    if item.get("continue_reason") and (pid in reconsider or pid in cross_eligible):
+        return True
+    return not forced and pid in cross_eligible
+
+
 def _direction_plan(
     state: Mapping[str, Any], direction: Mapping[str, Any], rng: random.Random
 ) -> dict[str, Any] | None:
@@ -216,15 +240,21 @@ def _direction_plan(
     pool = [] if forced else _eligible_deepen_parents(state, did)
     eligible = {c["id"] for c in pool}
     reconsider = {c["id"] for c in _eligible_deepen_parents(state, did, reconsider=True)}
+    busy = _busy_git_parents(state)
+    cross_eligible = {
+        c["id"] for c in st.evaluated_parentable_cands(state) if c.get("direction_id") != did and c["id"] not in busy
+    }
     order = next(
         (
             item
             for item in state["recommendations"]
             if item["direction_id"] == did
-            and (
-                item["parent_id"] in ("", "M000")
-                or item["parent_id"] in eligible
-                or (item.get("continue_reason") and item["parent_id"] in reconsider)
+            and _order_parent_ready(
+                item,
+                forced=forced,
+                eligible=eligible,
+                reconsider=reconsider,
+                cross_eligible=cross_eligible,
             )
         ),
         None,
@@ -234,8 +264,9 @@ def _direction_plan(
     parent = order["parent_id"]
     partners = order["inspired_by"]
     if not parent and pool:
+        stepping = [c for c in pool if c.get("is_stepping_stone") and not c.get("deepen_children")]
         promising = [c for c in pool if c.get("is_micro_tweak") and not c.get("deepen_children")]
-        parent = _pick_boltzmann_parent(state, promising or pool, rng)["id"]
+        parent = _pick_boltzmann_parent(state, stepping or promising or pool, rng)["id"]
     parent = parent or "M000"
     avoid = []
     if parent == "M000":
@@ -292,7 +323,11 @@ def direction_leaderboard(state: Mapping[str, Any]) -> list[dict[str, Any]]:
         if not d:
             continue
         cands = direction_candidates(state, did)
-        done = [c for c in cands if c.get("stage") == "done" and scoring.is_num(c.get("raw_metric"))]
+        done = [
+            c
+            for c in cands
+            if c.get("stage") == "done" and c.get("is_pure_whitebox") is True and scoring.is_num(c.get("raw_metric"))
+        ]
         best_c = max(done, key=lambda c: scoring.orient(float(c["raw_metric"]), m_dir)) if done else None
         best_raw = float(best_c["raw_metric"]) if best_c else None
         best_db = scoring.to_db(best_raw, m_scale) if best_raw is not None else None
@@ -315,6 +350,7 @@ def direction_leaderboard(state: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "short": d["short"],
                 "family": d["family"],
                 "epistemology": d.get("epistemology", "open_literature"),
+                "inspired_refs": list(d.get("inspired_refs") or ()),
                 "status": d["status"],
                 "retire_reason": d.get("retire_reason", ""),
                 "proposed_n": len(cands),

@@ -55,17 +55,17 @@ inputs:
     enum: ["gated", "always", "off"]
     default: "gated"
     description: >-
-      防先验锚定策略：gated（默认推荐）令半数方向完全屏蔽 references 仅从代码与 train 张量第一性原理推导，
-      仅在开放文献方向或陷入瓶颈跳框（paradigm_leap）时按实测残差症状联合开放 WebSearch 查阅方法论透镜；
-      off 完全禁用内置 references；always 全程开放查阅
+      正交防趋同与定向参考路由策略：gated（默认推荐）保留零先验第一性原理方向以保障最大搜索广度，同时允许
+      scout 与 critic 按正交方向生态位定向指派对应的内置方法论透镜（inspired_refs，含权重逆向、逐模块蒸馏与残差级联手册）
+      并结合开放 WebSearch；off 完全禁用内置 references；always 全方向开放查阅
   target_metric:
     type: number
     default: 0.0
-    description: 可选：提前达标收尾的主指标阈值（默认 0.0 表示不设上限，持续探索逼近理论精度极限）
+    description: 可选：提前达标收尾的主指标阈值（默认 0.0 表示不设上限，以 M000 为跳板持续冲刺更高精度极限）
   require_beat_baseline:
     type: boolean
     default: true
-    description: 收尾验收时是否要求纯白盒冠军必须优于参考神经网络基线 M000
+    description: 收尾验收时是否要求 100% 纯白盒冠军必须优于参考神经网络跳板 M000（目标精度高于基线时保持 true）
   num_directions:
     type: integer
     default: 4

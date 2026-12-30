@@ -192,9 +192,9 @@ def test_xai_manifest_purity_references_and_host_compilation() -> None:
                     violations.append(f"{py_path.name}:{node.lineno} forbidden from-import {node.module}")
     assert not violations, "\n".join(violations)
 
-    # Verify all 5 references files carry anti-anchoring banner
+    # Verify all 6 references files carry anti-anchoring banner
     ref_files = sorted((XAI_DIR / "references").glob("*.md"))
-    assert len(ref_files) == 5
+    assert len(ref_files) == 6
     for rf in ref_files:
         txt = rf.read_text(encoding="utf-8")
         assert "ANTI-ANCHORING" in txt, rf.name
@@ -1171,3 +1171,149 @@ def test_scout_registered_commands_are_scoped_to_the_entrypoint(tmp_path):
         with pytest.raises(ValueError, match="Test"):
             route(["python", str(tmp_path / "score.py"), *opts])
 
+
+def test_structured_operators_stepping_stones_ensembling_and_targeted_refs(tmp_path: Path) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=2)
+    flow._init_workspace(ctx)
+    method = flow.Xai()
+    state = ctx.state
+    state["contract"] = {
+        "eval_cmd": ["$GROVE_PYTHON", "evaluate.py", "--split", "{split}"],
+        "split_eval_cmds": {},
+        "trial_cmd": ["$GROVE_PYTHON", "evaluate.py", "--split", "valid"],
+        "trial_split": "valid",
+        "train_cmd": ["$GROVE_PYTHON", "evaluate.py", "--split", "train"],
+        "primary_metric": "nmse",
+        "primary_direction": "min",
+        "metric_scale": "linear_nmse",
+        "editable_paths": ["model.py"],
+        "fixed_paths": ["evaluate.py"],
+        "hidden_test_paths": [],
+    }
+    state["candidates"]["M000"].update(stage="done", raw_metric=0.05, valid_metric=0.05, test_metric=0.05)
+
+    # 1. Scout & Critic briefs expose the full 00..05 reference lens catalog including 05 reverse-engineering manual
+    s_brief = flow.briefs.scout_brief(ctx)
+    assert "05_reverse_engineering_distillation_and_boosting.md" in s_brief
+    assert "Archetype II" in s_brief
+
+    # 2. Structured white-box operators (shape+count and knot values) validate & render cleanly
+    struct_verdict = {
+        "ok": True,
+        "reason": "Verified Train KLT subspace basis and 4-knot Padé/spline shrinkage",
+        "is_micro_tweak": False,
+        "allow_deepen": True,
+        "equation_summary": "h = Psi_KLT g_spline(Psi_KLT^H y)",
+        "mechanisms": ["KLT subspace", "Spline shrinkage"],
+        "physical_constants": [
+            {"name": "psi_klt", "shape": [32, 8], "count": 2, "meaning": "Top-8 Train delay KLT basis + shrinkage"},
+            {"name": "gamma_knots", "values": [0.1, 0.5, 1.5, 4.0], "meaning": "4-knot SNR shrinkage curve"},
+            {"name": "eta_boost", "value": 0.65, "meaning": "Out-of-fold residual boost step"},
+        ],
+        "checklist": dict.fromkeys(flow.st.CHECKLIST, True),
+    }
+    parsed = flow.st.verification_result(struct_verdict)
+    assert parsed["is_pure_whitebox"] is True and parsed["is_stepping_stone"] is False
+    assert parsed["n_white_params"] == 2 + 4 + 1
+
+    # 3. Progressive grey-to-white stepping stone: evaluated & deepen-able, NEVER crowned pure white-box champion!
+    first_wave = method._schedule_explorers(ctx)
+    c1 = state["candidates"][first_wave[0].meta["cand"]]
+    c1.update(stage="verifying", code_task="task-c1", head_commit="abc111", verification_retries=0)
+    bad_step = dict(struct_verdict, is_stepping_stone=True, remaining_blackbox="")
+    bad_step["checklist"] = {**struct_verdict["checklist"], "pure_whitebox": False}
+    with pytest.raises(ValueError, match="stepping stones"):
+        flow.st.verification_result(bad_step)
+
+    good_step = dict(bad_step, remaining_blackbox="Stage-2 post-filter Conv block")
+    (tmp_path / "verification.json").write_text(json.dumps(good_step), encoding="utf-8")
+    method._handle_verifier(
+        ctx,
+        TaskDone(
+            TaskView(
+                id="v1",
+                name="verifier",
+                kind="agent",
+                status="done",
+                dir=tmp_path,
+                meta={"cand": c1["id"], "code_task": "task-c1"},
+            )
+        ),
+    )
+    assert c1["stage"] == "ready_eval"
+    assert c1["is_pure_whitebox"] is False and c1["is_stepping_stone"] is True
+    # Simulate an ultra-low raw metric on the stepping stone: it still MUST NOT become pure white-box champion!
+    c1.update(
+        stage="done",
+        eval_seq=1,
+        raw_metric=0.0001,
+        valid_metric=0.0001,
+        test_metric=0.0001,
+        train_metric=0.0001,
+    )
+    assert flow.st.best_whitebox_cand(state) is None
+    assert flow.st.authoritative_champion_cand(state) is None
+    node_cards = flow.panels.build_node_panels(state, c1["id"])
+    _, issues = PanelValidator().validate_panels(node_cards)
+    assert not issues, issues
+    assert any("渐进跳板" in json.dumps(card, ensure_ascii=False) for card in node_cards)
+
+    # Mark remaining wave-1 candidates done as pure white-box elites in D01 and D02
+    c2 = state["candidates"][first_wave[1].meta["cand"]]
+    c2.update(head_commit="def222", derivation_path="/tmp/c2_deriv.md")
+    _mark_done(c2, valid=0.02, test=0.022)
+    for extra in first_wave[2:]:
+        ce = state["candidates"][extra.meta["cand"]]
+        ce.update(head_commit=f"commit-{ce['id']}", derivation_path=f"/tmp/{ce['id']}.md")
+        _mark_done(ce, valid=0.03, test=0.032)
+
+    # 4. Critic mints a targeted-lens Ensemble/Boosting direction D03 rooted on cross-direction elite c2 + partner!
+    d3_id = flow._add_direction(
+        state,
+        {
+            "title": "多白盒精度加权集成与残差级联",
+            "short": "多白盒级联",
+            "family": "whitebox_ensemble_boosting",
+            "hypothesis": "Initial clean-slate ensemble baseline",
+            "inspired_refs": ["05_reverse_engineering_distillation_and_boosting.md"],
+        },
+    )
+    assert state["directions"][d3_id]["epistemology"] == "open_literature"
+    # Clear pre-queued scout recommendations so we test Critic's targeted dispatch directly:
+    # (a) child deepen on stepping-stone c1 in D01; (b) cross-direction synthesis/ensemble on c2 in D03!
+    state["recommendations"].clear()
+    added = flow.islands.enqueue(
+        state,
+        [
+            {
+                "direction_id": c1["direction_id"],
+                "parent_id": c1["id"],
+                "hypothesis": "Replace remaining Stage-2 post-filter Conv block with closed-form Padé Wiener filter",
+                "reason": "Complete 100% white-boxing from stepping stone",
+            },
+            {
+                "direction_id": d3_id,
+                "parent_id": c2["id"],
+                "inspired_by": [first_wave[2].meta["cand"]],
+                "hypothesis": "Out-of-fold SNR-gated ensemble of C002 and C003 plus Y_train boundary residual booster",
+                "reason": "Surpass M000 via complementary white-box fusion + residual stage",
+            },
+        ],
+        source="critic",
+    )
+    assert added == 2
+    dispatched = method._schedule_explorers(ctx)
+    by_dir = {t.meta["direction"]: t for t in dispatched}
+    assert by_dir[c1["direction_id"]].workdir["from"] == "task:task-c1"
+    assert "Stage-2 post-filter Conv block" in by_dir[c1["direction_id"]].brief
+
+    syn_task = by_dir[d3_id]
+    assert syn_task.meta["mode"] == "synthesis"
+    assert syn_task.workdir["from"] == f"task:{c2['code_task']}"
+    assert "05_reverse_engineering_distillation_and_boosting.md" in syn_task.brief
+    assert f"commit-{first_wave[2].meta['cand']}" in syn_task.brief
+    assert "ALL INTERPRETABLE COMBINATION MODES ARE ENCOURAGED" in syn_task.brief
+
+    # 5. Generic bounded metric significance check (e.g. Accuracy 0.90 -> 0.92 is significant!)
+    assert flow.scoring.is_significant_gain(0.92, 0.90, direction="max", scale="generic", min_gain_db=0.15) is True
+    assert flow.scoring.is_significant_gain(0.9001, 0.90, direction="max", scale="generic", min_gain_db=0.15) is False

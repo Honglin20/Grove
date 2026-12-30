@@ -45,9 +45,9 @@ Explorer 工单直接给出 `grove_watch` 的参数。每次改动后用 `run_ev
 
 系统记录每轮实测值、历史最佳和可编辑文件快照。可用工单里的 `--restore-best C001` 主动恢复当前工单的最佳版本，未评测的修改需先处理。返修另开一段试验记录。Web 总览按节点显示试验进度，节点页显示实测和历史最佳两条曲线、改动与依据。只统计通过该入口执行的试验，私有 Train 探针不计数。正式排名只使用独立复测结果。
 
-## 推荐与跨方向融合
+## 推荐、多白盒集成与渐进式去黑盒
 
-以下是 `review_decision.json` 中的示例。`C007` 是 D02 已测且空闲的节点，`C004` 是另一方向的已测白盒候选。调度器从 C007 的快照派单，C004 只作融合参考。
+以下是 `review_decision.json` 中的示例。`C007` 是已测且空闲的白盒精英节点（可来自本方向或跨方向全局最强候选），`C004` 是互补的已测白盒候选。调度器从 `C007` 的快照派单，并在工单中附带 `C004` 的精确提交哈希以便构建**多白盒精度加权集成、分段门控融合、多级残差级联（Residual Boosting）**或内部算子融合。
 
 ```json
 {
@@ -56,22 +56,24 @@ Explorer 工单直接给出 `grove_watch` 的参数。每次改动后用 `run_ev
       "direction_id": "D02",
       "parent_id": "C007",
       "inspired_by": ["C004"],
-      "hypothesis": "把 C004 蒸馏出的非线性校准项并入 C007 的子空间求解，验证边缘残差是否下降。",
-      "reason": "Train 边缘位置的误差方差更高。"
+      "hypothesis": "在 Train 上用折外残差标定 C007 与 C004 的信噪比门控加权融合并叠加二阶边缘残差修正项，冲击超越 M000 的目标精度。",
+      "reason": "两方案在边界与内部子载波上的误差互补。"
     }
   ]
 }
 ```
 
-省略 `parent_id` 时由调度器选择可用父节点。跨方向融合由 Critic 显式指定父节点与 `inspired_by`。指定 `M000` 可从头建树。同义标签用 `"mechanism_aliases": {"旧称": "统一名称"}` 表示，后续随时可以提出新机理。
+省略 `parent_id` 时由调度器选择可用父节点。跨方向或同方向互补融合/残差级联均可由 Critic 显式指定 `parent_id` 与 `inspired_by`。指定 `M000` 可从头建树。同义标签用 `"mechanism_aliases": {"旧称": "统一名称"}` 表示，后续随时可以提出新机理。
 
 `allow_deepen` 是 Verifier 的投入建议。合法候选照常评测和排名。反对继续的建议会结合相对父节点的正式 Valid 增益复核。连续停滞、收益低或已达到常规子节点数 `max_deepen_streak` 时，默认从 M000 换机理。若有新证据，Critic 可以在推荐中点名已测父节点，并写出 `continue_reason` 继续一次。可反复提出，但须遵守父节点独占、全局候选预算和用户收尾指令。
 
-允许有明确数学/符号/规则解释的算子（如 `torch.fft`、`torch.linalg.solve`、显式公式、分段/规则逻辑）和无权重的 `nn.Module` 接口。允许在开发期读取分析 `M000` 权重或在 Train 上蒸馏/拟合 `M000` 输出；禁止在最终推理代码中暗藏黑盒神经网络推理、推理期调用 `M000` 权重、无解释的黑盒稠密权重连乘或经验查表、篡改评测，以及探测隐藏数据。verifier 做语义审查。对必须禁止写入的文件，请同时配置 `run.workspace.protected_paths`。
+- **高表达力结构化白盒算子**：除闭式解析算子（`torch.fft`、`torch.linalg.solve`）与标量常数外，允许在 `Train` 上提取具有明确数学/统计含义的结构化显式算子（如经验协方差收缩 Wiener 矩阵、SVD/KLT 正交基底、1D/2D 样条与有理曲线 GAM、显式分段规则与决策树、多白盒集成与残差级联），可在 `physical_constants` 中按 `shape` + `count`（有效自由度）或 `values` 登记。
+- **渐进式逐模块白盒化（Stepping Stones）**：面对复杂多模块 `M000` 时，允许中间节点先将部分子模块替换为白盒算子并显式声明 `"is_stepping_stone": true` 与 `"remaining_blackbox"`，经评测验证精度后再由子节点逐步剥离剩余黑盒模块；**仅 `100% pure_whitebox`（零黑盒层、零 `M000` 权重调用）的候选才能进入纯白盒冠军榜与最终验收交付**。
+- 严禁把未经机理化简的黑盒多层神经网络权重直接硬编码进 NumPy 伪装白盒、篡改评测或探测隐藏数据。对必须禁止写入的文件，请同时配置 `run.workspace.protected_paths`。
 
 ## 数据、评测与产物
 
-- **Train** 用于数据探测、`M000` 权重逆向与输出模仿/蒸馏、残差分析和显式常数标定。`gated` 模式下，第一性原理方向从仓库、训练数据与 `M000` 权重/输出直接出发，开放文献方向和跳框任务可结合 WebSearch 与 `references/`。`off` 禁用内置参考资料。
+- **Train** 用于数据探测、`M000` 权重逆向与逐模块蒸馏、真实标签 $Y_{\text{train}}$ 重定标与残差级联、以及显式常数/基底标定（**以 `M000` 为参考跳板而非精度天花板**）。`gated` 模式下保留零先验第一性原理方向，并由 `Scout` 与 `Critic` 按四大正交范式象限为各方向定向路由专属 `inspired_refs` 透镜（含 `05_reverse_engineering_distillation_and_boosting.md` 逆向蒸馏与残差超越手册）与 WebSearch，防止参考资料增多后各方向趋同。`off` 禁用内置参考资料。
 - **Valid** 用于选父、方向排名与停滞统计。**Test** 用于最终排名与相对 M000 的结论。三集汇总分数在搜索期间可见，原始 Valid、Test 数据不得用于探测、蒸馏或标定。由于 Test 分数参与了诊断和最终选优，报告应披露这一点。
 - `scripts/run_eval.py` 是唯一的子进程脚本。支持一次返回三集的 `eval_cmd`、含 `{split}` 的命令或 `split_eval_cmds`。缺少任一集会报错。若使用一次返回三集的接口，Scout 还需提供独立的 `trial_cmd`，例如 `["$GROVE_PYTHON", "evaluate.py", "--valid-only"]`。也可显式配置 `trial_split: train_holdout`、专用 `trial_cmd` 和 `trial_notes`，固定留出一部分 Train 并从标定中排除。无安全单集命令时须补全契约，禁止回退到三集。基线固定实测。子进程默认 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`，保留显式设置。
 - `panels.py` 用实测分数和独立审核结果生成独占整行的三集历史最优演化轨迹、泛化对比、方向归因、历轮 Critic 审视档案和单根多方向白盒演化树。
