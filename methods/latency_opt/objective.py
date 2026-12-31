@@ -26,9 +26,10 @@ def meets_quality(state: dict, row: dict, stage: str) -> bool:
     return value <= base if state["direction"] == "min" else value >= base
 
 
-def frontier(state: dict) -> list[str]:
-    """All formally measured solutions. Ties on both metrics remain distinct solutions."""
-    rows = [r for r in state["candidates"].values() if "formal" in r]
+def frontier(state: dict, incoming: dict) -> list[str]:
+    """Formal scores are immutable. Dominated points can never return to the front."""
+    rows = [state["candidates"][cid] for cid in state["front"]]
+    rows.append(incoming)
     sign = 1 if state["direction"] == "max" else -1
     best = -math.inf
     ids = []
@@ -50,7 +51,7 @@ def record(state: dict, row: dict, stage: str, reading: dict, reduction: float) 
     row[stage] = reading
     cid = row["id"]
     if stage == "formal":
-        state["front"] = frontier(state)
+        state["front"] = frontier(state, row)
         if not meets_quality(state, row, stage):
             row["status"] = "below"
         elif state["best"] and reading["latency"] >= state["best"]["latency"]:

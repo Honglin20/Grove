@@ -36,6 +36,11 @@ def _with_speedup(panel: dict, baseline: float) -> dict:
     return panel
 
 
+def _open(s: dict) -> bool:
+    """Work can still move: the run is not closing, or its pipeline has not drained yet."""
+    return s["closing"] is None or any((s["exploring"], s["measuring"], s["queue"], s["reviewing"], s["questions"]))
+
+
 def _stats(ctx: ContextProtocol) -> dict:
     s = ctx.state
     best = s["best"]
@@ -70,6 +75,19 @@ def _stats(ctx: ContextProtocol) -> dict:
         )
         if s["target"] is not None:
             items.append({"id": "target", "caption": f"目标 {metric}", "value": s["target"], "pin": True})
+        if _open(s):
+            # Coding, timing and review run side by side; these show the pipeline while it is alive.
+            review = {"id": "review", "caption": "独立复盘", "value": "进行中" if s["reviewing"] else "空闲"}
+            if s["questions"]:
+                review["compare"] = f"{len(s['questions'])} 个问题排队"
+            items.extend(
+                [
+                    {"id": "exploring", "caption": "编码中", "value": len(s["exploring"])},
+                    {"id": "waiting", "caption": "排队待测", "value": len(s["queue"])},
+                    {"id": "measuring", "caption": "正在计时", "value": s["measuring"] or "空闲"},
+                    review,
+                ]
+            )
     return _panel("stats", "stats", "优化进度", items=items)
 
 
@@ -145,6 +163,7 @@ def _node(ctx: ContextProtocol, row: dict, visible: set[str]) -> dict:
         "lane": "research",
         "gen": row["gen"],
         "parent": row["parent"] if row["parent"] in visible else None,
+        "insp": [cid for cid in row.get("sources", []) if cid in visible],
         "state": node_state,
         "summary": row.get("error") or row.get("summary") or _STATUS[status],
         "ref": {"meta": {"cand": row["id"]}},
@@ -181,7 +200,7 @@ def _table(ctx: ContextProtocol, ordered: list[dict], front: set[str], *, pareto
         rows.append(
             [
                 r["id"],
-                r["parent"],
+                " · ".join([r["parent"], *r.get("sources", [])]) if r["parent"] else None,
                 _STATUS[r["status"]],
                 first.get("accuracy"),
                 first.get("latency"),
@@ -198,7 +217,7 @@ def _table(ctx: ContextProtocol, ordered: list[dict], front: set[str], *, pareto
         "帕累托前沿解" if pareto else "全部候选与复测记录",
         columns=[
             "候选",
-            "来源",
+            "起点与参考",
             "状态",
             ctx.inputs["accuracy_metric"],
             ctx.inputs["latency_metric"],
@@ -212,6 +231,36 @@ def _table(ctx: ContextProtocol, ordered: list[dict], front: set[str], *, pareto
         row_nodes=[r["id"] for r in ordered],
         direction_col=4,
         direction="min",
+    )
+
+
+def _branches(rows: dict) -> dict:
+    """Count each candidate once along its primary ancestry, including pending work."""
+    branches: dict[str, list[dict]] = {}
+    for row in reversed(rows.values()):
+        if row["parent"]:
+            branches.setdefault(row.get("branch", row["id"]), []).append(row)
+    groups = []
+    # The most recently extended branches fit on a single chart.
+    for branch, family in list(branches.items())[:8]:
+        best = min((r["latency"] for r in family if "latency" in r), default=None)
+        groups.append(
+            {
+                "label": branch,
+                "node": branch,
+                "values": [len(family), max(r["gen"] for r in family)],
+                "caption": f"{rows['M000']['latency'] / best:.3g}×" if best else "—",
+            }
+        )
+    title = f"探索广度与深度 · 共 {len(branches)} 条主分支"
+    if len(groups) < len(branches):
+        title += f" · 最近扩展的 {len(groups)} 条"
+    return _panel(
+        "branches",
+        "grouped",
+        title + " · 标注最佳复测加速比",
+        series=[{"label": "候选数"}, {"label": "最深代数"}],
+        groups=groups,
     )
 
 
@@ -237,7 +286,19 @@ def panels(ctx: ContextProtocol) -> list[dict]:
     if front:
         output.append(_with_speedup(_scatter(ctx, ordered, front), rows["M000"]["formal"]["latency"]))
         output.append(_table(ctx, [rows[cid] for cid in s["front"] if cid in visible], front, pareto=True))
+    if len(rows) > 1:
+        output.append(_branches(rows))
     output.append(_table(ctx, ordered, front, pareto=False))
+    if s["journal"]:
+        output.append(
+            _panel(
+                "journal",
+                "table",
+                "研究发现与复盘记录",
+                columns=["来源", "类型", "课题或问题", "发现与建议"],
+                rows=s["journal"][: -_LIMIT - 1 : -1],
+            )
+        )
     if len(visible) < len(rows):
         for panel in output[1:]:
             panel["title"] += "（节选）"

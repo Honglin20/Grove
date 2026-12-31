@@ -51,7 +51,7 @@ inputs:
   max_concurrent_explorers:
     type: integer
     default: 4
-    description: 在途候选容量，包含等待正式评测的候选
+    description: 同时编码的 Explorer 数。已交稿、排队或评测中的候选不占用编码名额。
   max_candidates:
     type: integer
     default: 0
