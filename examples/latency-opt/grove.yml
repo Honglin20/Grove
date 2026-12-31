@@ -1,0 +1,14 @@
+method: latency_opt
+run:
+  max_parallel: 4
+  workspace:
+    protected_paths: [evaluate.py]
+inputs:
+  goal: "降低去噪函数 predict(x) 的单次 CPU 时延。输入输出均为同形状的 NumPy 数组。"
+  baseline: algorithm.py
+  references: [reference.py]
+  accuracy_metric: mse
+  accuracy_direction: min
+  latency_metric: latency_us
+  max_concurrent_explorers: 2
+  max_candidates: 0

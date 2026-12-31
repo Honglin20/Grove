@@ -49,6 +49,7 @@ FORBIDDEN_METHOD_NAMES: frozenset[str] = frozenset(
         "atlas",
         "blockfit",
         "simbridge",
+        "latency_opt",
     }
 )
 

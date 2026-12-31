@@ -86,6 +86,7 @@ inputs:
 
 ## Documentation
 
+- [Latency optimization](methods/latency_opt/README.md) lets agents explore any implementation while holding baseline quality fixed. Try the [NumPy example](examples/latency-opt/).
 - **Runnable Examples** — Self-contained demo projects in [`examples/`](examples/).
 - **Architecture & Custom Method SDK** — [Grove v3.2 Specification](docs/spec/grove-v3.md).
 - **Method Design Principles** — [Minimal Scripts, Agent Autonomy & Agent-Loop Construction](docs/spec/method-design-principles.md).

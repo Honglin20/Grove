@@ -89,6 +89,7 @@ class TestWheelCarriesTheMethods:
             "evotrias",
             "genesis_nas",
             "greedy",
+            "latency_opt",
             "mcts",
             "nas_agent",
             "simbridge",
