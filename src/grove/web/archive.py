@@ -7,7 +7,9 @@ from __future__ import annotations
 import html
 import json
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -42,6 +44,11 @@ ARCHIVE_TRANSCRIPT_BYTES: Final[int] = 1_500_000
 ARCHIVE_FILE_CHARS: Final[int] = 120_000
 
 ARCHIVE_FILES_PER_TASK: Final[int] = 16
+
+# How many tasks are read at once while the page is built. Most of the time of a task is spent waiting for git
+# (one process for its diff and one per file it changed), during which the interpreter is free for the next
+# task: a 101-task run reads its tasks in 2 s instead of 8.
+ARCHIVE_READ_WORKERS: Final[int] = 8
 
 # What the archive's home row carries of the run: the columns of the home table
 _HOME_ROW_KEYS: tuple[str, ...] = (
@@ -154,6 +161,37 @@ def _read_files(
     return out
 
 
+@dataclass(frozen=True)
+class _TaskReading:
+    """What one task gave the archive, in the order the page reads it back."""
+
+    task_id: str
+    detail: dict[str, Any]
+    transcripts: dict[str, dict[str, Any]]
+    files: dict[str, str]
+
+
+def _task_reading(run_dir: Path, project_dir: Path, run_id: str, task: Mapping[str, Any]) -> _TaskReading:
+    """Everything the archive reads of one task: its detail with its whole log, the conversation of its agent
+    dispatches, and the files it changed or delivered."""
+    tid = str(task["task_id"])
+    detail = build_task_detail(run_dir, project_dir, run_id, tid)
+    log = _log_reading(read_full_task_log(run_dir, tid))
+    if log is not None:
+        detail["log_full"] = log
+    # Both Git-changed files and task deliverables (deduplicated) stay readable offline
+    deliv_set = frozenset(str(entry["path"]) for entry in detail["deliverables"] if entry.get("exists"))
+    changed = list(
+        dict.fromkeys(str(entry["path"]) for entry in [*detail["parsed_diff"], *detail["deliverables"]])
+    )
+    return _TaskReading(
+        tid,
+        detail,
+        _task_transcripts(tid, detail),
+        _read_files(run_dir, project_dir, run_id, tid, changed, deliverable_paths=deliv_set),
+    )
+
+
 def build_archive_bundle(
     run_dir: Path,
     *,
@@ -161,12 +199,15 @@ def build_archive_bundle(
     project_id: str | None = None,
     chart_width: int = ARCHIVE_CHART_UNITS,
     chart_half_width: int = ARCHIVE_HALF_UNITS,
+    progress: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(run payload, everything the offline page reads)`` for one run.
 
     Reads each task's detail, its diff and the files it changed or delivered, the conversation of every agent
     dispatch whose transcript is on file, and the documents the run was started from, so the offline page
-    answers what the live one does.
+    answers what the live one does. The tasks are read ``ARCHIVE_READ_WORKERS`` at a time, all of them alike;
+    ``progress(done, total)`` is told as each one is read. Whatever the order they finish in, the bundle is the
+    one the tasks give in their own order.
     """
     run_dir = Path(run_dir).resolve()
     run_payload = build_run_payload(
@@ -178,29 +219,35 @@ def build_archive_bundle(
     )
     project_dir, run_id = Path(run_payload["project_dir"]), str(run_payload["run_id"])
 
+    tasks = run_payload["all_tasks"]
+    if progress is not None:
+        progress(0, len(tasks))
+    readings: list[_TaskReading | None] = [None] * len(tasks)
+    with ThreadPoolExecutor(max_workers=min(ARCHIVE_READ_WORKERS, max(len(tasks), 1))) as pool:
+        futures = [pool.submit(_task_reading, run_dir, project_dir, run_id, task) for task in tasks]
+        place_of = {future: index for index, future in enumerate(futures)}
+        try:
+            for done, future in enumerate(as_completed(futures), 1):
+                readings[place_of[future]] = future.result()
+                if progress is not None:
+                    progress(done, len(futures))
+        except BaseException:
+            # One task that cannot be read fails the page, as it would one read at a time; the rest is not started
+            for other in futures:
+                other.cancel()
+            raise
+
     tasks_detail: dict[str, Any] = {}
     files_by_task: dict[str, dict[str, str]] = {}
     # The conversation of every agent dispatch whose transcript can be found, so the archive shows it offline
     transcripts_by_task: dict[str, dict[str, Any]] = {}
-    for task in run_payload["all_tasks"]:
-        tid = str(task["task_id"])
-        detail = build_task_detail(run_dir, project_dir, run_id, tid)
-        log = _log_reading(read_full_task_log(run_dir, tid))
-        if log is not None:
-            detail["log_full"] = log
-        tasks_detail[tid] = detail
-        transcripts = _task_transcripts(tid, detail)
-        if transcripts:
-            transcripts_by_task[tid] = transcripts
-        # Both Git-changed files and task deliverables (deduplicated) stay readable offline
-        deliv_set = frozenset(str(entry["path"]) for entry in detail["deliverables"] if entry.get("exists"))
-        changed = list(
-            dict.fromkeys(str(entry["path"]) for entry in [*detail["parsed_diff"], *detail["deliverables"]])
-        )
-        files = _read_files(run_dir, project_dir, run_id, tid, changed, deliverable_paths=deliv_set)
-
-        if files:
-            files_by_task[tid] = files
+    for reading in readings:
+        assert reading is not None  # every future was waited for above
+        tasks_detail[reading.task_id] = reading.detail
+        if reading.transcripts:
+            transcripts_by_task[reading.task_id] = reading.transcripts
+        if reading.files:
+            files_by_task[reading.task_id] = reading.files
 
     # What the run was started from, as the goal view reads it (``/api/run-doc`` live): the page cannot ask
     # for it while it is offline
@@ -272,6 +319,7 @@ __all__ = [
     "ARCHIVE_FILE_CHARS",
     "ARCHIVE_HALF_UNITS",
     "ARCHIVE_LOG_LINES",
+    "ARCHIVE_READ_WORKERS",
     "ARCHIVE_TRANSCRIPT_BYTES",
     "JS_DIR",
     "VENDOR_DIR",

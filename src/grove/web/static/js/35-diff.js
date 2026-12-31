@@ -153,7 +153,7 @@
     if (opening.fileOnly && opening.current) return fullFilePane(taskId, opening.current);
     if (!files.length) {
       const singleFile = d.kind === "agent" && (d.deliverables || []).some((x) => x.exists);
-      return `<div class="state state-in-card">${icon("file", 32)}<h2>没有代码改动</h2><p>${singleFile ? "单文件模式不产生 Git 差异，这一步的改动就是交付文件，在任务页的「交付文件」里可以点开看全文。" : "这个任务没有留下改动。"}</p></div>`;
+      return `<div class="state state-in-card">${icon("file", 32)}<h2>没有代码改动</h2><p>${singleFile ? "单文件模式不产生 Git 差异，这一步的改动就是它交付的文件，在所属节点的「主要交付件」里可以预览和下载。" : "这个任务没有留下改动。"}</p></div>`;
     }
     const shown = opening.showAll ? files : files.filter((f) => f.path === opening.current);
     if (!shown.length) return `<div class="state state-in-card">${icon("file", 32)}<h2>选一个文件</h2></div>`;
@@ -236,19 +236,6 @@
 
   // ---------- clicks on the diff ----------
 
-  // A file a task delivered, read in full. The address changes once the file has been read, and only if the
-  // page is still the one the click was made on: a click's result must not land on a page opened since
-  async function openDeliveredFile(el) {
-    const relPath = el.getAttribute("data-open-file");
-    const taskId = route.current.taskId;
-    const clickedOn = store.loadSeq;
-    if (relPath && taskId) {
-      await ensureFullFile(taskId, relPath, clickedOn, "deliverable");
-      if (store.loadSeq === clickedOn)
-        detail.openView({ view: "diff", diff: relPath, file: "1", full: null, mode: null, dispatch: null });
-    }
-  }
-
   function openDiff(el) {
     const taskId = el.getAttribute("data-open-diff");
     const fileHint = el.getAttribute("data-diff-file");
@@ -316,7 +303,6 @@
   }
 
   for (const [selector, action] of [
-    ["[data-open-file]", openDeliveredFile],
     ["[data-open-diff]", openDiff],
     ["[data-select-diff-file]", selectDiffFile],
     ["[data-diff-mode]", setDiffMode],

@@ -14,7 +14,6 @@
     chip,
     fmtDuration,
     fmtDateTimeSeconds,
-    fmtBytes,
     fmtNum,
     fmtScore,
     fmtShortDuration,
@@ -352,28 +351,13 @@
       </button>`;
   }
 
-  // The files the task promised; one that is there opens in full and can be downloaded directly
-  function deliverablesList(taskId, deliverables) {
-    if (!deliverables.length) return '<div class="sec-empty">这个任务没有约定交付文件。</div>';
-    return `<div class="file-list">${deliverables
-      .map((d) =>
-        d.exists
-          ? fileRow(
-              d.path,
-              esc(fmtBytes(d.size_bytes)),
-              `data-open-file="${esc(d.path)}"`,
-              "",
-              G.fileDownloadLink(taskId, d.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" }),
-            )
-          : `<div class="file-row is-missing" title="${esc(d.path)}"><span class="file-ic">${icon("file", 14)}</span><span class="file-name" title="${esc(d.path)}">${esc(d.path)}</span><span class="file-meta neg">没有生成</span></div>`,
-      )
-      .join("")}</div>`;
-  }
-
-  // The files the task changed, each with how much was added and removed; one opens its diff or downloads whole
-  function changedFilesList(d, deliverables) {
+  // The files the task changed, each with how much was added and removed; one opens its diff or downloads whole.
+  // A file is saved under the node the page was opened from (when the address says so) and the task's own id.
+  // The files the task delivered are not listed here: they are read and downloaded on the page of their node
+  function changedFilesList(d) {
     const changed = d.changed_files || [];
     const hint = d.apply_command ? `<div class="sec-empty mono">${esc(d.apply_command)}</div>` : "";
+    const name = (path) => G.nodeFileName(route.current.get("node"), d.task_id, path);
     if (changed.length)
       return `<div class="file-list">${changed
         .map((f) =>
@@ -382,12 +366,12 @@
             `<span class="add-num">+${esc(f.additions)}</span> <span class="del-num">−${esc(f.deletions)}</span>`,
             `data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}"`,
             "",
-            G.fileDownloadLink(d.task_id, f.path, { cls: "btn-ctl nd-act-btn" }),
+            G.fileDownloadLink(d.task_id, f.path, { cls: "btn-ctl nd-act-btn", name: name(f.path) }),
           ),
         )
         .join("")}</div>${hint}`;
-    const single = d.kind === "agent" && deliverables.some((x) => x.exists);
-    return `<div class="sec-empty">${single ? "单文件模式没有 Git 差异：这一步的改动就是上面的交付文件。" : "没有记录到代码改动。"}</div>${hint}`;
+    const single = d.kind === "agent" && (d.deliverables || []).some((x) => x.exists);
+    return `<div class="sec-empty">${single ? "单文件模式没有 Git 差异：这一步的改动就是它交付的文件，在所属节点的「主要交付件」里可以预览和下载。" : "没有记录到代码改动。"}</div>${hint}`;
   }
 
   // The last lines of a script's log; 0-stdout pure JSON scripts show command + output.json KV table
@@ -403,28 +387,24 @@
   const part = (title, count, body, extra = "") =>
     `<div class="page-sec"><div class="page-sec-t">${title}<span class="sec-n">${count}</span>${extra}</div>${body}</div>`;
 
-  // What there is to read: the entries that open the reading view, then the task's files, then its log
+  // What there is to read: the entries that open the reading view, then the task's changed files, then its log
   function readingCard(d) {
     const items = detail.readItems(d);
-    const deliverables = d.deliverables || [];
     const changed = d.changed_files || [];
-    const files = deliverables.length
-      ? part("交付文件", `${deliverables.length} 个`, deliverablesList(d.task_id, deliverables))
-      : "";
     const patchUrl = changed.length ? G.api.patchDownloadUrl(d.task_id) : "";
     const patchDl = patchUrl
       ? `<a class="btn-ctl nd-act" href="${esc(patchUrl)}" download="${esc(`${d.task_id}.patch`)}" title="下载 Git 差异补丁">${icon("download", 13)}下载补丁</a>`
       : "";
     const diff =
       d.kind === "agent"
-        ? part("改动文件", changed.length ? `${changed.length} 个` : "", changedFilesList(d, deliverables), patchDl)
+        ? part("改动文件", changed.length ? `${changed.length} 个` : "", changedFilesList(d), patchDl)
         : "";
     const entries = items.length
       ? `<div class="entry-list">${items.map((it) => entryCard(d, it)).join("")}</div>`
       : '<div class="sec-empty">这个任务没有留下可以读的东西。</div>';
     return `<section class="card" data-key="task-reading">
         <div class="card-h"><h2 class="card-title">可以读的</h2></div>
-        <div class="page-secs">${entries}${files}${diff}${d.kind === "script" ? logBox(d) : ""}</div>
+        <div class="page-secs">${entries}${diff}${d.kind === "script" ? logBox(d) : ""}</div>
       </section>`;
   }
 

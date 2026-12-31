@@ -130,7 +130,12 @@ class ProjectRegistryReader:
             self._job_logs[str(run_dir)] = tuple(sorted(set(logs)))
 
     def run_stamp(
-        self, run_dir: Path, *, with_jobs: bool = True, plans: tuple[int, int, int] | None = None
+        self,
+        run_dir: Path,
+        *,
+        with_jobs: bool = True,
+        plans: tuple[int, int, int] | None = None,
+        empty_wal_is_none: bool = False,
     ) -> tuple[Any, ...]:
         """What a run's payload is read from, as file stamps: the database and its write-ahead log, the panels,
         the baseline, the ``plan.md`` files that name tree nodes, and (``with_jobs``) the logs of the running
@@ -138,10 +143,17 @@ class ProjectRegistryReader:
 
         ``plans`` is that stamp of the ``plan.md`` files as read a moment ago in the same answer: the task
         directories are then not walked a second time.
+
+        ``empty_wal_is_none``: a write-ahead log with nothing in it counts as no log. Reading the database (a
+        run's archive, a task's page) opens it and leaves an empty log behind; whoever compares the stamp across
+        its own reads, as the archive's build does, must not take that for the run having changed.
         """
+        wal = file_stamp(run_dir / "grove.db-wal")
+        if empty_wal_is_none and wal[1] == 0:
+            wal = (0, 0)
         base = (
             file_stamp(run_dir / "grove.db"),
-            file_stamp(run_dir / "grove.db-wal"),
+            wal,
             file_stamp(run_dir / "views.json"),
             file_stamp(run_dir / BASELINE_FILE),
             file_stamp(run_dir / PATTERNS_FILE),

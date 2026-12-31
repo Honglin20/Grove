@@ -202,12 +202,9 @@
     if (ARCHIVE) {
       return `<span class="chip" data-tone="neutral"><i class="dot"></i>离线归档</span><span class="top-time">生成于 ${esc(fmtDateTime(ARCHIVE.generated_at))}</span>${themeButton()}`;
     }
-    const archive = run
-      ? `<a class="btn-ctl" href="${esc(api.archiveUrl(run.run_id, route.current.project))}" download data-archive-link title="把这次运行存成一个可以离线打开的网页">${icon("download", 15)}下载归档</a>`
-      : "";
     return `${offlineNotice()}
       <button type="button" class="switch" role="switch" aria-checked="${ui.autoRefresh}" data-toggle-refresh title="每 4 秒读取一次最新状态"><span class="sw" aria-hidden="true"></span>自动刷新</button>
-      ${archive}
+      ${run && G.archive ? G.archive.control(run) : ""}
       ${themeButton()}`;
   }
 

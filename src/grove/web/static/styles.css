@@ -58,6 +58,12 @@ button{font-family:inherit;color:inherit}
 .btn:hover,.btn-ctl:hover{border-color:var(--dim);background:var(--surface-2);color:var(--ink);text-decoration:none}
 .btn.on,.btn-ctl.on{background:var(--accent-16);border-color:var(--accent-45);color:var(--ink);font-weight:600}
 .btn:disabled,.btn-ctl:disabled{opacity:.5;cursor:not-allowed}
+/* A control that waits for the daemon: a spinner, and along its lower edge how far along the work is */
+.btn-ctl.is-busy,.btn-ctl.is-busy:disabled{position:relative;overflow:hidden;opacity:1;cursor:progress;color:var(--ink)}
+.btn-ctl.is-busy .spin{flex:none;width:12px;height:12px;border:2px solid var(--accent-45);border-top-color:transparent;border-radius:50%;animation:ctl-spin .8s linear infinite}
+.btn-ctl.is-busy .ctl-bar{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--line-2)}
+.btn-ctl.is-busy .ctl-bar i{display:block;height:100%;background:var(--accent);transition:width .3s ease}
+@keyframes ctl-spin{to{transform:rotate(360deg)}}
 .btn-ic{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--dim);cursor:pointer}
 .btn-ic:hover{background:var(--surface-2);color:var(--ink)}
 .btn-ic:disabled{opacity:.35;cursor:default;background:none}
@@ -421,7 +427,6 @@ dl.kv-elapsed{padding:0}
 .de-s{flex:1 0 100%;font:var(--fs-12)/1.4 var(--font-mono);color:var(--dim)}
 .de-go{display:inline-flex;align-items:center;gap:4px;flex:none;margin-left:auto;font-size:13px;font-weight:600;color:var(--accent-ink)}
 .file-list{display:flex;flex-direction:column;gap:4px}
-.rec-file-list{max-height:320px;overflow-y:auto;padding:8px 12px}
 .file-row-wrap{display:flex;align-items:center;gap:6px;min-width:0}
 .file-row{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:5px 8px;border:1px solid transparent;border-radius:8px;background:none;text-align:left;font-size:13px;color:var(--ink-2)}
 .file-row-wrap>.file-row{flex:1 1 auto;width:auto;min-width:0}
@@ -458,6 +463,11 @@ button.file-row:hover{background:var(--surface-2);border-color:var(--line)}
 .nd-file-pill{display:inline-flex;align-items:center;gap:5px;min-height:24px;padding:2px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink-2);font-size:12px;cursor:pointer;max-width:100%}
 .nd-file-pill span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nd-file-pill:hover{border-color:var(--accent-45);background:var(--accent-16);color:var(--ink)}
+/* A file of a node's code change: the pill that opens its diff, and beside it the download of the file as changed */
+.nd-file-group{display:inline-flex;align-items:stretch;max-width:100%}
+.nd-file-group>.nd-file-pill{border-top-right-radius:0;border-bottom-right-radius:0;min-width:0}
+.nd-file-dl{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:26px;padding:0 6px;border:1px solid var(--line);border-left:0;border-radius:0 6px 6px 0;background:var(--surface);color:var(--dim);cursor:pointer}
+.nd-file-dl:hover{border-color:var(--accent-45);background:var(--accent-16);color:var(--ink)}
 .nd-doc-wrap{display:flex;flex-direction:column;gap:4px}
 .nd-doc-btn.on{background:var(--accent-16);border-color:var(--accent-45);color:var(--ink)}
 .nd-doc-from{flex:0 1 auto;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--dim)}

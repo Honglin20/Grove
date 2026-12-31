@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +20,7 @@ from typing import Any
 import pytest
 
 from grove.runtime._contracts import WebExporterProtocol
+from grove.web.archive import build_archive_bundle
 from grove.web.export import WebExporter
 from grove.web.files import open_db_readonly
 from grove.web.server import create_server
@@ -832,8 +834,204 @@ class TestReadOnlySqliteAndMultiProjectServer:
             srv.shutdown()
             srv.server_close()
 
-    def test_file_patch_work_and_run_doc_download_endpoints(
+    def test_archive_is_built_once_however_many_ask_and_kept_while_the_run_does_not_change(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Five who ask for a run's archive at once wait for one build. Asked again while the run is as it was,
+        the page built before is sent; a run that changed since is read again."""
+        from grove.web import archives
+
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
+        proj = tmp_path / "delta_proj"
+        run_dir = proj / ".grove" / "runs" / "r-delta"
+        _init_sqlite_run_db(run_dir / "grove.db", run_id="r-delta", project_dir=proj, status="finished")
+        builds: list[int] = []
+        read_bundle = archives.build_archive_bundle
+
+        def slow_bundle(*args: Any, **kwargs: Any) -> Any:
+            builds.append(1)
+            time.sleep(0.3)
+            return read_bundle(*args, **kwargs)
+
+        monkeypatch.setattr(archives, "build_archive_bundle", slow_bundle)
+        srv = create_server(project_dir=proj, host="127.0.0.1", port=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        pages: list[bytes] = []
+
+        def ask() -> None:
+            with urllib.request.urlopen(f"{srv.url}/api/archive?run_id=r-delta", timeout=15.0) as resp:
+                assert resp.status == 200
+                pages.append(resp.read())
+
+        def status() -> dict[str, Any]:
+            with urllib.request.urlopen(f"{srv.url}/api/archive-build?run_id=r-delta", timeout=5.0) as resp:
+                return json.load(resp)
+
+        try:
+            askers = [threading.Thread(target=ask) for _ in range(5)]
+            for asker in askers:
+                asker.start()
+            for asker in askers:
+                asker.join(timeout=15.0)
+            assert len(pages) == 5
+            assert len(set(pages)) == 1
+            assert len(builds) == 1
+
+            # The build is told of: that it is done, how many tasks it read, how big the page is
+            done = status()
+            assert done["state"] == "ready"
+            assert done["run_id"] == "r-delta"
+            assert done["done"] == done["total"] >= 1
+            assert done["bytes"] == len(pages[0])
+
+            # Asked for again, the run as it was: the page built before
+            ask()
+            assert len(builds) == 1
+            assert pages[-1] == pages[0]
+
+            # A file of the run changed since: read again
+            (run_dir / "views.json").write_text("{}", encoding="utf-8")
+            ask()
+            assert len(builds) == 2
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_archive_build_says_how_far_along_it_is_and_is_started_by_whoever_asks_first(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``/api/archive-build`` answers at once: the build under way, then how many of the run's tasks are read,
+        then that the page is there. Many who ask meanwhile start no second build."""
+        from grove.web import archives
+
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
+        proj = tmp_path / "epsilon_proj"
+        run_dir = proj / ".grove" / "runs" / "r-epsilon"
+        _init_sqlite_run_db(run_dir / "grove.db", run_id="r-epsilon", project_dir=proj, status="finished")
+        read_bundle = archives.build_archive_bundle
+        builds: list[int] = []
+
+        def slow_bundle(*args: Any, **kwargs: Any) -> Any:
+            builds.append(1)
+            time.sleep(0.5)
+            return read_bundle(*args, **kwargs)
+
+        monkeypatch.setattr(archives, "build_archive_bundle", slow_bundle)
+        srv = create_server(project_dir=proj, host="127.0.0.1", port=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def status() -> dict[str, Any]:
+            with urllib.request.urlopen(f"{srv.url}/api/archive-build?run_id=r-epsilon", timeout=5.0) as resp:
+                return json.load(resp)
+
+        try:
+            # The page asks first: the build starts with that ask, and the first answer already says so
+            first = status()
+            assert first["state"] == "building"
+            assert first["elapsed"] >= 0.0
+            assert srv.archive_builds.building() >= 1
+            waiter = threading.Thread(target=status)
+            waiter.start()
+            under_way = [status() for _ in range(4)]
+            waiter.join(timeout=10.0)
+            assert all(asked["state"] == "building" and asked["run_id"] == "r-epsilon" for asked in under_way)
+            # However many asked, one build; once it has read the tasks, it says how many
+            deadline = time.monotonic() + 10.0
+            while status()["state"] == "building":
+                assert time.monotonic() < deadline, "the build did not end"
+                time.sleep(0.05)
+            done = status()
+            assert done["done"] == done["total"] >= 1
+            assert done["bytes"] > 0
+            assert len(builds) == 1
+            assert srv.archive_builds.building() == 0
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_archive_that_cannot_be_built_says_so(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A build that fails is a readable 500 for whoever asks for the download, a failed state for whoever asks
+        how far along it is; the cause is in the daemon's output, and the next ask builds again."""
+        from grove.web import archives
+        from grove.web.server import _INTERNAL_ERROR
+
+        monkeypatch.setenv("GROVE_HOME", str(tmp_path / "grove_home"))
+        proj = tmp_path / "zeta_proj"
+        run_dir = proj / ".grove" / "runs" / "r-zeta"
+        _init_sqlite_run_db(run_dir / "grove.db", run_id="r-zeta", project_dir=proj, status="finished")
+        read_bundle = archives.build_archive_bundle
+        broken = True
+
+        def maybe_broken(*args: Any, **kwargs: Any) -> Any:
+            if broken:
+                raise OSError("the run's files are gone")
+            return read_bundle(*args, **kwargs)
+
+        monkeypatch.setattr(archives, "build_archive_bundle", maybe_broken)
+        srv = create_server(project_dir=proj, host="127.0.0.1", port=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"{srv.url}/api/archive?run_id=r-zeta", timeout=15.0)
+            assert exc_info.value.code == 500
+            body = json.loads(exc_info.value.read().decode("utf-8"))
+            assert body["error"] == _INTERNAL_ERROR
+            assert body["state"] == "failed"
+            with urllib.request.urlopen(f"{srv.url}/api/archive-build?run_id=r-zeta", timeout=5.0) as resp:
+                assert json.load(resp)["state"] == "failed"
+            # The cause went to the daemon's output
+            captured = capsys.readouterr()
+            assert "the run's files are gone" in captured.err
+
+            # Asked again as the page's poll does, it is still the failure that is told: nothing is built again
+            # and again behind the person's back
+            with urllib.request.urlopen(f"{srv.url}/api/archive-build?run_id=r-zeta", timeout=5.0) as resp:
+                assert json.load(resp)["state"] == "failed"
+
+            # The control clicked again asks with a retry: built anew, and this time there is a page
+            broken = False
+            with urllib.request.urlopen(f"{srv.url}/api/archive-build?run_id=r-zeta&retry=1", timeout=15.0) as resp:
+                assert json.load(resp)["state"] in ("building", "ready")
+            with urllib.request.urlopen(f"{srv.url}/api/archive?run_id=r-zeta", timeout=15.0) as resp:
+                assert resp.status == 200
+                assert b"grove-archive-data" in resp.read()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_archive_read_many_tasks_at_a_time_is_the_archive_read_one_at_a_time(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The bundle built with the tasks read at once is the one built one task at a time, task for task; the
+        progress is told from 0 to the number of tasks."""
+        from grove.web import archive
+
+        proj = tmp_path / "eta_proj"
+        run_dir = proj / ".grove" / "runs" / "r-eta"
+        _init_sqlite_run_db(run_dir / "grove.db", run_id="r-eta", project_dir=proj, status="finished")
+
+        def bundle_built() -> str:
+            _, bundle = build_archive_bundle(run_dir)
+            bundle.pop("generated_at")
+            return json.dumps(bundle, ensure_ascii=False, sort_keys=True)
+
+        monkeypatch.setattr(archive, "ARCHIVE_READ_WORKERS", 1)
+        one_at_a_time = bundle_built()
+        monkeypatch.setattr(archive, "ARCHIVE_READ_WORKERS", 8)
+        told: list[tuple[int, int]] = []
+        _, bundle = build_archive_bundle(run_dir, progress=lambda done, total: told.append((done, total)))
+        bundle.pop("generated_at")
+        assert json.dumps(bundle, ensure_ascii=False, sort_keys=True) == one_at_a_time
+        total = len(bundle["run"]["all_tasks"])
+        assert told[0] == (0, total)
+        assert told[-1] == (total, total)
+        assert [done for done, _ in told] == sorted(done for done, _ in told)
+        assert len(told) == total + 1
+
+    def test_file_patch_work_and_run_doc_download_endpoints(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_symlink_privilege: None
     ) -> None:
         """Raw attachment downloads work for task deliverables, Git snapshots, unified patches, shared work files,
         and run input documents while enforcing symlink (403) and path-traversal (400) boundaries."""

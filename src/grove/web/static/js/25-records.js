@@ -3,18 +3,7 @@
    the Events table, and the configuration snapshot. */
 (function (G) {
   "use strict";
-  const {
-    esc,
-    route,
-    icon,
-    chip,
-    fmtBytes,
-    fmtDateTimeSeconds,
-    fmtDuration,
-    fmtScore,
-    fmtShortDuration,
-    STATUS_LABEL,
-  } = G;
+  const { esc, route, icon, chip, fmtDateTimeSeconds, fmtDuration, fmtScore, fmtShortDuration, STATUS_LABEL } = G;
   const views = G.views;
   const shell = G.shell;
   const kit = G.tableKit;
@@ -195,42 +184,6 @@
     return `<section class="card"><div class="card-h"><h2 class="card-title">还没有送到方法的插话</h2></div><ul class="note-list">${notes.map((n) => `<li data-key="n:${esc(n.seq)}"><span class="mono dim">#${esc(n.seq)}</span>${esc(n.text)}</li>`).join("")}</ul></section>`;
   }
 
-  function runDeliverablesCard(run) {
-    const items = [];
-    const sorted = [...(run.all_tasks || [])].sort(
-      (a, b) => Number(b.finished_at || b.created_at || 0) - Number(a.finished_at || a.created_at || 0),
-    );
-    for (const t of sorted) {
-      for (const d of t.deliverables || []) {
-        if (d && d.exists) items.push({ task: t, doc: d });
-      }
-    }
-    if (!items.length) return "";
-    const rows = items
-      .map(({ task, doc }) => {
-        const name = doc.label && doc.label !== doc.path ? `${doc.label} (${doc.path})` : doc.path;
-        const from = views.taskLabel(task);
-        const dl = G.fileDownloadLink(task.task_id, doc.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" });
-        const openAttr = doc.is_image
-          ? `data-open-task="${esc(task.task_id)}"`
-          : `data-open-record-file="${esc(`${task.task_id}|${doc.path}`)}"`;
-        return `<div class="file-row-wrap" data-key="rec-deliv:${esc(task.task_id)}:${esc(doc.path)}">
-          <button type="button" class="file-row" ${openAttr} title="${esc(doc.path)}">
-            <span class="file-ic">${icon("file", 14)}</span>
-            <span class="file-name" title="${esc(name)}">${esc(name)}</span>
-            <span class="nd-doc-from" title="${esc(from)}">${esc(from)}</span>
-            <span class="file-meta">${esc(fmtBytes(doc.size_bytes))}</span>
-          </button>
-          ${dl}
-        </div>`;
-      })
-      .join("");
-    return `<section class="card" data-key="records-deliverables">
-      <div class="card-h"><h2 class="card-title">交付文件</h2><span class="sec-n">${items.length} 个</span></div>
-      <div class="file-list rec-file-list">${rows}</div>
-    </section>`;
-  }
-
   function recordsTab(run) {
     const r = route.current;
     const events = run.events || [];
@@ -249,7 +202,6 @@
     return `<div class="container wide" data-key="tab:records">
       ${G.net.online ? "" : shell.netBanner()}
       ${runSummary(run)}
-      ${runDeliverablesCard(run)}
       ${undeliveredNotes(run.unused_notes || [])}
       ${tasksCard(run, r)}
       <section class="card">
@@ -310,26 +262,9 @@
     route.go(route.with({ events: key === "all" ? null : key, page: null, sort: null, dir: null }), { replace: true });
   }
 
-  function openRecordFile(el) {
-    const raw = el.getAttribute("data-open-record-file") || "";
-    const sep = raw.indexOf("|");
-    if (sep <= 0) return;
-    const taskId = raw.slice(0, sep);
-    const path = raw.slice(sep + 1);
-    const r = route.current;
-    const project = r.project || (G.store.run && G.store.run.project_id) || null;
-    route.go(
-      route.build(
-        { view: "task", runId: r.runId, taskId },
-        { params: { project, view: "diff", diff: path, file: "1" } },
-      ),
-    );
-  }
-
   for (const [selector, action] of [
     ["[data-task-filter]", setTaskFilter],
     ["[data-event-filter]", setEventFilter],
-    ["[data-open-record-file]", openRecordFile],
   ]) {
     G.onClick(selector, action);
   }

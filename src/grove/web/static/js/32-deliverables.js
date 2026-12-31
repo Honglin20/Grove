@@ -104,19 +104,32 @@
 
   // ---------- deliverables card ----------
 
-  function codeChangeItem(t) {
+  // The download of one file of this node's. The file is saved under the node's id and the step's, then its own
+  // name, so that a file in the Downloads folder says which node it came from
+  function nodeDownload(node, task, relPath, opts = {}) {
+    return G.fileDownloadLink(task.task_id, relPath, {
+      source: opts.source,
+      cls: opts.cls,
+      iconOnly: opts.iconOnly,
+      name: G.nodeFileName(node.id, task.task_id, relPath),
+      title: opts.title || `下载 ${relPath}（节点 ${node.id} · ${task.task_id}）`,
+    });
+  }
+
+  function codeChangeItem(node, t) {
     const files = Array.isArray(t.changed_files) ? t.changed_files : [];
     const sha = t.head_commit ? `<span class="mono dim">${esc(String(t.head_commit).slice(0, 7))}</span>` : "";
     const stat = t.diff_stat ? `<span class="nd-stat mono">${esc(t.diff_stat)}</span>` : "";
     const patchUrl = G.api.patchDownloadUrl(t.task_id);
     const patchLink = patchUrl
-      ? `<a class="btn-ctl nd-act-btn" href="${esc(patchUrl)}" download="${esc(`${t.task_id}.patch`)}" title="下载 ${esc(t.task_id)} 的 Git 差异补丁">${icon("download", 13)}下载补丁</a>`
+      ? `<a class="btn-ctl nd-act-btn" href="${esc(patchUrl)}" download="${esc(`${node.id}_${t.task_id}.patch`)}" title="下载 ${esc(t.task_id)} 的 Git 差异补丁">${icon("download", 13)}下载补丁</a>`
       : "";
+    // Each file: the pill opens its diff, the button beside it saves the file as this step changed it
     const pills = files
       .slice(0, 8)
       .map(
         (f) =>
-          `<button type="button" class="nd-file-pill mono" data-open-diff="${esc(t.task_id)}" data-diff-file="${esc(f)}" title="查看 ${esc(f)} 的差异">${icon("file", 12)}<span title="${esc(f)}">${esc(f)}</span></button>`,
+          `<span class="nd-file-group"><button type="button" class="nd-file-pill mono" data-open-diff="${esc(t.task_id)}" data-diff-file="${esc(f)}" title="查看 ${esc(f)} 的差异">${icon("file", 12)}<span title="${esc(f)}">${esc(f)}</span></button>${nodeDownload(node, t, f, { cls: "nd-file-dl", iconOnly: true, title: `下载改动后的 ${f}（节点 ${node.id} · ${t.task_id}）` })}</span>`,
       );
     const more = files.length > 8 ? `<span class="dim mono">+${files.length - 8} 个文件</span>` : "";
     return `<div class="nd-item" data-key="deliv-code:${esc(t.task_id)}">
@@ -128,11 +141,11 @@
     </div>`;
   }
 
-  function imageGalleryBlock(imgEntries) {
+  function imageGalleryBlock(node, imgEntries) {
     const cards = imgEntries
       .map(({ task, doc }) => {
         const cap = doc.caption || doc.label || doc.path;
-        const dl = G.fileDownloadLink(task.task_id, doc.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" });
+        const dl = nodeDownload(node, task, doc.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" });
         const foot = `<figcaption><span class="nd-img-cap" title="${esc(cap)}">${esc(cap)}</span><span class="nd-img-meta"><span class="dim mono">${esc(fmtBytes(doc.size_bytes))}</span>${dl}</span></figcaption>`;
         if (doc.too_large) {
           return `<figure class="nd-img-card is-too-large" data-key="deliv-img:${esc(task.task_id)}:${esc(doc.path)}"><div class="nd-img-ph dim">图片过大（${esc(fmtBytes(doc.size_bytes))}）</div>${foot}</figure>`;
@@ -149,12 +162,12 @@
     return `<div class="nd-img-grid">${cards}</div>`;
   }
 
-  function deliverableDocRow(t, d, activePair) {
+  function deliverableDocRow(node, t, d, activePair) {
     const pair = `${t.task_id}|${d.path}`;
     const isOpen = activePair === pair;
     const name = d.label || d.path;
     const from = views.taskLabel(t);
-    const dl = G.fileDownloadLink(t.task_id, d.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" });
+    const dl = nodeDownload(node, t, d.path, { source: "deliverable", cls: "btn-ctl nd-act-btn" });
     return `<div class="nd-doc-wrap" data-key="deliv-doc:${esc(t.task_id)}:${esc(d.path)}">
       <div class="file-row-wrap">
         <button type="button" class="file-row nd-doc-btn${isOpen ? " on" : ""}" data-node-preview="${esc(pair)}" aria-expanded="${isOpen}" title="${esc(d.path)}">
@@ -169,14 +182,14 @@
     </div>`;
   }
 
-  function logOutputRow(t) {
+  function logOutputRow(node, t) {
     const readings = (t.result || [])
       .slice(0, 3)
       .map((r) => `${r.label || r.id}=${fmtScore(r.value)}`)
       .join(" · ");
     const logUrl = G.api.logDownloadUrl(t.task_id);
     const logDl = logUrl
-      ? `<a class="btn-ctl nd-act-btn" href="${esc(logUrl)}" download title="下载完整日志文件">${icon("download", 13)}下载</a>`
+      ? `<a class="btn-ctl nd-act-btn" href="${esc(logUrl)}" download="${esc(`${node.id}_${t.task_id}.log`)}" title="下载完整日志文件（节点 ${esc(node.id)} · ${esc(t.task_id)}）">${icon("download", 13)}下载</a>`
       : "";
     return `<div class="nd-item" data-key="deliv-log:${esc(t.task_id)}">
       <div class="nd-item-head">
@@ -226,13 +239,13 @@
     const activePair = openPreviews.get(previewKeyOf(node.id)) || "";
     const parts = [];
     if (imgEntries.length)
-      parts.push(groupBlock("图片交付件", `${imgEntries.length} 张`, imageGalleryBlock(imgEntries)));
+      parts.push(groupBlock("图片交付件", `${imgEntries.length} 张`, imageGalleryBlock(node, imgEntries)));
     if (codeTasks.length)
       parts.push(
         groupBlock(
           "代码改动",
           `${codeTasks.length} 项`,
-          `<div class="nd-list">${codeTasks.map(codeChangeItem).join("")}</div>`,
+          `<div class="nd-list">${codeTasks.map((t) => codeChangeItem(node, t)).join("")}</div>`,
         ),
       );
     if (docEntries.length) {
@@ -240,7 +253,7 @@
         groupBlock(
           "方案与交付文档",
           `${docEntries.length} 个`,
-          `<div class="file-list">${docEntries.map(({ task, doc }) => deliverableDocRow(task, doc, activePair)).join("")}</div>`,
+          `<div class="file-list">${docEntries.map(({ task, doc }) => deliverableDocRow(node, task, doc, activePair)).join("")}</div>`,
         ),
       );
     }
@@ -249,7 +262,7 @@
         groupBlock(
           "评测与训练日志",
           `${logTasks.length} 项`,
-          `<div class="nd-list">${logTasks.map(logOutputRow).join("")}</div>`,
+          `<div class="nd-list">${logTasks.map((t) => logOutputRow(node, t)).join("")}</div>`,
         ),
       );
     const total = imgEntries.length + codeTasks.length + docEntries.length + logTasks.length;
@@ -277,14 +290,14 @@
     </div>`;
   }
 
-  function stepDiffBody(d) {
+  function stepDiffBody(nodeId, d) {
     const files = Array.isArray(d.parsed_diff) ? d.parsed_diff : [];
     if (!files.length) return '<div class="sec-empty">没有记录到代码改动。</div>';
     return files
       .slice(0, 6)
       .map(
         (f) =>
-          `<div class="nd-item"><div class="nd-item-head"><span class="mono nd-diff-path" title="${esc(f.path)}">${esc(f.path)}</span><span class="add-num">+${esc(f.additions)}</span><span class="del-num">−${esc(f.deletions)}</span><div class="nd-acts">${G.fileDownloadLink(d.task_id, f.path, { cls: "btn-ctl nd-act-btn" })}<button type="button" class="btn-ctl nd-act-btn" data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}">全屏查看</button></div></div></div>`,
+          `<div class="nd-item"><div class="nd-item-head"><span class="mono nd-diff-path" title="${esc(f.path)}">${esc(f.path)}</span><span class="add-num">+${esc(f.additions)}</span><span class="del-num">−${esc(f.deletions)}</span><div class="nd-acts">${G.fileDownloadLink(d.task_id, f.path, { cls: "btn-ctl nd-act-btn", name: G.nodeFileName(nodeId, d.task_id, f.path) })}<button type="button" class="btn-ctl nd-act-btn" data-open-diff="${esc(d.task_id)}" data-diff-file="${esc(f.path)}">全屏查看</button></div></div></div>`,
       )
       .join("");
   }
@@ -316,7 +329,7 @@
     const activeNo = activeDispatchOf(nodeId, t.task_id, d);
     if (tab === "order") return orderTabBody(d, activeNo);
     if (tab === "transcript") return transcriptTabBody(t.task_id, activeNo);
-    if (tab === "diff") return stepDiffBody(d);
+    if (tab === "diff") return stepDiffBody(nodeId, d);
     return `<div class="activity-text">${esc(d.summary || t.summary || "已完成")}</div>`;
   }
 
