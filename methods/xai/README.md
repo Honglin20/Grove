@@ -92,6 +92,7 @@ Explorer 工单直接给出 `grove_watch` 的参数。每次改动后用 `run_ev
 - **Valid** 用于选父、方向排名与停滞统计。**Test** 用于最终排名与相对 M000 的结论。Explorer 只能使用 Train 和验证反馈，Critic 和看板可见三集汇总，原始 Valid、Test 数据不得用于探测、蒸馏或标定。由于 Test 分数参与了诊断和最终选优，报告应披露这一点。
 - `scripts/run_eval.py` 是唯一的子进程脚本。支持一次返回三集的 `eval_cmd`、含 `{split}` 的命令或 `split_eval_cmds`。缺少任一集会报错。若使用一次返回三集的接口，Scout 还需提供独立的 `trial_cmd`，例如 `["$GROVE_PYTHON", "evaluate.py", "--valid-only"]`。也可显式配置 `trial_split: train_holdout`、专用 `trial_cmd` 和 `trial_notes`，固定留出一部分 Train 并从标定中排除。无安全单集命令时须补全契约，禁止回退到三集。基线固定实测。子进程默认 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`，保留显式设置。
 - `panels.py` 用实测分数和独立审核结果生成独占整行的三集历史最优演化轨迹、泛化对比、方向归因、历轮 Critic 审视档案和单根多方向白盒演化树。
+- 看板的「取舍」散点图由基座从节点上报的指标画出，基座不认识任何方法。每个已评测节点上报 Test 精度（带 M000 基线和目标；没有 Test 读数时上报 Valid），纯白盒候选另外上报推理耗时 `latency_ms` 和参数量 `params`（显式常数个数）。基座据此给出可切换的两张图「Test 精度 × 推理耗时」「Test 精度 × 参数量」并标出非支配前沿。M000 只作精度基线，渐进跳板剩余的黑盒不计入参数量，两者都不进这两张图。耗时取自评测输出的 `latency_metric` 键（默认 `latency_ms`；按 split 输出时带 split 前缀；`us`、`s` 自动换算成 ms），评测不输出耗时时只有「精度 × 参数量」一张。M000 与候选须在同一硬件、同一批量、同一预热和重复次数下计时，读数才可比。
 
 运行目录位于 `.grove/runs/<run_id>/`。
 

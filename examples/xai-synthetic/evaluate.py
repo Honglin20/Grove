@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -72,13 +73,19 @@ def _generate_split_dataset(
     return dataset
 
 
-def _eval_split(samples: list[dict[str, Any]]) -> tuple[float, dict[str, float]]:
+def _eval_split(samples: list[dict[str, Any]]) -> tuple[float, dict[str, float], float]:
+    """NMSE of the estimator on ``samples``, its per-SNR-regime buckets, and the mean wall-clock time of one
+    ``estimate_channel`` call in ms (``latency_ms``: every candidate is timed the same way, in the same process
+    and on the same machine, so the readings are comparable within a run)."""
     num = 0.0
     den = 0.0
     low_num, low_den = 0.0, 0.0
     high_num, high_den = 0.0, 0.0
+    infer_seconds = 0.0
     for item in samples:
+        t0 = time.perf_counter()
         h_hat = estimate_channel(item["y_obs"], item["pilot_mask"], item["x_pilot"], item["noise_var"])
+        infer_seconds += time.perf_counter() - t0
         err = float(np.sum(np.abs(h_hat - item["h_true"]) ** 2))
         pwr = float(np.sum(np.abs(item["h_true"]) ** 2))
         num += err
@@ -95,7 +102,7 @@ def _eval_split(samples: list[dict[str, Any]]) -> tuple[float, dict[str, float]]
         buckets["low_snr_nmse"] = low_num / low_den
     if high_den > 0.0:
         buckets["high_snr_nmse"] = high_num / high_den
-    return nmse, buckets
+    return nmse, buckets, infer_seconds / max(len(samples), 1) * 1000.0
 
 
 def _samples(split: str) -> list[dict[str, Any]]:
@@ -122,23 +129,26 @@ def main() -> None:
     args = parser.parse_args()
     split = "valid" if args.valid_only else args.split
     if split:
-        value, _ = _eval_split(_samples(split))
-        payload = {"nmse": value, f"{split}_nmse": value}
+        value, _, latency_ms = _eval_split(_samples(split))
+        payload = {"nmse": value, f"{split}_nmse": value, "latency_ms": latency_ms}
         if args.out:
             Path(args.out).write_text(json.dumps(payload), encoding="utf-8")
         print(json.dumps(payload))
         return
 
     train_set, valid_set, test_set = (_samples(name) for name in ("train", "valid", "test"))
-    train_nmse, _ = _eval_split(train_set)
-    valid_nmse, val_buckets = _eval_split(valid_set)
-    test_nmse, test_buckets = _eval_split(test_set)
+    train_nmse, _, train_ms = _eval_split(train_set)
+    valid_nmse, val_buckets, valid_ms = _eval_split(valid_set)
+    test_nmse, test_buckets, test_ms = _eval_split(test_set)
 
     payload: dict[str, Any] = {
         "nmse": valid_nmse,
         "train_nmse": train_nmse,
         "valid_nmse": valid_nmse,
         "test_nmse": test_nmse,
+        "train_latency_ms": train_ms,
+        "valid_latency_ms": valid_ms,
+        "test_latency_ms": test_ms,
         "valid_low_snr_nmse": val_buckets.get("low_snr_nmse", valid_nmse),
         "valid_high_snr_nmse": val_buckets.get("high_snr_nmse", valid_nmse),
         "test_high_snr_nmse": test_buckets.get("high_snr_nmse", test_nmse),
@@ -154,6 +164,9 @@ def main() -> None:
     print(f"valid_nmse={valid_nmse:.6g}")
     print(f"test_nmse={test_nmse:.6g}")
     print(f"nmse={valid_nmse:.6g}")
+    print(f"train_latency_ms={train_ms:.6g}")
+    print(f"valid_latency_ms={valid_ms:.6g}")
+    print(f"test_latency_ms={test_ms:.6g}")
 
 
 if __name__ == "__main__":

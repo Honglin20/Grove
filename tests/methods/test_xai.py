@@ -30,6 +30,8 @@ from grove.web.canvas import place_panels
 from grove.web.export import WebExporter
 from grove.web.node_panels import load_node_panels
 from grove.web.payload import build_run_payload
+from grove.web.tradeoff import build_tradeoff, build_tradeoff_views
+from grove.web.trend import measured_of
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 XAI_DIR = REPO_ROOT / "methods" / "xai"
@@ -939,6 +941,11 @@ def test_xai_end_to_end_runtime_surpasses_neural_baseline_on_test_with_3split_pa
 
     run_payload = build_run_payload(run_dir)
     assert run_payload["overview_split"] is None  # Best-progress chart occupies its own full row on Overview!
+    # the base's trade-off, drawn from what the nodes report: Test accuracy against latency and params, in tabs
+    meta_ids = [m["id"] for m in run_payload["chart_meta"]]
+    assert "base-tradeoff" in meta_ids
+    tradeoff_html = run_payload["chart_panels"][meta_ids.index("base-tradeoff")]
+    assert "推理耗时" in tradeoff_html and "参数量" in tradeoff_html
 
     _, issues = PanelValidator().validate_panels(panels_list)
     assert not issues, issues
@@ -1514,3 +1521,149 @@ def test_xai_overview_panels_surface_final_report_and_work_download_links(tmp_pa
         "/api/file?run_id=r-xai-dl&source=work&path=commons%2Fstrategic_review.md&raw=1"
         in by_id["xai-strategic-review"]["views"][0]["data"]["text"]
     )
+
+
+def _evaluated_candidate(
+    flow,
+    state,
+    cid: str,
+    *,
+    valid: float,
+    test: float | None,
+    train: float = 0.05,
+    pure: bool = True,
+    n_wp: int | None = None,
+    aux: dict[str, float] | None = None,
+    seq: int = 1,
+) -> dict[str, Any]:
+    """A done candidate built on M000's slot: three-split readings, white-box flags and ``aux_metrics``."""
+    cand = dict(state["candidates"]["M000"])
+    splits = {"train": train, "valid": valid, "test": test}
+    cand.update(
+        id=cid,
+        seq=seq,
+        eval_seq=seq,
+        direction_id="D01",
+        mode="genesis",
+        parent="M000",
+        stage="done",
+        title=f"candidate {cid}",
+        change_tag=f"tag {cid}",
+        paradigm_family="spectral_basis",
+        is_pure_whitebox=pure,
+        is_stepping_stone=not pure,
+        remaining_blackbox="" if pure else "residual network",
+        n_white_params=n_wp,
+        aux_metrics=dict(aux or {}),
+        train_metric=train,
+        valid_metric=valid,
+        test_metric=test,
+        raw_metric=valid,
+        equation_summary=f"formula {cid}",
+    )
+    cand["splits"] = {
+        sp: {"raw": v, "db": flow.scoring.to_db(v, "linear_nmse") if v is not None else None, "gain_db_vs_m000": None}
+        for sp, v in splits.items()
+    }
+    state["candidates"][cid] = cand
+    state["cand_order"].append(cid)
+    return cand
+
+
+def _tree_nodes(flow, state) -> list[dict[str, Any]]:
+    return flow.panels._graph_panel(state)["data"]["nodes"]
+
+
+def test_nodes_report_test_accuracy_latency_and_params_and_only_pure_white_box_stands_on_the_charts(
+    tmp_path,
+) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=2)
+    state = ctx.state
+    state["cfg"]["target_metric"] = 0.005
+    m0 = state["candidates"]["M000"]
+    m0.update(stage="done", raw_metric=0.0100, valid_metric=0.0100, train_metric=0.0090, test_metric=0.0110)
+    m0["splits"] = {
+        sp: {"raw": v, "db": None, "gain_db_vs_m000": None}
+        for sp, v in (("train", 0.009), ("valid", 0.01), ("test", 0.011))
+    }
+    _evaluated_candidate(
+        flow,
+        state,
+        "C001",
+        valid=0.0080,
+        test=0.0090,
+        n_wp=12,
+        aux={"test_latency_ms": 1.5, "valid_latency_ms": 1.4},
+        seq=1,
+    )
+    # a project that reports microseconds: the base's unit conversion serves it in ms
+    _evaluated_candidate(flow, state, "C002", valid=0.0095, test=0.0098, n_wp=0, aux={"test_latency_us": 2500.0}, seq=2)
+    # a stepping stone has latency and constants of its own, yet reports accuracy only
+    _evaluated_candidate(
+        flow, state, "C003", valid=0.0070, test=0.0072, pure=False, n_wp=5, aux={"test_latency_ms": 0.4}, seq=3
+    )
+    # an evaluation that printed no latency: the candidate still reports accuracy and params
+    _evaluated_candidate(flow, state, "C004", valid=0.0060, test=0.0085, n_wp=3, aux={}, seq=4)
+
+    nodes = {n["id"]: {m["id"]: m for m in n["metrics"]} for n in _tree_nodes(flow, state)}
+
+    assert list(nodes["M000"]) == ["test_nmse"]
+    assert "baseline" not in nodes["M000"]["test_nmse"] and "target" not in nodes["M000"]["test_nmse"]
+    assert nodes["M000"]["test_nmse"]["value"] == 0.011
+
+    assert list(nodes["C001"]) == ["test_nmse", "latency_ms", "params"]
+    acc = nodes["C001"]["test_nmse"]
+    assert acc["value"] == 0.009 and acc["baseline"] == 0.011 and acc["target"] == 0.005
+    assert acc["direction"] == "min" and acc["label"] == "Test nmse"
+    lat = nodes["C001"]["latency_ms"]
+    assert lat["value"] == 1.5 and lat["unit"] == "ms" and lat["direction"] == "min" and lat["label"] == "推理耗时 ms"
+    assert nodes["C001"]["params"]["value"] == 12.0 and nodes["C001"]["params"]["decimals"] == 0
+
+    assert nodes["C002"]["latency_ms"]["value"] == pytest.approx(2.5)
+    assert nodes["C002"]["params"]["value"] == 0.0
+    assert list(nodes["C003"]) == ["test_nmse"]
+    assert nodes["C003"]["test_nmse"]["baseline"] == 0.011
+    assert list(nodes["C004"]) == ["test_nmse", "params"]
+
+    # the run's best names the metric the nodes carry, so the base puts Test accuracy on the y axis
+    best_item = next(i for i in flow.panels._stats_panel(state)["data"]["items"] if i["id"] == "best_wb")
+    assert best_item["metric"] == "test_nmse"
+
+    # what the base draws from these nodes, unmodified: two switchable views, pure white-box points only
+    tree_nodes = _tree_nodes(flow, state)
+    measured = measured_of(tree_nodes)
+    views = build_tradeoff_views(tree_nodes, primary="test_nmse", measured=measured)
+    assert [v["label"] for v in views] == ["Test nmse × 推理耗时 ms", "Test nmse × 参数量"]
+    assert sorted(p["id"] for p in views[0]["data"]["points"]) == ["C001", "C002"]
+    assert sorted(p["id"] for p in views[1]["data"]["points"]) == ["C001", "C002", "C004"]
+    assert views[0]["data"]["y"]["metric"] == "test_nmse" and views[0]["data"]["y"]["direction"] == "min"
+    assert views[0]["data"]["x"]["unit"] == "ms"
+    # the one drawing behind the tabs is the first pair, Test accuracy against latency: C004 has no latency
+    tradeoff = build_tradeoff(tree_nodes, primary="test_nmse", measured=measured)
+    assert tradeoff["x"]["metric"] == "latency" and tradeoff["x"]["unit"] == "ms"  # the base strips the unit suffix
+    assert tradeoff["y"]["metric"] == "test_nmse"
+    assert {p["id"] for p in tradeoff["points"]} == {"C001", "C002"}
+
+
+def test_a_latency_key_of_the_projects_own_choosing_and_a_node_without_test(tmp_path) -> None:
+    flow, ctx = _portfolio(tmp_path, directions=2)
+    state = ctx.state
+    m0 = state["candidates"]["M000"]
+    m0.update(stage="done", raw_metric=0.02, valid_metric=0.02)
+    m0["splits"]["valid"] = {"raw": 0.02, "db": None, "gain_db_vs_m000": None}
+    cand = _evaluated_candidate(flow, state, "C001", valid=0.01, test=None, n_wp=2, aux={"valid_infer_ms": 0.8})
+
+    # no Test reading: the node reports Valid accuracy (no target: the target is a Test condition) ...
+    kwargs = {"m_name": "nmse", "m_dir": "min", "target": 0.015}
+    metrics = {m["id"]: m for m in flow.panels._cand_node_metrics(cand, m0, **kwargs)}
+    assert list(metrics) == ["nmse", "params"]
+    assert metrics["nmse"]["baseline"] == 0.02 and "target" not in metrics["nmse"]
+    assert metrics["nmse"]["label"] == "Valid nmse"
+
+    # ... and the run's latency_metric names where a project's own key is read
+    metrics = {m["id"]: m for m in flow.panels._cand_node_metrics(cand, m0, latency_key="infer_ms", **kwargs)}
+    assert list(metrics) == ["nmse", "latency_ms", "params"]
+    assert metrics["latency_ms"]["value"] == 0.8 and metrics["latency_ms"]["unit"] == "ms"
+
+    assert flow.st.normalize_cfg({})["latency_metric"] == "latency_ms"
+    assert flow.st.normalize_cfg({"latency_metric": " infer_ms "})["latency_metric"] == "infer_ms"

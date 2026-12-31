@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
-from grove.api import ContextProtocol, metric_entry
+from grove.api import ContextProtocol, metric_entry, resolve_metric
 
 from . import islands, scoring
 from . import state as st
@@ -302,7 +302,7 @@ def _best_wb_stat_item(
         "id": "best_wb",
         "caption": f"最优白盒 {bench_lbl} ({m_name})",
         "value": round(float(db_v), 3) if (m_scale == "db" and db_v is not None) else round(raw_v, 6),
-        "metric": m_name,
+        "metric": f"test_{m_name}" if has_test else m_name,
         "pin": True,
         "best": True,
         "compare": cmp_txt,
@@ -512,29 +512,48 @@ def _cand_node_metrics(
     *,
     m_name: str,
     m_dir: str,
-    m_scale: str,
+    latency_key: str = "latency_ms",
+    target: float | None = None,
 ) -> list[dict[str, Any]]:
-    is_db = _is_db_scale(m_scale)
+    """What a node reports to the base layer, which draws the run's trend and trade-off charts from it.
+
+    Every evaluated node reports its accuracy on the authoritative split (Test; Valid only where no Test reading
+    exists) against M000. A pure white-box candidate also reports its inference latency and its number of free
+    constants, so the base draws 「Test 精度 × 推理耗时」 and 「Test 精度 × 参数量」. M000 and stepping stones
+    report accuracy only: M000 is the accuracy baseline and never stands on those two charts, and a stepping
+    stone's remaining black box is not counted. ``latency_key`` names the latency reading among the candidate's
+    ``aux_metrics``; a candidate whose evaluation did not report it simply has no latency.
+    """
+    is_m0 = cand.get("id") == "M000"
+    bench = "test" if _split_raw(cand, "test") is not None else "valid"
+    acc_id = f"test_{m_name}" if bench == "test" else m_name
+    acc_label = f"Test {m_name}" if bench == "test" else f"Valid {m_name}"
+
     out: list[dict[str, Any]] = []
-    va_raw = _split_raw(cand, "valid")
-    m0_va_raw = _split_raw(m0, "valid") if cand.get("id") != "M000" else None
-    if va_raw is not None:
-        out.append(metric_entry(m_name, round(va_raw, 6), m_dir, baseline=_opt_round(m0_va_raw, 6)))
+    raw = _split_raw(cand, bench)
+    if raw is not None:
+        base_v = None if is_m0 else _split_raw(m0, bench)
+        out.append(
+            metric_entry(
+                acc_id,
+                round(raw, 6),
+                m_dir,
+                label=acc_label,
+                baseline=_opt_round(base_v, 6),
+                target=target if bench == "test" else None,
+            )
+        )
+    if is_m0 or cand.get("is_pure_whitebox") is not True:
+        return out
 
-    for sp, sp_id in (("test", "test_db"), ("valid", "valid_db"), ("train", "train_db")):
-        if is_db:
-            db_v = _split_db(cand, sp, m_scale)
-            m0_db_v = _split_db(m0, sp, m_scale) if cand.get("id") != "M000" else None
-            if db_v is not None:
-                out.append(
-                    metric_entry(sp_id, round(db_v, 3), m_dir, unit="dB", baseline=_opt_round(m0_db_v, 3), decimals=2)
-                )
-        else:
-            rv = _split_raw(cand, sp)
-            if rv is not None and sp != "valid":
-                out.append(metric_entry(f"{sp}_{m_name}", round(rv, 6), m_dir))
-
-    return out[:6]
+    aux = cand.get("aux_metrics") if isinstance(cand.get("aux_metrics"), Mapping) else {}
+    found = resolve_metric(aux, f"{bench}_{latency_key}") or resolve_metric(aux, latency_key)
+    if found is not None:
+        out.append(metric_entry("latency_ms", found.value, "min", unit="ms", label="推理耗时 ms"))
+    n_wp = cand.get("n_white_params")
+    if scoring.is_num(n_wp):
+        out.append(metric_entry("params", float(n_wp), "min", label="参数量", decimals=0))
+    return out
 
 
 def _cand_badges(cand: Mapping[str, Any], *, direction_id: str = "") -> list[str]:
@@ -759,7 +778,7 @@ def _m000_tree_node(
         "insp": [],
         "ref": {"meta": {"cand": "M000"}},
     }
-    m0_metrics = _cand_node_metrics(m0 or {"id": "M000"}, None, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
+    m0_metrics = _cand_node_metrics(m0 or {"id": "M000"}, None, m_name=m_name, m_dir=m_dir)
     if m0_metrics:
         m0_entry["metrics"] = m0_metrics
     return m0_entry
@@ -784,6 +803,10 @@ def _tree_view_data(
     seen_ids: set[str] = {"M000"}
     lin_gens: dict[str, int] = {"M000": 0}
     order_by_parent: dict[str, int] = {}
+    cfg = state.get("cfg") or {}
+    raw_target = cfg.get("target_metric")
+    target = float(raw_target) if scoring.is_num(raw_target) and float(raw_target) != 0.0 else None
+    latency_key = str(cfg.get("latency_metric") or "latency_ms")
 
     for raw_cid in state.get("cand_order") or ():
         cid = str(raw_cid)
@@ -835,7 +858,7 @@ def _tree_view_data(
             entry["outcome"] = outcome
         if n_state == "running":
             entry["activity"] = stg_info["label"]
-        metrics = _cand_node_metrics(c, m0, m_name=m_name, m_dir=m_dir, m_scale=m_scale)
+        metrics = _cand_node_metrics(c, m0, m_name=m_name, m_dir=m_dir, latency_key=latency_key, target=target)
         if metrics:
             entry["metrics"] = metrics
         nodes.append(entry)

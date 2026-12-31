@@ -49,6 +49,12 @@ inputs:
     enum: ["auto", "linear_nmse", "db", "generic"]
     default: "auto"
     description: 指标尺度类型（auto 自动识别线性正值 NMSE 并同步换算学术 10*log10 dB 增益，或直接识别原生 dB 值）
+  latency_metric:
+    type: string
+    default: "latency_ms"
+    description: >-
+      可选：评测输出里推理耗时的键名（按 split 输出时带 train_/valid_/test_ 前缀；单位后缀 us、ms、s 自动换算成 ms）。
+      看板据此为纯白盒候选画「Test 精度 × 推理耗时」；评测不输出耗时时该图不出现，M000 不参与此图
   references_policy:
     type: string
     enum: ["gated", "always", "off"]
