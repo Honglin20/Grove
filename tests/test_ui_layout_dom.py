@@ -2364,17 +2364,22 @@ def test_full_matrix_live_server_views_and_interactions(
         assert page.locator("#diff-overlay").is_hidden()
         assert _hash(page) == task_at, _hash(page)
 
-        # 4. A step of a procedure opens the same kind of page (`steps_flow` `sf_propose`), and its task's page
-        # shows what the task delivered
+        # 4. A step of a procedure opens the same kind of page (`steps_flow` `sf_propose`): the node's page shows
+        # what its tasks delivered and downloads it under the node's name and the step's; the task's own page
+        # leaves the delivered files to the node (2026-12-31)
         sf = audit_env.runs["steps_flow"]
         _open_ready(page, f"{audit_env.base_url}/#/run/{sf.run_id}/process?project={sf.project_id}", theme)
         _open_node_via_drawer(page, page.locator('.step-node[data-step-id="sf_propose"]'), "sf_propose")
         _wait_drawn(page, '[data-key="node-steps"]')
         assert _hash(page) == f"#/run/{sf.run_id}/node/sf_propose?project={sf.project_id}", _hash(page)
+        artifacts = page.locator('[data-key="node-artifacts"]')
+        delivered = artifacts.locator('a[download^="sf_propose_"][download$="_output.json"]')
+        assert delivered.count() >= 1, artifacts.inner_text()[-300:]
+        assert all("|output.json" in (link.get_attribute("data-file-dl") or "") for link in delivered.all())
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"node:steps_flow:sf_propose:{tag}")
         page.locator('[data-key^="step:"]').first.locator("[data-open-task]").click()
         _wait_drawn(page, '[data-key="task-reading"]')
-        assert "output.json" in page.locator('[data-key="page:task"]').inner_text()
+        assert "output.json" not in page.locator('[data-key="page:task"]').inner_text()
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), f"task:steps_flow:sf_propose:{tag}")
         # 5. Tables status filter, >10-row "看全部" toggle, empty table row, unified float decimals & Records config
         _open_ready(page, f"{audit_env.base_url}/#/run/{evo.run_id}/tables?project={evo.project_id}", theme)

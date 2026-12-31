@@ -1471,7 +1471,10 @@ describe("the archive download of a run, and the names files are saved under", (
   test("a file downloaded from a node's page is saved under the node's id, its step's, and its own name", () => {
     const { G } = loadPage();
     assert.equal(G.nodeFileName("W0010", "t-0099", "tasks/t-0099/report.md"), "W0010_t-0099_report.md");
-    assert.equal(G.nodeFileName("c 12/..x", "t-1", "报告.md"), "c-12-x_t-1_报告.md");
+    // An id keeps its underscores and dots; anything else in it becomes one hyphen
+    assert.equal(G.nodeFileName("sf_propose", "t-0004", "output.json"), "sf_propose_t-0004_output.json");
+    // ... and an id that is not ASCII gives hyphens, while the file's own name is kept as it is
+    assert.equal(G.nodeFileName("方案 1", "t-1", "报告.md"), "1_t-1_报告.md");
     assert.equal(G.nodeFileName(null, "t-1", "solver.py"), "t-1_solver.py");
     // The link carries that name, and so does the download from an offline archive page
     const link = G.fileDownloadLink("t-0099", "tasks/t-0099/report.md", { source: "deliverable", name: "W0010_t-0099_report.md" });

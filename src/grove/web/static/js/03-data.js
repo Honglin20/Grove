@@ -243,12 +243,14 @@
 
   // The name a file is saved under from a node's page: the node and the step it came from, then the file's own
   // name, so that the Downloads folder says where a file is from
+  // An id keeps its letters, digits, dots, underscores and hyphens; anything else in it becomes one hyphen
+  const safeIdPart = (part) =>
+    String(part || "")
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+
   function nodeFileName(nodeId, taskId, relPath) {
-    const safe = (part) =>
-      String(part || "")
-        .replace(/[^A-Za-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "");
-    return [safe(nodeId), safe(taskId), api.fileNameOf(relPath)].filter(Boolean).join("_");
+    return [safeIdPart(nodeId), safeIdPart(taskId), api.fileNameOf(relPath)].filter(Boolean).join("_");
   }
 
   function fileDownloadLink(taskId, relPath, opts = {}) {
