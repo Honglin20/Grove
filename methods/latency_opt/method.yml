@@ -1,0 +1,62 @@
+name: latency_opt
+spec: "3.2"
+description: >-
+  在原始算法精度不下降的前提下最小化端到端时延。Agent 自主选题、试验、融合或重写，
+  可查阅公开资料和任意参考实现。展示已复测的最优时延、实测 Pareto 前沿与候选谱系。
+when_to_use:
+  - "已有可运行算法、精度指标和目标设备，希望在不掉精度的条件下降低时延"
+constraints:
+  - "初始 Git 快照是基线。固定评测器、数据和测量环境，评测命令在被测快照根目录运行。"
+  - "正式与复测结果由项目评测器写入 $OUTPUT_JSON。把评测入口及依赖加入 run.workspace.protected_paths。"
+recommended_max_parallel: "按资源选择 Explorer 数量，给规划和复盘留出 Agent 槽位。正式计时在本次运行内串行。"
+notes: accept
+entry: flow.py:LatencyOpt
+
+inputs:
+  goal:
+    type: string
+    default: "精度不低于原始算法，尽可能降低端到端时延。"
+  baseline:
+    type: string
+    default: ""
+    description: 原始算法入口，供 Agent 定位。实际基线为运行起始快照。
+  references:
+    type: array
+    default: []
+    description: 可选的参考模型、代码、资料路径或网址，供 Agent 自由选用
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluate.py", "--output-dir", "{output_dir}"]
+    description: 独立评测命令。{output_dir} 下写 output.json，{stage} 为 formal 或 confirm。
+  evaluator_path:
+    type: string
+    default: "evaluate.py"
+    description: 自动保护的项目内评测入口或目录。自定义命令请同步修改。
+  accuracy_metric:
+    type: string
+    default: accuracy
+    description: 评测 JSON 中精度指标的键名
+  accuracy_direction:
+    type: string
+    enum: ["min", "max"]
+    default: max
+  latency_metric:
+    type: string
+    default: latency_ms
+    description: 评测 JSON 中端到端时延的键名，所有阶段使用相同单位
+  latency_reduction:
+    type: number
+    default: 0.0
+    description: 可选的用户降幅目标，例如 0.8 表示降低 80%。0 表示不设自动达标线。
+  max_concurrent_explorers:
+    type: integer
+    default: 4
+    description: 在途候选容量，包含等待正式评测的候选
+  max_candidates:
+    type: integer
+    default: 0
+    description: 用户可选的候选总预算，0 不限。用 [finish] 收尾。
+  eval_resources:
+    type: object
+    default: {}
+    description: 正式评测和复测租用的设备令牌
