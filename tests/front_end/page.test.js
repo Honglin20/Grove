@@ -790,7 +790,8 @@ describe("the page and its data", () => {
       /<div class="page-sec-t">可以读的|<h2 class="card-title">可以读的<\/h2>/,
     );
     assert.match(task, /<button type="button" class="doc-entry" data-read-open="log" data-read-dispatch="" title="在阅读视图里打开">\s*<div class="de-t">日志<\/div>\s*<div class="de-s">3 行<\/div>/);
-    assert.match(task, /<button type="button" class="file-row" data-open-file="eval\.json" title="eval\.json">/);
+    // The files a task delivered are read and downloaded on the page of their node, not from the task's page
+    assert.doesNotMatch(task, /data-open-file|交付文件/);
     assert.match(task, /<pre class="code-box">\[eval\] step=01<\/pre>/);
     // A task that failed says why, and the line the run stopped on
     const failed = drawnPage([LIST, NODES, { ...detail, status: "failed", error_text: "脚本以退出码 1 结束", matched_line: "assert acc > 0.99", metrics_charts: [] }]);
@@ -1296,26 +1297,27 @@ describe("deliverable download links across views and offline archive", () => {
     G.store.run = run;
     G.store.runKey = "r-1@p-1";
 
-    // 1. Node artifacts card
+    // 1. Node artifacts card: every file is saved under the node's id and its step's, the changed file as changed
     const nodeCardHtml = G.detail.nodeArtifactsCard(run.nodes[0], [taskObj]);
-    assert.match(nodeCardHtml, /download="summary\.md"/);
-    assert.match(nodeCardHtml, /download="fit\.png"/);
-    assert.match(nodeCardHtml, /download="t-0001\.patch"/);
+    assert.match(nodeCardHtml, /download="n1_t-0001_summary\.md"/);
+    assert.match(nodeCardHtml, /download="n1_t-0001_fit\.png"/);
+    assert.match(nodeCardHtml, /download="n1_t-0001\.patch"/);
+    assert.match(nodeCardHtml, /class="nd-file-dl"[^>]*download="n1_t-0001_solver\.py"/);
+    assert.match(nodeCardHtml, /title="下载改动后的 solver\.py（节点 n1 · t-0001）"/);
 
     // 2. Slide-out drawer preserves drawer:* data-key contract while exposing download buttons
     G.route.current = G.route.parse("#/run/r-1/process?project=p-1&inspect=n1");
     const drawerHtml = G.drawer.html();
-    assert.match(drawerHtml, /download="summary\.md"/);
-    assert.match(drawerHtml, /download="t-0001\.patch"/);
+    assert.match(drawerHtml, /download="n1_t-0001_summary\.md"/);
+    assert.match(drawerHtml, /download="n1_t-0001\.patch"/);
+    assert.match(drawerHtml, /download="n1_t-0001_solver\.py"/);
     const drawerKeys = [...drawerHtml.matchAll(/data-key="([^"]+)"/g)].map((m) => m[1]);
     assert.ok(drawerKeys.every((k) => k.startsWith("drawer:")), drawerKeys.join(", "));
 
-    // 3. Records tab aggregates agent deliverables with direct preview & download links
+    // 3. The records tab lists no deliverables: they belong to the run's nodes, and are read and downloaded there
     G.route.current = G.route.parse("#/run/r-1/records?project=p-1");
     const recordsHtml = G.views.runTab.records(run);
-    assert.match(recordsHtml, /交付文件/);
-    assert.match(recordsHtml, /data-open-record-file="t-0001\|reports\/summary\.md"/);
-    assert.match(recordsHtml, /download="summary\.md"/);
+    assert.doesNotMatch(recordsHtml, /records-deliverables|data-open-record-file|download="summary\.md"/);
 
     // 4. Full-file & Diff overlay renders top-bar and per-file download controls (and isolates deliverable vs git cache)
     G.detail.taskOf = () => taskObj;
@@ -1371,3 +1373,109 @@ describe("deliverable download links across views and offline archive", () => {
   });
 });
 
+
+describe("the archive download of a run, and the names files are saved under", () => {
+  const RUN = { run_id: "r-1", project_id: "p-1", status: "finished", method_name: "demo", all_tasks: [], nodes: [] };
+
+  test("the control offers the download, and says how far along the build is while the daemon works", () => {
+    const { G } = loadPage({ hash: "#/run/r-1/overview?project=p-1" });
+    G.route.current = G.route.parse();
+    G.store.run = RUN;
+    const idle = G.shell.topHTML(RUN);
+    assert.match(idle, /<button type="button" class="btn-ctl" data-archive-start title="把这次运行存成一个可以离线打开的网页">/);
+    assert.doesNotMatch(idle, /data-archive-busy|data-archive-link/);
+
+    // Building: it cannot be clicked, and it says how many of the run's tasks are read
+    const job = { phase: "building", done: 37, total: 101, error: "" };
+    G.archive.jobs.set("r-1@p-1", job);
+    const busy = G.shell.topHTML(RUN);
+    assert.match(busy, /data-archive-busy aria-live="polite" disabled/);
+    assert.match(busy, /正在归档 37\/101 个任务/);
+    assert.match(busy, /data-archive-bar style="width:37%"/);
+    job.done = 0;
+    job.total = 0;
+    assert.match(G.shell.topHTML(RUN), /正在生成归档…/);
+
+    // The page of another run is not told of this run's build
+    assert.doesNotMatch(G.shell.topHTML({ ...RUN, run_id: "r-2" }), /data-archive-busy/);
+
+    // Failed: said so, and clicking it tries again
+    job.phase = "failed";
+    job.error = "归档没有生成：磁盘已满。再点一次重试。";
+    const failed = G.shell.topHTML(RUN);
+    assert.match(failed, /data-archive-start title="归档没有生成：磁盘已满。再点一次重试。"/);
+    assert.match(failed, /归档失败，重试/);
+
+    // Once the file is on its way the control is the one it was: the download offered again, nothing said failed
+    job.phase = "idle";
+    assert.doesNotMatch(G.shell.topHTML(RUN), /归档失败|归档已生成/);
+    assert.match(G.shell.topHTML(RUN), /data-archive-start title="把这次运行存成一个可以离线打开的网页"/);
+  });
+
+  test("the status of the build is asked with the run, and with a retry only where the person clicked", async () => {
+    const { G, page } = loadPage({ hash: "#/run/r-1/overview?project=p-1" });
+    G.route.current = G.route.parse();
+    const asked = [];
+    page.fetch = async (url) => {
+      asked.push(url);
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ state: "ready" }) };
+    };
+    await G.api.archiveStatus("r-1", "p-1");
+    await G.api.archiveStatus("r-1", "p-1", true);
+    assert.deepEqual(asked, [
+      "/api/archive-build?run_id=r-1&project=p-1",
+      "/api/archive-build?run_id=r-1&project=p-1&retry=1",
+    ]);
+  });
+
+  test("clicks made while the build is under way start nothing more; a build that fails is said", async () => {
+    const { G, page, listeners } = loadPage({ hash: "#/run/r-1/overview?project=p-1" });
+    G.route.current = G.route.parse();
+    G.store.run = RUN;
+    let asks = 0;
+    let answer;
+    G.api.archiveStatus = () => {
+      asks += 1;
+      return new Promise((_resolve, reject) => {
+        answer = reject;
+      });
+    };
+    const click = () => {
+      const target = new page.Element();
+      target.closest = (selector) => (selector === "[data-archive-start]" ? target : null);
+      for (const fn of listeners.click || []) fn({ target });
+    };
+    click();
+    click();
+    click();
+    assert.equal(asks, 1);
+    assert.equal(G.archive.jobs.get("r-1@p-1").phase, "building");
+
+    answer(new Error("HTTP 500"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const job = G.archive.jobs.get("r-1@p-1");
+    assert.equal(job.phase, "failed");
+    assert.match(job.error, /归档没有生成：HTTP 500。再点一次重试。/);
+
+    // The person clicks again: asked again, with a retry
+    G.api.archiveStatus = (_runId, _project, retry) => {
+      asks += 1;
+      assert.equal(retry, true);
+      return Promise.resolve({ state: "ready", done: 3, total: 3 });
+    };
+    click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(asks, 2);
+  });
+
+  test("a file downloaded from a node's page is saved under the node's id, its step's, and its own name", () => {
+    const { G } = loadPage();
+    assert.equal(G.nodeFileName("W0010", "t-0099", "tasks/t-0099/report.md"), "W0010_t-0099_report.md");
+    assert.equal(G.nodeFileName("c 12/..x", "t-1", "报告.md"), "c-12-x_t-1_报告.md");
+    assert.equal(G.nodeFileName(null, "t-1", "solver.py"), "t-1_solver.py");
+    // The link carries that name, and so does the download from an offline archive page
+    const link = G.fileDownloadLink("t-0099", "tasks/t-0099/report.md", { source: "deliverable", name: "W0010_t-0099_report.md" });
+    assert.match(link, /download="W0010_t-0099_report\.md"/);
+    assert.match(link, /href="\/api\/file\?[^"]*task_id=t-0099&amp;path=tasks%2Ft-0099%2Freport\.md&amp;source=deliverable&amp;raw=1"/);
+  });
+});

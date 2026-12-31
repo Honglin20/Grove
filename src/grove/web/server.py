@@ -29,7 +29,7 @@ from typing import Any
 
 from grove.plot.tokens import STATIC_DIR, chart_css
 from grove.spec import PACKAGE_VERSION
-from grove.web.archive import render_archive_html
+from grove.web.archives import FAILED, READY, ArchiveBuild, ArchiveBuilds
 from grove.web.baseline import read_baseline
 from grove.web.canvas import chart_widths
 from grove.web.detail import (
@@ -60,6 +60,10 @@ _GZIP_LEVEL: int = 3
 
 # How many runs the comparison page puts side by side at most
 _COMPARE_MAX_RUNS: int = 6
+
+# How long a direct request for a run's archive waits for its page to be built; the page itself asks meanwhile
+# how far along the build is
+_ARCHIVE_WAIT_SECONDS: float = 600.0
 
 
 _MIME_TYPES: dict[str, str] = {
@@ -95,6 +99,8 @@ class GroveWebServer(ThreadingHTTPServer):
         registry: ProjectRegistryReader,
     ) -> None:
         self.registry = registry
+        # The archive pages built for the downloads, one build per run at a time, kept while the run does not change
+        self.archive_builds = ArchiveBuilds()
         super().__init__(server_address, _GroveRequestHandler)
 
     @property
@@ -355,12 +361,55 @@ def _api_run_doc(reg: ProjectRegistryReader, request: _Request) -> _Reply:
     return _Reply.json(document)
 
 
-def _api_archive(reg: ProjectRegistryReader, request: _Request) -> _Reply:
-    # The single-file page of a run, the same one a finished run writes beside its database.
+def _ask_archive(server: GroveWebServer, request: _Request, run_id: str, *, retry: bool) -> tuple[ArchiveBuild, str]:
+    """``(the build to wait for, the download's name)`` of a run's archive.
+
+    The build is the one under way for the run whoever started it, the page already built while the run looked
+    as it does now, or a new one; with ``retry``, a build that failed is made anew.
+    """
+    run_dir, _, project_name, pid = _locate(server.registry, request, run_id)
+    build = server.archive_builds.ask(
+        run_id,
+        run_dir=run_dir,
+        # The build itself opens the database to read it: an empty write-ahead log it leaves behind is not the
+        # run having changed since the page was built
+        stamp=server.registry.run_stamp(run_dir, empty_wal_is_none=True),
+        project_name=project_name,
+        project_id=pid,
+        retry=retry,
+    )
+    return build, _download_name(run_id, "html")
+
+
+def _archive_without_page(build: ArchiveBuild) -> _Reply:
+    """What a caller that waited for the page gets when there is none: the build failed, or has not ended."""
+    if build.state == FAILED:
+        return _Reply.json({"error": _INTERNAL_ERROR, **build.status()}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+    return _Reply.json(
+        {"error": "The archive of this run is still being built. Ask again in a moment.", **build.status()},
+        status=HTTPStatus.SERVICE_UNAVAILABLE,
+    )
+
+
+def _api_archive(server: GroveWebServer, request: _Request) -> _Reply:
+    # The single-file page of a run, the same one a finished run writes beside its database. Whoever asks while
+    # it is being built waits for the same page; the page asked for again while the run has not changed is the
+    # one built before
     (run_id,) = request.require("run_id")
-    run_dir, _, project_name, pid = _locate(reg, request, run_id)
-    page = render_archive_html(run_dir, project_name=project_name, project_id=pid)
-    return _Reply(page.encode("utf-8"), "text/html; charset=utf-8", download=_download_name(run_id, "html"))
+    build, name = _ask_archive(server, request, run_id, retry=True)
+    build.wait(_ARCHIVE_WAIT_SECONDS)
+    if build.state == READY and build.body is not None:
+        return _Reply(build.body, "text/html; charset=utf-8", download=name)
+    return _archive_without_page(build)
+
+
+def _api_archive_build(server: GroveWebServer, request: _Request) -> _Reply:
+    # How far along the run's page is. The build is started by the first who asks; the page keeps asking until
+    # the page is built, then asks for the download itself. A build that failed is said to be failed until the
+    # page asks with ``retry`` (the person clicked the control again)
+    (run_id,) = request.require("run_id")
+    build, _ = _ask_archive(server, request, run_id, retry=request.param("retry") is not None)
+    return _Reply.json(build.status())
 
 
 def _api_task(reg: ProjectRegistryReader, request: _Request) -> _Reply:
@@ -492,12 +541,18 @@ def _api_structured_preview(reg: ProjectRegistryReader, request: _Request) -> _R
 
 # The API: what answers each path. An endpoint reads, and answers with a ``_Reply``; it raises ``ValueError`` for
 # a request it cannot read (400) and ``KeyError`` or ``FileNotFoundError`` for something that is not there (404).
+# Two answers come from the server itself as well as from the registry: the archive of a run, whose builds the
+# server keeps between requests
+_SERVER_ENDPOINTS: dict[str, Callable[[GroveWebServer, _Request], _Reply]] = {
+    "/api/archive": _api_archive,
+    "/api/archive-build": _api_archive_build,
+}
+
 _ENDPOINTS: dict[str, Callable[[ProjectRegistryReader, _Request], _Reply]] = {
     "/api/health": _api_health,
     "/api/projects": _api_projects,
     "/api/compare": _api_compare,
     "/api/run": _api_run,
-    "/api/archive": _api_archive,
     "/api/task": _api_task,
     "/api/task-media": _api_task_media,
     "/api/task-preview": _api_structured_preview,
@@ -533,6 +588,9 @@ class _GroveRequestHandler(BaseHTTPRequestHandler):
             return _tokens_css_reply()
         if request.path.startswith("/static/"):
             return _static_reply(request.path)
+        of_server = _SERVER_ENDPOINTS.get(request.path)
+        if of_server is not None:
+            return of_server(self.server, request)
         endpoint = _ENDPOINTS.get(request.path)
         if endpoint is None:
             return _Reply.json({"error": f"Unknown route {request.path!r}"}, status=HTTPStatus.NOT_FOUND)

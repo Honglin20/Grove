@@ -231,15 +231,30 @@
     archiveUrl(runId, project) {
       return G.ARCHIVE ? "" : `/api/archive?${qs({ run_id: runId, project })}`;
     },
+    // How far along the daemon is with building the run's archive; the build is started by the first ask, and
+    // made anew after a failure for an ask with ``retry``
+    archiveStatus(runId, project, retry = false) {
+      return getJSON(`/api/archive-build?${qs({ run_id: runId, project, retry: retry ? 1 : null })}`);
+    },
     logDownloadUrl(taskId) {
       return G.ARCHIVE ? "" : `/api/job-log?${runParams({ task_id: taskId, raw: 1 })}`;
     },
   };
 
+  // The name a file is saved under from a node's page: the node and the step it came from, then the file's own
+  // name, so that the Downloads folder says where a file is from
+  function nodeFileName(nodeId, taskId, relPath) {
+    const safe = (part) =>
+      String(part || "")
+        .replace(/[^A-Za-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+    return [safe(nodeId), safe(taskId), api.fileNameOf(relPath)].filter(Boolean).join("_");
+  }
+
   function fileDownloadLink(taskId, relPath, opts = {}) {
     const url = api.fileDownloadUrl(taskId, relPath, opts.source);
     if (!url) return "";
-    const name = api.fileNameOf(relPath);
+    const name = opts.name || api.fileNameOf(relPath);
     const tip = opts.title || `下载 ${relPath}`;
     const iconOnly = Boolean(opts.iconOnly);
     const label = opts.label === undefined ? "下载" : opts.label;
@@ -273,7 +288,7 @@
     const relPath = raw.slice(sep + 1);
     const byTask = (G.ARCHIVE.files || {})[taskId] || {};
     if (!Object.hasOwn(byTask, relPath)) return;
-    triggerBlobDownload(api.fileNameOf(relPath), byTask[relPath]);
+    triggerBlobDownload(el.getAttribute("download") || api.fileNameOf(relPath), byTask[relPath]);
   }
 
   function onArchiveDocDownload(el, _t, ev) {
@@ -352,6 +367,7 @@
     G.onClick(selector, action);
   }
   G.fileDownloadLink = fileDownloadLink;
+  G.nodeFileName = nodeFileName;
   G.resolveMarkdownDownloads = resolveMarkdownDownloads;
 
   // ---------- polling ----------

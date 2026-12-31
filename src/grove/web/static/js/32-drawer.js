@@ -179,14 +179,31 @@
       ...codeTasks.slice(0, 2).map((t) => {
         const patchUrl = G.api.patchDownloadUrl(t.task_id);
         const dl = patchUrl
-          ? `<a class="btn-ic" href="${esc(patchUrl)}" download="${esc(`${t.task_id}.patch`)}" title="下载 ${esc(t.task_id)} 的差异补丁" aria-label="下载 ${esc(t.task_id)} 的差异补丁">${icon("download", 14)}</a>`
+          ? `<a class="btn-ic" href="${esc(patchUrl)}" download="${esc(`${node.id}_${t.task_id}.patch`)}" title="下载 ${esc(t.task_id)} 的差异补丁" aria-label="下载 ${esc(t.task_id)} 的差异补丁">${icon("download", 14)}</a>`
           : "";
+        // The files as this step changed them, each saved under the node's id and the step's
+        const fileDls = (t.changed_files || [])
+          .slice(0, 3)
+          .map((f) =>
+            G.fileDownloadLink(t.task_id, f, {
+              iconOnly: true,
+              cls: "btn-ic",
+              name: G.nodeFileName(node.id, t.task_id, f),
+              title: `下载改动后的 ${f}（节点 ${node.id} · ${t.task_id}）`,
+            }),
+          )
+          .join("");
         const label = `代码改动 · ${t.task_id}`;
-        return `<div class="dr-file-row"><button type="button" class="dr-file-link" data-open-diff="${esc(t.task_id)}" title="查看 ${esc(t.task_id)} 的代码改动">${icon("compare", 13)}<span title="${esc(label)}">${esc(label)}</span></button>${dl}</div>`;
+        return `<div class="dr-file-row"><button type="button" class="dr-file-link" data-open-diff="${esc(t.task_id)}" title="查看 ${esc(t.task_id)} 的代码改动">${icon("compare", 13)}<span title="${esc(label)}">${esc(label)}</span></button>${dl}${fileDls}</div>`;
       }),
       ...docs.map(({ task, d }) => {
         const label = d.label || d.path;
-        const dl = G.fileDownloadLink(task.task_id, d.path, { source: "deliverable", iconOnly: true, cls: "btn-ic" });
+        const dl = G.fileDownloadLink(task.task_id, d.path, {
+          source: "deliverable",
+          iconOnly: true,
+          cls: "btn-ic",
+          name: G.nodeFileName(node.id, task.task_id, d.path),
+        });
         return `<div class="dr-file-row"><a class="dr-file-link" href="${esc(detail.nodeHref(node.id))}" data-open-node="${esc(node.id)}" title="${esc(task.task_id)}/${esc(d.path)}">${icon("file", 13)}<span title="${esc(label)}">${esc(label)}</span></a>${dl}</div>`;
       }),
     ].join("");
