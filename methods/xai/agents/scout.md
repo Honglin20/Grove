@@ -33,6 +33,7 @@ of path names, metric names, trial notes and other operational fields.
   - **Option A (Single multi-split JSON output)**: `eval_cmd` (or a read-only wrapper written under `<work_dir>/harness/eval_wrapper.py`) writes `{"nmse": <valid_nmse>, "train_nmse": <train_nmse>, "valid_nmse": <valid_nmse>, "test_nmse": <test_nmse>}` to `{out_json}`.
   - **Option B (`split_eval_cmds` or `{split}` placeholder)**: Provide `"split_eval_cmds": {"train": [...], "valid": [...], "test": [...]}` in `contract.json` (or include `{split}` in `eval_cmd`).
   - Always ensure `{worktree}` is loaded first on `PYTHONPATH` (or executed as working directory) so each candidate's isolated Git worktree is evaluated!
+  - **Inference latency (optional)**: when the repository's evaluator already reports an inference time, keep that reading in the output under one name, `latency_ms` (or `latency_us` / `latency_s`), per split. Grove reports it for each pure white-box candidate as its 推理耗时, which the dashboard draws against Test 精度. Where the evaluator does not time inference, leave it out: do not add timing of your own, and never mix readings taken under different batch sizes or devices. The run's `latency_metric` input names the key when the evaluator calls it something else.
 
 Use `mechanisms: []` when uncertain. Labels are provisional.
 Register the user's original entrypoint. Prefer `eval_cmd` with `{split}` when supported, or the exact

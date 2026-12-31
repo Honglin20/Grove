@@ -42,6 +42,7 @@ def normalize_cfg(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "primary_metric": str(inputs.get("primary_metric") or "nmse").strip() or "nmse",
         "primary_direction": "max" if str(inputs.get("primary_direction") or "min") == "max" else "min",
         "metric_scale": str(inputs.get("metric_scale") or "auto").strip() or "auto",
+        "latency_metric": str(inputs.get("latency_metric") or "latency_ms").strip() or "latency_ms",
         "references_policy": ref_pol,
         "target_metric": float(inputs.get("target_metric") or 0.0),
         "require_beat_baseline": bool(inputs.get("require_beat_baseline", False)),
