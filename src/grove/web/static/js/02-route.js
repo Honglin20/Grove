@@ -42,6 +42,15 @@
   // (``psort``)
   const NODE_CHOICE_PARAMS = ["st", "sd", "preview", "psort"];
 
+  // An id written into the address, read back as it was written (left as it is when it was not so written)
+  const decoded = (text) => {
+    try {
+      return decodeURIComponent(text);
+    } catch {
+      return text;
+    }
+  };
+
   const route = {
     current: null,
     parse: parseRoute,
@@ -71,20 +80,22 @@
       history.replaceState(history.state, "", withParams(change));
       route.current = parseRoute();
     },
-    // The entries of a choice list in the address (``<what>:<choice>,…``), each split at its first ``:``
+    // The entries of a choice list in the address (``<what>:<choice>,…``), each split at its first ``:``;
+    // ``what`` is written as a parameter value is, so a ``:`` or ``,`` in an id does not split the list
     choices(name) {
       const out = [];
       String((route.current && route.current.get(name)) || "")
         .split(",")
         .forEach((part) => {
           const at = part.indexOf(":");
-          if (at > 0) out.push([part.slice(0, at), part.slice(at + 1)]);
+          if (at > 0) out.push([decoded(part.slice(0, at)), part.slice(at + 1)]);
         });
       return out;
     },
     // The address with a choice list replaced (none left removes the parameter), and the page drawn for it
     setChoices(name, entries) {
-      route.patch({ [name]: entries.map(([what, choice]) => `${what}:${choice}`).join(",") || null });
+      const text = entries.map(([what, choice]) => `${encodeURIComponent(what)}:${choice}`).join(",");
+      route.patch({ [name]: text || null });
     },
     // Whether the entry ``what`` is in a choice list, and the list without it
     hasChoice(name, what) {

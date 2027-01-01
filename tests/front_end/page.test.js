@@ -1253,6 +1253,95 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
     assert.match(page.location.hash, /tq=c/);
   });
 
+  test("a choice list in the address carries an id with a colon or a comma in it whole", () => {
+    const { G, page } = loadPage({ hash: "#/run/r-1/charts?project=p-1" });
+    G.route.current = G.route.parse();
+    G.route.setChoices("pv", [["latency:front", "1"], ["a,b", "2"], ["plain", "3"]]);
+    // The id is written as a parameter value is (``%253A`` is an encoded ``%3A``: the id's own colon)
+    assert.match(page.location.hash, /pv=latency%253Afront%3A1%2Ca%252Cb%3A2%2Cplain%3A3/);
+    // (Compared as text: the lists are made in the page's realm, and its arrays are not this file's)
+    const plain = (entries) => JSON.stringify(entries);
+    assert.equal(plain(G.route.choices("pv")), plain([["latency:front", "1"], ["a,b", "2"], ["plain", "3"]]));
+    assert.equal(plain(G.route.withoutChoice("pv", "a,b")), plain([["latency:front", "1"], ["plain", "3"]]));
+    // What was not written so is read as it is
+    page.location.hash = "#/run/r-1/charts?project=p-1&tsort=base-nodes-table%3A0%3Adesc";
+    G.route.current = G.route.parse();
+    assert.equal(plain(G.route.choices("tsort")), plain([["base-nodes-table", "0:desc"]]));
+  });
+
+  test("the log's filter is matched without what surrounds it, and a space typed in the middle stays in the box", () => {
+    const { G, page, listeners } = loadPage({ hash: "#/run/r-1/task/t-1?view=log&project=p-1" });
+    G.route.current = G.route.parse();
+    const log = { log: "step 1 done\nstep 10 done\nstep  2\nother", start_line: 1, total_lines: 4 };
+    const d = { task_id: "t-1", status: "running" };
+    const box = (html) => html.match(/<input type="search" data-log-q[^>]*value="([^"]*)"/)[1];
+    const shown = (html) => [...html.matchAll(/class="log-tx">([^<]*)</g)].map((m) => m[1]);
+    // Typed into the box: the address takes it as typed, spaces included, and the box is drawn with it
+    const typed = new page.HTMLInputElement("input");
+    typed.setAttribute("data-log-q", "");
+    typed.value = "step 1";
+    for (const fn of listeners.input || []) fn({ target: typed });
+    assert.match(page.location.hash, /logq=step\+1/);
+    const html = G.logView.logView(log, d);
+    assert.equal(box(html), "step 1");
+    // " step 1 " in the address: matched without what surrounds it
+    page.location.hash = "#/run/r-1/task/t-1?view=log&project=p-1&logq=+step+1+";
+    G.route.current = G.route.parse();
+    assert.deepEqual(shown(G.logView.logView(log, d)), ["step 1 done", "step 10 done"]);
+  });
+
+  test("a filter typed anew shows its matches from the first (the end while following), not a place by number", () => {
+    const { G, page } = loadPage({ hash: "#/run/r-1/task/t-1?view=log&project=p-1" });
+    G.route.current = G.route.parse();
+    const text = Array.from({ length: 1000 }, (_, i) => (i % 2 ? `odd ${i}` : `even ${i}`)).join("\n");
+    const log = { log: text, start_line: 1, total_lines: 1000 };
+    const d = { task_id: "t-1", status: "finished" };
+    const first = (html) => Number(html.match(/data-line="(\d+)"/)[1]);
+    // Following: the end of the log; following off, the place is where it was left
+    assert.equal(first(G.logView.logView(log, d)), 701);
+    G.ui.logFollow = false;
+    assert.equal(first(G.logView.logView(log, d)), 701, "the same filter again: the place is kept");
+    page.location.hash = "#/run/r-1/task/t-1?view=log&project=p-1&logq=even";
+    G.route.current = G.route.parse();
+    assert.equal(first(G.logView.logView(log, d)), 1, "a new filter: from the first match");
+    G.ui.logFollow = true;
+    assert.equal(first(G.logView.logView(log, d)), 401, "following: the end of the matches");
+  });
+
+  test("a table that stands in no panel card is sorted by its place among such tables", () => {
+    const { G, page } = loadPage({ hash: "#/run/r-1/tables?project=p-1" });
+    const at = (query) => {
+      page.location.hash = `#/run/r-1/tables?project=p-1${query}`;
+      G.route.current = G.route.parse();
+    };
+    const cell = (text) => Object.assign(stubEl(), { textContent: text });
+    const row = (name, num) => {
+      const tr = stubEl();
+      tr.children = [cell(name), cell(String(num))];
+      tr.textContent = `${name} ${num}`;
+      return tr;
+    };
+    const table = { rows: [row("b", 10), row("a", 2)], closest: () => null };
+    const tbody = {
+      querySelectorAll: () => table.rows,
+      appendChild(tr) {
+        table.rows.splice(table.rows.indexOf(tr), 1);
+        table.rows.push(tr);
+      },
+    };
+    table.querySelector = (sel) => (sel === "tbody" ? tbody : null);
+    table.querySelectorAll = () => [];
+    const root = {
+      querySelectorAll: (sel) => (sel === ".gcard[data-panel-id]" ? [] : sel === 'table[data-interactive-table="1"]' ? [table] : []),
+    };
+    at("&tsort=tbl-0%3A1%3Adesc");
+    G.tableState.applyTableState(root);
+    assert.deepEqual(table.rows.map((tr) => tr.children[0].textContent), ["b", "a"]);
+    at("&tsort=tbl-0%3A1%3Aasc");
+    G.tableState.applyTableState(root);
+    assert.deepEqual(table.rows.map((tr) => tr.children[0].textContent), ["a", "b"]);
+  });
+
   test("23-charts static multi-view switcher: the view on is in the address, and every drawing is made for it", () => {
     const { G, page } = loadPage({ hash: "#/run/r-1/charts?project=p-1" });
     // The page is on its address (what ``renderRoute`` does first)

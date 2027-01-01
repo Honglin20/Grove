@@ -12,11 +12,14 @@
   // the person's choices): ``tsort`` as ``<table>:<column>:<asc|desc>``, ``tq`` the filter text, ``open`` the
   // tables that show all their rows. It is read at every drawing and applied to the markup before it is drawn,
   // so the page on screen never differs from it — not after a refresh, a reload or a new tab.
+  // A table that stands in no panel card (none of the page's tables does today) is known by its place among
+  // the tables that stand in none
+  const looseTable = (tbl) => !(tbl.closest && tbl.closest(".gcard[data-panel-id]"));
   const tableKeyOf = (tbl) => {
     const card = tbl.closest && tbl.closest(".gcard[data-panel-id]");
     if (card) return card.getAttribute("data-panel-id");
-    const all = [...document.querySelectorAll('table[data-interactive-table="1"]')];
-    return `tbl-${Math.max(0, all.indexOf(tbl))}`;
+    const loose = [...document.querySelectorAll('table[data-interactive-table="1"]')].filter(looseTable);
+    return `tbl-${Math.max(0, loose.indexOf(tbl))}`;
   };
 
   // ``<table>`` -> ``{ col, dir }`` with dir 1 ascending
@@ -137,6 +140,11 @@
         }
         filterTable(tbl);
       });
+    });
+    [...root.querySelectorAll('table[data-interactive-table="1"]')].filter(looseTable).forEach((tbl, idx) => {
+      const st = sorts.get(`tbl-${idx}`);
+      if (st) sortInteractiveTable(tbl, st.col, st.dir);
+      filterTable(tbl);
     });
   }
 

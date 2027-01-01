@@ -36,7 +36,7 @@
 
   // What the last drawing was made of: the lines that pass the filter, whether they wrap, and the task whose
   // log it is
-  let drawn = { lines: [], wrap: true, log: null, task: {} };
+  let drawn = { lines: [], wrap: true, log: null, task: {}, filter: null };
 
   // The lines that pass the filter, with their numbers in the file
   function logLines(log, filter) {
@@ -63,10 +63,14 @@
     Math.round(lines.reduce((sum, x) => sum + rowsOf(x.text), 0) * linePx() * (ui.logScale || 1));
 
   // Where the window starts: at the line the address names, at the end while following, else where it was left
-  function windowStart(lines, at) {
+  // …and at the end while following, else where it was left — except for a filter typed anew: its matches
+  // are other lines, so a place kept by number would be somewhere else; they show from the end while
+  // following, else from the first
+  function windowStart(lines, at, anew) {
     const last = Math.max(0, lines.length - WINDOW);
     if (lines.length <= WINDOW) return 0;
     if (at >= 0) return Math.min(last, Math.max(0, at - Math.floor(WINDOW / 2)));
+    if (anew) return ui.logFollow !== false ? last : 0;
     if (ui.logFollow !== false) return last;
     return Math.min(last, Math.max(0, Number(ui.logTop) || 0));
   }
@@ -86,9 +90,10 @@
     const wrap = ui.logWrap !== false;
     const lines = logLines(log, filter);
     const line = r.get("line");
-    const top = windowStart(lines, line ? lines.findIndex((x) => x.no === Number(line)) : -1);
+    const anew = drawn.filter !== filter;
+    const top = windowStart(lines, line ? lines.findIndex((x) => x.no === Number(line)) : -1, anew);
     if (drawn.wrap !== wrap) ui.logScale = 1; // the heights of the lines not drawn are taken anew
-    drawn = { lines, wrap, log, task: d };
+    drawn = { lines, wrap, log, task: d, filter };
     ui.logTop = top;
     const total = log.total_lines || lines.length;
     const url = api.logDownloadUrl(d.task_id);
@@ -255,7 +260,9 @@
   document.addEventListener("input", (ev) => {
     const t = ev.target;
     if (!(t instanceof HTMLInputElement) || !t.hasAttribute("data-log-q")) return;
-    route.patch({ logq: t.value.trim() || null });
+    // As typed, spaces included: the filter matches without what surrounds it (``logView``), and a space
+    // typed in the middle must stay in the box
+    route.patch({ logq: t.value || null });
   });
 
   // Scrolling in the log moves its window (the listener on the document, since the pane is drawn anew)
