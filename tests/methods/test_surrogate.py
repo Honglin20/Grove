@@ -1,4 +1,4 @@
-"""Surrogate search: hard scoring and leakage guards, divergent routing, agent-owned research."""
+"""Surrogate search: hard scoring and leakage guards, agent-owned research, background training with reviews."""
 
 from __future__ import annotations
 
@@ -53,7 +53,10 @@ class Run:
 
     def send(self, event):
         actions = self.method.on_event(self.ctx, event)
-        assert json.loads((self.ctx.paths.work_dir / "ledger.json").read_text(encoding="utf-8")) == self.s
+        self.ledger = json.loads((self.ctx.paths.work_dir / "ledger.json").read_text(encoding="utf-8"))
+        # Agents read everything except the report split.
+        assert set(self.ledger) == set(self.s) and "report_score" not in json.dumps(self.ledger)
+        assert all("test" not in (row.get("metrics") or {}) for row in self.ledger["candidates"].values())
         return actions
 
     def done(self, task, *, output=None, files=None, failed=False, summary="", changed=()):
@@ -68,8 +71,13 @@ class Run:
         commit = CommitInfo("base", f"sha{self.order}", changed_files=changed) if task.role == "explorer" else None
         return self.send(TaskDone(view, summary=summary, output_json=output or {}, commit=commit, duration=7200.0))
 
-    def score(self, task, value):
-        return self.done(task, output={"score": value, "report_score": value - 0.01, "splits": _splits(value)})
+    def score(self, task, value, cases=None):
+        splits = _splits(value)
+        if cases:
+            splits["valid"]["case_kendall"] = cases
+            splits["test"]["case_kendall"] = cases
+        output = {"score": value, "select_split": "valid", "report_score": value - 0.01, "splits": splits}
+        return self.done(task, output=output)
 
 
 def _splits(value):
@@ -98,11 +106,12 @@ def test_roles_single_script_and_hosts():
         "researcher",
         "explorer",
         "critic",
+        "monitor",
         "reporter",
     }
     for path in PLUGIN.agent_files:
         spec = split_agent_frontmatter(path.read_text(encoding="utf-8"), fallback_name=path.stem)
-        if path.stem != "reporter":
+        if path.stem not in ("reporter", "monitor"):
             assert {"WebSearch", "WebFetch"} <= set(spec.neutral_tools)
         for host in HostName:
             assert spec.role_name in get_host_adapter(host).compile_agent_markdown("surrogate", spec)
@@ -167,6 +176,9 @@ def test_perfect_constant_and_aggregated_scores():
     # Without unit keys the two seeds average into one unit per (case, algorithm); as a key they stay apart.
     assert metrics.score_rows(_rows(lambda c, a, s, t: t), targets=["y"])["valid"]["units"] == 12
     assert metrics.score_rows(_rows(lambda c, a, s, t: t), targets=["y"], unit_keys=["seed"])["valid"]["units"] == 24
+    # Per-case agreement feeds the case-by-case comparison with the champion.
+    mixed = metrics.score_rows(_rows(lambda c, a, s, t: t if c < 2 else -t), targets=["y"])["valid"]["case_kendall"]
+    assert mixed == {"c0": 1.0, "c1": 1.0, "c2": -1.0, "c3": -1.0}
     inverted = metrics.score_rows(_rows(lambda c, a, s, t: -a + c), targets=["y"])["valid"]["targets"]["y"]
     assert inverted["case_kendall_mean"] < 0 and inverted["top1_hit"] == 0 and inverted["regret"] > 0
     with pytest.raises(ValueError, match="lack columns"):
@@ -197,6 +209,7 @@ def test_score_script_on_the_example(tmp_path):
     out = json.loads((task / "output.json").read_text(encoding="utf-8"))
     assert 0 < out["score"] < 0.9 and out["report_split"] == "test" and out["report_score"] is not None
     assert out["splits"]["valid"]["cases"] == 6 and out["splits"]["test"]["cases"] == 6
+    assert len(out["splits"]["valid"]["case_kendall"]) == 6
     # Private trials use the same definitions: a perfect prediction file scores 1.
     rows = metrics.read_rows(str(task / "predictions.csv"))
     perfect = tmp_path / "perfect.csv"
@@ -230,10 +243,12 @@ def test_score_script_on_the_example(tmp_path):
 # ---------------------------------------------------------------- flow
 
 
+def _intel(r):
+    return {a.name: a for a in r.start if a.kind == "agent"}
+
+
 def test_open_search_cycle_with_sims_reviews_and_report(tmp_path):
-    r = Run(
-        tmp_path, measure_baseline=True, max_concurrent_explorers=3, min_families=3, holdout_cases=["h1"], targets=["y"]
-    )
+    r = Run(tmp_path, measure_baseline=True, max_concurrent_explorers=3, holdout_cases=["h1"], targets=["y"])
     (base,) = _by(r.start, "evaluate")
     assert str(SCORE) in base.argv and base.argv[-4:] == (
         "$GROVE_PYTHON",
@@ -242,7 +257,7 @@ def test_open_search_cycle_with_sims_reviews_and_report(tmp_path):
         "{predictions}",
     )
     assert base.workdir["from"] == "HEAD"
-    intel = {a.name: a for a in r.start if a.kind == "agent"}
+    intel = _intel(r)
     assert set(intel) == {"scout", "sim_analyst", "surveyor"}
     assert not r.score(base, 0.3)
     assert r.s["best"]["id"] == "M000"
@@ -255,18 +270,12 @@ def test_open_search_cycle_with_sims_reviews_and_report(tmp_path):
     assert "reserved" in r.s["journal"][-2][-1]
     (plan,) = r.done(intel["scout"])
     assert plan.role == "researcher" and "score.py --predictions" in plan.brief and "sim_jobs.json" in plan.brief
-    # The opening batch must be broad.
-    same = [{"idea": f"gbdt {i}", "family": "GBDT"} for i in range(3)]
-    (fix,) = r.done(plan, files=_plan(r, same))
-    assert fix.meta["correction"] and "distinct families" in fix.brief
-    opening = [
-        {"idea": "lambdarank", "family": "GBDT-ltr"},
-        {"idea": "vectorized short sim", "family": "reduced fidelity sim"},
-        {"idea": "closed form sinr rule", "family": "whitebox"},
-    ]
-    explorers = r.done(fix, files=_plan(r, opening))
+    assert "never shown during research" in plan.brief
+    # Divergence is the researcher's call: a batch from a single family is accepted as is.
+    same = [{"idea": "lambdarank", "family": "GBDT"}, {"idea": "xgb pairwise", "family": "gbdt"}, {"idea": "rule"}]
+    explorers = r.done(plan, files=_plan(r, same))
     assert [e.meta["cand"] for e in explorers] == ["C001", "C002", "C003"]
-    assert r.s["candidates"]["C002"]["family"] == "reduced fidelity sim"
+    assert r.s["candidates"]["C002"]["family"] == "gbdt" and r.s["candidates"]["C003"]["family"] == "unlabeled"
     # Hand-off queues scoring and frees a slot; the explorer's own sim request runs on its snapshot.
     jobs = {"jobs": [{"argv": ["run", "{out_dir}"], "cases": ["c2"], "purpose": "labels for new actions"}]}
     actions = r.done(explorers[0], files={"sim_jobs.json": jobs}, summary="rank loss helps")
@@ -275,77 +284,151 @@ def test_open_search_cycle_with_sims_reviews_and_report(tmp_path):
     (research,) = _by(actions, "researcher")
     assert "Simulator jobs running: ['S001', 'S002']" in research.brief
     assert sim2.workdir["from"] == "task:" + r.s["candidates"]["C001"]["code_task"]
-    assert first.workdir["from"] == sim2.workdir["from"]
+    assert first.workdir["from"] == sim2.workdir["from"] and first.env is None
     assert not _by(r.done(explorers[1]), "evaluate")  # one official evaluation at a time
     assert r.s["queue"] == ["C002"]
     # An explorer that touches the evaluator is never scored.
     r.done(explorers[2], changed=("evaluate.py",))
     assert r.s["candidates"]["C003"]["status"] == "failed"
+    # No automatic review: the critic runs only when the researcher asks.
     actions = r.score(first, 0.6)
-    assert r.s["best"]["id"] == "C001"
+    assert r.s["best"]["id"] == "C001" and not _by(actions, "critic")
     (second,) = _by(actions, "evaluate")
-    (critic,) = _by(actions, "critic")
     assert second.meta["cand"] == "C002"
     r.done(sim, summary="ok")
     assert r.s["sims"]["S001"]["status"] == "done" and r.s["sims"]["S001"]["hours"] == 2.0
-    r.done(critic, summary="try graph model")
-    # With three free slots at least one proposal must leave the champion branch.
-    deepen = [{"idea": f"tune {i}", "family": "gbdt-ltr", "parent": "C001"} for i in range(3)]
-    (fix,) = r.done(research, files=_plan(r, deepen))
-    assert "off the champion branch" in fix.brief
-    mixed = [*deepen[:2], {"idea": "gnn over UEs", "family": "graph", "parent": "M000", "sources": ["C001"]}]
-    more = r.done(fix, files=_plan(r, mixed, review="Is the split fair?"))
+    # Deepening the champion on every slot is allowed; a review question brings in the critic.
+    deepen = [{"idea": f"tune {i}", "family": "gbdt", "parent": "C001"} for i in range(3)]
+    more = r.done(research, files=_plan(r, deepen, review="Is the split fair?"))
     new = _by(more, "explorer")
     (critic,) = _by(more, "critic")
     assert len(new) == 3 and list(critic.meta["questions"]) == ["Is the split fair?"]
-    assert r.s["candidates"]["C006"]["branch"] == "C006" and r.s["candidates"]["C004"]["branch"] == "C001"
-    assert r.data["surrogate-families"]["rows"][0]["label"] == "gbdt-ltr"
+    assert all(r.s["candidates"][f"C00{i}"]["parent"] == "C001" for i in (4, 5, 6))
+    assert r.data["surrogate-families"]["rows"][0]["label"] == "gbdt"
     # Finish: drain work, write the report, then deliver the champion's snapshot. Sim S002 is not awaited.
     assert not r.send(Note("[finish]"))
     for task in new:
         assert not r.done(task, summary="[abandon] nothing new")
     assert not r.done(critic)
     (report,) = _by(r.score(second, 0.5), "reporter")
+    assert "disclosed only now" in report.brief and "'C001': 0.59" in report.brief
     (end,) = r.done(report)
     assert isinstance(end, Finish) and end.task_id == r.s["candidates"]["C001"]["code_task"]
     assert [h["id"] for h in r.s["history"]] == ["M000", "C001", "C001"]
     assert r.s["sims"]["S002"]["status"] == "running"
 
 
-def test_stall_raises_share_and_requests_review(tmp_path):
-    r = Run(tmp_path, max_concurrent_explorers=2, stagnation_window=2, min_families=1)
-    intel = {a.name: a for a in r.start}
-    (plan,) = r.done(intel["scout"])
-    a, b = r.done(plan, files=_plan(r, [{"idea": "a", "family": "x"}, {"idea": "b", "family": "y"}]))
+def test_background_training_is_reviewed_stopped_and_scored(tmp_path):
+    r = Run(tmp_path, max_concurrent_explorers=2, train_resources={"gpu": 1}, review_interval="1h")
+    (plan,) = r.done(_intel(r)["scout"])
+    a, b = r.done(plan, files=_plan(r, [{"idea": "world model", "family": "dl"}, {"idea": "rules"}]))
+    assert "train_job.json" in a.brief
+    # A training hand-off frees the explorer slot at once and runs detached with a review timer.
+    job = {"argv": ["python", "train.py", "--out", "{run_dir}"], "review_every": "30m", "signals": "progress.json"}
+    actions = r.done(a, files={"train_job.json": job}, summary="learns")
+    (train,) = _by(actions, "train")
+    (tick,) = _by(actions, "tick")
+    (research,) = _by(actions, "researcher")
+    assert not _by(actions, "evaluate")
+    run_dir = str(tmp_path / "training" / "T001")
+    row = r.s["candidates"]["C001"]
+    assert row["status"] == "training" and row["training"] == "T001" and r.s["exploring"] == ["C002"]
+    assert train.argv == ("python", "train.py", "--out", run_dir)
+    assert train.env["SURROGATE_RUN_DIR"] == run_dir and train.env["SURROGATE_STOP_FILE"] == run_dir + "/STOP"
+    assert train.workdir["from"] == "task:" + row["code_task"] and dict(train.resources) == {"gpu": 1}
+    assert tick.argv[-1] == "import time; time.sleep(1800)" and "T001" in research.brief
+    assert r.data["surrogate-trainings"]["rows"][0][:2] == ["T001", "C001"]
+    # The timer brings the training to the monitor, which sets the next review itself.
+    (monitor,) = r.done(tick)
+    assert monitor.role == "monitor" and list(monitor.meta["trainings"]) == ["T001"] and run_dir in monitor.brief
+    review = {"decisions": [{"training": "T001", "action": "continue", "next_review": "2h", "reason": "improving"}]}
+    (tick2,) = r.done(monitor, files={"training_review.json": review})
+    assert tick2.argv[-1].endswith("sleep(7200)")
+    assert not r.done(tick)  # a superseded timer is ignored
+    # The researcher can stop a training too; stop_and_evaluate scores the saved weights.
+    stop = [{"training": "T001", "action": "stop_and_evaluate", "reason": "plateau"}]
+    actions = r.done(research, files=_plan(r, [], training=stop))
+    assert (Path(run_dir) / "STOP").read_text(encoding="utf-8") == "plateau"
+    assert r.s["trainings"]["T001"]["status"] == "stopping"
+    (research,) = _by(actions, "researcher")
+    assert not r.done(tick2)
+    (ev,) = _by(r.done(train), "evaluate")
+    assert ev.env["SURROGATE_WEIGHTS"] == run_dir and r.s["candidates"]["C001"]["weights"] == run_dir
+    r.score(ev, 0.7)
+    # A monitor stop discards the run: no evaluation.
+    actions = r.done(b, files={"train_job.json": {"argv": ["train", "{run_dir}"]}})
+    (train_b,) = _by(actions, "train")
+    (tick_b,) = _by(actions, "tick")
+    assert tick_b.argv[-1].endswith("sleep(3600)")
+    (monitor,) = _by(r.done(tick_b), "monitor")
+    review = {"decisions": [{"training": "T002", "action": "stop", "reason": "diverged"}]}
+    assert not r.done(monitor, files={"training_review.json": review})
+    assert (tmp_path / "training" / "T002" / "STOP").is_file()
+    assert not _by(r.done(train_b), "evaluate")
+    assert r.s["candidates"]["C002"]["status"] == "stopped" and r.s["trainings"]["T002"]["status"] == "stopped"
+    # Closing asks running trainings to save and exit, waits a grace period, then reports without them.
+    actions = r.done(research, files=_plan(r, [{"idea": "bigger model", "parent": "C001"}]))
+    (c,) = _by(actions, "explorer")
+    (research,) = _by(actions, "researcher")
+    _by(r.done(c, files={"train_job.json": {"argv": ["train", "{run_dir}"]}}), "train")
+    (grace,) = _by(r.send(Note("[finish]")), "tick")
+    assert grace.meta == {"grace": True} and grace.argv[-1].endswith("sleep(900)")
+    assert (tmp_path / "training" / "T003" / "STOP").is_file()
+    assert not r.done(research)  # the training still has its grace period
+    intel = _intel(r)
+    assert not r.done(intel["surveyor"]) and not r.done(intel["sim_analyst"])
+    (report,) = _by(r.done(grace), "reporter")
+    assert run_dir in report.brief
+    (end,) = r.done(report)
+    assert isinstance(end, Finish) and "权重" in end.summary and end.task_id == row["code_task"]
+
+
+def test_training_leaks_and_failures(tmp_path):
+    r = Run(tmp_path, max_concurrent_explorers=2, holdout_cases=["h7"])
+    (plan,) = r.done(_intel(r)["scout"])
+    a, b = r.done(plan, files=_plan(r, [{"idea": "a"}, {"idea": "b"}]))
+    actions = r.done(a, files={"train_job.json": {"argv": ["train", "--case", "h7"]}})
+    assert not _by(actions, "train") and "reserved" in r.s["candidates"]["C001"]["error"]
+    assert r.s["candidates"]["C001"]["status"] == "failed"
+    (train,) = _by(r.done(b, files={"train_job.json": {"argv": ["train"], "timeout": "3h"}}), "train")
+    r.done(train, failed=True)
+    assert r.s["candidates"]["C002"]["status"] == "failed" and "训练失败" in r.s["candidates"]["C002"]["error"]
+    assert r.s["replan"] and r.s["trainings"]["T001"]["status"] == "failed"
+
+
+def test_independent_exploration_is_blind_and_starts_from_scratch(tmp_path):
+    r = Run(tmp_path, max_concurrent_explorers=2)
+    (plan,) = r.done(_intel(r)["scout"])
+    (fix,) = r.done(plan, files=_plan(r, [{"idea": "x", "independent": True, "parent": "C001"}]))
+    assert fix.meta["correction"] and "starts from M000" in fix.brief
+    blind, seen = r.done(fix, files=_plan(r, [{"idea": "from scratch", "independent": True}, {"idea": "follow"}]))
+    assert "Independent exploration" in blind.brief and "Current champion" not in blind.brief
+    assert "Current champion" in seen.brief and r.s["candidates"]["C001"]["independent"]
+    assert "独立开题" in json.dumps(r.data["surrogate-lineage"], ensure_ascii=False)
+
+
+def test_per_case_contrast_with_the_champion(tmp_path):
+    r = Run(tmp_path, max_concurrent_explorers=2)
+    (plan,) = r.done(_intel(r)["scout"])
+    a, b = r.done(plan, files=_plan(r, [{"idea": "a"}, {"idea": "b"}]))
     actions = r.done(a)
     (ev_a,) = _by(actions, "evaluate")
     (research,) = _by(actions, "researcher")
     r.done(b)
-    actions = r.score(ev_a, 0.5)
-    (ev_b,) = _by(actions, "evaluate")
-    (critic,) = _by(actions, "critic")
-    r.score(ev_b, 0.4)
-    assert r.s["since_best"] == 1 and not r.s["stalled"]
-    r.done(critic)
-    # Results that arrived while planning trigger a fresh plan for the remaining slot.
-    actions = r.done(research, files=_plan(r, [{"idea": "c", "family": "x", "parent": "C001"}]))
-    (c,) = _by(actions, "explorer")
-    (research,) = _by(actions, "researcher")
-    assert "must start off the champion branch: 0.34" in research.brief
-    (ev_c,) = _by(r.done(c), "evaluate")
-    actions = r.score(ev_c, 0.45)
-    assert r.s["stalled"]
-    (critic,) = _by(actions, "critic")
-    assert any("冠军 C001" in q for q in critic.meta["questions"])
-    # Under a stall a single deepening proposal is refused.
-    (fix,) = r.done(research, files=_plan(r, [{"idea": "d", "family": "x", "parent": "C001"}]))
-    assert "The champion has stalled" in fix.brief and "0.50" in fix.brief
+    champion = {f"c{i}": 0.9 - 0.05 * i for i in range(10)}
+    (ev_b,) = _by(r.score(ev_a, 0.6, cases=champion), "evaluate")
+    other = {**{k: v - 0.1 for k, v in champion.items()}, "c9": 0.8}
+    r.score(ev_b, 0.5, cases=other)
+    assert r.ledger["contrast"]["C002"] == {"cases": 10, "wins": 1, "losses": 9, "worst_cases": 1, "worst_wins": 1}
+    assert "case_kendall" not in r.ledger["candidates"]["C001"]["metrics"]["valid"]
+    assert r.ledger["candidates"]["C001"]["cases"] == champion
+    (research,) = _by(r.done(research, files=_plan(r, [])), "researcher")
+    assert "'C002': {'cases': 10, 'wins': 1" in research.brief
 
 
 def test_idle_empty_plan_gets_one_correction_then_attention(tmp_path):
     r = Run(tmp_path)
-    intel = {a.name: a for a in r.start}
-    (plan,) = r.done(intel["scout"])
+    (plan,) = r.done(_intel(r)["scout"])
     (fix,) = r.done(plan, files=_plan(r, []))
     assert "Nothing is running" in fix.brief
     (attention,) = r.done(fix, files=_plan(r, []))
@@ -354,8 +437,7 @@ def test_idle_empty_plan_gets_one_correction_then_attention(tmp_path):
 
 def test_bad_sim_jobs_from_researcher_are_corrected(tmp_path):
     r = Run(tmp_path, holdout_cases=["c039"])
-    intel = {a.name: a for a in r.start}
-    (plan,) = r.done(intel["scout"])
+    (plan,) = r.done(_intel(r)["scout"])
     bad = {"jobs": [{"argv": ["sim", "--case", "c039"], "purpose": "peek"}]}
     (fix,) = r.done(plan, files={**_plan(r, []), "sim_jobs.json": bad})
     assert "reserved cases" in fix.brief
@@ -363,3 +445,45 @@ def test_bad_sim_jobs_from_researcher_are_corrected(tmp_path):
     (sim,) = r.done(fix, files={**_plan(r, []), "sim_jobs.json": good})
     assert sim.name == "sim" and r.s["sims"]["S001"]["requester"] == "Researcher"
     assert r.data["surrogate-sims"]["rows"][0][0] == "S001"
+
+
+def test_breadth_depth_map_frontier_and_periodic_critic_pulse(tmp_path):
+    r = Run(tmp_path, max_concurrent_explorers=3, review_cadence=2)
+    (plan,) = r.done(_intel(r)["scout"])
+    opening = [
+        {"idea": "whitebox sinr", "family": "whitebox"},
+        {"idea": "gnn world model", "family": "gnn"},
+        {"idea": "broken probe", "family": "hybrid"},
+    ]
+    a, b, c = r.done(
+        plan,
+        files=_plan(r, opening, strategy="open 3 distinct mechanisms", frontier=["20-TTI reduced sim"]),
+    )
+    assert r.s["strategy"] == "open 3 distinct mechanisms" and r.s["frontier"] == ["20-TTI reduced sim"]
+    actions = r.done(a)
+    (ev_a,) = _by(actions, "evaluate")
+    (research,) = _by(actions, "researcher")
+    r.done(b)
+    r.done(c, summary="[abandon] bug in loader")
+    (ev_b,) = _by(r.score(ev_a, 0.65), "evaluate")
+    assert not _by(actions, "critic")  # only 1 measured so far
+    # At 2 measured candidates, review_cadence=2 dispatches a non-blocking Critic pulse with the search map.
+    pulse = r.score(ev_b, 0.50)
+    (critic,) = _by(pulse, "critic")
+    assert "周期性广度与深度复盘" in critic.brief and "'shallow_branches': ['C001', 'C002']" in critic.brief
+    assert "'unmeasured_branches': ['C003']" in critic.brief
+    # Next batch deepens champion (C001), nurtures challenger (C002) via cross-branch fusion, and opens a fresh root.
+    mix = [
+        {"idea": "calibrate C001", "family": "whitebox", "parent": "C001"},
+        {"idea": "gnn v2 + C001 residual", "family": "gnn", "parent": "C002", "sources": ["C001"]},
+        {"idea": "20-TTI reduced sim", "family": "reduced-sim", "independent": True},
+    ]
+    launched = r.done(research, files=_plan(r, mix))
+    assert len(_by(launched, "explorer")) == 3
+    smap = r.s["search_map"]
+    assert smap["root_branches"] == 4 and smap["champion_branch"] == "C001"
+    assert smap["live_on_champion_branch"] == 1 and smap["live_on_challenger_branches"] == 1
+    assert smap["live_new_roots"] == 1 and smap["live_cross_branch"] == 1
+    assert r.s["candidates"]["C004"]["branch"] == "C001" and r.s["candidates"]["C005"]["branch"] == "C002"
+    assert r.s["candidates"]["C006"]["branch"] == "C006"
+    r.done(critic, summary="fuse C001 and C002, keep reduced-sim")

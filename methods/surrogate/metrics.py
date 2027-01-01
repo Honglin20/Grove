@@ -307,6 +307,8 @@ def score_rows(
         }
         for values in per_target.values():
             values["score"] = composite(values, weights)
+        per_case = [case_kendalls(rows) for rows in bucket.values()]
+        cases = sorted(set().union(*per_case))
         first = bucket[targets[0]]
         result[split] = {
             "score": sum(v["score"] for v in per_target.values()) / len(per_target),
@@ -314,5 +316,22 @@ def score_rows(
             "cases": len({r["case"] for r in first}),
             "algorithms": len({r["algorithm"] for r in first}),
             "targets": per_target,
+            # Mean Kendall tau inside each case over the targets where that case has a ranking to agree with.
+            "case_kendall": {c: sum(d[c] for d in per_case if c in d) / sum(c in d for d in per_case) for c in cases},
         }
     return result
+
+
+def case_kendalls(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Kendall tau inside every case that has at least two distinct true values; a constant prediction scores 0."""
+    by_case: dict[str, list[Mapping[str, Any]]] = {}
+    for r in rows:
+        by_case.setdefault(str(r["case"]), []).append(r)
+    out = {}
+    for case, items in by_case.items():
+        t = [r["true"] for r in items]
+        if len(items) < 2 or max(t) == min(t):
+            continue
+        tau = kendall(t, [r["pred"] for r in items])
+        out[case] = 0.0 if tau is None else tau
+    return out

@@ -1,4 +1,4 @@
-"""Dashboard: champion trajectory, family portfolio, lineage, candidates, simulator jobs and research journal."""
+"""Dashboard: champion trajectory, family portfolio, lineage, candidates, trainings, simulator jobs and journal."""
 
 from __future__ import annotations
 
@@ -8,13 +8,25 @@ _LIMIT = 2000
 _STATUS = {
     "idle": "未评测",
     "exploring": "探索中",
+    "training": "后台训练",
     "queued": "待评测",
     "evaluating": "评测中",
     "measured": "已评测",
     "failed": "失败",
     "abandoned": "主动结束",
+    "stopped": "提前停止",
 }
+_RUNNING = ("exploring", "training", "queued", "evaluating")
 _SIM_STATUS = {"queued": "排队", "running": "运行中", "done": "完成", "failed": "失败"}
+_TRAIN_STATUS = {
+    "queued": "排队",
+    "running": "训练中",
+    "stopping": "停止中",
+    "done": "完成",
+    "stopped": "已提前停止",
+    "cancelled": "已取消",
+    "failed": "失败",
+}
 _COLUMNS = ("global_spearman", "case_kendall_mean", "case_kendall_p10", "algo_spearman_min", "top1_hit", "mape")
 
 
@@ -28,7 +40,9 @@ def _first_target(ctx: ContextProtocol, row: dict) -> dict:
 
 
 def _open(s: dict) -> bool:
-    return s["closing"] is None or bool(s["exploring"] or s["evaluating"] or s["queue"] or s["reviewing"])
+    return s["closing"] is None or bool(
+        s["exploring"] or s["evaluating"] or s["queue"] or s["reviewing"] or s["train_running"]
+    )
 
 
 def _stats(ctx: ContextProtocol) -> dict:
@@ -61,6 +75,7 @@ def _stats(ctx: ContextProtocol) -> dict:
             )
     if ctx.inputs["target_score"]:
         items.append({"id": "target", "caption": "目标分数", "value": ctx.inputs["target_score"], "pin": True})
+    items.append({"id": "branches", "caption": "已开辟根方向", "value": len(s["branches"]), "pin": True})
     items.append({"id": "families", "caption": "已尝试模型族", "value": len(s["portfolio"]), "pin": True})
     done = sum(v["status"] == "done" for v in s["sims"].values())
     items.append(
@@ -74,13 +89,13 @@ def _stats(ctx: ContextProtocol) -> dict:
         items.extend(
             [
                 {"id": "exploring", "caption": "编码中", "value": len(s["exploring"])},
-                {"id": "evaluating", "caption": "评测中/排队", "value": f"{len(s['evaluating'])}/{len(s['queue'])}"},
                 {
-                    "id": "stall",
-                    "caption": "冠军未刷新的实测数",
-                    "value": s["since_best"],
-                    "compare": "已停滞" if s["stalled"] else "",
+                    "id": "training",
+                    "caption": "后台训练 运行/排队",
+                    "value": f"{len(s['train_running'])}/{len(s['train_queue'])}",
                 },
+                {"id": "evaluating", "caption": "评测中/排队", "value": f"{len(s['evaluating'])}/{len(s['queue'])}"},
+                {"id": "stall", "caption": "冠军未刷新的实测数", "value": s["since_best"]},
                 {"id": "review", "caption": "独立复盘", "value": "进行中" if s["reviewing"] else "空闲"},
             ]
         )
@@ -129,7 +144,7 @@ def _families(s: dict) -> dict:
 
 def _node(ctx: ContextProtocol, row: dict, visible: set[str]) -> dict:
     status = row["status"]
-    state = "failed" if status == "failed" else "running" if status in ("exploring", "queued", "evaluating") else "done"
+    state = "failed" if status == "failed" else "running" if status in _RUNNING else "done"
     node = {
         "id": row["id"],
         "label": row["id"],
@@ -141,7 +156,7 @@ def _node(ctx: ContextProtocol, row: dict, visible: set[str]) -> dict:
         "state": state,
         "summary": row.get("error") or row.get("summary") or _STATUS[status],
         "ref": {"meta": {"cand": row["id"]}},
-        "badges": [row["family"], _STATUS[status]],
+        "badges": [row["family"], _STATUS[status], *(["独立开题"] if row.get("independent") else [])],
     }
     if "score" in row:
         node["metrics"] = [metric_entry("score", row["score"], "max", target=ctx.inputs["target_score"] or None)]
@@ -212,6 +227,31 @@ def _sims(s: dict) -> dict:
     )
 
 
+def _trainings(s: dict) -> dict:
+    rows = []
+    for rec in reversed(s["trainings"].values()):
+        last = rec["reviews"][-1] if rec["reviews"] else {}
+        rows.append(
+            [
+                rec["id"],
+                rec["cand"],
+                _TRAIN_STATUS[rec["status"]],
+                len(rec["reviews"]),
+                f"{last.get('action', '')} {last.get('reason', '')}".strip() or None,
+                rec.get("hours"),
+                rec.get("error") or rec["run_dir"],
+            ]
+        )
+    return _panel(
+        "trainings",
+        "table",
+        "后台训练与定时复查",
+        columns=["训练", "候选", "状态", "复查次数", "最近决定", "耗时(h)", "目录或错误"],
+        rows=rows[:_LIMIT],
+        row_nodes=[rec["cand"] for rec in reversed(s["trainings"].values())][:_LIMIT],
+    )
+
+
 def panels(ctx: ContextProtocol) -> list[dict]:
     s = ctx.state
     rows = s["candidates"]
@@ -235,6 +275,8 @@ def panels(ctx: ContextProtocol) -> list[dict]:
     if any(f["best"] is not None for f in s["portfolio"].values()):
         output.append(_families(s))
     output.append(_candidates(ctx, ordered))
+    if s["trainings"]:
+        output.append(_trainings(s))
     if s["sims"]:
         output.append(_sims(s))
     if s["journal"]:
