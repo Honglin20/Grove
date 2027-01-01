@@ -30,3 +30,4 @@
 - 2027-01-01　`e1bf4a9`　记录 [Quest 开放算法搜索方案](../architecture/2027-01-01-quest-design.md)与[后台调度、长程记忆及基座缺口](../architecture/2027-01-01-quest-runtime.md)。现有运行时专项测试 49 项通过。仅设计，未注册新方法。
 - 2027-01-01　`500a087`　修订 [Quest 研究原则与工单](../architecture/2027-01-01-quest-design.md)和[中途停训、网络检索与知识共享](../architecture/2027-01-01-quest-runtime.md)。强调未试方向的实际探索，简化资源说明，不扩展离线派工。
 - 2027-01-01　`f3f3603`　修订 [Quest 摸高主线与方向提示](../architecture/2027-01-01-quest-design.md)和[训练复查与知识交接](../architecture/2027-01-01-quest-runtime.md)。时延优化只作为好解出现后的独立可选支线。
+- 2027-01-01　`3722bde`　更新 [Quest 自主开题、根因验证及跨方向借鉴](../architecture/2027-01-01-quest-design.md)和[任务内记忆与 Grove 能力边界](../architecture/2027-01-01-quest-runtime.md)。复跑 49 项通过，CPU 模拟验证满载记账、复查及指定训练响应停止请求。仅设计。
