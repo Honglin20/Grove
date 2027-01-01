@@ -28,4 +28,5 @@
 - 2026-12-31　`b4d0630`　`latency_opt` 并发与协作改进，基座未改。编码名额只计在编 Explorer，候选交稿即释放名额并唤醒 Researcher，计时仍在运行内串行；Critic 忙碌时的复盘请求排队合并，首个候选实测后独立复盘一次，之后按 `[follow-up]` 和新实测再派；Explorer 可随时发布途中发现，提案可用 `sources` 指定融合来源；空闲时的空提案收到纠偏工单，再空则暂停等人。新增「探索广度与深度」图、「研究发现与复盘记录」表和运行中的流水线卡片。专项 20 项通过，真实引擎 8 候选演示确认图表与离线导出；全仓回归、打包和真实项目试跑按发起人的安排放在 PR 之后。
 - 2026-12-31　`407ba6b`　新增[开放式仿真搜索讨论稿](../architecture/2026-12-31-open-search-discussion.md)、[论文与等预算回放](../research/2026-12-31-open-search-literature.md)和 [Explorer 可选资料](../research/2026-12-31-explorer-references.md)。新接口未实现。
 - 2027-01-01　`e1bf4a9`　记录 [Quest 开放算法搜索方案](../architecture/2027-01-01-quest-design.md)与[后台调度、长程记忆及基座缺口](../architecture/2027-01-01-quest-runtime.md)。现有运行时专项测试 49 项通过。仅设计，未注册新方法。
-- 2027-01-01　`500a087`　修订 [Quest 研究原则与工单](../architecture/2027-01-01-quest-design.md)和[中途停训、MCP 检索与知识共享](../architecture/2027-01-01-quest-runtime.md)。强调未试方向的实际探索，简化资源说明，不扩展离线派工。
+- 2027-01-01　`500a087`　修订 [Quest 研究原则与工单](../architecture/2027-01-01-quest-design.md)和[中途停训、网络检索与知识共享](../architecture/2027-01-01-quest-runtime.md)。强调未试方向的实际探索，简化资源说明，不扩展离线派工。
+- 2027-01-01　`f3f3603`　修订 [Quest 摸高主线与方向提示](../architecture/2027-01-01-quest-design.md)和[训练复查与知识交接](../architecture/2027-01-01-quest-runtime.md)。时延优化只作为好解出现后的独立可选支线。
