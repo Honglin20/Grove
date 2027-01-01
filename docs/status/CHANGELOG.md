@@ -27,3 +27,4 @@
 - 2026-12-31　`b94043c`　新增 `latency_opt`。Agent 自主研究，按原始精度验收、复测时延选优。看板提供历史最优、Pareto 前沿、加速比、谱系和解表。包含 NumPy 示例，无方法脚本。专项 32 项通过。全仓首轮 906 项通过、19 项跳过，另 30 项在 Python 3.12、Git Bash 或 WSL 复测通过。
 - 2026-12-31　`b4d0630`　`latency_opt` 并发与协作改进，基座未改。编码名额只计在编 Explorer，候选交稿即释放名额并唤醒 Researcher，计时仍在运行内串行；Critic 忙碌时的复盘请求排队合并，首个候选实测后独立复盘一次，之后按 `[follow-up]` 和新实测再派；Explorer 可随时发布途中发现，提案可用 `sources` 指定融合来源；空闲时的空提案收到纠偏工单，再空则暂停等人。新增「探索广度与深度」图、「研究发现与复盘记录」表和运行中的流水线卡片。专项 20 项通过，真实引擎 8 候选演示确认图表与离线导出；全仓回归、打包和真实项目试跑按发起人的安排放在 PR 之后。
 - 2026-12-31　`407ba6b`　新增[开放式仿真搜索讨论稿](../architecture/2026-12-31-open-search-discussion.md)、[论文与等预算回放](../research/2026-12-31-open-search-literature.md)和 [Explorer 可选资料](../research/2026-12-31-explorer-references.md)。新接口未实现。
+- 2027-01-01　`e1bf4a9`　记录 [Quest 开放算法搜索方案](../architecture/2027-01-01-quest-design.md)与[后台调度、长程记忆及基座缺口](../architecture/2027-01-01-quest-runtime.md)。现有运行时专项测试 49 项通过。仅设计，未注册新方法。
