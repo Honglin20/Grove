@@ -146,7 +146,7 @@
             <span class="pname" title="${esc(x.project_dir)}">${esc(x.project_name)}</span>
             <span class="ppath" title="${esc(x.project_dir)}">${esc(x.project_dir)}</span>
           </td>
-          <td class="wrap-cell"><span class="method-badge">${esc(x.method_name || "")}</span><div class="goal"${goal !== x.goal ? ` title="${esc(x.goal || "")}"` : ""}>${esc(goal || "—")}</div></td>
+          <td class="wrap-cell"><span class="method-badge">${esc(x.method_name || "")}</span><div class="goal" title="${esc(x.goal || "")}">${esc(goal || "—")}</div></td>
           <td class="nowrap">${chip(x.status, G.engineGone(x) ? { label: "运行已中断", tone: "bad" } : undefined)}</td>
           ${progressCell(x)}
           <td class="nowrap trend">${shell.sparkline(x.spark) || `<span class="none">—</span>`}</td>

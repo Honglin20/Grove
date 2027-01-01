@@ -42,7 +42,17 @@
           ${row("方法", (x) => `<span class="method-badge">${esc(x.method_name || "")}</span>`)}
           ${row("目标", (x) => `<span class="wrap">${esc(x.goal || "—")}</span>`, "goal")}
           ${row("开始于", (x) => esc(fmtDateTimeSeconds(x.created_at)))}
-          ${row("总时长", (x) => esc(fmtDuration(x.finished_at ? x.finished_at - x.created_at : x.wall_seconds)))}
+          ${row("总时长", (x) =>
+            esc(
+              fmtDuration(
+                x.finished_at && x.created_at
+                  ? x.finished_at - x.created_at
+                  : !G.TERMINAL_STATUSES.has(x.status) && x.created_at
+                    ? Math.max(0, Date.now() / 1000 - x.created_at)
+                    : x.wall_seconds,
+              ),
+            ),
+          )}
           ${row("任务", (x) => {
             const c = x.task_counts || {};
             return `${fmtScore(c.done || 0)} / ${fmtScore(c.total || 0)} 完成${Number(c.failed) > 0 ? `，<span class="neg">${fmtScore(c.failed)} 失败</span>` : ""}`;

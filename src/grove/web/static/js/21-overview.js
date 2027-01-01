@@ -111,9 +111,24 @@
     return `<div class="kpi" data-key="kpi:best"><div class="kpi-k">当前最佳</div><div class="kpi-v">${num}${metric}</div>${sub}</div>`;
   }
 
+  // The numbers the base KPIs show, written as a pin writes them (no spaces): a pin showing one of them is
+  // the same number over again (「当前最优 0.0271」 beside 「当前最佳 0.0271」)
+  function shownNumbers(run) {
+    const out = [];
+    const p = run.progress;
+    if (p && Number.isFinite(Number(p.done)) && Number(p.total) > 0) {
+      const done = fmtScore(p.done);
+      out.push(done, `${done}/${fmtScore(p.total)}`, `${done}/${fmtScore(p.total)}${p.unit || ""}`);
+    }
+    const b = run.best;
+    if (b && b.number !== null && b.number !== undefined) out.push(`${b.number}`, `${b.number}${b.metric || ""}`);
+    return out.map((s) => String(s).replace(/\s+/g, ""));
+  }
+
   function extraPinnedStats(run) {
     let skippedProgress = Boolean(run.progress);
     let skippedBest = Boolean(run.best);
+    const shown = shownNumbers(run);
     const out = [];
     for (const it of run.pinned_stats || []) {
       if (skippedProgress && it.progress) {
@@ -124,6 +139,8 @@
         skippedBest = false;
         continue;
       }
+      const pin = G.pinnedValue(it).replace(/\s+/g, "");
+      if (shown.includes(pin) || shown.includes(pin + (it.unit || ""))) continue;
       out.push(it);
       if (out.length >= 2) break;
     }
@@ -278,7 +295,7 @@
     const list = unfinished.length ? unfinished : active;
     const lines = list.map(unfinished.length ? unfinishedLine : activeLine);
     const isOverQuiet = over && !active.length;
-    const rightTitle = unfinished.length || isOverQuiet ? "未完成" : "进行中";
+    const rightTitle = unfinished.length ? "未完成" : isOverQuiet ? "已完成" : "进行中";
     const rightEmpty = isOverQuiet && !unfinished.length ? "运行已结束，全部节点均已完成" : "现在没有进行中的节点";
     return `<div class="ov-two-col">
         ${twoCard({

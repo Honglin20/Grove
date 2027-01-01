@@ -112,11 +112,31 @@
   async function ensureTranscript(taskId, dispatch, seq) {
     const key = k(`${taskId}#${dispatch}`);
     if (store.transcripts.has(key)) return store.transcripts.get(key);
-    const tr = await api.transcript(taskId, dispatch);
+    let tr = null;
+    try {
+      tr = await api.transcript(taskId, dispatch);
+    } catch (err) {
+      // The server answered that there is no such conversation: said so on the page, not waited for. A read
+      // that failed on the way is left to the next reading (the page says the connection is out)
+      if (!(err && err.status && err.status < 500)) throw err;
+      if (store.loadSeq !== seq) return null;
+      store.transcripts.set(key, { found: false, messages: [], missing: true });
+      return null;
+    }
     if (store.loadSeq !== seq) return null;
     store.transcripts.set(key, tr || { found: false, messages: [] });
     return tr;
   }
+
+  // Which dispatch of a task is read: the one the address names, else the latest one the task has. (An
+  // address without one used to ask for 「第 null 次执行」, which the server refuses: the pane stayed a
+  // skeleton.)
+  detail.dispatchRead = (r, d) => {
+    const named = r.get("dispatch");
+    if (named) return Number(named);
+    const list = (d && d.dispatches) || [];
+    return list.length ? Number(list[list.length - 1].dispatch) || 1 : 1;
+  };
   async function ensureLog(taskId, seq) {
     const key = k(`${taskId}#log`);
     if (store.logs.has(key)) return store.logs.get(key);
@@ -235,7 +255,7 @@
     const d = await ensureTask(taskId, seq);
     if (!d || r.view !== "task") return;
     const view = r.get("view");
-    if (view === "transcript") await ensureTranscript(taskId, r.get("dispatch"), seq);
+    if (view === "transcript") await ensureTranscript(taskId, detail.dispatchRead(r, d), seq);
     else if (view === "log") await ensureLog(taskId, seq);
     else if (view === "diff" && r.get("diff") && (r.get("file") === "1" || r.get("full") === "1"))
       await detail.loadFullFile(taskId, r.get("diff"), seq, r.get("file") === "1" ? "deliverable" : null);
@@ -269,10 +289,10 @@
 
   // The conversation or the log a reading view shows reads its source again
   async function refreshView(taskId, r) {
-    if (r.get("view") === "transcript")
-      return refreshEntry(store.transcripts, k(`${taskId}#${r.get("dispatch")}`), () =>
-        api.transcript(taskId, r.get("dispatch")),
-      );
+    if (r.get("view") === "transcript") {
+      const dispatch = detail.dispatchRead(r, detail.taskOf(taskId));
+      return refreshEntry(store.transcripts, k(`${taskId}#${dispatch}`), () => api.transcript(taskId, dispatch));
+    }
     if (r.get("view") === "log") return refreshEntry(store.logs, k(`${taskId}#log`), () => api.log(taskId));
     return false;
   }

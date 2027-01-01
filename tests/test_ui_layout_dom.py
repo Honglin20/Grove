@@ -2025,11 +2025,20 @@ def test_the_reading_views_and_the_goal_view_open_over_their_pages_and_keep_thei
         _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
         node_url = _hash(page)
         code_step = _code_step(page)
+        entries = page.evaluate("() => history.length")
         for tab in ("order", "transcript", "diff"):
             code_step.locator(f'[data-step-tab="{tab}"]').click()
             page.wait_for_timeout(150)
-            assert _hash(page) == node_url, f"in-place tab {tab} must not leave node URL"
+            # The tab chosen lives in the address (``st``), so a reload or a new tab keeps it; it opens
+            # nothing: the node's page is the one on screen and no entry joins the browser's history
+            at = _hash(page)
+            assert at.startswith(node_url) and f"%3A{tab}" in at, f"in-place tab {tab}: {at}"
+        assert page.evaluate("() => history.length") == entries
         _assert_zero_dom_defects(page.evaluate(CHECK_DOM_GEOMETRY_JS), "node:inplace-tabs")
+        page.reload()
+        _wait_drawn(page, '[data-key="node-steps"] [data-key^="step:"]')
+        page.wait_for_timeout(300)
+        assert _code_step(page).locator('[data-step-tab="diff"]').get_attribute("aria-pressed") == "true"
         code_step.locator("[data-open-task]").click()
         _wait_drawn(page, '[data-key="page:task"] .doc-entry[data-read-open="transcript"]')
         task_at = _hash(page)

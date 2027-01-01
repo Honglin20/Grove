@@ -285,6 +285,93 @@ describe("the page and its data", () => {
     assert.match(drawings[3], /r-2/);
   });
 
+  test("a tick of the poll that was on its way when the person moved to another run is dropped: its answer is not written over the page", async () => {
+    const { G, page, document } = loadPage();
+    page.location.hash = "#/run/r-1/overview?project=p-1";
+    const root = { innerHTML: "" };
+    document.getElementById = (id) => (id === "app" ? root : null);
+    const drawings = [];
+    page.morphdom = (el, box) => drawings.push(box.innerHTML);
+    G.poll.enabled = false;
+    const waiting = [];
+    page.fetch = () => new Promise((resolve) => waiting.push(resolve));
+    // Answers the read asked ``at`` among the ones waiting, out of order when a test wants a late answer
+    const answer = (payload, at = 0) =>
+      waiting.splice(at, 1)[0]({ ok: true, status: 200, headers: { get: () => "" }, json: async () => payload });
+    const runOf = (id) => ({ run_id: id, project_id: "p-1", status: "running", all_tasks: [], task_counts: {}, metrics: {} });
+    const settled = async () => {
+      for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
+    };
+
+    const loading = G.renderRoute();
+    answer({ projects: [], runs: [] });
+    await settled();
+    answer(runOf("r-1"));
+    await loading;
+    assert.equal(G.store.run.run_id, "r-1");
+
+    // A tick begins on r-1: its list is answered, and it asks for r-1…
+    const tick = G.poll.tick();
+    answer({ projects: [], runs: [] });
+    await settled();
+    assert.equal(waiting.length, 1);
+    // …and while that answer is on its way the person moves to r-2, which is read and drawn first
+    page.location.hash = "#/run/r-2/overview?project=p-1";
+    const next = G.renderRoute();
+    assert.equal(waiting.length, 2);
+    answer(runOf("r-2"), 1);
+    await next;
+    assert.equal(G.store.run.run_id, "r-2");
+    const drawn = drawings.length;
+    // The answer about r-1 comes last: it is dropped, not written over the page and not drawn under r-2's address
+    answer(runOf("r-1"));
+    assert.equal(await tick, false);
+    assert.equal(G.store.run.run_id, "r-2");
+    assert.equal(drawings.length, drawn);
+  });
+
+  test("a tick that finds nothing changed draws nothing: the run is the same object as the page holds", async () => {
+    const { G, page, document } = loadPage();
+    page.location.hash = "#/run/r-1/overview?project=p-1";
+    const root = { innerHTML: "" };
+    document.getElementById = (id) => (id === "app" ? root : null);
+    const drawings = [];
+    page.morphdom = (el, box) => drawings.push(box.innerHTML);
+    G.poll.enabled = false;
+    // A server whose answers are "not changed" from the second reading on
+    const notChanged = { ok: false, status: 304, headers: { get: () => '"etag-1"' }, json: async () => ({}) };
+    const fresh = (payload) => ({ ok: true, status: 200, headers: { get: () => '"etag-1"' }, json: async () => payload });
+    const payloads = [
+      fresh({ projects: [], runs: [] }),
+      fresh({ run_id: "r-1", project_id: "p-1", status: "running", process_canvas: { unchanged: true }, all_tasks: [], task_counts: {}, metrics: {} }),
+    ];
+    page.fetch = () => Promise.resolve(payloads.length ? payloads.shift() : notChanged);
+    await G.renderRoute();
+    const run = G.store.run;
+    assert.equal(run.run_id, "r-1");
+    const drawn = drawings.length;
+    assert.equal(await G.poll.tick(), false);
+    assert.equal(G.store.run, run, "the very object: nothing to draw");
+    assert.equal(drawings.length, drawn);
+  });
+
+  test("a read the server does not answer is given up, the page says so, and the polling goes on", async () => {
+    const { G, page } = loadPage({ hash: "#/home" });
+    G.route.current = G.route.parse();
+    // The read's clock runs out at once, and the server never answers
+    page.setTimeout = (fn, ms) => (ms > 1000 ? setTimeout(fn, 5) : 0);
+    page.fetch = (_url, { signal }) => new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+    await assert.rejects(G.api.projects(), /服务器 45 秒没有回答/);
+    assert.equal(G.net.online, false);
+    assert.match(G.net.error, /服务器 45 秒没有回答/);
+    // A tick that fails lets the next one in
+    G.poll.tick = async () => {
+      throw new Error("no answer");
+    };
+    await G.poll.kick();
+    assert.equal(G.poll.running, false);
+  });
+
   // A page drawn into a string, and a server that answers with the payloads given, in their order
   function drawnPage(payloads) {
     const loaded = loadPage();
@@ -460,7 +547,11 @@ describe("the page and its data", () => {
     assert.deepEqual(head, ["项目", "方法与目标", "状态", "进展", "趋势", "当前最佳", "更新时间"]);
     const first = cells("r-1");
     assert.equal(first.length, 7, first.join(" | "));
-    assert.ok(first[1].includes('<div class="goal">目标：把时延减半，准确率不降。</div>'), first[1]);
+    // The whole goal is said on hover, also when the short form is the whole of it (the cell clips)
+    assert.ok(
+      first[1].includes('<div class="goal" title="目标：把时延减半，准确率不降。">目标：把时延减半，准确率不降。</div>'),
+      first[1],
+    );
     assert.equal(
       first[3],
       '<div class="prog"><span>3 / 16 个方案</span><span class="budget">总时长 12m34s / 2h00m · 任务数 6 / 50</span></div>',
@@ -1020,8 +1111,152 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
     assert.deepEqual(rows.map((r) => r.children[0].textContent), ["c", "b", "a"]);
   });
 
-  test("23-charts static multi-view switcher toggles hidden and aria-pressed within one .gcard", () => {
-    const { G } = loadPage({ hash: "#/run/r-1/charts?project=p-1" });
+  // An element as the parts read and write it: its attributes, its classes, its text
+  function stubEl(attributes = {}) {
+    const attrs = new Map(Object.entries(attributes));
+    const classes = new Set();
+    return {
+      attrs,
+      children: [],
+      textContent: "",
+      hasAttribute: (k) => attrs.has(k),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      setAttribute: (k, v) => void attrs.set(k, String(v)),
+      removeAttribute: (k) => void attrs.delete(k),
+      classList: {
+        contains: (c) => classes.has(c),
+        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+        add: (c) => void classes.add(c),
+        remove: (c) => void classes.delete(c),
+      },
+    };
+  }
+
+  test("24-tables the sort, the filter and 看全部 are the address's: every drawing is made for them, and a press writes them", () => {
+    const { G, page, listeners } = loadPage({ hash: "#/run/r-1/tables?project=p-1" });
+    const at = (query) => {
+      page.location.hash = `#/run/r-1/tables?project=p-1${query}`;
+      G.route.current = G.route.parse();
+    };
+    // A method's table card as the server sends it: ten rows and an eleventh beyond the first ones (hidden),
+    // a 「看全部」 button, a header whose second column sorts
+    const cell = (text) => Object.assign(stubEl(), { textContent: text });
+    const makeRow = (name, num, extra) => {
+      const tr = extra ? stubEl({ "data-extra-row": "1", hidden: "" }) : stubEl();
+      tr.children = [cell(name), cell(String(num))];
+      tr.textContent = `${name} ${num}`;
+      return tr;
+    };
+    const fillers = Array.from({ length: 8 }, (_, i) => makeRow(`f${i + 3}`, i + 13));
+    const sent = [makeRow("b", 10), makeRow("a", 2), ...fillers, makeRow("c", 100, true)];
+    const rows = () => [...tbody.querySelectorAll("tr")];
+    const tbody = {
+      querySelector: (sel) => table.rows.find((tr) => sel === '[data-extra-row="1"]' && tr.hasAttribute("data-extra-row")) || null,
+      querySelectorAll: () => table.rows,
+      appendChild(tr) {
+        table.rows.splice(table.rows.indexOf(tr), 1);
+        table.rows.push(tr);
+      },
+    };
+    const ths = [stubEl({ "data-sort-col": "0" }), stubEl({ "data-sort-col": "1" })];
+    const table = {
+      rows: sent,
+      querySelector: (sel) => (sel === "tbody" ? tbody : null),
+      querySelectorAll: (sel) => (sel === "th[data-sort-col]" ? ths : []),
+    };
+    const button = Object.assign(stubEl({ "data-toggle-rows": "1", "data-total": "11" }), {
+      textContent: "看全部（共 11 行）",
+    });
+    const cardQuery = (sel) =>
+      sel === "[data-toggle-rows]"
+        ? [button]
+        : sel === '[data-extra-row="1"]'
+          ? table.rows.filter((tr) => tr.hasAttribute("data-extra-row"))
+          : sel === 'table[data-interactive-table="1"]'
+            ? [table]
+            : [];
+    const card = Object.assign(stubEl({ "data-panel-id": "base-nodes-table" }), {
+      querySelectorAll: cardQuery,
+      querySelector: (sel) => cardQuery(sel)[0] || null,
+    });
+    table.closest = (sel) => (sel === ".gcard[data-panel-id]" || sel === ".gcard" ? card : null);
+    const root = { querySelectorAll: (sel) => (sel === ".gcard[data-panel-id]" ? [card] : []) };
+    // What a drawing starts from: the card as the server sends it (the rows in their order, the eleventh
+    // beyond the first ones), with the choices of the address applied to it
+    const sentOrder = [...sent];
+    const draw = () => {
+      table.rows = [...sentOrder];
+      table.rows.forEach((tr, i) => {
+        tr.classList.remove("is-filtered-out");
+        tr.removeAttribute("hidden");
+        if (i === 10) tr.setAttribute("data-extra-row", "1");
+        else tr.removeAttribute("data-extra-row");
+      });
+      table.rows[10].setAttribute("hidden", "");
+      G.tableState.applyTableState(root);
+    };
+    const names = () => rows().map((tr) => tr.children[0].textContent);
+    const hidden = () => rows().map((tr) => tr.hasAttribute("hidden"));
+    const press = (target) => {
+      for (const fn of listeners.click) fn({ target, preventDefault() {} });
+    };
+    const highFirst = ["c", "f10", "f9", "f8", "f7", "f6", "f5", "f4", "f3", "b", "a"];
+
+    // As the server sends it, the address saying nothing: rows in their order, the eleventh hidden
+    at("");
+    draw();
+    assert.deepEqual(names(), ["b", "a", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "c"]);
+    assert.equal(button.textContent, "看全部（共 11 行）");
+    assert.deepEqual(hidden(), [false, false, false, false, false, false, false, false, false, false, true]);
+
+    // Sorted by the second column, high first: the address says so, and the drawing is made for it — and
+    // folded, the rows beyond the first ten are the last of that order
+    at("&tsort=base-nodes-table%3A1%3Adesc");
+    draw();
+    assert.deepEqual(names(), highFirst);
+    assert.ok(ths[1].classList.contains("is-sorted") && ths[1].getAttribute("data-sort-dir") === "desc");
+    assert.deepEqual(hidden(), [false, false, false, false, false, false, false, false, false, false, true]);
+    assert.ok(rows()[10].hasAttribute("data-extra-row") && !rows()[0].hasAttribute("data-extra-row"));
+
+    // The filter text hits one row: the others are filtered out; the hit is shown, beyond the first rows or not
+    at("&tq=c");
+    draw();
+    assert.deepEqual(names().filter((_, i) => !rows()[i].classList.contains("is-filtered-out")), ["c"]);
+    assert.ok(!rows()[10].hasAttribute("hidden"));
+
+    // 看全部 pressed: the button says 收起, and every row is shown
+    at("&open=base-nodes-table%3A1");
+    draw();
+    assert.equal(button.textContent, "收起");
+    assert.ok(hidden().every((h) => !h));
+
+    // The presses write the address: a header sorts high first, and low at the second press
+    at("");
+    const header = new page.Element("th");
+    header.setAttribute("data-sort-col", "1");
+    header.closest = (sel) =>
+      sel === "table[data-interactive-table='1'] th[data-sort-col]" ? header : sel === 'table[data-interactive-table="1"]' ? table : null;
+    press(header);
+    assert.match(page.location.hash, /tsort=base-nodes-table%3A1%3Adesc/);
+    press(header);
+    assert.match(page.location.hash, /tsort=base-nodes-table%3A1%3Aasc/);
+    // 看全部 opens the table, and closes it at the second press
+    const more = new page.Element("button");
+    more.closest = (sel) => (sel === "[data-toggle-rows]" ? more : sel === ".gcard[data-panel-id]" ? card : null);
+    press(more);
+    assert.match(page.location.hash, /open=base-nodes-table%3A1/);
+    press(more);
+    assert.doesNotMatch(page.location.hash, /open=/);
+    // The filter typed is remembered in the address without a drawing
+    G.route.remember({ tq: "c" });
+    assert.equal(G.tableState.queryOf(), "c");
+    assert.match(page.location.hash, /tq=c/);
+  });
+
+  test("23-charts static multi-view switcher: the view on is in the address, and every drawing is made for it", () => {
+    const { G, page } = loadPage({ hash: "#/run/r-1/charts?project=p-1" });
+    // The page is on its address (what ``renderRoute`` does first)
+    G.route.current = G.route.parse();
     const makeBtn = (idx) => {
       const cls = new Set(idx === "0" ? ["on"] : []);
       const attrs = { "data-panel-view": idx, "aria-pressed": idx === "0" ? "true" : "false" };
@@ -1040,26 +1275,12 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
         hasAttribute: (k) => Object.hasOwn(attrs, k),
       };
     };
-    const btns = [makeBtn("0"), makeBtn("1")];
-    const panes = [makePane("0"), makePane("1")];
-    const card = {
-      querySelectorAll: (sel) => (sel === "[data-panel-view]" ? btns : sel === "[data-view-panel]" ? panes : []),
-    };
-    btns[1].closest = (sel) => (sel === ".gcard" ? card : null);
-    G.switchPanelView(btns[1]);
-    assert.equal(btns[0].classList.contains("on"), false);
-    assert.equal(btns[1].classList.contains("on"), true);
-    assert.equal(btns[1].getAttribute("aria-pressed"), "true");
-    assert.equal(panes[0].hasAttribute("hidden"), true);
-    assert.equal(panes[1].hasAttribute("hidden"), false);
-
-    // When a card carries data-panel-id, switching to sub-view "1" survives a fresh server poll redraw (where "0" is default)
-    G.store.run = { run_id: "r-1", project_id: "p-1" };
-    const makeKeyedCard = () => {
+    // A card as the server sends it: view 0 on, the others hidden
+    const makeKeyedCard = (pid = "xai-strategic-review") => {
       const b = [makeBtn("0"), makeBtn("1")];
       const p = [makePane("0"), makePane("1")];
       const c = {
-        getAttribute: (k) => (k === "data-panel-id" ? "xai-strategic-review" : null),
+        getAttribute: (k) => (k === "data-panel-id" ? pid : null),
         querySelectorAll: (sel) => (sel === "[data-panel-view]" ? b : sel === "[data-view-panel]" ? p : []),
       };
       b.forEach((btn) => {
@@ -1067,18 +1288,37 @@ describe("Wave 2B node UX, tables, views, and silent scripts", () => {
       });
       return { card: c, btns: b, panes: p };
     };
-    const live = makeKeyedCard();
-    G.switchPanelView(live.btns[1]);
-    assert.equal(G.ui.panelViews.get("r-1@p-1|xai-strategic-review"), "1");
+    // The page's drawings go over the new markup before it is drawn (``finishMarkup``)
+    const drawn = (g, card) => {
+      g.applyPanelViews({ querySelectorAll: (sel) => (sel === ".gcard[data-panel-id]" ? [card.card] : []) });
+      return [card.btns[1].classList.contains("on"), card.panes[1].hasAttribute("hidden")];
+    };
 
-    const polled = makeKeyedCard();
-    G.applyPanelViews({
-      querySelectorAll: (sel) => (sel === ".gcard[data-panel-id]" ? [polled.card] : []),
-    });
-    assert.equal(polled.btns[0].classList.contains("on"), false);
-    assert.equal(polled.btns[1].classList.contains("on"), true);
-    assert.equal(polled.panes[0].hasAttribute("hidden"), true);
-    assert.equal(polled.panes[1].hasAttribute("hidden"), false);
+    // Sub-view 1 chosen: written in the address, and the drawing made for it shows it (not the server's 0)
+    G.store.run = { run_id: "r-1", project_id: "p-1" };
+    G.switchPanelView(makeKeyedCard().btns[1]);
+    assert.match(page.location.hash, /pv=xai-strategic-review%3A1/);
+    assert.equal(G.ui.panelViews.get("r-1@p-1|xai-strategic-review"), "1");
+    assert.deepEqual(drawn(G, makeKeyedCard()), [true, false]);
+    // A card of another panel on the same page is left as the server sent it
+    assert.deepEqual(drawn(G, makeKeyedCard("base-tradeoff")), [false, true]);
+
+    // The same address opened anew (a reload, a new tab): nothing was kept on the page before, and it is still on
+    const again = loadPage({ hash: page.location.hash });
+    again.G.route.current = again.G.route.parse();
+    assert.deepEqual(drawn(again.G, makeKeyedCard()), [true, false]);
+
+    // A link to another tab of the run carries the choice along; one to another run does not
+    assert.match(G.shell.runHref("r-1", "tables", { project: "p-1" }), /pv=xai-strategic-review%3A1/);
+    assert.doesNotMatch(G.shell.runHref("r-2", "charts", { project: "p-1" }), /pv=/);
+
+    // Two cards chosen, then the first back to view 0: its entry leaves the address, the other's stays
+    G.switchPanelView(makeKeyedCard("base-tradeoff").btns[1]);
+    G.switchPanelView(makeKeyedCard().btns[0]);
+    assert.match(page.location.hash, /pv=base-tradeoff%3A1/);
+    assert.doesNotMatch(page.location.hash, /xai-strategic-review/);
+    assert.deepEqual(drawn(G, makeKeyedCard()), [false, true]);
+    assert.deepEqual(drawn(G, makeKeyedCard("base-tradeoff")), [true, false]);
   });
 
   test("0-stdout silent JSON script renders command summary and KV table instead of empty log box", () => {

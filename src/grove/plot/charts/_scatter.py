@@ -27,6 +27,11 @@ from grove.plot.charts._svg import (
 from grove.plot.charts._targets import scatter_targets
 from grove.spec import COMPARISON_SERIES_PALETTE
 
+# How many points a scatter names with a label drawn beside them. A label for every point piled forty
+# candidates into a smear of text (2027-01-02); the front is always named, the others nearest the top of the
+# plot up to this many in all, and the legend counts the rest, which the tooltip names.
+LABEL_CAP = 14
+
 
 @dataclass(frozen=True)
 class _ScatterDrawing:
@@ -439,8 +444,12 @@ def _draw_points(
     *,
     nd_indices: set[int],
     has_recorded_front: bool,
-) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Draw points into their layers (out-pts, group-N / other-pts, front-pts) and cluster labels."""
+) -> tuple[list[dict[str, Any]], list[str], list[str], int]:
+    """Draw points into their layers (out-pts, group-N / other-pts, front-pts) and cluster labels.
+
+    Returns the clusters to name (the front, then others up to ``LABEL_CAP``), the layers, each point's layer,
+    and how many points are not named: the legend says so.
+    """
     frame, pts, radii, group_map = drw.frame, drw.pts, drw.radii, drw.group_map
     clusters: list[dict[str, Any]] = []
     buckets: dict[str, list[str]] = {"out-pts": [], "other-pts": [], "front-pts": []}
@@ -476,9 +485,15 @@ def _draw_points(
         if not merged:
             clusters.append({"cx": cx, "cy": cy, "ids": [lbl_str], "key": is_front})
 
+    front = sorted((cl for cl in clusters if cl["key"]), key=lambda c: c["cy"])[:LABEL_CAP]
+    others = sorted((cl for cl in clusters if not cl["key"]), key=lambda c: c["cy"])[: max(0, LABEL_CAP - len(front))]
+    named = {id(cl) for cl in front} | {id(cl) for cl in others}
+    unlabelled = sum(len(cl["ids"]) for cl in clusters if id(cl) not in named)
+    clusters = [cl for cl in clusters if id(cl) in named]
+
     order = ["out-pts", "other-pts", *(f"group-{g_idx}" for g_idx, _ in group_map.values()), "front-pts"]
     layers_html = [f'<g data-layer="{key}">{"".join(buckets[key])}</g>' for key in order if buckets[key]]
-    return clusters, layers_html, point_layers
+    return clusters, layers_html, point_layers, unlabelled
 
 
 def _place_point_labels(drw: _ScatterDrawing, *, clusters: list[dict[str, Any]]) -> None:
@@ -561,7 +576,7 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
             + "</g>"
         )
 
-    clusters, layers_html, point_layers = _draw_points(
+    clusters, layers_html, point_layers, unlabelled = _draw_points(
         drw, nd_indices=nd_indices, has_recorded_front=has_recorded_front
     )
     out.extend(layers_html)
@@ -599,6 +614,8 @@ def render_scatter(data: Mapping[str, Any], width: int = 860, height: int = 360)
         baseline_label,
         cons_drawn,
     )
+    if unlabelled:
+        legend.append(("dot" if group_map else "ring", "dim", f"另有 {unlabelled} 个候选，悬停看名称", None))
     return "".join(out), render_legend(legend)
 
 

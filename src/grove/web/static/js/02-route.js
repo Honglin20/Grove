@@ -27,6 +27,21 @@
   const RUN_VIEWS = new Set(["run", "node", "task", "goal"]);
   const isRunPage = (r) => Boolean(r) && RUN_VIEWS.has(r.view);
 
+  // ---------- the person's choices, kept in the address ----------
+
+  // What the person chose on a run's page that should last as long as they look at it: which view of a chart
+  // card is on (``pv``), which method tables show all their rows (``open``), how each table is sorted
+  // (``tsort``) and what it is filtered by (``tq``), which legend layers are switched off (``loff``). Each is a
+  // parameter of the address, read from there at every drawing: so it lasts through the page's own refresh, a
+  // reload, and a tab opened anew on the same address, and a link to another tab of the run carries it along
+  // (``shell.runHref``). A card that was switched by hand only on the page (a class set, a row hidden) lost its
+  // switch at the next of those: the card 「bounced back」.
+  const CHOICE_PARAMS = ["pv", "open", "tsort", "tq", "loff"];
+  // The same, for a node's page, each by the step's task id: which tab of which step is on (``st``), which
+  // dispatch of it is read (``sd``), which file preview is open (``preview``), how a previewed table is sorted
+  // (``psort``)
+  const NODE_CHOICE_PARAMS = ["st", "sd", "preview", "psort"];
+
   const route = {
     current: null,
     parse: parseRoute,
@@ -49,6 +64,41 @@
       history.replaceState(history.state, "", withParams(change));
       route.current = parseRoute();
       G.redraw();
+    },
+    // The address changed and nothing else: for what the page applies itself as the person goes (a filter
+    // typed, applied to the rows as they type), so that the next drawing is made for it
+    remember(change) {
+      history.replaceState(history.state, "", withParams(change));
+      route.current = parseRoute();
+    },
+    // The entries of a choice list in the address (``<what>:<choice>,…``), each split at its first ``:``
+    choices(name) {
+      const out = [];
+      String((route.current && route.current.get(name)) || "")
+        .split(",")
+        .forEach((part) => {
+          const at = part.indexOf(":");
+          if (at > 0) out.push([part.slice(0, at), part.slice(at + 1)]);
+        });
+      return out;
+    },
+    // The address with a choice list replaced (none left removes the parameter), and the page drawn for it
+    setChoices(name, entries) {
+      route.patch({ [name]: entries.map(([what, choice]) => `${what}:${choice}`).join(",") || null });
+    },
+    // Whether the entry ``what`` is in a choice list, and the list without it
+    hasChoice(name, what) {
+      return route.choices(name).some(([id]) => id === what);
+    },
+    withoutChoice(name, what) {
+      return route.choices(name).filter(([id]) => id !== what);
+    },
+    // All the choices of the address as one word, for a region of the page to know when they changed
+    choiceStamp() {
+      const r = route.current;
+      return CHOICE_PARAMS.concat(NODE_CHOICE_PARAMS)
+        .map((name) => `${name}=${(r && r.get(name)) || ""}`)
+        .join("&");
     },
   };
 
@@ -143,7 +193,7 @@
   // ---------- the address of before node and task pages had their own ----------
 
   // What a tab's address carries for the tab alone: it does not go along to a task's or a node's page
-  const TAB_PARAMS = ["zoom", "lane", "status", "q", "page", "sort", "dir", "events"];
+  const TAB_PARAMS = ["zoom", "lane", "status", "q", "page", "sort", "dir", "events", ...CHOICE_PARAMS];
   // What a reading view carries: a node's page has none
   const VIEW_PARAMS = ["view", "dispatch", "raw", "line", "logq", "diff", "mode", "full", "all", "file", "expand"];
 
@@ -212,6 +262,8 @@
   G.store = store;
   G.currentParams = currentParams;
   G.route = route;
+  G.CHOICE_PARAMS = CHOICE_PARAMS;
+  G.NODE_CHOICE_PARAMS = NODE_CHOICE_PARAMS;
   route.legacy = legacyPage;
   route.entry = entry;
   route.cameFromApp = cameFromApp;

@@ -6,14 +6,38 @@
   const views = G.views;
   const detail = G.detail;
 
-  // Per-node open preview, inline step tab, and active dispatch caches
-  const openPreviews = new Map();
-  const stepTabs = new Map(); // runKey|nodeId|taskId -> "summary" | "transcript" | "order" | "diff"
-  const stepDispatch = new Map(); // runKey|nodeId|taskId -> number
-  const previewSort = new Map(); // runKey|taskId|path -> { col, dir }
+  // What the person opened or chose on this node's page is the address's (``02-route.js``: the person's
+  // choices), by the step's task id: the file preview that is open (``preview``, ``<task>|<path>``), the tab of
+  // each step that is on (``st``), the dispatch of it that is read (``sd``), and how a previewed table is sorted
+  // (``psort``, ``<task>|<path>`` -> ``<column>:<asc|desc>``). Read again at every drawing, so it lasts through
+  // a refresh, a reload and a new tab; kept in one place per address while one is drawn
+  let read = { at: null, st: new Map(), sd: new Map(), psort: new Map() };
 
-  const previewKeyOf = (nodeId) => `${store.runKey}|${nodeId}`;
-  const stepKeyOf = (nodeId, taskId) => `${store.runKey}|${nodeId}|${taskId}`;
+  function choices() {
+    const at = location.hash;
+    if (read.at !== at) {
+      const lists = { st: new Map(), sd: new Map(), psort: new Map() };
+      [
+        ["st", lists.st],
+        ["sd", lists.sd],
+        ["psort", lists.psort],
+      ].forEach(([name, into]) => route.choices(name).forEach(([id, v]) => into.set(id, v)));
+      read = { at, ...lists };
+    }
+    return read;
+  }
+
+  const stepTabOf = (taskId) => choices().st.get(taskId) || "summary";
+  // The dispatch of a step that is read: the one chosen, else the latest
+  const dispatchOf = (taskId, disps) =>
+    Number(choices().sd.get(taskId)) || (disps.length ? disps[disps.length - 1].dispatch : 1);
+  const previewOf = () => String(route.current.get("preview") || "");
+  // How a previewed table is sorted: nothing, or a column and a way
+  const psortKey = (taskId, path) => `${taskId}|${encodeURIComponent(path)}`;
+  const previewSortOf = (taskId, path) => {
+    const [col, way] = String(choices().psort.get(psortKey(taskId, path)) || "").split(":");
+    return Number.isFinite(Number(col)) ? { col: Number(col), dir: way === "asc" ? 1 : -1 } : { col: -1, dir: 1 };
+  };
   const isStructured = (p) => /\.(csv|tsv|jsonl|json)$/i.test(String(p || ""));
 
   // ---------- structured table & JSON tree previews ----------
@@ -28,8 +52,8 @@
   function renderStructuredTable(taskId, path, data) {
     const cols = Array.isArray(data.columns) ? data.columns : [];
     const rawRows = Array.isArray(data.rows) ? data.rows : [];
-    const sKey = `${store.runKey}|${taskId}|${path}`;
-    const st = previewSort.get(sKey) || { col: -1, dir: 1 };
+    const sKey = `${taskId}|${path}`;
+    const st = previewSortOf(taskId, path);
     const rows = st.col >= 0 ? [...rawRows].sort((a, b) => compareCell(a[st.col], b[st.col]) * st.dir) : rawRows;
     const head = cols
       .map((c, i) => {
@@ -236,7 +260,7 @@
         .join("");
       return `<section class="card" data-key="node-artifacts"><div class="card-h"><h2 class="card-title">主要交付件</h2><span class="sec-n">${legacy.length} 个</span></div><div class="tbl-scroll"><table class="bt"><thead><tr><th>任务</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
     }
-    const activePair = openPreviews.get(previewKeyOf(node.id)) || "";
+    const activePair = previewOf();
     const parts = [];
     if (imgEntries.length)
       parts.push(groupBlock("图片交付件", `${imgEntries.length} 张`, imageGalleryBlock(node, imgEntries)));
@@ -304,8 +328,7 @@
 
   function activeDispatchOf(nodeId, taskId, d) {
     const disps = (d && d.dispatches) || [];
-    const saved = stepDispatch.get(stepKeyOf(nodeId, taskId));
-    return saved || (disps.length ? disps[disps.length - 1].dispatch : 1);
+    return dispatchOf(taskId, disps);
   }
 
   function orderTabBody(d, activeNo) {
@@ -336,7 +359,7 @@
   function dispatchPills(nodeId, t, d) {
     const disps = (d && d.dispatches) || [];
     if (disps.length <= 1) return "";
-    const cur = stepDispatch.get(stepKeyOf(nodeId, t.task_id)) || disps[disps.length - 1].dispatch;
+    const cur = dispatchOf(t.task_id, disps);
     return `<div class="step-disps" role="group" aria-label="派发次数">${disps
       .map(
         (x) =>
@@ -347,7 +370,7 @@
 
   function stepCard(node, t) {
     const isAgent = t.kind === "agent";
-    const tab = stepTabs.get(stepKeyOf(node.id, t.task_id)) || "summary";
+    const tab = stepTabOf(t.task_id);
     const d = detail.taskOf(t.task_id);
     const durText = t.status === "running" ? "进行中" : fmtShortDuration(t.duration);
     const seg = isAgent
@@ -403,14 +426,11 @@
     if (sep <= 0 || route.current.view !== "node") return;
     const taskId = raw.slice(0, sep);
     const path = raw.slice(sep + 1);
-    const key = previewKeyOf(route.current.nodeId);
-    if (openPreviews.get(key) === raw) {
-      openPreviews.delete(key);
-      G.redraw();
+    if (previewOf() === raw) {
+      route.patch({ preview: null });
       return;
     }
-    openPreviews.set(key, raw);
-    G.redraw();
+    route.patch({ preview: raw });
     const seq = store.loadSeq;
     if (isStructured(path) && detail.ensurePreview) await detail.ensurePreview(taskId, path, seq);
     else if (detail.loadFullFile) await detail.loadFullFile(taskId, path, seq, "deliverable");
@@ -419,42 +439,39 @@
 
   async function onStepTab(el) {
     if (route.current.view !== "node") return;
-    const nodeId = route.current.nodeId;
     const taskId = el.getAttribute("data-step-task");
     const tab = el.getAttribute("data-step-tab");
     if (!taskId || !tab) return;
-    stepTabs.set(stepKeyOf(nodeId, taskId), tab);
-    G.redraw();
+    route.setChoices("st", [...route.withoutChoice("st", taskId), [taskId, tab]]);
     const seq = store.loadSeq;
     const d = detail.ensureTask ? await detail.ensureTask(taskId, seq) : null;
     if (tab === "transcript" && d && detail.ensureTranscript) {
-      const disps = d.dispatches || [];
-      const no = stepDispatch.get(stepKeyOf(nodeId, taskId)) || (disps.length ? disps[disps.length - 1].dispatch : 1);
-      await detail.ensureTranscript(taskId, no, seq);
+      await detail.ensureTranscript(taskId, dispatchOf(taskId, d.dispatches || []), seq);
     }
     if (store.loadSeq === seq) G.redraw();
   }
 
   async function onStepDispatch(el) {
     if (route.current.view !== "node") return;
-    const nodeId = route.current.nodeId;
     const taskId = el.getAttribute("data-step-dispatch");
     const no = Number(el.getAttribute("data-dispatch-no") || 1);
-    stepDispatch.set(stepKeyOf(nodeId, taskId), no);
-    G.redraw();
+    route.setChoices("sd", [...route.withoutChoice("sd", taskId), [taskId, String(no)]]);
     const seq = store.loadSeq;
-    if (stepTabs.get(stepKeyOf(nodeId, taskId)) === "transcript" && detail.ensureTranscript) {
+    if (stepTabOf(taskId) === "transcript" && detail.ensureTranscript) {
       await detail.ensureTranscript(taskId, no, seq);
       if (store.loadSeq === seq) G.redraw();
     }
   }
 
   function onPrevSort(el) {
-    const sKey = el.getAttribute("data-prev-sort");
+    const [taskId, path] = String(el.getAttribute("data-prev-sort") || "").split("|", 2);
     const col = Number(el.getAttribute("data-prev-col") || 0);
-    const cur = previewSort.get(sKey) || { col: -1, dir: 1 };
-    previewSort.set(sKey, { col, dir: cur.col === col ? -cur.dir : 1 });
-    G.redraw();
+    const cur = previewSortOf(taskId, path);
+    const dir = cur.col === col ? -cur.dir : 1;
+    route.setChoices("psort", [
+      ...route.withoutChoice("psort", psortKey(taskId, path)),
+      [psortKey(taskId, path), `${col}:${dir === 1 ? "asc" : "desc"}`],
+    ]);
   }
 
   function openTaskViewFromNode(taskId, viewName, extraParams) {

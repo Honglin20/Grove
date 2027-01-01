@@ -30,27 +30,13 @@
     // "open", "closed", or "pinned": open and stays so even where the width would otherwise fold it
     sidebar: saved("grove-side", "open"),
     navQuery: "",
-    // Legend layers switched off, as "<run>|<panel>|<layer>": they last for the tab's session
+    // Legend layers switched off, as "<run>|<panel>|<layer>"; and the view on in each multi-view chart card,
+    // as "<run>|<panel>" -> "<idx>". Both are the address's (``02-route.js``: the person's choices), read from
+    // it again at every drawing — never kept apart from it, which is what lost them at a reload or a new tab
     legendOff: new Set(),
-    // Active sub-view index chosen inside a multi-view .gcard, as "<run>|<panel>" -> "<idx>"
     panelViews: new Map(),
     autoRefresh: true,
   };
-  try {
-    (sessionStorage.getItem("grove-layers") || "")
-      .split("\n")
-      .filter(Boolean)
-      .forEach((k) => ui.legendOff.add(k));
-    (sessionStorage.getItem("grove-panel-views") || "")
-      .split("\n")
-      .filter(Boolean)
-      .forEach((line) => {
-        const sep = line.lastIndexOf("=");
-        if (sep > 0) ui.panelViews.set(line.slice(0, sep), line.slice(sep + 1));
-      });
-  } catch {
-    /* no storage */
-  }
   G.ui = ui;
 
   const STATUS_RANK = { running: 0, attention: 1, stalled: 2, finished: 3, stopped: 4, failed: 5 };
@@ -61,9 +47,20 @@
     return G.isRunPage(r) ? `${r.runId}@${r.project || ""}` : "";
   };
 
-  // The address of a tab of a run
+  // The address of a tab of a run. The person's choices on this run's page (which view of a card, how a table
+  // is sorted, …) go along from the address of the page they are on when it is a tab of the same run: the
+  // other tab is the same run seen another way, and coming back should find the choices where they were left
   function runHref(runId, tab, params) {
-    return route.build({ runId, tab }, { params });
+    const r = route.current;
+    const project = params && params.project ? params.project : null;
+    const sameRun = G.isRunPage(r) && r.runId === runId && (!r.project || !project || r.project === project);
+    const carry = {};
+    if (sameRun)
+      G.CHOICE_PARAMS.forEach((name) => {
+        const v = r.get(name);
+        if (v !== null) carry[name] = v;
+      });
+    return route.build({ runId, tab }, { params: { ...carry, ...params } });
   }
 
   // ---------- once a second: what counts by itself ----------
@@ -412,17 +409,27 @@
     return seq === loadSeq ? G.detail.load(seq) : false;
   }
 
-  // What the address needs, in the order it needs it. Nothing is waited for before what belonged to the address
-  // before is put out of the way: the page is drawn for this address in the meantime (``renderRoute``), and
-  // again at the end only if something was read that the page on screen does not show yet.
-  async function loadRoute() {
+  // What belongs to the address before is put out of the way before a line is drawn for this one: the run of
+  // another address, the comparison, an error; and the number of this loading, which every late answer is
+  // held against. ``renderRoute`` calls it, draws the page as it stands (its placeholders, at the width the
+  // column really has), and only then asks for the data — so the drawings are asked for once, at that width.
+  function prepareRoute() {
     const r = route.current;
     const seq = ++loadSeq;
     store.loadSeq = seq;
     store.error = null;
-    let more = false;
     if (r.view === "compare") store.compare = null;
     else if (G.isRunPage(r)) forgetOtherRun(r);
+    return seq;
+  }
+
+  // What the address needs, in the order it needs it. The page is drawn for this address meanwhile
+  // (``renderRoute``), and again at the end only if something was read that the page on screen does not show
+  // yet. ``seq`` is the number ``prepareRoute`` gave for this address; without one it is prepared here
+  async function loadRoute(seq) {
+    const r = route.current;
+    seq = seq || prepareRoute();
+    let more = false;
     try {
       if (r.view === "compare") {
         const specs = String(r.get("runs") || "")
@@ -450,21 +457,29 @@
   }
 
   // What a tick does: read the list and, on a page of a run, the run and whatever detail is open; draw only if
-  // something changed. Returns whether anything on the page has to be drawn again
+  // something changed. Returns whether anything on the page has to be drawn again.
+  //
+  // A tick that was on its way when the person moved to another address is dropped at its next step: its
+  // answer is about the page it began on. Written anyway, a run's slow answer put the run of the page before
+  // on the page after, under the after's address, until the next tick put it right — the page 「bounced」.
   async function pollTick() {
+    const seq = loadSeq;
     const r = route.current;
     const list = await api.projects();
+    if (seq !== loadSeq) return false;
     const listChanged = list.runs !== store.runs || list.projects !== store.projects;
     applyList(list);
     let changed = listChanged;
     if (G.isRunPage(r)) {
       const haveCanvas = (store.run && store.run.process_canvas && store.run.process_canvas.canvas_sig) || "";
       const run = await api.run({ haveCanvas });
+      if (seq !== loadSeq) return false;
       if (run !== store.run) {
         store.run = run;
         changed = true;
       }
-      if (await G.detail.refresh()) changed = true;
+      if ((await G.detail.refresh()) && seq === loadSeq) changed = true;
+      if (seq !== loadSeq) return false;
     }
     if (changed) {
       setTitle();
@@ -583,6 +598,7 @@
 
   G.setDrawPage(pageHTML);
   G.setLoadRoute(loadRoute);
+  G.setPrepareRoute(prepareRoute);
   G.poll.tick = pollTick;
 
   G.shell = {
