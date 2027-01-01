@@ -1,0 +1,128 @@
+name: surrogate
+spec: "3.2"
+description: >-
+  为很慢的仿真器寻找快速代理器或离线仿真器：给定原始数据、多 Case、多算法与仿真输出，
+  Agent 自由选择白盒规则、降保真仿真、世界模型、表格学习、排序学习或混合方案，以排序一致性为主
+  （全局、各 Case、最差 Case、各算法），精度为辅。主控 Researcher 受模型族组合与偏离冠军分支的
+  份额约束保持发散，冠军停滞时自动请独立复盘；慢仿真作为后台托管作业异步补数据，不阻塞探索。
+when_to_use:
+  - "有慢仿真器源码、原始输入、多个 Case 与一个或多个算法，以及这些组合下已跑出的仿真输出"
+  - "想得到一个能复现仿真器排序结论的快速预测器，技术路线不限"
+constraints:
+  - "项目评测器在候选快照根目录运行，把预测写入 $SURROGATE_PREDICTIONS（或 argv 中的 {predictions}）。列为 case、algorithm、可选 split、每个目标的 true_<t> 与 pred_<t>。"
+  - "把评测器、保留集标签和保留 Case 的原始输入放入 run.workspace.protected_paths / hidden_paths；仿真器目录建议也加入 protected_paths。"
+  - "慢仿真作业写入 {out_dir}；保留 Case（holdout_cases）不得出现在仿真作业中。收尾时仍在运行的仿真作业会被终止。"
+recommended_max_parallel: "Explorer 数 + 3（Researcher、Critic 与开局三个勘察角色共用）。仿真与评测是脚本任务，不占 Agent 名额。"
+notes: accept
+entry: flow.py:Surrogate
+
+inputs:
+  goal:
+    type: string
+    default: "找到一个快速代理器/离线仿真器，使其输出与慢仿真器的排序尽可能一致（全局优先，各 Case 与各算法也尽量一致），技术路线不限。"
+  data_notes:
+    type: string
+    default: ""
+    description: 原始数据、Case、算法、动作与仿真标签在项目中的位置和含义（自由文本）
+  sim_dir:
+    type: string
+    default: ""
+    description: 慢仿真器代码目录（只读参考与补仿真入口）
+  sim_notes:
+    type: string
+    default: ""
+    description: 如何运行仿真器、单 Case 耗时、可用算力、随机种子约定等
+  references:
+    type: array
+    default: []
+    description: 可选的论文、代码或资料路径/网址
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluate.py", "--predictions", "{predictions}"]
+    description: 受保护的项目评测命令，读取保留集、调用候选代理器并写出预测 CSV
+  evaluator_path:
+    type: string
+    default: "evaluate.py"
+    description: 自动保护的项目内评测入口或目录
+  targets:
+    type: array
+    default: ["y"]
+    description: 要拟合的仿真输出名，对应 CSV 的 true_<t> / pred_<t> 列
+  target_better:
+    type: object
+    default: {}
+    description: '各目标越大越好还是越小越好，如 {"bler": "min"}，缺省为 max。只影响 Top-1 与 Regret'
+  unit_keys:
+    type: array
+    default: []
+    description: 评分单元在 (split, case, algorithm) 之外的附加键，如 ["scenario", "seed"]；同一单元的多行（如逐 TTI）先取均值
+  score_weights:
+    type: object
+    default: {}
+    description: '综合分权重，缺省 {"global_spearman": 0.4, "case_kendall_mean": 0.3, "case_kendall_p10": 0.1, "algo_spearman_min": 0.1, "top1_hit": 0.1}。可加入 pair_acc、r2 等，负权重可惩罚 regret/mape'
+  tie_rel:
+    type: number
+    default: 0.0
+    description: 成对排序准确率中忽略的真实差距（相对该 Case 极差的比例）
+  select_split:
+    type: string
+    default: valid
+    description: 用于选冠军的 split
+  report_split:
+    type: string
+    default: test
+    description: 仅用于报告的 split
+  holdout_cases:
+    type: array
+    default: []
+    description: 保留给正式评测的 Case ID，仿真作业不得涉及
+  measure_baseline:
+    type: boolean
+    default: false
+    description: 起始快照已含可运行的代理器时设为 true，先评测 M000
+  max_concurrent_explorers:
+    type: integer
+    default: 4
+    description: 同时编码的 Explorer 数
+  max_concurrent_evals:
+    type: integer
+    default: 1
+    description: 同时进行的正式评测数
+  max_concurrent_sims:
+    type: integer
+    default: 2
+    description: 同时运行的慢仿真作业上限，0 表示方法不设上限（仍受 sim_resources 令牌约束）
+  max_candidates:
+    type: integer
+    default: 0
+    description: 候选总预算，0 不限。用 [finish] 收尾
+  target_score:
+    type: number
+    default: 0.0
+    description: 可选的综合分达标线，0 表示持续摸高
+  min_families:
+    type: integer
+    default: 4
+    description: 在集中深挖之前至少要尝试的不同模型族数
+  min_divergent_share:
+    type: number
+    default: 0.34
+    description: 在途探索中必须从冠军分支之外起步的最低份额；冠军停滞时至少 0.5
+  stagnation_window:
+    type: integer
+    default: 6
+    description: 冠军连续多少个实测候选未刷新即视为停滞，触发独立复盘并提高发散份额
+  eval_timeout:
+    type: string
+    default: "2h"
+  eval_resources:
+    type: object
+    default: {}
+    description: '正式评测租用的资源令牌，如 {"gpu": 1}'
+  sim_timeout:
+    type: string
+    default: "72h"
+  sim_resources:
+    type: object
+    default: {}
+    description: '每个慢仿真作业租用的资源令牌，如 {"sim": 1}'

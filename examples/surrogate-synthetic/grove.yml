@@ -1,0 +1,19 @@
+method: surrogate
+run:
+  max_parallel: 6
+  workspace:
+    protected_paths: [evaluate.py, holdout/, sim/]
+    hidden_paths: [holdout/]
+inputs:
+  data_notes: >-
+    data/cases.csv 是可见训练 Case 的原始输入（snr_db、load、doppler、n_ue）；data/labels.csv 是这些 Case 在
+    3 个调度算法（rr、pf、maxci，pf 的动作 alpha ∈ {0.5, 1.0, 1.5}）和 2 个固定随机种子下的仿真输出 tput、jain。
+    保留 Case 在 holdout/，不可读取。候选需提供 surrogate.predict(rows)，接口见 evaluate.py 文档字符串。
+  sim_dir: sim/
+  sim_notes: "python sim/simulator.py --case <id> --algorithm <rr|pf|maxci> --alpha <a> --seed <s> --cases data/cases.csv --out <json>；示例中单次约 0.1 秒，加 --sleep 可模拟慢仿真。"
+  targets: [tput, jain]
+  unit_keys: [alpha, seed]
+  holdout_cases: [c028, c029, c030, c031, c032, c033, c034, c035, c036, c037, c038, c039]
+  measure_baseline: true
+  max_concurrent_explorers: 3
+  max_candidates: 12

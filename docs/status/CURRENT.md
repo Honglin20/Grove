@@ -1,18 +1,18 @@
-# 2026-12-31 latency_opt 并发与协作
+# 2027-01-01 surrogate 代理模型搜索
 
-目标是保留开放研究和硬精度验收，消除评测、复盘对派工的阻塞。沿用 Grove 任务和事件接口，不增加脚本，基座零改动。功能已在 `b4d0630` 完成，分支 `feat/latency-opt` 已推送并开出 PR。发起人要求先 PR，再测试。
+目标是为很慢的仿真器找到快速代理，技术路线不限，只看结果：全局排序一致性为主，逐 case 一致性为辅，各算法都要好用。沿用 Grove 任务和事件接口，基座零改动，唯一脚本是受保护评测的计分 `score.py`。发起人明确暂不做 GPU 部署/加速支线。
 
 ## 计划与进度
 
-- [x] 复核现有工单、调度、宿主权限及主线差异。
-- [x] 分开编码和串行计时，合并并发唤醒，支持独立复盘、途中发现、融合来源与无效空计划纠偏。
-- [x] 增加分支深广度和研究记录面板，更新角色、README 和示例说明。
-- [x] 慢评测、忙碌复盘、空计划和中途重连由专项测试覆盖（20 项）；真实引擎 8 候选演示确认图表与离线导出。
-- [ ] PR 之后的验证：全仓回归、wheel 打包、在真实 NumPy 项目上试跑。
-- [ ] 已知限制：一个精度很差的快速方案会把 Pareto 图的精度轴压扁；基座散点图没有对数轴或范围选项，需要时另行决定。
+- [x] 角色：scout / sim_analyst / surveyor 并行情报，researcher 发散提案，explorer 实现，critic 复盘，reporter 收尾。
+- [x] 发散约束：首批与早期必须覆盖未试家族（`min_families`），离冠军分支比例（`min_divergent_share`，停滞时至少一半），停滞窗口触发 Critic。
+- [x] 仿真任务：Researcher 通过 `sim_jobs.json` 排队，校验留出 case，`max_concurrent_sims` 限流；`[finish]` 会终止仍在运行的仿真。
+- [x] 指标与计分、合成示例、8 项专项测试、ruff。
+- [ ] 真实项目试跑（发起人的无线仿真数据）。
 
 ## 必读文件
 
 - docs/spec/method-design-principles.md
-- methods/latency_opt/flow.py
-- tests/methods/test_latency_opt.py
+- methods/surrogate/flow.py
+- methods/surrogate/metrics.py
+- tests/methods/test_surrogate.py
