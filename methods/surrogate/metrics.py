@@ -3,7 +3,7 @@
 Pure Python, no third-party dependency, so the same definitions run inside the
 official scoring process and in every Explorer's private trials. Rows are
 scoring units: one simulator output per (split, case, algorithm, optional keys).
-Per-TTI rows can be averaged into units with ``unit_keys``.
+Fine-grained step or seed rows can be averaged into units with ``unit_keys``.
 """
 
 from __future__ import annotations
@@ -163,6 +163,56 @@ def _pair_acc(true: Sequence[float], pred: Sequence[float], tol: float) -> tuple
     return good, seen
 
 
+def _algo_groups(rows: Sequence[Mapping[str, Any]]) -> dict[str, list[int]]:
+    """Group units by algorithm, or by algorithm:unit when a single algorithm spans multiple action settings."""
+    by_algo: dict[str, list[int]] = {}
+    for i, r in enumerate(rows):
+        by_algo.setdefault(str(r["algorithm"]), []).append(i)
+    if len(by_algo) == 1 and any(r.get("unit") for r in rows):
+        by_sub: dict[str, list[int]] = {}
+        for i, r in enumerate(rows):
+            label = f"{r['algorithm']}:{r['unit']}" if r.get("unit") else str(r["algorithm"])
+            by_sub.setdefault(label, []).append(i)
+        valid_sub = sum(
+            len(idx) >= 2 and max(rows[i]["true"] for i in idx) > min(rows[i]["true"] for i in idx)
+            for idx in by_sub.values()
+        )
+        if valid_sub >= 2:
+            return by_sub
+    return by_algo
+
+
+def algo_spearmans(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Cross-case Spearman rho for every algorithm (or action setting in 1-algorithm datasets)."""
+    out: dict[str, float] = {}
+    for name, idx in _algo_groups(rows).items():
+        t = [rows[i]["true"] for i in idx]
+        if len(idx) < 2 or max(t) == min(t):
+            continue
+        rho = spearman(t, [rows[i]["pred"] for i in idx])
+        out[name] = 0.0 if rho is None else rho
+    return out
+
+
+def _applicable(rows: Sequence[Mapping[str, Any]], values: Mapping[str, float | None]) -> set[str]:
+    """Metrics that have non-degenerate ground truth on this dataset (distinct from constant-prediction 0s)."""
+    if not rows:
+        return set()
+    true = [r["true"] for r in rows]
+    avail = {"mae"}
+    if len(rows) >= 2 and max(true) > min(true):
+        avail |= {"global_spearman", "global_kendall", "r2"}
+    if values.get("mape") is not None:
+        avail.add("mape")
+    if values.get("case_kendall_mean") is not None:
+        avail |= {"case_kendall_mean", "case_kendall_p10", "case_spearman_mean", "top1_hit", "regret"}
+    if values.get("pair_acc") is not None:
+        avail.add("pair_acc")
+    if values.get("algo_spearman_mean") is not None:
+        avail |= {"algo_spearman_mean", "algo_spearman_min"}
+    return avail
+
+
 def target_metrics(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -180,10 +230,8 @@ def target_metrics(
     out["global_kendall"] = kendall(true, pred)
 
     by_case: dict[str, list[int]] = {}
-    by_algo: dict[str, list[int]] = {}
     for i, r in enumerate(rows):
         by_case.setdefault(str(r["case"]), []).append(i)
-        by_algo.setdefault(str(r["algorithm"]), []).append(i)
 
     case_tau, case_rho, hits, regrets = [], [], [], []
     good = seen = 0
@@ -198,9 +246,10 @@ def target_metrics(
         case_tau.append(0.0 if tau is None else tau)
         case_rho.append(0.0 if rho is None else rho)
         best_true = max(sign * v for v in t)
-        chosen = max(range(len(idx)), key=lambda k: (sign * p[k], -k))
-        hits.append(1.0 if sign * t[chosen] >= best_true else 0.0)
-        regrets.append((best_true - sign * t[chosen]) / (max(t) - min(t)))
+        best_pred = max(sign * v for v in p)
+        tied = [k for k, v in enumerate(p) if sign * v == best_pred]
+        hits.append(sum(1.0 if sign * t[k] >= best_true else 0.0 for k in tied) / len(tied))
+        regrets.append(sum((best_true - sign * t[k]) / (max(t) - min(t)) for k in tied) / len(tied))
         if len(idx) <= max_pair_group:
             g, s = _pair_acc(t, p, tie_rel * (max(t) - min(t)))
             good, seen = good + g, seen + s
@@ -213,14 +262,9 @@ def target_metrics(
     if seen:
         out["pair_acc"] = good / seen
 
-    algo_rho = []
-    for idx in by_algo.values():
-        t = [true[i] for i in idx]
-        if len(idx) < 3 or max(t) == min(t):
-            continue
-        rho = spearman(t, [pred[i] for i in idx])
-        algo_rho.append(0.0 if rho is None else rho)
-    if algo_rho:
+    algo_map = algo_spearmans(rows)
+    if algo_map:
+        algo_rho = list(algo_map.values())
         out["algo_spearman_mean"] = sum(algo_rho) / len(algo_rho)
         out["algo_spearman_min"] = min(algo_rho)
 
@@ -235,9 +279,24 @@ def target_metrics(
     return out
 
 
-def composite(values: Mapping[str, float | None], weights: Mapping[str, float]) -> float:
-    """Weighted sum. A missing or undefined metric contributes zero, never a free pass."""
-    return float(sum(w * (values.get(k) or 0.0) for k, w in weights.items()))
+def composite(
+    values: Mapping[str, float | None],
+    weights: Mapping[str, float],
+    applicable: set[str] | None = None,
+) -> float:
+    """Weighted sum. Constant predictions contribute zero; structurally absent groupings rescale positive weights."""
+    if applicable is None:
+        return float(sum(w * (values.get(k) or 0.0) for k, w in weights.items()))
+    pos_total = sum(w for w in weights.values() if w > 0)
+    pos_avail = sum(w for k, w in weights.items() if w > 0 and k in applicable)
+    scale = pos_total / pos_avail if 0 < pos_avail < pos_total else 1.0
+    return float(
+        sum(
+            (w * scale if w > 0 else w) * (values.get(k) or 0.0)
+            for k, w in weights.items()
+            if w <= 0 or k in applicable
+        )
+    )
 
 
 # ---------------------------------------------------------------- whole file
@@ -294,21 +353,30 @@ def score_rows(
     splits: dict[str, dict[str, Any]] = {}
     for key, unit in units.items():
         split, case, algo = key[:3]
+        sub = ",".join(key[3:])
         bucket = splits.setdefault(split, {t: [] for t in targets})
         for t in targets:
             s_true, s_pred = unit[t]
             bucket[t].append(
-                {"case": case, "algorithm": algo, "true": s_true / unit["count"], "pred": s_pred / unit["count"]}
+                {
+                    "case": case,
+                    "algorithm": algo,
+                    "unit": sub,
+                    "true": s_true / unit["count"],
+                    "pred": s_pred / unit["count"],
+                }
             )
     result: dict[str, Any] = {}
     for split, bucket in splits.items():
         per_target = {
             t: target_metrics(rows, better=target_better.get(t, "max"), tie_rel=tie_rel) for t, rows in bucket.items()
         }
-        for values in per_target.values():
-            values["score"] = composite(values, weights)
+        for t, values in per_target.items():
+            values["score"] = composite(values, weights, _applicable(bucket[t], values))
         per_case = [case_kendalls(rows) for rows in bucket.values()]
         cases = sorted(set().union(*per_case))
+        per_algo = [algo_spearmans(rows) for rows in bucket.values()]
+        algos = sorted(set().union(*per_algo))
         first = bucket[targets[0]]
         result[split] = {
             "score": sum(v["score"] for v in per_target.values()) / len(per_target),
@@ -316,8 +384,9 @@ def score_rows(
             "cases": len({r["case"] for r in first}),
             "algorithms": len({r["algorithm"] for r in first}),
             "targets": per_target,
-            # Mean Kendall tau inside each case over the targets where that case has a ranking to agree with.
+            # Mean Kendall tau per case and Spearman rho per algorithm over targets with valid ordering.
             "case_kendall": {c: sum(d[c] for d in per_case if c in d) / sum(c in d for d in per_case) for c in cases},
+            "algo_spearman": {a: sum(d[a] for d in per_algo if a in d) / sum(a in d for d in per_algo) for a in algos},
         }
     return result
 

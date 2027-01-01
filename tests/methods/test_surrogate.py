@@ -49,13 +49,15 @@ class Run:
     def publish(self, panels):
         _, issues = PanelValidator().validate_panels(panels)
         assert not issues, issues
+        self.panels = panels
         self.data = {p["id"]: p["data"] for p in panels}
 
     def send(self, event):
         actions = self.method.on_event(self.ctx, event)
         self.ledger = json.loads((self.ctx.paths.work_dir / "ledger.json").read_text(encoding="utf-8"))
-        # Agents read everything except the report split.
-        assert set(self.ledger) == set(self.s) and "report_score" not in json.dumps(self.ledger)
+        # Agents read everything except the report split and evaluation task directories.
+        raw_ledger = json.dumps(self.ledger)
+        assert set(self.ledger) == set(self.s) and "report_score" not in raw_ledger and "eval_task" not in raw_ledger
         assert all("test" not in (row.get("metrics") or {}) for row in self.ledger["candidates"].values())
         return actions
 
@@ -181,6 +183,15 @@ def test_perfect_constant_and_aggregated_scores():
     assert mixed == {"c0": 1.0, "c1": 1.0, "c2": -1.0, "c3": -1.0}
     inverted = metrics.score_rows(_rows(lambda c, a, s, t: -a + c), targets=["y"])["valid"]["targets"]["y"]
     assert inverted["case_kendall_mean"] < 0 and inverted["top1_hit"] == 0 and inverted["regret"] > 0
+    # Tie-breaking on top1_hit and regret is invariant to CSV row permutation.
+    fwd = metrics.score_rows(_rows(lambda c, a, s, t: 1.0), targets=["y"])["valid"]["targets"]["y"]
+    rev = metrics.score_rows(list(reversed(_rows(lambda c, a, s, t: 1.0))), targets=["y"])["valid"]["targets"]["y"]
+    assert fwd["top1_hit"] == pytest.approx(rev["top1_hit"]) and fwd["regret"] == pytest.approx(rev["regret"])
+    # Single-algorithm datasets rescale applicable weights so an oracle scores 1.0 and constant scores 0.0.
+    single = [{"case": f"c{i}", "algorithm": "only", "true_y": float(i), "pred_y": float(i)} for i in range(6)]
+    assert metrics.score_rows(single, targets=["y"])["all"]["score"] == pytest.approx(1.0)
+    single_flat = [{**r, "pred_y": 1.0} for r in single]
+    assert metrics.score_rows(single_flat, targets=["y"])["all"]["score"] == pytest.approx(0.0)
     with pytest.raises(ValueError, match="lack columns"):
         metrics.score_rows([{"case": "c", "algorithm": "a", "true_y": 1}], targets=["y"])
     with pytest.raises(ValueError, match="non-finite"):
@@ -205,13 +216,17 @@ def test_score_script_on_the_example(tmp_path):
         "--predictions",
         "{predictions}",
     ]
-    subprocess.run(argv, cwd=project, env=env, check=True, capture_output=True)
+    res = subprocess.run(argv, cwd=project, env=env, check=True, capture_output=True, text=True)
+    # Holdout predictions CSV is auto-deleted after scoring and report_split score is never printed to stdout.
+    assert not list(task.glob("*.csv")) and "test_score=" not in res.stdout
     out = json.loads((task / "output.json").read_text(encoding="utf-8"))
     assert 0 < out["score"] < 0.9 and out["report_split"] == "test" and out["report_score"] is not None
     assert out["splits"]["valid"]["cases"] == 6 and out["splits"]["test"]["cases"] == 6
-    assert len(out["splits"]["valid"]["case_kendall"]) == 6
+    assert len(out["splits"]["valid"]["case_kendall"]) == 6 and len(out["splits"]["valid"]["algo_spearman"]) == 3
     # Private trials use the same definitions: a perfect prediction file scores 1.
-    rows = metrics.read_rows(str(task / "predictions.csv"))
+    raw_csv = tmp_path / "raw.csv"
+    subprocess.run([sys.executable, "evaluate.py", "--predictions", str(raw_csv)], cwd=project, check=True)
+    rows = metrics.read_rows(str(raw_csv))
     perfect = tmp_path / "perfect.csv"
     header = list(rows[0])
     lines = [",".join(header)] + [
@@ -487,3 +502,110 @@ def test_breadth_depth_map_frontier_and_periodic_critic_pulse(tmp_path):
     assert r.s["candidates"]["C004"]["branch"] == "C001" and r.s["candidates"]["C005"]["branch"] == "C002"
     assert r.s["candidates"]["C006"]["branch"] == "C006"
     r.done(critic, summary="fuse C001 and C002, keep reduced-sim")
+
+
+def test_m000_baseline_presence_and_absence_auto_adaptation(tmp_path):
+    # Case 1: measure_baseline=True on a repo WITHOUT an existing baseline stays cleanly idle instead of failed.
+    r_empty = Run(tmp_path / "empty", measure_baseline=True)
+    (m0_probe,) = _by(r_empty.start, "evaluate")
+    r_empty.done(m0_probe, failed=True)
+    assert r_empty.s["candidates"]["M000"]["status"] == "idle"
+    assert "error" not in r_empty.s["candidates"]["M000"] and r_empty.s["best"] is None
+
+    # Case 2: measure_baseline=False (default) on a repo WITH a baseline detected by Scout auto-queues M000.
+    r_has = Run(tmp_path / "has")
+    actions = r_has.done(
+        _intel(r_has)["scout"],
+        files={"baseline.json": {"runnable": True, "summary": "existing heuristic formula"}},
+    )
+    (m0_eval,) = _by(actions, "evaluate")
+    assert m0_eval.meta["cand"] == "M000"
+    r_has.score(m0_eval, 0.55)
+    assert r_has.s["best"]["id"] == "M000" and r_has.s["candidates"]["M000"]["score"] == 0.55
+
+
+def test_weight_inheritance_token_holdout_and_final_batch_budget_training(tmp_path):
+    r = Run(tmp_path, max_concurrent_explorers=2, max_candidates=2, holdout_cases=["c1"])
+    (plan,) = r.done(_intel(r)["scout"])
+    # Token-boundary holdout check: 'c10' and hex paths containing 'c1' are accepted, while exact 'c1' is rejected.
+    ok_sim = {"jobs": [{"argv": ["python", "/runs/9fc1a2/sim.py", "--case", "c10"], "purpose": "valid"}]}
+    actions = r.done(plan, files={**_plan(r, [{"idea": "trained parent", "family": "world"}]), "sim_jobs.json": ok_sim})
+    assert len(_by(actions, "sim")) == 1
+    (c1,) = _by(actions, "explorer")
+    c1_done = r.done(c1, files={"train_job.json": {"argv": ["train", "{run_dir}"]}})
+    (train1,) = _by(c1_done, "train")
+    (research,) = _by(c1_done, "researcher")
+    (ev1,) = _by(r.done(train1), "evaluate")
+    r.score(ev1, 0.62)
+
+    # C002 hits max_candidates=2 and still starts its own background training, or inherits C001's trained weights.
+    (c2,) = _by(r.done(research, files=_plan(r, [{"idea": "calibrate C001", "parent": "C001"}])), "explorer")
+    assert "Inherited trained weights directory" in c2.brief and "Ancestor lineage" in c2.brief
+    assert not r.s["closing"]  # budget does not close prematurely while C002 is exploring
+    (ev2,) = _by(r.done(c2, summary="post-calibration only"), "evaluate")
+    assert ev2.env == {"SURROGATE_WEIGHTS": str(tmp_path / "training" / "T001")}
+    assert r.s["closing"] == "budget"
+
+
+def test_academic_web_panels_svg_render_and_node_anchors(tmp_path):
+    from grove.plot import render_panel
+    from grove.web.canvas import chart_widths, place_panels
+
+    r = Run(tmp_path, measure_baseline=True, max_concurrent_explorers=3, targets=["tput", "jain"], target_score=0.85)
+    (base,) = _by(r.start, "evaluate")
+    r.score(base, 0.35, cases={"c1": 0.2, "c2": 0.5})
+    (plan,) = r.done(_intel(r)["scout"], summary="contract verified")
+    a, b, c = r.done(
+        plan,
+        files=_plan(
+            r,
+            [
+                {"idea": "analytic fixed-point", "family": "analytic"},
+                {"idea": "latent world model", "family": "world", "independent": True},
+                {"idea": "pairwise ranker", "family": "ranker"},
+            ],
+            strategy="fan out from first principles",
+            frontier=["coarsened fast sim"],
+        ),
+    )
+    (ev_a,) = _by(r.done(a, summary="fast closed form"), "evaluate")
+    r.done(b, files={"train_job.json": {"argv": ["train", "{run_dir}"]}})
+    r.done(c, files={"sim_jobs.json": {"jobs": [{"argv": ["sim"], "cases": ["c1"], "purpose": "sweep"}]}})
+    (ev_c,) = _by(r.score(ev_a, 0.68, cases={"c1": 0.4, "c2": 0.9}), "evaluate")
+    r.score(ev_c, 0.61, cases={"c1": 0.8, "c2": 0.4})
+
+    panel_ids = {p["id"] for p in r.panels}
+    assert {
+        "surrogate-stats",
+        "surrogate-lineage",
+        "surrogate-brief",
+        "surrogate-history",
+        "surrogate-tradeoff",
+        "surrogate-families",
+        "surrogate-breadth-depth",
+        "surrogate-diagnostics",
+        "surrogate-archive",
+        "surrogate-trainings",
+        "surrogate-sims",
+        "surrogate-journal",
+    } <= panel_ids
+
+    # Evolution curve keeps clickable scatter anchors for every measured candidate plus M000 and target reference lines.
+    hist = r.data["surrogate-history"]
+    assert hist["attempt_nodes"] == ["M000", "C001", "C003"]
+    assert len(hist["refs"]) == 2 and len(hist["milestones"]) == 2
+    # Leaderboard sorts highest-scoring candidate C001 above C003 and M000.
+    assert [row[0] for row in r.data["surrogate-archive"]["rows"][:3]] == ["C001", "C003", "M000"]
+
+    # Every panel and every view tab renders cleanly to HTML/SVG with clickable node anchors.
+    placed = place_panels(r.panels, *chart_widths(None, None))
+    assert placed.process and placed.prose and placed.charts and placed.tables
+    rendered_html = []
+    for p in r.panels:
+        rendered_html.append(render_panel(p))
+        for view in p.get("views", []):
+            sub = {**p, "type": view.get("type", p["type"]), "data": view["data"]}
+            sub.pop("views", None)
+            rendered_html.append(render_panel(sub))
+    joined = "\n".join(rendered_html)
+    assert 'data-inspect-node="C001"' in joined and 'data-inspect-node="C003"' in joined

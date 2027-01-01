@@ -1,16 +1,17 @@
 name: surrogate
 spec: "3.2"
 description: >-
-  为很慢的仿真器寻找快速代理器或离线仿真器：给定原始数据、多 Case、多算法与仿真输出，
-  Agent 自由选择白盒规则、降保真仿真、世界模型、表格学习、排序学习或混合方案，以排序一致性为主
-  （全局、各 Case、最差 Case、各算法），精度为辅。方向的发散、深挖、融合与取舍全部由 Agent 决定；
-  慢仿真与长训练交给后台托管作业，定时复查、按需早停，不占编码名额。
+  为很慢的仿真器寻找快速代理器或离线仿真器：给定原始数据、多 Case、一个或多个算法及其仿真输出，
+  兼顾起始仓库已有基线实现与从零起步两种场景。Agent 从第一性原理出发持续挖掘新机理并多轮迭代，
+  技术路线完全开放（解析推导、降保真/加速离线仿真、排序学习、世界模型、混合建模或跨路融合均可），
+  只看结果：以排序一致性为主（全局优先，兼顾各 Case、最差 Case 与各算法），精度为辅。
+  慢仿真与长训练由后台托管并定时复查、按需早停，不占编码名额。
 when_to_use:
-  - "有慢仿真器源码、原始输入、多个 Case 与一个或多个算法，以及这些组合下已跑出的仿真输出"
-  - "想得到一个能复现仿真器排序结论的快速预测器，技术路线不限"
+  - "有慢仿真器源码、原始输入、多个 Case 与一个或多个算法（及动作），以及已跑出的仿真输出"
+  - "起始项目无论已有现成基线实现还是空白起步，都希望跳出既有套路、找到排序高度一致的快速代理器或离线仿真器"
 constraints:
-  - "项目评测器在候选快照根目录运行，把预测写入 $SURROGATE_PREDICTIONS（或 argv 中的 {predictions}）。列为 case、algorithm、可选 split、每个目标的 true_<t> 与 pred_<t>。后台训练过的候选评测时 $SURROGATE_WEIGHTS 指向其训练目录。"
-  - "把评测器、保留集标签和保留 Case 的原始输入放入 run.workspace.protected_paths / hidden_paths；仿真器目录建议也加入 protected_paths。"
+  - "项目评测器在候选快照根目录运行，把预测写入 $SURROGATE_PREDICTIONS（或 argv 中的 {predictions}）。列为 case、algorithm、可选 split、每个目标的 true_<t> 与 pred_<t>。后台训练过的候选（及其直接继承权重的子代）评测时 $SURROGATE_WEIGHTS 指向训练产物目录。"
+  - "把评测器（及只读仿真器目录）放入 run.workspace.protected_paths（保持可读以便 Agent 了解调用接口，但禁止修改）；把保留集标签和保留 Case 的原始输入同时放入 protected_paths 与 hidden_paths。"
   - "慢仿真作业写入 {out_dir}；保留 Case（holdout_cases）不得出现在仿真或训练作业中。收尾时仍在运行的仿真作业会被终止，在训训练先收到停止请求并有 closing_grace 的时间保存。"
 recommended_max_parallel: "Explorer 数 + 3（Researcher、Critic、训练复查与开局三个勘察角色共用）。仿真、训练、评测与定时器是脚本任务，不占 Agent 名额。"
 notes: accept
@@ -19,19 +20,19 @@ entry: flow.py:Surrogate
 inputs:
   goal:
     type: string
-    default: "找到一个快速代理器/离线仿真器，使其输出与慢仿真器的排序尽可能一致（全局优先，各 Case 与各算法也尽量一致），技术路线不限。"
+    default: "找到一个快速代理器或离线仿真器，使其输出与慢仿真器的排序尽可能一致（全局优先，各 Case 与各算法也尽量一致），技术路线完全不限，只看最终结果。"
   data_notes:
     type: string
     default: ""
-    description: 原始数据、Case、算法、动作与仿真标签在项目中的位置和含义（自由文本）
+    description: 原始数据、Case、场景、算法、动作与仿真标签在项目中的位置和含义（自由文本）
   sim_dir:
     type: string
     default: ""
-    description: 慢仿真器代码目录（只读参考与补仿真入口）
+    description: 慢仿真器代码目录（只读参考、机理推导与补仿真入口）
   sim_notes:
     type: string
     default: ""
-    description: 如何运行仿真器、单 Case 耗时、可用算力、随机种子约定等
+    description: 如何运行仿真器、单 Case 耗时、可用算力、固定随机种子约定等
   references:
     type: array
     default: []
@@ -51,15 +52,15 @@ inputs:
   target_better:
     type: object
     default: {}
-    description: '各目标越大越好还是越小越好，如 {"bler": "min"}，缺省为 max。只影响 Top-1 与 Regret'
+    description: '各目标越大越好还是越小越好，如 {"loss": "min"}，缺省为 max。只影响 Top-1 与 Regret'
   unit_keys:
     type: array
     default: []
-    description: 评分单元在 (split, case, algorithm) 之外的附加键，如 ["scenario", "seed"]；同一单元的多行（如逐 TTI）先取均值
+    description: 评分单元在 (split, case, algorithm) 之外的附加键，如 ["scenario", "action", "seed"]；同一单元的多行（如细粒度时间步）先取均值
   score_weights:
     type: object
     default: {}
-    description: '综合分权重，缺省 {"global_spearman": 0.4, "case_kendall_mean": 0.3, "case_kendall_p10": 0.1, "algo_spearman_min": 0.1, "top1_hit": 0.1}。可加入 pair_acc、r2 等，负权重可惩罚 regret/mape'
+    description: '综合分权重，缺省 {"global_spearman": 0.4, "case_kendall_mean": 0.3, "case_kendall_p10": 0.1, "algo_spearman_min": 0.1, "top1_hit": 0.1}。当某分组在真值中不存在（如单算法单动作无 Case 内对比）时，正权重自动按有效维度归一化'
   tie_rel:
     type: number
     default: 0.0
@@ -75,11 +76,11 @@ inputs:
   holdout_cases:
     type: array
     default: []
-    description: 保留给正式评测的 Case ID，仿真作业不得涉及
+    description: 保留给正式评测的 Case ID，仿真与训练作业不得涉及
   measure_baseline:
     type: boolean
     default: false
-    description: 起始快照已含可运行的代理器时设为 true，先评测 M000
+    description: 是否在启动时立即试评起始快照 M000（若 M000 尚无实现会自动平滑跳过；未开启时若 Scout 探测到 M000 已有可运行基线也会自动补测）
   max_concurrent_explorers:
     type: integer
     default: 4
@@ -133,7 +134,7 @@ inputs:
   review_cadence:
     type: integer
     default: 6
-    description: 每新增多少个正式实测候选自动派一次独立 Critic 审视广度、深度与新方向（并行运行、无否决权；0 表示仅按需触发）
+    description: 每新增多少个正式实测候选自动派一次独立 Critic 审视广度、深度与第一性原理新方向（并行运行、无否决权；0 表示仅按需触发）
   closing_grace:
     type: string
     default: "15m"

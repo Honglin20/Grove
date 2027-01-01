@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -29,6 +30,7 @@ from grove.api import (
     Task,
     TaskDone,
     TaskFailed,
+    set_baseline,
     thaw_json_value,
 )
 
@@ -43,6 +45,7 @@ INTEL = {
 _SIM_JOBS = "sim_jobs.json"
 _TRAIN_JOB = "train_job.json"
 _REVIEW = "training_review.json"
+_BASELINE = "baseline.json"
 _ACTIONS = ("continue", "stop", "stop_and_evaluate")
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -87,7 +90,7 @@ def _start(ctx: ContextProtocol) -> None:
     weights = cfg["score_weights"] or DEFAULT_WEIGHTS
     if not all(type(v) in (int, float) and math.isfinite(v) for v in weights.values()):
         raise ValueError("score_weights must map metric names to finite numbers")
-    (ctx.paths.work_dir / "findings").mkdir(exist_ok=True)
+    (ctx.paths.work_dir / "findings").mkdir(parents=True, exist_ok=True)
     root = {
         "id": "M000",
         "parent": None,
@@ -146,11 +149,12 @@ def _start(ctx: ContextProtocol) -> None:
 
 
 def _public(ctx: ContextProtocol) -> dict:
-    """The ledger agents read: everything except scores on the report split, which must not steer research."""
+    """The ledger agents read: everything except scores on the report split and evaluation task directories."""
     s = json.loads(json.dumps(ctx.state, ensure_ascii=False, allow_nan=False))
     report, select = ctx.inputs["report_split"], ctx.inputs["select_split"]
     for row in s["candidates"].values():
         row.pop("report_score", None)
+        row.pop("eval_task", None)
         if report != select:
             (row.get("metrics") or {}).pop(report, None)
     for entry in [s["best"] or {}, *s["history"]]:
@@ -175,8 +179,7 @@ def _objective(ctx: ContextProtocol) -> str:
         f"Score per target = {terms}, averaged over targets {list(cfg['targets'])}. "
         "Ranking agreement with the simulator matters most: global rank over all scoring units first, "
         "then rank inside every case, the worst cases and every algorithm. Absolute accuracy is secondary. "
-        "Any technique is welcome: white-box rules, reduced-fidelity simulation, learned world models, "
-        "tabular learners, ranking losses, hybrids, ensembles. "
+        "Every approach is open — derive mechanisms from first principles, only the measured result counts. "
         f"The '{cfg['report_split']}' split is reserved for the final report and is never shown during research."
     )
 
@@ -203,8 +206,11 @@ def _order(
     reports = {r: v.get("report") for r, v in s["intel"].items() if v.get("report")}
     shared = (
         "Independent exploration: the champion and peers' work are withheld on purpose. Derive your approach from "
-        "the raw data, the simulator code and the task facts. Once your own first private trial has a score you may "
-        f"consult the ledger ({work / 'ledger.json'}) and peers' findings ({work / 'findings'}).\n"
+        "first principles of the raw data, the simulator code and the ranking objective. If the starting repository "
+        "(M000) already contains a baseline predictor implementation, keep ONLY the external entry-point signature "
+        "required by the evaluator and replace its internal feature pipeline, model and assumptions from scratch. "
+        f"Once your own first private trial has a score you may consult the ledger ({work / 'ledger.json'}) and "
+        f"peers' findings ({work / 'findings'}).\n"
         if blind
         else f"Current champion: {_champion(ctx)}.\nLive ledger: {work / 'ledger.json'}. "
         f"Interim findings of peers: {work / 'findings'}.\n"
@@ -288,10 +294,16 @@ def _branches(s: dict) -> dict:
                 "best": None,
                 "best_id": None,
                 "gain_curve": [],
+                "latest_status": row["status"],
+                "latest_note": "",
             },
         )
         info["depth"] = max(info["depth"], row["gen"])
         info["attempts"] += 1
+        info["latest_status"] = row["status"]
+        note = row.get("error") or row.get("summary") or ""
+        if note:
+            info["latest_note"] = str(note)[:120]
         if row["status"] in _LIVE_CAND:
             info["running"] += 1
         elif row["status"] == "measured":
@@ -387,12 +399,17 @@ def _busy(s: dict) -> bool:
 # ---------------------------------------------------------------- simulator jobs
 
 
+def _mentions_case(text: str, case_id: str) -> bool:
+    pat = rf"(?<![A-Za-z0-9_-]){re.escape(case_id)}(?![A-Za-z0-9_-])"
+    return re.search(pat, text) is not None
+
+
 def _no_reserved(ctx: ContextProtocol, argv: list[str], cases: list[str], where: str) -> None:
     holdout = set(ctx.inputs["holdout_cases"])
     if leaked := sorted(holdout & set(cases)):
         raise ValueError(f"{where}: cases {leaked} are reserved for official scoring")
     text = " ".join(argv)
-    if leaked := sorted(c for c in holdout if c and c in text):
+    if leaked := sorted(c for c in holdout if c and _mentions_case(text, c)):
         raise ValueError(f"{where}: argv names reserved cases {leaked}")
 
 
@@ -716,16 +733,65 @@ def _train_done(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
 # ---------------------------------------------------------------- explorers and scoring
 
 
+def _lineage_brief(s: dict, parent_id: str, sources: list[str]) -> str:
+    """Compact ancestor trajectory, sibling outcomes and source snapshots for iterative deepening and fusion."""
+    rows = s["candidates"]
+    ancestors = []
+    cur = parent_id
+    while cur and cur in rows and len(ancestors) < 4:
+        r = rows[cur]
+        ancestors.append(
+            {
+                "id": cur,
+                "family": r["family"],
+                "score": r.get("score"),
+                "weights": r.get("weights") or r.get("inherited_weights"),
+                "research": r.get("research"),
+                "note": (r.get("error") or r.get("summary") or "")[:120],
+            }
+        )
+        cur = r.get("parent")
+    siblings = [
+        {
+            "id": r["id"],
+            "status": r["status"],
+            "score": r.get("score"),
+            "idea": r["idea"][:60],
+            "note": (r.get("error") or r.get("summary") or "")[:100],
+        }
+        for r in rows.values()
+        if r["id"] != "M000" and r.get("parent") == parent_id
+    ][-6:]
+    src_info = [
+        {
+            "id": sid,
+            "sha": rows[sid].get("sha"),
+            "family": rows[sid]["family"],
+            "score": rows[sid].get("score"),
+            "weights": rows[sid].get("weights") or rows[sid].get("inherited_weights"),
+            "research": rows[sid].get("research"),
+        }
+        for sid in sources
+        if sid in rows
+    ]
+    return (
+        f"Ancestor lineage: {ancestors}.\nSibling attempts from {parent_id}: {siblings}.\n"
+        f"Source snapshots: {src_info}.\n"
+    )
+
+
 def _explore(ctx: ContextProtocol, proposal: dict) -> Task:
     s = ctx.state
     rows = s["candidates"]
-    blind = bool(proposal.get("independent"))
-    parent = rows[proposal.get("parent", "M000")]
+    blind = proposal.get("independent") is True
+    parent_id = proposal.get("parent") or "M000"
+    parent = rows[parent_id]
     cid = f"C{len(rows):03d}"
     branch = cid if parent["id"] == "M000" else parent.get("branch", parent["id"])
     idea = proposal["idea"].strip()
     sources = list(dict.fromkeys(p for p in proposal.get("sources", []) if p != parent["id"]))
-    rows[cid] = {
+    inherited = None if blind else (parent.get("weights") or parent.get("inherited_weights"))
+    row: dict[str, Any] = {
         "id": cid,
         "parent": parent["id"],
         "branch": branch,
@@ -736,15 +802,26 @@ def _explore(ctx: ContextProtocol, proposal: dict) -> Task:
         "status": "exploring",
         "gen": parent["gen"] + 1,
     }
+    if inherited:
+        row["inherited_weights"] = inherited
+    rows[cid] = row
     s["exploring"].append(cid)
     code = parent.get("code_task")
     parents = [rows[p]["code_task"] for p in [parent["id"], *sources] if rows[p].get("code_task")]
+    lineage = "" if blind else _lineage_brief(s, parent["id"], sources)
+    weights_note = (
+        f"Inherited trained weights directory (automatically passed as $SURROGATE_WEIGHTS at evaluation unless you "
+        f"submit a new {_TRAIN_JOB}): {inherited}.\n"
+        if inherited
+        else ""
+    )
     return _order(
         ctx,
         "explorer",
         f"{cid} · {idea}",
         f"Your candidate is {cid} (family: {rows[cid]['family']}, branch: {branch}), "
         f"starting from {parent['id']}. Suggestion: {idea}\n"
+        f"{lineage}{weights_note}"
         f"Optional sources: {sources}. Combine snapshots by SHA, change course or start over. "
         f"Publish useful interim findings in {ctx.paths.work_dir / 'findings' / (cid + '.md')}. "
         f"Long simulator runs go into an optional {_SIM_JOBS}; long training goes into an optional {_TRAIN_JOB} "
@@ -773,6 +850,7 @@ def _evaluate(ctx: ContextProtocol) -> Task:
         "report_split": cfg["report_split"],
     }
     code = row.get("code_task")
+    weights = row.get("weights") or row.get("inherited_weights")
     return Task(
         kind="script",
         name="evaluate",
@@ -786,11 +864,22 @@ def _evaluate(ctx: ContextProtocol) -> Task:
             *cfg["evaluator"],
         ],
         workdir={"from": f"task:{code}" if code else "HEAD"},
-        env={"SURROGATE_WEIGHTS": row["weights"]} if row.get("weights") else None,
+        env={"SURROGATE_WEIGHTS": weights} if weights else None,
         resources=cfg["eval_resources"] or None,
         timeout=cfg["eval_timeout"],
         meta={"cand": cid},
     )
+
+
+def _queue_baseline_if_idle(s: dict, note: str = "") -> bool:
+    root = s["candidates"]["M000"]
+    if root["status"] != "idle" or "M000" in s["queue"] or "M000" in s["evaluating"]:
+        return False
+    root["status"] = "queued"
+    if note:
+        root["summary"] = note[:160]
+    s["queue"].insert(0, "M000")
+    return True
 
 
 def _scored(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
@@ -802,16 +891,29 @@ def _scored(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
     out = thaw_json_value(event.output_json) if isinstance(event.output_json, Mapping) else {}
     score = out.get("score")
     if isinstance(event, TaskFailed) or type(score) not in (int, float) or not math.isfinite(score):
-        row.update(status="failed", error=str(out.get("error") or getattr(event, "error", "") or "no finite score"))
+        err = str(out.get("error") or getattr(event, "error", "") or "no finite score")
+        if cid == "M000":
+            # Starting repositories without a pre-existing baseline predictor stay cleanly idle instead of failed.
+            row.update(status="idle", summary="起始快照未含现成可运行基线（将从零构建）")
+            row.pop("error", None)
+            s["journal"].append(["M000", "基线探测", row["idea"], row["summary"]])
+            return
+        row.update(status="failed", error=err)
         s["journal"].append([cid, "评测失败", row["idea"], row["error"]])
         return
     splits = out.get("splits") if isinstance(out.get("splits"), dict) else {}
     per_case = {name: split.pop("case_kendall", None) for name, split in splits.items() if isinstance(split, dict)}
+    per_algo = {name: split.pop("algo_spearman", None) for name, split in splits.items() if isinstance(split, dict)}
     row.update(status="measured", score=float(score), report_score=out.get("report_score"), metrics=splits)
-    if per_case.get(out.get("select_split")):
-        row["cases"] = per_case[out["select_split"]]
+    sel = out.get("select_split")
+    if per_case.get(sel):
+        row["cases"] = per_case[sel]
+    if per_algo.get(sel):
+        row["algos"] = per_algo[sel]
     row.pop("error", None)
-    if cid != "M000":
+    if cid == "M000":
+        set_baseline(ctx, "起始快照 M000", {"score": float(score)}, task_id=event.task.id)
+    else:
         s["measured"] += 1
     best = s["best"]
     if best is None or score > best["score"]:
@@ -885,9 +987,12 @@ def _plan(ctx: ContextProtocol, event: TaskDone) -> list[Task]:
         sources = item.get("sources", [])
         if not isinstance(sources, list):
             raise ValueError("sources must be an array of candidate IDs")
-        if item.get("independent") and item.get("parent", "M000") != "M000":
+        if "independent" in item and not isinstance(item["independent"], bool):
+            raise ValueError("independent must be true or false")
+        parent_id = item.get("parent") or "M000"
+        if item.get("independent") is True and parent_id != "M000":
             raise ValueError("An independent exploration starts from M000")
-        for pid in [item.get("parent", "M000"), *sources]:
+        for pid in [parent_id, *sources]:
             if pid != "M000" and not (isinstance(pid, str) and s["candidates"].get(pid, {}).get("code_task")):
                 raise ValueError(f"No snapshot for {pid!r}. See ledger.json")
     decisions = _training_decisions(ctx, plan.get("training"), "decision.json")
@@ -895,7 +1000,15 @@ def _plan(ctx: ContextProtocol, event: TaskDone) -> list[Task]:
     question = plan.get("review", "")
     if not isinstance(question, str):
         raise ValueError("review must be a question string")
-    if not proposals and not jobs and not decisions and not question.strip() and not (_busy(s) or s["replan"]):
+    measure_m0 = plan.get("measure_baseline") is True and _queue_baseline_if_idle(s)
+    if (
+        not proposals
+        and not jobs
+        and not decisions
+        and not question.strip()
+        and not measure_m0
+        and not (_busy(s) or s["replan"])
+    ):
         raise ValueError("Nothing is running. Propose explorations, simulator jobs or an independent review.")
     if isinstance(plan.get("strategy"), str) and plan["strategy"].strip():
         s["strategy"] = plan["strategy"].strip()
@@ -916,12 +1029,20 @@ def _intel_done(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
     s = ctx.state
     role = event.task.name
     entry = s["intel"][role]
+    entry["task"] = event.task.id
     if isinstance(event, TaskFailed):
         entry.update(status="failed", error=str(event.error))
         if role == "scout":
             raise ValueError(f"Scout failed: {event.error}")
     else:
         entry.update(status="done", report=str(event.task.dir / INTEL[role][1]), summary=event.summary)
+        if role == "scout" and (event.task.dir / _BASELINE).is_file():
+            try:
+                binfo = event.json(_BASELINE)
+                if isinstance(binfo, dict) and binfo.get("runnable") is True:
+                    _queue_baseline_if_idle(s, str(binfo.get("summary") or ""))
+            except ValueError:
+                pass
         try:
             _queue_sims(ctx, _read_sim_jobs(ctx, event, role, "M000"))
         except ValueError as error:
@@ -1011,8 +1132,8 @@ def _review(ctx: ContextProtocol) -> Task | None:
     if pulse and not questions:
         questions.append(
             "周期性广度与深度复盘：审视当前各根分支的深度与边际收益（gain_curve）、模型族覆盖及逐 Case 短板；"
-            "指出是否过度集中在单一分支微调或过早放弃了慢热路线，"
-            "给出 2-3 个机理截然不同的新方向及值得跨分支融合的候选对。"
+            "指出是否过度集中在单一分支微调、被既有基线锚定或过早放弃了慢热路线，"
+            "从第一性原理给出 2-3 个机理截然不同的新方向及值得跨分支融合的候选对。"
         )
     _refresh_maps(s)
     s["last_review_at"] = seen
@@ -1025,6 +1146,18 @@ def _review(ctx: ContextProtocol) -> Task | None:
         "review.md",
         meta={"questions": questions, "seen": seen},
     )
+
+
+def _priority_branches(branches: dict) -> dict:
+    """Keep active, unmeasured and shallow branches visible alongside top-scoring branches."""
+    ordered = sorted(
+        branches.items(),
+        key=lambda kv: (
+            0 if kv[1]["running"] or kv[1]["measured"] <= 1 else 1,
+            -(kv[1]["best"] if kv[1]["best"] is not None else -1e9),
+        ),
+    )
+    return dict(ordered[:16])
 
 
 def _research(ctx: ContextProtocol) -> Task:
@@ -1042,22 +1175,26 @@ def _research(ctx: ContextProtocol) -> Task:
     live = [r for r in records if r["status"] in ("queued", "running", "stopping")]
     trainings = [_training_brief(r) for r in live + [r for r in records if r not in live][-5:]]
     complements = sorted(s["contrast"].items(), key=lambda kv: (-kv[1]["worst_wins"], -kv[1]["wins"]))[:8]
-    branches = dict(sorted(s["branches"].items(), key=lambda kv: (kv[1]["best"] is None, -(kv[1]["best"] or 0.0)))[:12])
+    branches = _priority_branches(s["branches"])
+    m0 = s["candidates"]["M000"]
+    m0_state = {"status": m0["status"], "score": m0.get("score"), "note": m0.get("summary")}
+    intel_status = {r: v["status"] for r, v in s["intel"].items()}
     return _order(
         ctx,
         "researcher",
         "自主选择下一批实验",
         f"Available coding slots: {_slots(ctx)}. Exploring: {s['exploring']}. Evaluating: {s['evaluating']}. "
-        f"Waiting for evaluation: {s['queue']}. Simulator jobs running: {s['sim_running']}, queued: {s['sim_queue']}. "
+        f"Waiting for evaluation: {s['queue']}. Starting repository M000: {m0_state}.\n"
+        f"Simulator jobs running: {s['sim_running']}, queued: {s['sim_queue']}. "
         f"Recent simulator results: {done_sims}.\n"
         f"Background trainings: {trainings}.\n"
         f"Search breadth/depth map: {s['search_map']}. Measured since the champion last improved: {s['since_best']}.\n"
-        f"Root branches (depth, attempts, best & gain curve): {branches}.\n"
+        f"Root branches (depth, attempts, best, gain curve & latest note): {branches}.\n"
         f"Family portfolio: {s['portfolio']}.\n"
         f"Where others beat the champion case by case (wins on its worst cases first): {dict(complements)}.\n"
         f"Previous strategy: {s['strategy'] or '(none)'}. Frontier backlog of untested directions: {s['frontier']}.\n"
         f"Review in flight: {s['reviewing']}. Latest review: {s['reviews'][-1:]}. "
-        f"Intel: { {r: v['status'] for r, v in s['intel'].items()} }. Feedback: {feedback}",
+        f"Intel: {intel_status}. Feedback: {feedback}",
         "decision.json",
         meta={"correction": bool(feedback), "dispatch_priority": 1},
     )
@@ -1086,7 +1223,13 @@ def _schedule(ctx: ContextProtocol, tasks: list[Task]) -> list[Action]:
     while s["queue"] and len(s["evaluating"]) < cfg["max_concurrent_evals"]:
         actions.append(_evaluate(ctx))
     limit = cfg["max_candidates"]
-    if limit and len(s["candidates"]) - 1 >= limit and not s["closing"]:
+    # Wait for budgeted candidates to finish exploring and background training before entering closing drain.
+    if (
+        limit
+        and len(s["candidates"]) - 1 >= limit
+        and not (s["exploring"] or s["train_queue"] or s["train_running"])
+        and not s["closing"]
+    ):
         s["closing"] = "budget"
     if not s["closing"]:
         cap = cfg["max_concurrent_sims"]
@@ -1111,13 +1254,14 @@ def _schedule(ctx: ContextProtocol, tasks: list[Task]) -> list[Action]:
             s["reporting"] = True
             report = {cid: r.get("report_score") for cid, r in s["candidates"].items() if r["status"] == "measured"}
             champion = s["candidates"][s["best"]["id"]] if s["best"] else {}
+            champ_code = champion.get("code_task") or ("HEAD (M000)" if champion.get("id") == "M000" else None)
             actions.append(
                 _order(
                     ctx,
                     "reporter",
                     "撰写最终报告",
-                    f"Closing reason: {s['closing']}. Champion snapshot code task: {champion.get('code_task')}. "
-                    f"Champion trained weights: {champion.get('weights')}. "
+                    f"Closing reason: {s['closing']}. Champion snapshot code task: {champ_code}. "
+                    f"Champion trained weights: {champion.get('weights') or champion.get('inherited_weights')}. "
                     f"Scores on the report split '{cfg['report_split']}', disclosed only now: {report}. "
                     f"Champion metrics on that split: {champion.get('metrics', {}).get(cfg['report_split'])}.",
                     "FINAL_REPORT.md",
@@ -1168,10 +1312,10 @@ class Surrogate(Method):
             except ValueError as error:
                 if planned:
                     s["feedback"] = str(error)
-                # One correction order for an unusable plan; if that also fails, wait for evidence or a human.
-                if planned and isinstance(event, TaskDone) and not event.task.meta.get("correction"):
+                # One correction/retry order for an unusable or failed plan; if that also fails, surface Attention.
+                if planned and not event.task.meta.get("correction"):
                     s["replan"] = True
-                elif not planned or not _busy(s):
+                elif not planned or not _busy(s) or not (s["exploring"] or s["evaluating"] or s["queue"]):
                     _publish(ctx)
                     return [Attention(str(error))]
             if not planned and event.task.name not in _QUIET:

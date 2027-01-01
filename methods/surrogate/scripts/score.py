@@ -1,15 +1,16 @@
 """Official and private scoring for surrogate candidates.
 
-Official (the method's only script task, run in the candidate snapshot):
+Official (the method's only script file, run in the candidate snapshot):
     score.py --config '<json>' -- <evaluator argv ...>
 The project evaluator writes a predictions CSV to $SURROGATE_PREDICTIONS (also
-substituted for ``{predictions}`` in its argv). This process never trusts the
-candidate: it runs the protected evaluator, reads the CSV and writes the
-metrics to $GROVE_OUTPUT_JSON.
+substituted for ``{predictions}`` in its argv) inside a transient temporary
+directory that is deleted immediately after scoring so holdout ground-truth
+labels never persist on disk. This process never trusts the candidate: it runs
+the protected evaluator, scores the CSV and writes metrics to $GROVE_OUTPUT_JSON.
 
 Private trials (Explorers, same definitions as the official score):
-    score.py --predictions preds.csv --targets tput [--unit-keys seed]
-             [--weights '{"global_spearman": 1}'] [--target-better '{"bler": "min"}'] [--out m.json]
+    score.py --predictions preds.csv --targets y [--unit-keys seed]
+             [--weights '{"global_spearman": 1}'] [--target-better '{"loss": "min"}'] [--out m.json]
 """
 
 from __future__ import annotations
@@ -61,29 +62,29 @@ def _score(path: str, cfg: dict) -> dict:
 
 
 def _official(cfg: dict, argv: list[str]) -> int:
-    task_dir = Path(os.environ.get("GROVE_TASK_DIR") or tempfile.mkdtemp(prefix="surrogate-"))
-    predictions = task_dir / "predictions.csv"
-    predictions.unlink(missing_ok=True)
-    command = [a.replace("{predictions}", str(predictions)).replace("{output_dir}", str(task_dir)) for a in argv]
-    env = {**os.environ, "SURROGATE_PREDICTIONS": str(predictions)}
-    started = time.monotonic()
-    code = subprocess.call(command, env=env)
-    seconds = time.monotonic() - started
     out = os.environ.get("GROVE_OUTPUT_JSON")
-    if code != 0:
-        _write(out, {"error": f"evaluator exited with {code}"})
-        print(f"evaluator exited with {code}", file=sys.stderr)
-        return 1
-    if not predictions.is_file():
-        _write(out, {"error": f"evaluator wrote no predictions at {predictions}"})
-        print("missing predictions", file=sys.stderr)
-        return 1
-    try:
-        splits = _score(str(predictions), cfg)
-    except (ValueError, KeyError) as error:
-        _write(out, {"error": str(error)})
-        print(f"scoring failed: {error}", file=sys.stderr)
-        return 1
+    with tempfile.TemporaryDirectory(prefix="surrogate-eval-") as scratch:
+        scratch_dir = Path(scratch)
+        predictions = scratch_dir / "predictions.csv"
+        command = [a.replace("{predictions}", str(predictions)).replace("{output_dir}", str(scratch_dir)) for a in argv]
+        env = {**os.environ, "SURROGATE_PREDICTIONS": str(predictions)}
+        started = time.monotonic()
+        code = subprocess.call(command, env=env)
+        seconds = time.monotonic() - started
+        if code != 0:
+            _write(out, {"error": f"evaluator exited with {code}"})
+            print(f"evaluator exited with {code}", file=sys.stderr)
+            return 1
+        if not predictions.is_file():
+            _write(out, {"error": "evaluator wrote no predictions CSV"})
+            print("missing predictions", file=sys.stderr)
+            return 1
+        try:
+            splits = _score(str(predictions), cfg)
+        except (ValueError, KeyError) as error:
+            _write(out, {"error": str(error)})
+            print(f"scoring failed: {error}", file=sys.stderr)
+            return 1
     select = cfg.get("select_split") or "valid"
     report = cfg.get("report_split") or ""
     if select not in splits:
@@ -102,8 +103,7 @@ def _official(cfg: dict, argv: list[str]) -> int:
         "splits": _clean(splits),
     }
     _write(out, payload)
-    for split, values in splits.items():
-        print(f"{split}_score={values['score']:.6g}")
+    print(f"{select}_score={splits[select]['score']:.6g}")
     return 0
 
 
@@ -119,7 +119,7 @@ def main() -> int:
     parser.add_argument("--targets", default="", help="Comma-separated target names")
     parser.add_argument("--unit-keys", default="", help="Comma-separated extra unit columns to average over")
     parser.add_argument("--weights", default="", help="JSON metric weights for the composite score")
-    parser.add_argument("--target-better", default="", help='JSON like {"bler": "min"}; default max')
+    parser.add_argument("--target-better", default="", help='JSON like {"loss": "min"}; default max')
     parser.add_argument("--tie-rel", type=float, default=0.0)
     parser.add_argument("--out", default="", help="Write JSON here instead of stdout")
     args = parser.parse_args(own)
