@@ -160,20 +160,36 @@
     ];
   }
 
+  // The wall time of a run: of one still going, counted from its start on the page, second by second (the
+  // server's figure is one for a run that is over)
+  function wallTime(run, m) {
+    const from = Number(run.created_at) || 0;
+    const until = Number(run.finished_at) || 0;
+    const going = Boolean(from) && !until && !G.TERMINAL_STATUSES.has(run.status) && !G.engineGone(run);
+    if (going) return `<span data-elapsed="${from}">${esc(fmtDuration(Date.now() / 1000 - from))}</span>`;
+    return esc(fmtDuration(until && from ? until - from : m.wall_seconds));
+  }
+
+  // The closing reason, when it is not the conclusion's own words said again under its own name
+  const closingReason = (run) =>
+    run.finish_summary && !String(run.status_sentence || "").includes(run.finish_summary) ? run.finish_summary : "";
+
   function runSummary(run) {
     const m = run.metrics || {};
     const tc = run.task_counts || {};
     const res = Object.entries(m.resource_seconds || {});
     const verdict = shell.sentenceDetail(run.status_sentence, `${G.statusName(run)}：`);
+    const wall = wallTime(run, m);
+    const reason = closingReason(run);
     return `<section class="card">
         <div class="card-h"><h2 class="card-title">运行摘要</h2></div>
         <dl class="kv-grid">
           <dt>结论</dt><dd>${chip(run.status, G.engineGone(run) ? { label: "运行已中断", tone: "bad" } : undefined)}<span>${esc(verdict)}</span></dd>
           <dt>开始</dt><dd class="mono">${esc(fmtDateTimeSeconds(run.created_at))}</dd>
           ${run.finished_at ? `<dt>结束</dt><dd class="mono">${esc(fmtDateTimeSeconds(run.finished_at))}</dd>` : ""}
-          <dt>耗时</dt><dd><span class="kv-num">总时长 ${esc(fmtDuration(m.wall_seconds))}</span><span class="kv-num">活跃 ${esc(fmtDuration(m.active_seconds))}</span><span class="kv-num">子代理 ${esc(fmtDuration(m.agent_seconds))}</span>${res.map(([k, v]) => `<span class="kv-num">${esc(k)} ${esc(fmtDuration(v))}</span>`).join("")}</dd>
+          <dt>耗时</dt><dd><span class="kv-num">总时长 ${wall}</span><span class="kv-num">活跃 ${esc(fmtDuration(m.active_seconds))}</span><span class="kv-num">子代理 ${esc(fmtDuration(m.agent_seconds))}</span>${res.map(([k, v]) => `<span class="kv-num">${esc(k)} ${esc(fmtDuration(v))}</span>`).join("")}</dd>
           <dt>任务</dt><dd>${fmtScore(tc.done || 0)} 完成，${fmtScore(tc.failed || 0)} 失败，${fmtScore(tc.cancelled || 0)} 作废，共 ${fmtScore(tc.total || 0)}</dd>
-          ${run.finish_summary ? `<dt>结束原因</dt><dd>${esc(run.finish_summary)}</dd>` : ""}
+          ${reason ? `<dt>结束原因</dt><dd>${esc(reason)}</dd>` : ""}
           ${run.apply_command ? `<dt>优选落地</dt><dd><code class="mono">${esc(run.apply_command)}</code>${run.finish_task_id ? `<button type="button" class="btn-ctl" data-open-task="${esc(run.finish_task_id)}">查看产物${icon("arrow-right", 13)}</button>` : ""}</dd>` : ""}
         </dl>
       </section>`;

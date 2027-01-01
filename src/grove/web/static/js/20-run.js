@@ -143,54 +143,72 @@
 
   const layerKey = (card, target) => `${runKey()}|${card.getAttribute("data-panel-id") || ""}|${target}`;
 
-  // Draw what the legend says: a layer switched off from a legend is faint and out of the pointer's way
-  function applyLayers() {
-    document.querySelectorAll(".gcard, .canvas-card").forEach((card) => {
+  // The layers switched off are the address's (``loff``: ``<panel>:<layer>``, the layer's name as a parameter
+  // is written), read again at every drawing
+  function syncLayersOff() {
+    ui.legendOff.clear();
+    const run = runKey();
+    route.choices("loff").forEach(([pid, target]) => {
+      let name = target;
+      try {
+        name = decodeURIComponent(target);
+      } catch {
+        /* not a written name: as it is */
+      }
+      ui.legendOff.add(`${run}|${pid}|${name}`);
+    });
+  }
+
+  // Draw what the legend says: a layer switched off from a legend is faint and out of the pointer's way.
+  // Goes over the markup before it is drawn (``finishMarkup``), so the page never shows the layer on for a
+  // moment after a refresh
+  function applyLayers(root) {
+    syncLayersOff();
+    const scope = root && typeof root.querySelectorAll === "function" ? root : document;
+    if (!scope || typeof scope.querySelectorAll !== "function") return;
+    scope.querySelectorAll(".gcard, .canvas-card").forEach((card) => {
       const layers = card.querySelectorAll("[data-layer], [data-layer-ref]");
       card.querySelectorAll(".glegend [data-target]").forEach((btn) => {
         const target = btn.getAttribute("data-target");
         const off = ui.legendOff.has(layerKey(card, target));
         btn.classList.toggle("is-off", off);
-        btn.setAttribute("aria-pressed", off ? "false" : "true");
+        // Written only where it differs: a drawing that changed nothing should touch nothing
+        const pressed = off ? "false" : "true";
+        if (btn.getAttribute("aria-pressed") !== pressed) btn.setAttribute("aria-pressed", pressed);
         layers.forEach((layer) => {
           if (layer.getAttribute("data-layer") === target || layer.getAttribute("data-layer-ref") === target) {
             layer.classList.toggle("layer-off", off);
-            layer.setAttribute("aria-hidden", off ? "true" : "false");
+            const hidden = off ? "true" : "false";
+            if (layer.getAttribute("aria-hidden") !== hidden) layer.setAttribute("aria-hidden", hidden);
           }
         });
       });
     });
   }
 
-  // A legend button switches its layer off and on; the choice lasts for the tab's session
+  // A legend button switches its layer off and on: written in the address, which lasts as long as the person
+  // looks at this run (through refreshes, a reload, a new tab) and goes along to its other tabs
   function toggleLayer(el) {
     const card = el.closest(".gcard, .canvas-card");
-    const key = layerKey(card, el.getAttribute("data-target"));
-    if (ui.legendOff.has(key)) ui.legendOff.delete(key);
-    else ui.legendOff.add(key);
-    try {
-      sessionStorage.setItem("grove-layers", Array.from(ui.legendOff).join("\n"));
-    } catch {
-      /* no storage */
-    }
-    applyLayers();
+    if (!card) return;
+    const pid = card.getAttribute("data-panel-id") || "";
+    const target = encodeURIComponent(el.getAttribute("data-target") || "");
+    const before = route.choices("loff");
+    const rest = before.filter(([id, name]) => id !== pid || name !== target);
+    const off = rest.length === before.length;
+    route.setChoices("loff", off ? [...before, [pid, target]] : rest);
   }
 
-  // The method's table shows its first rows; the button brings the rest, in both places it stands
+  // The method's table shows its first rows; the button brings the rest, in both places it stands. Which tables
+  // show all their rows is the address's (``open``), applied to the markup by ``24-tables.js``
   function toggleRows(el) {
-    const scope = el.closest(".gcard") || el.closest(".twrap");
-    if (!scope) return;
-    const extras = scope.querySelectorAll('[data-extra-row="1"]');
-    const expanding = extras.length > 0 && extras[0].hasAttribute("hidden");
-    extras.forEach((tr) => {
-      if (expanding) tr.removeAttribute("hidden");
-      else tr.setAttribute("hidden", "");
-    });
-    const total = el.getAttribute("data-total") || String(extras.length + 10);
-    const next = expanding ? "收起" : `看全部（共 ${total} 行）`;
-    scope.querySelectorAll("[data-toggle-rows]").forEach((btn) => {
-      btn.textContent = next;
-    });
+    const card = el.closest(".gcard[data-panel-id]");
+    const pid = card ? card.getAttribute("data-panel-id") : "";
+    if (!pid) return;
+    route.setChoices(
+      "open",
+      route.hasChoice("open", pid) ? route.withoutChoice("open", pid) : [...route.choices("open"), [pid, "1"]],
+    );
   }
 
   function exportTableCsv(el) {
@@ -226,7 +244,7 @@
   }
 
   // Once the page is on screen, the legend buttons say what is drawn
-  G.afterDraw(applyLayers);
+  G.finishMarkup(applyLayers);
 
   views.taskName = taskName;
   views.taskLabel = taskLabel;

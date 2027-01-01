@@ -28,8 +28,13 @@
     // Rows, files, nodes and cards that carry a ``data-key`` are matched by it wherever they moved to
     getNodeKey: (node) => (node.nodeType === 1 ? node.getAttribute("data-key") || undefined : undefined),
     onBeforeElUpdated(fromEl, toEl) {
-      // Nothing changed inside a region whose fingerprint is the same
-      if (fromEl.hasAttribute("data-sig") && fromEl.getAttribute("data-sig") === toEl.getAttribute("data-sig"))
+      // Nothing changed inside a region whose fingerprint is the same, and on which the person's choices are
+      // the same (``stampChoices``)
+      if (
+        fromEl.hasAttribute("data-sig") &&
+        fromEl.getAttribute("data-sig") === toEl.getAttribute("data-sig") &&
+        (fromEl.getAttribute("data-choices") || "") === (toEl.getAttribute("data-choices") || "")
+      )
         return false;
       // A fold is the person's: the page opens and closes folds itself when it means to (``setFolds``)
       if (fromEl.tagName === "DETAILS") {
@@ -48,11 +53,22 @@
     markupFinishes.push(fn);
   };
 
+  // The person's choices on the page (``02-route.js``: which view of a card, how a table is sorted, …) are
+  // applied to the new markup by the finishes above, and say nothing in a region's fingerprint, which is of the
+  // markup as it came. So every region carries them too, as one word, and a region is walked again when the
+  // word changed: else a table sorted by its header stayed as it was on screen until data moved it.
+  function stampChoices(box) {
+    const stamp = G.route.choiceStamp();
+    if (!stamp || typeof box.querySelectorAll !== "function") return;
+    box.querySelectorAll("[data-sig]").forEach((el) => el.setAttribute("data-choices", stamp));
+  }
+
   // Redraw ``root`` to the markup ``html`` in place
   function morph(root, html) {
     const box = document.createElement("div");
     box.innerHTML = html;
     for (const fn of markupFinishes) fn(box);
+    stampChoices(box);
     morphdom(root, box, morphOptions);
   }
 
@@ -160,6 +176,8 @@
   let drawPage = () => {};
   // Set by the shell part: loads what the address needs before the page is drawn
   let loadRoute = () => Promise.resolve();
+  // Set by the shell part: puts away what belonged to the address before the page is drawn for this one
+  let prepareRoute = () => undefined;
 
   // The page for the address the person is on. It is drawn at once, with what is already at hand and a
   // placeholder for the rest, and drawn again when the rest has come: a page that stays white while it waits
@@ -180,9 +198,13 @@
       await loadRoute();
     } else {
       document.title = G.isRunPage(G.route.current) ? "Grove" : "Grove · 所有项目";
-      const loading = loadRoute();
+      // First what belonged to the address before is put out of the way (nothing of it is drawn under the new
+      // one), then the page is drawn as it stands, and then the data is asked for: the placeholder has the
+      // column at its real width, so the drawings are asked for at it once (asked for from an estimate before,
+      // they were asked for again at the real width: every load read the run twice)
+      const seq = prepareRoute();
       redraw();
-      await loading;
+      await loadRoute(seq);
     }
     document.documentElement.removeAttribute("data-loading");
     // The page was drawn at once and again with its data: the place comes back once it is all there
@@ -241,5 +263,8 @@
   };
   G.setLoadRoute = (fn) => {
     loadRoute = fn;
+  };
+  G.setPrepareRoute = (fn) => {
+    prepareRoute = fn;
   };
 })(window.Grove);

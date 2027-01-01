@@ -760,7 +760,10 @@ tr.is-filtered-out{display:none!important}
 
 .img-thumb-btn{display:block;width:100%;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--bg);cursor:pointer}
 .img-thumb-btn:hover{border-color:var(--accent-45)}
-.img-thumb{display:block;width:100%;height:auto;max-height:200px;object-fit:contain;background:var(--bg)}
+/* An image keeps its own size up to the width it has: the chart rules give a chart's image the whole width,
+   which blew a small one up into an empty box (they come first; this comes after) */
+.gimg-fig img{width:auto}
+.img-thumb{display:block;width:auto;max-width:100%;height:auto;max-height:200px;margin:0 auto;object-fit:contain;background:var(--bg)}
 .nd-img-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
 .nd-img-card{margin:0;display:flex;flex-direction:column;gap:4px}
 .nd-img-card figcaption{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:var(--fs-12);color:var(--ink-2)}

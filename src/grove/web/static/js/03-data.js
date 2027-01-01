@@ -13,13 +13,22 @@
 
   const etagCache = new Map();
 
-  async function getJSON(url) {
-    const hit = etagCache.get(url);
+  // How long one read may take. A read the server never answers (it is busy for minutes with something else,
+  // the connection went without a word) must not keep the quiet polling waiting on it for good: the read is
+  // given up, the page says so, and the next tick asks again
+  const READ_TIMEOUT_MS = 45000;
+
+  // One read, answered with the data; the errors are thrown after the page was told what kind it was
+  async function readJSON(url, hit, signal) {
     let res;
     try {
-      res = await fetch(url, { cache: "no-store", headers: hit && hit.etag ? { "If-None-Match": hit.etag } : {} });
+      res = await fetch(url, {
+        cache: "no-store",
+        signal,
+        headers: hit && hit.etag ? { "If-None-Match": hit.etag } : {},
+      });
     } catch (err) {
-      netOffline(err && err.message ? err.message : "网络错误");
+      if (!signal.aborted) netOffline(err && err.message ? err.message : "网络错误");
       throw err;
     }
     if (res.status === 304 && hit) {
@@ -39,6 +48,24 @@
     etagCache.set(url, { etag: res.headers.get("ETag") || "", data });
     netOk();
     return data;
+  }
+
+  async function getJSON(url) {
+    const hit = etagCache.get(url);
+    const guard = new AbortController();
+    const timer = setTimeout(() => guard.abort(), READ_TIMEOUT_MS);
+    try {
+      return await readJSON(url, hit, guard.signal);
+    } catch (err) {
+      if (guard.signal.aborted && !(err && err.status)) {
+        const late = new Error(`服务器 ${READ_TIMEOUT_MS / 1000} 秒没有回答`);
+        netOffline(late.message);
+        throw late;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function netOk() {
@@ -99,6 +126,46 @@
 
   // ---------- the reads ----------
 
+  // The run as the server last gave it, and what was made of it for the page. A read that is answered 「not
+  // changed」 gives the very object the page already holds, so a tick that found nothing moved has the page
+  // see nothing moved and draw nothing. (Before, the canvas put back in made a new object every time: every
+  // tick drew the whole page again for a change there was not.)
+  const runRead = { data: null, result: null };
+
+  // The server left the canvas out when the page said it has one: it is put back from the run on screen
+  function withCanvasOf(data, prev) {
+    if (
+      data &&
+      data.process_canvas &&
+      data.process_canvas.unchanged &&
+      prev &&
+      prev.process_canvas &&
+      prev.process_canvas.svg_html
+    ) {
+      return {
+        ...data,
+        process_canvas: {
+          ...data.process_canvas,
+          svg_html: prev.process_canvas.svg_html,
+          lane_views: data.process_canvas.lane_views || prev.process_canvas.lane_views,
+          unchanged: false,
+        },
+      };
+    }
+    return data;
+  }
+
+  async function readRun(opts) {
+    if (G.ARCHIVE) return G.ARCHIVE.run;
+    layout.used = `${layout.full}x${layout.half}`;
+    const haveCanvas = opts && opts.haveCanvas ? String(opts.haveCanvas) : "";
+    const prev = store.run;
+    const data = await getJSON(`/api/run?${runParams({ w: layout.full, hw: layout.half, have_canvas: haveCanvas })}`);
+    if (data !== runRead.data) runRead.result = withCanvasOf(data, prev);
+    runRead.data = data;
+    return runRead.result;
+  }
+
   const api = {
     projects() {
       if (G.ARCHIVE)
@@ -108,32 +175,7 @@
         });
       return getJSON("/api/projects");
     },
-    async run(opts) {
-      if (G.ARCHIVE) return G.ARCHIVE.run;
-      layout.used = `${layout.full}x${layout.half}`;
-      const haveCanvas = opts && opts.haveCanvas ? String(opts.haveCanvas) : "";
-      const prev = store.run;
-      const data = await getJSON(`/api/run?${runParams({ w: layout.full, hw: layout.half, have_canvas: haveCanvas })}`);
-      if (
-        data &&
-        data.process_canvas &&
-        data.process_canvas.unchanged &&
-        prev &&
-        prev.process_canvas &&
-        prev.process_canvas.svg_html
-      ) {
-        return {
-          ...data,
-          process_canvas: {
-            ...data.process_canvas,
-            svg_html: prev.process_canvas.svg_html,
-            lane_views: data.process_canvas.lane_views || prev.process_canvas.lane_views,
-            unchanged: false,
-          },
-        };
-      }
-      return data;
-    },
+    run: readRun,
     // One of the documents a run was started from: what it is for, its research note, spec, evaluator, config
     runDoc(docId) {
       if (G.ARCHIVE) return Promise.resolve((G.ARCHIVE.run_docs || {})[docId] || null);
@@ -325,6 +367,17 @@
     });
   }
 
+  // An image of a few pixels (a placeholder, an icon) shows at its own size: the browser gives an image of
+  // hardly any size the whole width of its card, which read as an empty box
+  function keepTinyImagesSmall(img) {
+    const keep = () => {
+      if (img.naturalWidth > 0 && img.naturalWidth <= 32 && img.naturalHeight <= 32)
+        img.style.width = `${img.naturalWidth}px`;
+    };
+    if (img.complete) keep();
+    else img.addEventListener("load", keep, { once: true });
+  }
+
   // Resolve <img data-media-task data-media-path> sources in both live and offline archive modes
   function resolveMediaImages(root) {
     const scope = root && root.querySelectorAll ? root : document;
@@ -335,6 +388,7 @@
       if (src) {
         if (img.getAttribute("src") !== src) img.setAttribute("src", src);
         img.removeAttribute("hidden");
+        keepTinyImagesSmall(img);
         return;
       }
       img.setAttribute("hidden", "");
@@ -413,8 +467,10 @@
         await this.tick();
       } catch {
         // The page said so already (``net``); the next tick asks again
+      } finally {
+        // Whatever happened, the next tick is let in: a tick that failed must not stop the polling for good
+        this.running = false;
       }
-      this.running = false;
     },
   };
   document.addEventListener("visibilitychange", () => {

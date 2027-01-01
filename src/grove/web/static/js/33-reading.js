@@ -316,8 +316,8 @@
     const shell = `<div id="read-overlay" class="overlay read-view" role="dialog" aria-label="阅读视图"${open ? "" : " hidden"}>`;
     if (!open) return `${shell}</div>`;
     const taskId = r.taskId;
-    const dispatch = r.get("dispatch") ? Number(r.get("dispatch")) : null;
     const d = detail.taskOf(taskId);
+    const dispatch = detail.dispatchRead(r, d);
     const listHtml = d ? readingList(readItems(d), kind, dispatch) : "";
     const { title, controls, pane } = d
       ? detail.readingPanes[kind](r, d, dispatch)
@@ -395,7 +395,10 @@
   }
 
   async function copyMessage(el) {
-    const tr = detail.transcriptOf(route.current.taskId, route.current.get("dispatch"));
+    const tr = detail.transcriptOf(
+      route.current.taskId,
+      detail.dispatchRead(route.current, detail.taskOf(route.current.taskId)),
+    );
     const m = tr && tr.messages ? tr.messages[Number(el.getAttribute("data-copy-msg"))] : null;
     if (m) G.toast((await G.copyText(m.text || "")) ? "已复制" : "没有复制成功");
   }

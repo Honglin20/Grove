@@ -7,6 +7,17 @@
   const views = (G.views = G.views || {});
   const shell = G.shell;
 
+  // The wall time of a run in the comparison: of one still going, counted from its start on the page, second
+  // by second (as the overview and the records count it); else from its start to its end
+  function wallTime(x) {
+    const from = Number(x.created_at) || 0;
+    const until = Number(x.finished_at) || 0;
+    if (until && from) return esc(fmtDuration(until - from));
+    if (from && !G.TERMINAL_STATUSES.has(x.status))
+      return `<span data-elapsed="${from}">${esc(fmtDuration(Date.now() / 1000 - from))}</span>`;
+    return esc(fmtDuration(x.wall_seconds));
+  }
+
   function compareBody() {
     const runs = (store.compare && store.compare.runs) || [];
     if (store.error)
@@ -42,7 +53,7 @@
           ${row("方法", (x) => `<span class="method-badge">${esc(x.method_name || "")}</span>`)}
           ${row("目标", (x) => `<span class="wrap">${esc(x.goal || "—")}</span>`, "goal")}
           ${row("开始于", (x) => esc(fmtDateTimeSeconds(x.created_at)))}
-          ${row("总时长", (x) => esc(fmtDuration(x.finished_at ? x.finished_at - x.created_at : x.wall_seconds)))}
+          ${row("总时长", wallTime)}
           ${row("任务", (x) => {
             const c = x.task_counts || {};
             return `${fmtScore(c.done || 0)} / ${fmtScore(c.total || 0)} 完成${Number(c.failed) > 0 ? `，<span class="neg">${fmtScore(c.failed)} 失败</span>` : ""}`;

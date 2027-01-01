@@ -3,7 +3,7 @@
    did not pass the panel contract, with why, while the rest show as usual. */
 (function (G) {
   "use strict";
-  const { esc, region, icon } = G;
+  const { esc, region, icon, route } = G;
   const views = G.views;
 
   // Panels the validator dropped, each with why; the rest of the page shows as usual
@@ -32,10 +32,19 @@
   function panelViewKey(card) {
     const pid = typeof card.getAttribute === "function" ? card.getAttribute("data-panel-id") || "" : "";
     if (!pid || !G.shell) return "";
-    const cur = G.route.current || {};
-    const rk = G.shell.runKeyOf(G.store.run || { run_id: cur.runId || "", project_id: cur.project || "" });
-    return `${rk}|${pid}`;
+    return `${panelRunKey()}|${pid}`;
   }
+
+  // The run the page is on, as the card keys name it
+  function panelRunKey() {
+    const cur = G.route.current || {};
+    return G.shell.runKeyOf(G.store.run || { run_id: cur.runId || "", project_id: cur.project || "" });
+  }
+
+  const setPressed = (el, on) => {
+    const value = on ? "true" : "false";
+    if (el.getAttribute("aria-pressed") !== value) el.setAttribute("aria-pressed", value);
+  };
 
   function applyCardView(card, idx) {
     const btns = [...card.querySelectorAll("[data-panel-view]")];
@@ -43,25 +52,27 @@
     btns.forEach((btn) => {
       const on = btn.getAttribute("data-panel-view") === idx;
       btn.classList.toggle("on", on);
-      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      setPressed(btn, on);
     });
+    // Written only where it differs: a drawing that changed nothing should touch nothing
     card.querySelectorAll("[data-view-panel]").forEach((pane) => {
-      if (pane.getAttribute("data-view-panel") === idx) pane.removeAttribute("hidden");
-      else pane.setAttribute("hidden", "");
+      const show = pane.getAttribute("data-view-panel") === idx;
+      if (show && pane.hasAttribute("hidden")) pane.removeAttribute("hidden");
+      else if (!show && !pane.hasAttribute("hidden")) pane.setAttribute("hidden", "");
     });
   }
 
-  function savePanelViews() {
-    if (!G.ui || !G.ui.panelViews) return;
-    try {
-      const lines = [...G.ui.panelViews.entries()].map(([k, v]) => `${k}=${v}`);
-      sessionStorage.setItem("grove-panel-views", lines.join("\n"));
-    } catch {
-      /* no storage */
-    }
+  // What the map holds is the address's (``pv``: ``<panel>:<view>``), read again at every drawing
+  function syncPanelViews() {
+    const map = G.ui && G.ui.panelViews;
+    if (!map) return;
+    map.clear();
+    const run = panelRunKey();
+    route.choices("pv").forEach(([pid, idx]) => map.set(`${run}|${pid}`, idx));
   }
 
   function applyPanelViews(root) {
+    syncPanelViews();
     const map = G.ui && G.ui.panelViews;
     if (!map || !map.size || !root || typeof root.querySelectorAll !== "function") return;
     root.querySelectorAll(".gcard[data-panel-id]").forEach((card) => {
@@ -70,18 +81,16 @@
     });
   }
 
-  // Switch between static pre-rendered sub-views inside the same .gcard and persist across live redraws
+  // Switch between static pre-rendered sub-views inside the same .gcard: written in the address, which the
+  // page is drawn from right away and keeps at every refresh, reload and new tab
   function switchPanelView(el) {
     const card = el.closest(".gcard");
     if (!card) return;
     const idx = el.getAttribute("data-panel-view");
-    const key = panelViewKey(card);
-    if (key && G.ui && G.ui.panelViews) {
-      if (idx === "0") G.ui.panelViews.delete(key);
-      else G.ui.panelViews.set(key, idx);
-      savePanelViews();
-    }
-    applyCardView(card, idx);
+    const pid = card.getAttribute("data-panel-id") || "";
+    if (!pid) return;
+    const rest = route.withoutChoice("pv", pid);
+    route.setChoices("pv", idx === "0" ? rest : [...rest, [pid, idx]]);
   }
 
   // Toggle collapsed group expansion hint in graph canvas and remember in URL

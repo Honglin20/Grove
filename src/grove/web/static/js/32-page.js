@@ -145,7 +145,10 @@
       node.activity ||
       (node.state === "running" ? "正在执行" : node.state === "unfinished" ? "运行结束时没有做完" : "");
     const why = failureOf(tasks);
-    const nothing = !said && !node.progress && !why ? node.summary || "还没有结果" : "";
+    // A node that is over and has nothing to show for it did not fail to show a result: it has none
+    const over = node.state !== "running" && node.state !== "unfinished";
+    const nothing =
+      !said && !node.progress && !why ? node.summary || (over ? "这个节点没有评测结果" : "还没有结果") : "";
     return [
       said ? `<div class="activity-text">${esc(said)}</div>` : "",
       progressBar(node.progress),
@@ -232,7 +235,12 @@
     const apply = node.apply_command
       ? `<button type="button" class="btn-ctl" data-copy="${esc(node.apply_command)}" title="${esc(node.apply_command)}">${icon("copy", 13)}复制 apply</button>`
       : "";
-    return pageBar(node.title || node.id, idTag(node.id), `${apply}${chip(node.state)}${stage}`);
+    // A candidate the method rejected says so beside its state (完成 alone read as kept)
+    const outcome =
+      String(node.outcome || "").toLowerCase() === "rejected"
+        ? chip("rejected", { label: "已否决", tone: "attention" })
+        : "";
+    return pageBar(node.title || node.id, idTag(node.id), `${apply}${chip(node.state)}${outcome}${stage}`);
   }
 
   function nodeBody(node) {

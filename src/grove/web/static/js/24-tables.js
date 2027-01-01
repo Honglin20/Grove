@@ -4,18 +4,35 @@
    tasks live under the Records tab. */
 (function (G) {
   "use strict";
-  const { esc, region, icon, chip, fmtScore, fmtDateTimeSeconds, STATUS_LABEL } = G;
+  const { esc, region, icon, chip, fmtScore, fmtDateTimeSeconds, STATUS_LABEL, route } = G;
   const views = G.views;
   const shell = G.shell;
 
-  // Per-table client-side sort state: tableKey -> { col, dir }
-  const sortState = new Map();
-  let queryText = "";
-
-  const tableKeyOf = (tbl, idx) => {
-    const card = tbl.closest && tbl.closest(".gcard");
-    return (card && card.getAttribute("data-panel-id")) || `tbl-${idx}`;
+  // How the tables are sorted and filtered, and which show all their rows, is the address's (``02-route.js``:
+  // the person's choices): ``tsort`` as ``<table>:<column>:<asc|desc>``, ``tq`` the filter text, ``open`` the
+  // tables that show all their rows. It is read at every drawing and applied to the markup before it is drawn,
+  // so the page on screen never differs from it — not after a refresh, a reload or a new tab.
+  // A table that stands in no panel card (none of the page's tables does today) is known by its place among
+  // the tables that stand in none
+  const looseTable = (tbl) => !(tbl.closest && tbl.closest(".gcard[data-panel-id]"));
+  const tableKeyOf = (tbl) => {
+    const card = tbl.closest && tbl.closest(".gcard[data-panel-id]");
+    if (card) return card.getAttribute("data-panel-id");
+    const loose = [...document.querySelectorAll('table[data-interactive-table="1"]')].filter(looseTable);
+    return `tbl-${Math.max(0, loose.indexOf(tbl))}`;
   };
+
+  // ``<table>`` -> ``{ col, dir }`` with dir 1 ascending
+  function sortsOf() {
+    const out = new Map();
+    route.choices("tsort").forEach(([id, v]) => {
+      const [col, way] = v.split(":");
+      if (Number.isFinite(Number(col))) out.set(id, { col: Number(col), dir: way === "asc" ? 1 : -1 });
+    });
+    return out;
+  }
+
+  const queryOf = () => String((route.current && route.current.get("tq")) || "");
 
   function cellSortVal(tr, colIdx) {
     const td = tr.children[colIdx];
@@ -30,6 +47,7 @@
     return { num: parsed, str: txt.toLowerCase() };
   }
 
+  // Whether the table shows its first rows only (its 「看全部」 button not pressed): read from the markup
   function isTableCollapsed(tbl) {
     const card = tbl.closest && tbl.closest(".gcard");
     const btn = card && card.querySelector ? card.querySelector("[data-toggle-rows]") : null;
@@ -66,7 +84,7 @@
       return 0;
     });
     rows.forEach((tr) => tbody.appendChild(tr));
-    if (hadExtras && !queryText.trim()) applyCollapsedRows(tbl);
+    if (hadExtras && !queryOf().trim()) applyCollapsedRows(tbl);
     tbl.querySelectorAll("th[data-sort-col]").forEach((th) => {
       const active = Number(th.getAttribute("data-sort-col")) === colIdx;
       th.classList.toggle("is-sorted", active);
@@ -75,34 +93,79 @@
     });
   }
 
-  function filterInteractiveTables() {
-    const q = queryText.trim().toLowerCase();
-    document.querySelectorAll('[data-key="tab:tables"] table[data-interactive-table="1"]').forEach((tbl) => {
-      const tbody = tbl.querySelector("tbody");
-      if (!tbody) return;
-      const collapsed = isTableCollapsed(tbl);
-      tbody.querySelectorAll("tr").forEach((tr) => {
-        const isExtra = tr.hasAttribute && tr.hasAttribute("data-extra-row");
-        if (!q) {
-          tr.classList.remove("is-filtered-out");
-          if (isExtra && collapsed) tr.setAttribute("hidden", "");
-          return;
-        }
-        const hay = (tr.textContent || "").toLowerCase();
-        const hit = hay.includes(q);
-        tr.classList.toggle("is-filtered-out", !hit);
-        if (hit && isExtra) tr.removeAttribute("hidden");
-        else if (!hit && isExtra && collapsed) tr.setAttribute("hidden", "");
-      });
+  // Hide the rows the filter text does not hit; a hit among the rows beyond the first ones is shown, folded
+  // table or not
+  function filterTable(tbl) {
+    const q = queryOf().trim().toLowerCase();
+    const tbody = tbl.querySelector("tbody");
+    if (!tbody) return;
+    const collapsed = isTableCollapsed(tbl);
+    tbody.querySelectorAll("tr").forEach((tr) => {
+      const isExtra = tr.hasAttribute && tr.hasAttribute("data-extra-row");
+      if (!q) {
+        tr.classList.remove("is-filtered-out");
+        if (isExtra && collapsed) tr.setAttribute("hidden", "");
+        return;
+      }
+      const hit = (tr.textContent || "").toLowerCase().includes(q);
+      tr.classList.toggle("is-filtered-out", !hit);
+      if (hit && isExtra) tr.removeAttribute("hidden");
+      else if (isExtra && collapsed) tr.setAttribute("hidden", "");
     });
   }
 
-  function applySortStates() {
-    document.querySelectorAll('[data-key="tab:tables"] table[data-interactive-table="1"]').forEach((tbl, idx) => {
-      const st = sortState.get(tableKeyOf(tbl, idx));
-      if (st) sortInteractiveTable(tbl, st.col, st.dir);
+  // The choices on every table with its card under ``root``: the 「看全部」 buttons and the rows beyond the
+  // first ones, then the sort, then the filter
+  function applyTableState(root) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    const sorts = sortsOf();
+    const open = new Set(route.choices("open").map(([id]) => id));
+    root.querySelectorAll(".gcard[data-panel-id]").forEach((card) => {
+      const pid = card.getAttribute("data-panel-id");
+      const btns = [...card.querySelectorAll("[data-toggle-rows]")];
+      if (btns.length) {
+        const expanded = open.has(pid);
+        btns.forEach((btn) => {
+          const total = btn.getAttribute("data-total") || "";
+          btn.textContent = expanded ? "收起" : `看全部${total ? `（共 ${total} 行）` : ""}`;
+        });
+        if (expanded) card.querySelectorAll('[data-extra-row="1"]').forEach((tr) => tr.removeAttribute("hidden"));
+        else card.querySelectorAll('[data-extra-row="1"]').forEach((tr) => tr.setAttribute("hidden", ""));
+      }
+      card.querySelectorAll('table[data-interactive-table="1"]').forEach((tbl) => {
+        const st = sorts.get(pid);
+        if (st) {
+          stripDrawnArrows(tbl);
+          sortInteractiveTable(tbl, st.col, st.dir);
+        }
+        filterTable(tbl);
+      });
     });
-    filterInteractiveTables();
+    [...root.querySelectorAll('table[data-interactive-table="1"]')].filter(looseTable).forEach((tbl, idx) => {
+      const st = sorts.get(`tbl-${idx}`);
+      if (st) sortInteractiveTable(tbl, st.col, st.dir);
+      filterTable(tbl);
+    });
+  }
+
+  // The headers of a table the server sorted carry its arrow in their text; sorted on the page, the
+  // arrow is the page's (``th[data-sort-dir]``), and the server's would stand beside it
+  function stripDrawnArrows(tbl) {
+    tbl.querySelectorAll("th[data-sort-col]").forEach((th) => {
+      const text = th.textContent || "";
+      const bare = text.replace(/\s*[▲▼↑↓]\s*$/, "");
+      if (bare !== text) th.textContent = bare;
+    });
+  }
+
+  // The filter as typed, on the rows on screen at once; the address is changed without a drawing (``remember``),
+  // which the next drawing is made from
+  function filterTablesNow() {
+    document.querySelectorAll('table[data-interactive-table="1"]').forEach((tbl) => {
+      const card = tbl.closest && tbl.closest(".gcard");
+      if (!card || !card.hasAttribute("data-panel-id")) return;
+      filterTable(tbl);
+    });
   }
 
   function baseNodesTableHTML(nodes) {
@@ -167,7 +230,7 @@
         : `<div class="state">${icon("table", 40)}<h2>还没有研究对比表</h2><p>方法推送候选方案或对比表后会显示在这里；底层任务执行记录在「记录」页签。</p></div>`;
     const searchBar =
       methodTables || fallback
-        ? `<div class="tbl-toolbar"><label class="search">${icon("search", 15)}<input type="search" data-node-table-q placeholder="筛选方案、指标或摘要…" value="${esc(queryText)}" aria-label="筛选表格"></label></div>`
+        ? `<div class="tbl-toolbar"><label class="search">${icon("search", 15)}<input type="search" data-node-table-q placeholder="筛选方案、指标或摘要…" value="${esc(queryOf())}" aria-label="筛选表格"></label></div>`
         : "";
     return `<div class="container wide" data-key="tab:tables">
       ${searchBar}
@@ -177,17 +240,17 @@
 
   views.runTab.tables = tablesTab;
 
+  // A column's header sorts by it; the header of the column sorted by sorts the other way round. Written in the
+  // address (``tsort``), and the page is drawn for it
   function onSortHeader(el) {
     const tbl = el.closest('table[data-interactive-table="1"]');
     if (!tbl) return;
     const col = Number(el.getAttribute("data-sort-col"));
     if (!Number.isFinite(col)) return;
-    const all = [...document.querySelectorAll('[data-key="tab:tables"] table[data-interactive-table="1"]')];
-    const key = tableKeyOf(tbl, Math.max(0, all.indexOf(tbl)));
-    const prev = sortState.get(key);
+    const key = tableKeyOf(tbl);
+    const prev = sortsOf().get(key);
     const dir = prev && prev.col === col ? -prev.dir : -1;
-    sortState.set(key, { col, dir });
-    sortInteractiveTable(tbl, col, dir);
+    route.setChoices("tsort", [...route.withoutChoice("tsort", key), [key, `${col}:${dir === 1 ? "asc" : "desc"}`]]);
   }
 
   function exportInteractiveCsv(el) {
@@ -205,8 +268,9 @@
     shell.downloadCsv(`${(G.store.run && G.store.run.run_id) || "run"}-${pid || "table"}.csv`, [head, ...rows]);
   }
 
-  // Exported helper for unit tests
+  // Exported helpers for unit tests
   G.tableSort = { sortInteractiveTable, cellSortVal };
+  G.tableState = { applyTableState, sortsOf, queryOf };
 
   for (const [selector, action] of [
     ["table[data-interactive-table='1'] th[data-sort-col]", onSortHeader],
@@ -219,13 +283,13 @@
     const t = ev.target;
     if (!(t instanceof HTMLInputElement)) return;
     if (t.hasAttribute("data-node-table-q")) {
-      queryText = t.value;
-      filterInteractiveTables();
+      route.remember({ tq: t.value });
+      filterTablesNow();
     }
   });
 
   // Expose status labels usage so linter is happy
   G.nodeStateLabel = (s) => STATUS_LABEL[s] || s;
 
-  G.afterDraw(applySortStates);
+  G.finishMarkup(applyTableState);
 })(window.Grove);

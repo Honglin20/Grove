@@ -1103,6 +1103,32 @@ class TestWave1BPanelCapabilities:
         assert 'data-inspect-node="k1"' in svg_auto
         assert 'data-inspect-node="k3"' in svg_auto
 
+    def test_scatter_of_many_candidates_names_its_front_and_counts_the_rest(self) -> None:
+        # Forty candidates, three of them on the front: the front and eleven more are named, the legend counts
+        # the other twenty-six (a label for every one of them piled into a smear)
+        points = [{"id": f"c{i}", "x": float(i), "y": 1.0 - i * 0.001} for i in range(40)]
+        for i in (0, 1, 2):
+            points[i]["front"] = True
+            points[i]["y"] = 2.0 - i * 0.1
+        panel = {
+            "id": "sc-many",
+            "type": "scatter",
+            "data": {
+                "x": {"label": "latency", "direction": "min"},
+                "y": {"label": "score", "direction": "max"},
+                "points": points,
+            },
+        }
+        svg, legend = render_panel_svg(panel, width=820, height=360)
+        root = _assert_well_formed_svg(svg)
+        labels = [el.text or "" for el in root.iter() if el.tag.endswith("text") and el.get("class") == "lab"]
+        named = {name for label in labels for name in label.split(" ")}
+        assert len([x for x in named if x.startswith("c")]) == 14, named
+        assert {"c0", "c1", "c2"} <= named, named
+        assert "另有 26 个候选，悬停看名称" in legend
+        # Every point is still on the page, and named by its tooltip
+        assert svg.count("data-tip=") >= 40
+
     def test_scatter_groups_infeasible_refs_size_and_anchors(self) -> None:
         panel = {
             "id": "sc-rich",

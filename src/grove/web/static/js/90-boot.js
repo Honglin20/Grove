@@ -9,8 +9,9 @@
       G.measureLayout();
       // The first drawings were asked for from an estimate of the column: ask again at its real width
       if (G.layout.used !== `${G.layout.full}x${G.layout.half}`) await G.renderRoute();
+      // The poll's first read comes at its delay: the page has just read everything (a tick at once read the
+      // list and the run a second time on every load)
       G.poll.start();
-      G.poll.kick();
     }
   }
   boot();

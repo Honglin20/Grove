@@ -147,6 +147,9 @@ function loadPage({ hash = "", archive = null } = {}) {
     navigator: {},
     console,
     URLSearchParams,
+    // The reads give up on a server that does not answer (``03-data.js``); a test's stand-in for ``fetch``
+    // may honour the signal or ignore it
+    AbortController,
     Element: StubElement,
     HTMLElement: StubElement,
     HTMLInputElement: class HTMLInputElement extends StubElement {},
