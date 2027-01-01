@@ -21,12 +21,10 @@ from types import ModuleType
 from typing import Any
 
 from grove.api import Method
+from grove.runtime import _loader_manifest
+from grove.runtime._loader_cache import load_cached
 from grove.runtime._loader_config import ProjectConfig, load_project_config, render_env_templates
-from grove.runtime._loader_manifest import (
-    MissingInputError,
-    _check_input_value_type,
-    parse_method_manifest,
-)
+from grove.runtime._loader_manifest import MissingInputError, _check_input_value_type
 from grove.spec import NotesPolicy
 
 
@@ -203,22 +201,27 @@ def _register_synthetic_package(method_dir: Path, pkg_name: str, rel_parts: Sequ
     return cur_pkg_name
 
 
+def _synthetic_package_name(method_dir: Path, method_name: str) -> str:
+    """The name the modules of ``method_dir`` are loaded under: one per method directory."""
+    dir_hash = hashlib.sha256(str(Path(method_dir).resolve()).encode("utf-8")).hexdigest()[:12]
+    return f"_grove_dyn_pkg_{method_name}_{dir_hash}"
+
+
 def _load_method_class_from_package(method_dir: Path, method_name: str, entry: str) -> type[Method]:
     """Load ``<module_file>:<ClassName>`` inside ``method_dir`` as a synthetic package
     supporting ``from . import ...``."""
     if ":" not in entry:
-        raise ValueError(f"Invalid method.yml entry {entry!r}: expected '<module_file>:<ClassName>'")
+        raise ValueError(f"Invalid method.yml entry {entry!r}: expected '<module>:<ClassName>'")
     mod_part, cls_name = (part.strip() for part in entry.split(":", 1))
     if not mod_part or not cls_name:
-        raise ValueError(f"Invalid method.yml entry {entry!r}: expected '<module_file>:<ClassName>'")
+        raise ValueError(f"Invalid method.yml entry {entry!r}: expected '<module>:<ClassName>'")
 
     rel_file = mod_part if mod_part.endswith(".py") else f"{mod_part}.py"
     entry_file = (method_dir / rel_file).resolve()
     if not entry_file.is_relative_to(method_dir.resolve()) or not entry_file.is_file():
         raise FileNotFoundError(f"Method entry file {rel_file!r} not found inside {method_dir}")
 
-    dir_hash = hashlib.sha256(str(method_dir.resolve()).encode("utf-8")).hexdigest()[:12]
-    pkg_name = f"_grove_dyn_pkg_{method_name}_{dir_hash}"
+    pkg_name = _synthetic_package_name(method_dir, method_name)
     for stale_key in [k for k in sys.modules if k == pkg_name or k.startswith(f"{pkg_name}.")]:
         sys.modules.pop(stale_key, None)
 
@@ -246,15 +249,30 @@ def _load_method_class_from_package(method_dir: Path, method_name: str, entry: s
     return target_cls
 
 
+def _manifest_of(method_dir: Path) -> dict[str, Any]:
+    """``method.yml`` of ``method_dir`` read and validated, without the cache."""
+    return _loader_manifest.parse_method_manifest(method_dir)
+
+
+def parse_method_manifest(method_dir: Path) -> dict[str, Any]:
+    """``method.yml`` of ``method_dir`` parsed and validated; kept while the directory does not change."""
+    return load_cached(Path(method_dir), parse_manifest=lambda: _manifest_of(Path(method_dir)))[0]
+
+
 def load_method(project_dir: Path, method_ref: str) -> LoadedMethod:
-    """Discover, validate, and instantiate ``method_ref`` as an isolated Python package."""
+    """Discover, validate, and instantiate ``method_ref`` as an isolated Python package.
+
+    The manifest and the class are those the engine loaded from this directory already, when no file of the
+    directory changed since (``_loader_cache``); the instance is new each time.
+    """
     method_dir = resolve_method_dir(project_dir, method_ref)
-    manifest = parse_method_manifest(method_dir)
-    method_cls = _load_method_class_from_package(
+    manifest, method_cls = load_cached(
         method_dir,
-        manifest["name"],
-        manifest["entry"],
+        parse_manifest=lambda: _manifest_of(method_dir),
+        pkg_name_of=lambda parsed: _synthetic_package_name(method_dir, parsed["name"]),
+        load_class=lambda parsed: _load_method_class_from_package(method_dir, parsed["name"], parsed["entry"]),
     )
+    assert method_cls is not None
     instance = method_cls()
     return LoadedMethod(
         name=manifest["name"],
