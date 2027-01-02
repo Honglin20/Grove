@@ -86,6 +86,7 @@ inputs:
 
 ## Documentation
 
+- [Quest](methods/quest/README.md) searches for algorithms from first principles across white-box, grey-box, black-box, and cross-paradigm synthesis with async background training. Try the [synthetic example](examples/quest-synthetic/).
 - [Latency optimization](methods/latency_opt/README.md) lets agents explore any implementation while holding baseline quality fixed. Try the [NumPy example](examples/latency-opt/).
 - [Surrogate search](methods/surrogate/README.md) lets divergent agents build any fast predictor for a slow simulator, scored by global and per-case ranking consistency. Try the [scheduler example](examples/surrogate-synthetic/).
 - **Runnable Examples** — Self-contained demo projects in [`examples/`](examples/).

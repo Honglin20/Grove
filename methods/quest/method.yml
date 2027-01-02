@@ -1,0 +1,116 @@
+name: quest
+spec: "3.2"
+description: >-
+  从第一性原理出发重新寻找算法（Quest）：自动恢复原始输入与评价契约并建立参考起点与空白起点，
+  不限白盒解析推导、灰盒混合组合、全新黑盒深度学习或从零重建工程，支持后台长训异步托管、
+  定期集中复查与定向早停、跨方向知识共享以及冻结版本独立复测验收。
+
+when_to_use:
+  - "希望在原始输入与原始评价方式下尽可能提高可复现的主指标，允许白盒推导、灰盒组合、全新黑盒网络与从零重建工程同台竞争"
+  - "实验包含需要后台长跑的训练任务，希望立即释放 Explorer 编码名额并按信号集中复查、诊断或定向早停"
+  - "希望持续挑战已有认知与共同假设，跨方向共享可迁移规律与反例，并在收尾时冻结最佳方案完成无选择泄漏的独立复测"
+
+constraints:
+  - "摸高主线仅按主指标排序、选父与判断突破；复杂度与推理时延仅作为被动存档供看板 Pareto 视图展示，绝不限制或剪枝搜索方向"
+  - "评测脚本、锁定路径与隐藏测试集全程受保护隔离；探索期严禁读取 Test 数据或触发 confirm 阶段，最终验收在冻结候选后独立执行一次"
+  - "长耗时训练由后台 script 任务托管并按尝试目录隔离，研究早停与程序故障严格区分，主动早停不自动重跑"
+
+recommended_max_parallel: "建议 run.max_parallel 设为 max_concurrent_explorers + 2（默认 6，为 Researcher / Critic / Verifier 预留并发余量）"
+
+notes: accept
+
+entry: flow.py:Quest
+
+inputs:
+  goal:
+    type: string
+    default: "从第一性原理出发，在原始输入与评价方式下尽可能提高主指标。"
+    description: 本次研究任务的核心目标说明
+  evaluator:
+    type: array
+    default: []
+    description: >-
+      可选：客观验证集评测命令 argv（如 ["$GROVE_PYTHON", "evaluate.py", "--output-dir", "{output_dir}"]，
+      支持 {output_dir}、{stage}、{attempt_dir}）；留空则由 Phase-0 scout 自动识别并建立薄适配命令
+  confirm_evaluator:
+    type: array
+    default: []
+    description: 可选：收尾冻结阶段的独立 Test/confirm 复测命令；留空则复用 evaluator 并设置 QUEST_STAGE=confirm
+  evaluator_path:
+    type: string
+    default: ""
+    description: 可选：受保护的评测脚本文件或目录相对路径（配置后自动纳入工作树写保护与防篡改核验）
+  primary_metric:
+    type: string
+    default: "nmse"
+    description: 主指标键名（默认 nmse；scout 可根据仓库实际输出校准绑定）
+  primary_direction:
+    type: string
+    enum: ["min", "max"]
+    default: "min"
+    description: 主指标优化方向（min 越小越好，max 越大越好）
+  complexity_metric:
+    type: string
+    default: "params"
+    description: 被动记录的模型复杂度指标键名（仅用于看板 Pareto 视图展示，设为空字符串可关闭，绝不限制搜索）
+  latency_metric:
+    type: string
+    default: "latency_ms"
+    description: 被动记录的推理耗时指标键名（支持 us/ms/s 单位自动换算，仅用于看板 Pareto 视图展示，设为空字符串可关闭，绝不限制搜索）
+  target_metric:
+    type: number
+    default: 0.0
+    description: 可选主指标数值里程碑阈值（0.0 表示未预设数值阈值）
+  stop_on_target:
+    type: boolean
+    default: false
+    description: 达到 target_metric 时是否立即进入收尾（默认 false 仅记为里程碑并继续冲顶；true 时达标自动收尾）
+  max_concurrent_explorers:
+    type: integer
+    default: 4
+    description: 同时并行编码与实验的 Explorer 上限
+  max_candidates:
+    type: integer
+    default: 0
+    description: 最大探索候选数量预算（0 表示不限候选数，持续探索直至发送 [finish] 或触发软时间窗口）
+  eval_resources:
+    type: object
+    default: {}
+    description: '单次客观评测脚本申请的资源池声明（例如 {"gpu": 1}；默认 {} 零配置兼容纯 CPU 与共享环境）'
+  train_resources:
+    type: object
+    default: {}
+    description: '后台长训脚本默认申请的资源池声明（默认 {} 零配置开箱即用；GPU 项目可与 run.resources 配合设为 {"gpu": 1}）'
+  review_interval_seconds:
+    type: integer
+    default: 180
+    description: 后台活跃训练在未指定 review_after_seconds 时的默认最晚集中复查间隔（秒）
+  critic_every:
+    type: integer
+    default: 4
+    description: 首个候选完成评测后，每新增多少个完成评测的候选触发一次独立 Critic 共同假设审视
+  soft_walltime_seconds:
+    type: integer
+    default: 0
+    description: 可选软研究时长上限（秒，0 表示不限；到达后停止新派探索，留出时间完成在途排空、独立复测与报告）
+  max_repair:
+    type: integer
+    default: 2
+    description: 接入核验或训练启动故障诊断的最大返修重试次数
+  references:
+    type: array
+    default: []
+    description: 可选参考资料路径或线索列表
+  execution_notes:
+    type: string
+    default: ""
+    description: 可选运行环境、设备调用约定或数据集背景说明（写入共享 work/RESOURCES.md）
+
+output:
+  progress:
+    - "Epoch {done-1}/{total}"
+    - "step {done}/{total}"
+    - "{percent}|{*}| {done}/{total} [{*}"
+    - "{done}/{total} [{*}"
+  metrics:
+    - "] {name} {value}"
