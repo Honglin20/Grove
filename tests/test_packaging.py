@@ -94,6 +94,7 @@ class TestWheelCarriesTheMethods:
             "nas_agent",
             "quest",
             "simbridge",
+            "surrogate",
             "xai",
         ]
         # find_packages() only picks up directories with __init__.py, so each method must be a package.
