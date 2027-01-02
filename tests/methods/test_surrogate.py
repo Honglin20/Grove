@@ -33,10 +33,12 @@ sys.path.pop(0)
 
 
 class Run:
-    def __init__(self, work, **settings):
+    def __init__(self, work, *, approve=True, **settings):
+        self.approve = approve
         self.order = 0
         self.ctx = SimpleNamespace(
             state={},
+            wall_seconds=0.0,
             inputs=PLUGIN.validate_inputs(settings),
             paths=SimpleNamespace(work_dir=work, project_dir=ROOT, method_dir=PLUGIN.method_dir),
             publish=self.publish,
@@ -61,7 +63,7 @@ class Run:
         assert all("test" not in (row.get("metrics") or {}) for row in self.ledger["candidates"].values())
         return actions
 
-    def done(self, task, *, output=None, files=None, failed=False, summary="", changed=()):
+    def done(self, task, *, output=None, files=None, failed=False, summary="", changed=("surrogate.py",)):
         self.order += 1
         path = self.ctx.paths.work_dir / f"t{self.order}"
         path.mkdir()
@@ -71,7 +73,19 @@ class Run:
         if failed:
             return self.send(TaskFailed(view, TaskError("exit", "broken")))
         commit = CommitInfo("base", f"sha{self.order}", changed_files=changed) if task.role == "explorer" else None
-        return self.send(TaskDone(view, summary=summary, output_json=output or {}, commit=commit, duration=7200.0))
+        actions = self.send(TaskDone(view, summary=summary, output_json=output or {}, commit=commit, duration=7200.0))
+        if self.approve:
+            for review in _by(actions, "verify_direction"):
+                actions.remove(review)
+                row = self.s["candidates"][review.meta["cand"]]
+                parent = self.s["candidates"][row["parent"]]
+                verdict = {
+                    "decision": "deepen" if parent.get("mechanism") else "new",
+                    "mechanism": parent.get("mechanism", row["id"]),
+                    "evidence": "surrogate.py changed the predictive mechanism",
+                }
+                actions.extend(self.done(review, files={"direction.json": verdict}))
+        return actions
 
     def score(self, task, value, cases=None):
         splits = _splits(value)
@@ -109,11 +123,12 @@ def test_roles_single_script_and_hosts():
         "explorer",
         "critic",
         "monitor",
+        "verifier",
         "reporter",
     }
     for path in PLUGIN.agent_files:
         spec = split_agent_frontmatter(path.read_text(encoding="utf-8"), fallback_name=path.stem)
-        if path.stem not in ("reporter", "monitor"):
+        if path.stem not in ("reporter", "monitor", "verifier"):
             assert {"WebSearch", "WebFetch"} <= set(spec.neutral_tools)
         for host in HostName:
             assert spec.role_name in get_host_adapter(host).compile_agent_markdown("surrogate", spec)
@@ -297,7 +312,8 @@ def test_open_search_cycle_with_sims_reviews_and_report(tmp_path):
     (first,) = _by(actions, "evaluate")
     (sim2,) = _by(actions, "sim")
     (research,) = _by(actions, "researcher")
-    assert "Simulator jobs running: ['S001', 'S002']" in research.brief
+    assert "Pending verification: ['C001']" in research.brief
+    assert r.s["sim_running"] == ["S001", "S002"]
     assert sim2.workdir["from"] == "task:" + r.s["candidates"]["C001"]["code_task"]
     assert first.workdir["from"] == sim2.workdir["from"] and first.env is None
     assert not _by(r.done(explorers[1]), "evaluate")  # one official evaluation at a time
@@ -349,13 +365,14 @@ def test_background_training_is_reviewed_stopped_and_scored(tmp_path):
     row = r.s["candidates"]["C001"]
     assert row["status"] == "training" and row["training"] == "T001" and r.s["exploring"] == ["C002"]
     assert train.argv == ("python", "train.py", "--out", run_dir)
-    assert train.env["SURROGATE_RUN_DIR"] == run_dir and train.env["SURROGATE_STOP_FILE"] == run_dir + "/STOP"
+    assert train.env["SURROGATE_RUN_DIR"] == run_dir and train.env["SURROGATE_STOP_FILE"] == str(Path(run_dir) / "STOP")
     assert train.workdir["from"] == "task:" + row["code_task"] and dict(train.resources) == {"gpu": 1}
-    assert tick.argv[-1] == "import time; time.sleep(1800)" and "T001" in research.brief
+    assert tick.argv[-1] == "import time; time.sleep(1800)" and "C001" in research.brief
     assert r.data["surrogate-trainings"]["rows"][0][:2] == ["T001", "C001"]
     # The timer brings the training to the monitor, which sets the next review itself.
     (monitor,) = r.done(tick)
-    assert monitor.role == "monitor" and list(monitor.meta["trainings"]) == ["T001"] and run_dir in monitor.brief
+    assert monitor.role == "monitor" and list(monitor.meta["trainings"]) == ["T001"]
+    assert json.dumps(run_dir, ensure_ascii=False) in monitor.brief
     review = {"decisions": [{"training": "T001", "action": "continue", "next_review": "2h", "reason": "improving"}]}
     (tick2,) = r.done(monitor, files={"training_review.json": review})
     assert tick2.argv[-1].endswith("sleep(7200)")
@@ -406,6 +423,7 @@ def test_training_leaks_and_failures(tmp_path):
     assert not _by(actions, "train") and "reserved" in r.s["candidates"]["C001"]["error"]
     assert r.s["candidates"]["C001"]["status"] == "failed"
     (train,) = _by(r.done(b, files={"train_job.json": {"argv": ["train"], "timeout": "3h"}}), "train")
+    assert train.timeout_seconds == 3 * 3600
     r.done(train, failed=True)
     assert r.s["candidates"]["C002"]["status"] == "failed" and "训练失败" in r.s["candidates"]["C002"]["error"]
     assert r.s["replan"] and r.s["trainings"]["T001"]["status"] == "failed"
@@ -416,7 +434,7 @@ def test_independent_exploration_is_blind_and_starts_from_scratch(tmp_path):
     (plan,) = r.done(_intel(r)["scout"])
     (fix,) = r.done(plan, files=_plan(r, [{"idea": "x", "independent": True, "parent": "C001"}]))
     assert fix.meta["correction"] and "starts from M000" in fix.brief
-    blind, seen = r.done(fix, files=_plan(r, [{"idea": "from scratch", "independent": True}, {"idea": "follow"}]))
+    blind, seen = r.done(fix, files=_plan(r, [{"idea": "from scratch"}, {"idea": "follow", "independent": False}]))
     assert "Independent exploration" in blind.brief and "Current champion" not in blind.brief
     assert "Current champion" in seen.brief and r.s["candidates"]["C001"]["independent"]
     assert "独立开题" in json.dumps(r.data["surrogate-lineage"], ensure_ascii=False)
@@ -486,7 +504,7 @@ def test_breadth_depth_map_frontier_and_periodic_critic_pulse(tmp_path):
     pulse = r.score(ev_b, 0.50)
     (critic,) = _by(pulse, "critic")
     assert "周期性广度与深度复盘" in critic.brief and "'shallow_branches': ['C001', 'C002']" in critic.brief
-    assert "'unmeasured_branches': ['C003']" in critic.brief
+    assert "'unmeasured_branches': []" in critic.brief  # an abandoned draft was never admitted
     # Next batch deepens champion (C001), nurtures challenger (C002) via cross-branch fusion, and opens a fresh root.
     mix = [
         {"idea": "calibrate C001", "family": "whitebox", "parent": "C001"},
@@ -496,7 +514,7 @@ def test_breadth_depth_map_frontier_and_periodic_critic_pulse(tmp_path):
     launched = r.done(research, files=_plan(r, mix))
     assert len(_by(launched, "explorer")) == 3
     smap = r.s["search_map"]
-    assert smap["root_branches"] == 4 and smap["champion_branch"] == "C001"
+    assert smap["root_branches"] == 2 and smap["champion_branch"] == "C001"
     assert smap["live_on_champion_branch"] == 1 and smap["live_on_challenger_branches"] == 1
     assert smap["live_new_roots"] == 1 and smap["live_cross_branch"] == 1
     assert r.s["candidates"]["C004"]["branch"] == "C001" and r.s["candidates"]["C005"]["branch"] == "C002"
@@ -609,3 +627,160 @@ def test_academic_web_panels_svg_render_and_node_anchors(tmp_path):
             rendered_html.append(render_panel(sub))
     joined = "\n".join(rendered_html)
     assert 'data-inspect-node="C001"' in joined and 'data-inspect-node="C003"' in joined
+
+
+def _admission(r, task, decision="new", mechanism="coarse sim"):
+    return r.done(
+        task,
+        files={
+            "direction.json": {
+                "decision": decision,
+                "mechanism": mechanism,
+                "evidence": "surrogate.py:25 changes the ranking mechanism",
+            }
+        },
+    )
+
+
+@pytest.mark.parametrize("verdict", ["reject", "deepen", "malformed", "failed"])
+def test_gate_blocks_unapproved_roots_and_all_requested_jobs(tmp_path, verdict):
+    r = Run(tmp_path, approve=False, max_concurrent_explorers=1)
+    (plan,) = r.done(_intel(r)["scout"])
+    (exp,) = r.done(plan, files=_plan(r, [{"idea": "baseline threshold only"}]))
+    actions = r.done(
+        exp,
+        files={
+            "train_job.json": {"argv": ["train"]},
+            "sim_jobs.json": {"jobs": [{"argv": ["sim"], "purpose": "data"}]},
+        },
+    )
+    assert {a.name for a in actions} == {"verify_direction", "researcher"}
+    assert r.s["search_map"]["root_branches"] == 0
+    (verify,) = _by(actions, "verify_direction")
+    (new_plan,) = _by(actions, "researcher")
+    if verdict == "failed":
+        r.done(verify, failed=True)
+    elif verdict == "malformed":
+        r.done(verify, files={"direction.json": {"decision": "new", "mechanism": "guess"}})
+    else:
+        _admission(r, verify, verdict)
+    row = r.s["candidates"]["C001"]
+    assert row["status"] == "rejected" and "code_task" not in row
+    assert not r.s["trainings"] and not r.s["sims"] and not r.s["evaluating"]
+    (fix,) = r.done(new_plan, files=_plan(r, [{"idea": "reuse", "parent": "C001"}]))
+    assert "No snapshot" in fix.brief
+
+
+def test_queue_refills_during_admission_without_counting_duplicate_mechanisms(tmp_path):
+    r = Run(tmp_path, approve=False, max_concurrent_explorers=1)
+    (plan,) = r.done(_intel(r)["scout"])
+    (exp,) = r.done(plan, files=_plan(r, [{"idea": "A"}], backlog=[{"idea": "orthogonal B"}]))
+    r.ctx.wall_seconds = 8
+    check, other = r.done(exp)
+    assert other.name == "explorer" and other.meta["cand"] == "C002"
+    assert not r.s["branches"] and r.s["verifying"]
+    verify2, next_plan = r.done(other)
+    assert next_plan.role == "researcher"
+    (job,) = _admission(r, check)
+    assert not _admission(r, verify2, mechanism="COARSE   sim")
+    assert r.s["candidates"]["C002"]["status"] == "rejected"
+    assert len(r.s["branches"]) == 1
+    r.ctx.wall_seconds = 13
+    r.score(job, 0.5)
+    assert r.s["load"]["idle_slot_s"] == 5
+    assert r.s["load"]["assigned_slot_s"] == 8
+    (fix,) = r.done(next_plan, files=_plan(r, [{"idea": "blind", "independent": True, "sources": ["C001"]}]))
+    assert "without peer sources" in fix.brief
+    (child,) = _by(r.done(fix, files=_plan(r, [{"idea": "calibrate", "parent": "C001"}])), "explorer")
+    (check3,) = _by(r.done(child), "verify_direction")
+    (ev,) = _by(_admission(r, check3, "deepen"), "evaluate")
+    r.score(ev, 0.8)
+    assert r.s["branches"]["C001"]["depth"] == 2 and r.s["best"]["id"] == "C003"
+
+
+def test_empty_plan_during_long_training_needs_live_dependency(tmp_path):
+    r = Run(tmp_path, approve=False, max_concurrent_explorers=1)
+    (plan,) = r.done(_intel(r)["scout"])
+    (exp,) = r.done(plan, files=_plan(r, [{"idea": "A"}]))
+    verify, early = r.done(exp, files={"train_job.json": {"argv": ["train"]}})
+    (train,) = _by(_admission(r, verify), "train")
+    (plan,) = r.done(early, files=_plan(r, []))
+    (fix,) = r.done(plan, files=_plan(r, [], wait_for="unknown"))
+    assert "wait_for" in fix.brief
+    assert not r.done(fix, files=_plan(r, [], wait_for="T001"))
+    assert {a.name for a in r.done(train)} == {"evaluate", "researcher"}
+
+
+def test_stronger_baseline_does_not_mask_candidate_target(tmp_path):
+    r = Run(tmp_path, target_score=0.8, measure_baseline=True)
+    (baseline,) = _by(r.start, "evaluate")
+    r.score(baseline, 0.95)
+    assert not r.s["closing"]
+    (plan,) = r.done(_intel(r)["scout"])
+    (exp,) = _by(r.done(plan, files=_plan(r, [{"idea": "new solver"}])), "explorer")
+    (ev,) = _by(r.done(exp), "evaluate")
+    r.score(ev, 0.9)
+    assert r.s["closing"] == "target" and r.s["best"]["id"] == "M000"
+
+
+def test_sim_only_keeps_coding_slots_useful(tmp_path):
+    r = Run(tmp_path, max_concurrent_explorers=1)
+    (plan,) = r.done(_intel(r)["scout"])
+    files = _plan(r, [])
+    files["sim_jobs.json"] = {"jobs": [{"argv": ["sim"], "purpose": "extra training cases"}]}
+    actions = r.done(plan, files=files)
+    assert {a.name for a in actions} == {"sim", "researcher"}
+    (plan,) = _by(actions, "researcher")
+    (exp,) = r.done(plan, files=_plan(r, [{"idea": "independent"}]))
+    assert r.s["sim_running"] and exp.name == "explorer"
+
+
+def test_planning_retry_does_not_pause_verification(tmp_path):
+    r = Run(tmp_path, approve=False, max_concurrent_explorers=1)
+    (plan,) = r.done(_intel(r)["scout"])
+    (exp,) = r.done(plan, files=_plan(r, [{"idea": "A"}]))
+    verify, early = r.done(exp)
+    (retry,) = r.done(early, failed=True)
+    assert not r.done(retry, failed=True)
+    assert {a.name for a in _admission(r, verify)} == {"evaluate", "researcher"}
+
+
+@pytest.mark.parametrize("verdict", ["new", "deepen"])
+def test_training_only_child_stays_on_parent_branch(tmp_path, verdict):
+    r = Run(tmp_path, approve=False, max_concurrent_explorers=1)
+    (plan,) = r.done(_intel(r)["scout"])
+    (exp,) = r.done(plan, files=_plan(r, [{"idea": "A"}]))
+    verify, plan = r.done(exp)
+    (ev,) = _admission(r, verify)
+    r.score(ev, 0.4)
+    (child,) = r.done(plan, files=_plan(r, [{"idea": "curriculum", "parent": "C001"}]))
+    verify, _ = r.done(child, files={"train_job.json": {"argv": ["train", "--curriculum"]}}, changed=())
+    assert verify.name == "verify_direction"
+    jobs = _admission(r, verify, verdict, "renamed" if verdict == "new" else "coarse sim")
+    if verdict == "new":
+        assert not _by(jobs, "train") and r.s["candidates"]["C002"]["status"] == "rejected"
+    else:
+        (train,) = _by(jobs, "train")
+        r.done(train, failed=True)
+        assert r.s["branches"]["C001"]["depth"] == 2
+        assert r.s["search_map"]["shallow_branches"] == ["C001"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_work_deadlines_are_opt_in_and_independent_of_monitoring(tmp_path, explicit):
+    limits = {"eval_timeout": "2h", "train_timeout": "3h", "sim_timeout": "4h"} if explicit else {}
+    r = Run(tmp_path, max_concurrent_explorers=1, measure_baseline=True, **limits)
+    (ev,) = _by(r.start, "evaluate")
+    jobs = {"jobs": [{"argv": ["sim"], "purpose": "settle hypothesis"}]}
+    (sim,) = r.done(_intel(r)["sim_analyst"], files={"sim_jobs.json": jobs})
+    (plan,) = r.done(_intel(r)["scout"])
+    (exp,) = r.done(plan, files=_plan(r, [{"idea": "rebuild"}]))
+    actions = r.done(exp, files={"train_job.json": {"argv": ["solve"], "review_every": "1h"}})
+    (train,) = _by(actions, "train")
+    (tick,) = _by(actions, "tick")
+    assert [t.timeout_seconds for t in (ev, train, sim)] == ([7200, 10800, 14400] if explicit else [None] * 3)
+    r.ctx.wall_seconds += 3600 if explicit else 100 * 3600
+    (monitor,) = r.done(tick)
+    (again,) = r.done(monitor, files={"training_review.json": {"decisions": []}})
+    assert again.name == "tick" and r.s["train_running"] == ["T001"]
+    assert r.s["sim_running"] and r.s["evaluating"] and not r.s["closing"]

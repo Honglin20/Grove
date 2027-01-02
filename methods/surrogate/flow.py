@@ -112,6 +112,9 @@ def _start(ctx: ContextProtocol) -> None:
         strategy="",
         frontier=[],
         exploring=[],
+        verifying={},
+        backlog=[],
+        last_search_wall=None,
         queue=["M000"] if cfg["measure_baseline"] else [],
         evaluating=[],
         sims={},
@@ -203,13 +206,14 @@ def _order(
     cfg = ctx.inputs
     s = ctx.state
     work = ctx.paths.work_dir
-    reports = {r: v.get("report") for r, v in s["intel"].items() if v.get("report")}
+    reports = {} if blind else {r: v.get("report") for r, v in s["intel"].items() if v.get("report")}
+    references = [] if blind else list(cfg["references"])
     shared = (
         "Independent exploration: the champion and peers' work are withheld on purpose. Derive your approach from "
         "first principles of the raw data, the simulator code and the ranking objective. If the starting repository "
         "(M000) already contains a baseline predictor implementation, keep ONLY the external entry-point signature "
         "required by the evaluator and replace its internal feature pipeline, model and assumptions from scratch. "
-        f"Once your own first private trial has a score you may consult the ledger ({work / 'ledger.json'}) and "
+        f"Once you have derived your own hypothesis and test you may consult the ledger ({work / 'ledger.json'}) and "
         f"peers' findings ({work / 'findings'}).\n"
         if blind
         else f"Current champion: {_champion(ctx)}.\nLive ledger: {work / 'ledger.json'}. "
@@ -223,6 +227,9 @@ def _order(
         deliverables=[deliverable],
         brief=(
             f"{cfg['goal']}\n{_objective(ctx)}\n{shared}"
+            "Choose the approach and scope that best serve the objective. Challenge inherited assumptions. "
+            "Treat preliminary evidence as provisional. Follow through on decisive tests even when they take time. "
+            "Parallelize independent work without weakening the experiment.\n"
             f"Project: {ctx.paths.project_dir}. Data notes: {cfg['data_notes'] or '(none, see project)'}.\n"
             f"Slow simulator: {cfg['sim_dir'] or '(see project)'}. Simulator notes: {cfg['sim_notes'] or '(none)'}. "
             f"Cases reserved for official scoring, never simulate or inspect them: {list(cfg['holdout_cases'])}.\n"
@@ -234,7 +241,7 @@ def _order(
             f"Official evaluator (protected, runs in a candidate snapshot): {list(cfg['evaluator'])}.\n"
             f"Private trial scoring with the exact official metrics: {_trial_command(ctx)}. "
             "The CSV needs columns case, algorithm, true_<target>, pred_<target> and optional split.\n"
-            f"Optional references: {list(cfg['references'])}. Reports: {reports}.\n"
+            f"Optional references: {references}. Reports: {reports}.\n"
             f"User notes: {s['notes']}\n{details}\nWrite {deliverable} in the task directory."
         ),
         **kwargs,
@@ -243,7 +250,7 @@ def _order(
 
 # ---------------------------------------------------------------- portfolio, branches and contrast
 
-_LIVE_CAND = ("exploring", "training", "queued", "evaluating")
+_LIVE_CAND = ("exploring", "verifying", "training", "queued", "evaluating")
 
 
 def _family(name: Any) -> str:
@@ -254,7 +261,7 @@ def _family(name: Any) -> str:
 def _portfolio(s: dict) -> dict:
     out: dict[str, dict] = {}
     for row in s["candidates"].values():
-        if row["id"] == "M000":
+        if row["id"] == "M000" or not row.get("mechanism"):
             continue
         fam = out.setdefault(
             row["family"], {"tried": 0, "measured": 0, "failed": 0, "running": 0, "best": None, "best_id": None}
@@ -276,7 +283,7 @@ def _branches(s: dict) -> dict:
     rows = s["candidates"]
     out: dict[str, dict] = {}
     for row in rows.values():
-        if row["id"] == "M000":
+        if row["id"] == "M000" or not row.get("mechanism"):
             continue
         bid = row.get("branch") or (row["id"] if row["parent"] == "M000" else row["parent"])
         root = rows.get(bid, row)
@@ -284,6 +291,7 @@ def _branches(s: dict) -> dict:
             bid,
             {
                 "root": bid,
+                "mechanism": root.get("mechanism"),
                 "family": root["family"],
                 "idea": root["idea"][:80],
                 "independent": bool(root.get("independent")),
@@ -326,6 +334,7 @@ def _search_map(s: dict, branches: dict) -> dict:
     )
     return {
         "root_branches": len(branches),
+        "pending_review": list(s.get("verifying", {})),
         "families_tried": len(s["portfolio"]),
         "families_measured": sum(f["measured"] > 0 for f in s["portfolio"].values()),
         "champion_branch": champ_branch,
@@ -334,9 +343,7 @@ def _search_map(s: dict, branches: dict) -> dict:
         "live_new_roots": sum(r["gen"] == 1 for r in live),
         "live_cross_branch": cross,
         "unmeasured_branches": [b for b, info in branches.items() if info["measured"] == 0 and info["running"] == 0],
-        "shallow_branches": [
-            b for b, info in branches.items() if info["measured"] == 1 and info["depth"] == 1 and info["running"] == 0
-        ],
+        "shallow_branches": [b for b, info in branches.items() if info["measured"] == 1 and info["running"] == 0],
     }
 
 
@@ -383,6 +390,7 @@ def _slots(ctx: ContextProtocol) -> int:
 def _busy(s: dict) -> bool:
     return bool(
         s["exploring"]
+        or s["verifying"]
         or s["evaluating"]
         or s["queue"]
         or s["reviewing"]
@@ -439,7 +447,7 @@ def _read_sim_jobs(ctx: ContextProtocol, event: TaskDone, requester: str, snapsh
             raise ValueError(f"{where}: cases must be a list of case IDs")
         _no_reserved(ctx, argv, cases, where)
         base = job.get("snapshot", snapshot)
-        if base != "M000" and not rows.get(base, {}).get("code_task"):
+        if not isinstance(base, str) or (base not in ("M000", snapshot) and not rows.get(base, {}).get("code_task")):
             raise ValueError(f"{where}: no code snapshot for {base!r}")
         purpose = job.get("purpose")
         if not isinstance(purpose, str) or not purpose.strip():
@@ -472,7 +480,7 @@ def _sim_task(ctx: ContextProtocol) -> Task:
         argv=[a.replace("{out_dir}", "$GROVE_ARTIFACTS_DIR") for a in row["argv"]],
         workdir={"from": f"task:{code}" if code else "HEAD"},
         resources=ctx.inputs["sim_resources"] or None,
-        timeout=ctx.inputs["sim_timeout"],
+        timeout=ctx.inputs["sim_timeout"] or None,
         meta={"sim": sid},
     )
 
@@ -513,11 +521,10 @@ def _train_spec(ctx: ContextProtocol, rec: dict) -> Task:
     )
 
 
-def _read_train_job(ctx: ContextProtocol, event: TaskDone, cid: str) -> dict:
+def _read_train_job(ctx: ContextProtocol, job: Any, cid: str) -> dict:
     """Validate an explorer's request to keep training after it hands off. Raise with a precise reason."""
     s = ctx.state
     cfg = ctx.inputs
-    job = event.json(_TRAIN_JOB)
     if not isinstance(job, dict):
         raise ValueError(f"{_TRAIN_JOB} must be a JSON object")
     argv = _argv(job.get("argv"), _TRAIN_JOB)
@@ -531,7 +538,7 @@ def _read_train_job(ctx: ContextProtocol, event: TaskDone, cid: str) -> dict:
         "status": "queued",
         "argv": argv,
         "resources": dict(resources) if isinstance(resources, Mapping) else resources,
-        "timeout": job.get("timeout", cfg["train_timeout"]),
+        "timeout": job.get("timeout", cfg["train_timeout"] or None),
         "watch": dict(watch) if isinstance(watch, Mapping) else watch,
         "review_every": _seconds(job.get("review_every", cfg["review_interval"]), f"{_TRAIN_JOB} review_every"),
         "signals": str(job.get("signals", "")).strip(),
@@ -783,8 +790,8 @@ def _lineage_brief(s: dict, parent_id: str, sources: list[str]) -> str:
 def _explore(ctx: ContextProtocol, proposal: dict) -> Task:
     s = ctx.state
     rows = s["candidates"]
-    blind = proposal.get("independent") is True
     parent_id = proposal.get("parent") or "M000"
+    blind = proposal.get("independent", parent_id == "M000" and not proposal.get("sources"))
     parent = rows[parent_id]
     cid = f"C{len(rows):03d}"
     branch = cid if parent["id"] == "M000" else parent.get("branch", parent["id"])
@@ -822,7 +829,8 @@ def _explore(ctx: ContextProtocol, proposal: dict) -> Task:
         f"Your candidate is {cid} (family: {rows[cid]['family']}, branch: {branch}), "
         f"starting from {parent['id']}. Suggestion: {idea}\n"
         f"{lineage}{weights_note}"
-        f"Optional sources: {sources}. Combine snapshots by SHA, change course or start over. "
+        f"Optional sources: {sources}. Change course or start over. M000 is a control only. "
+        "Describe the mechanism replacing it, or the concrete follow-up to an admitted parent. "
         f"Publish useful interim findings in {ctx.paths.work_dir / 'findings' / (cid + '.md')}. "
         f"Long simulator runs go into an optional {_SIM_JOBS}; long training goes into an optional {_TRAIN_JOB} "
         "(format in your role file). Both run after you hand off, so your slot is free for the next idea.",
@@ -866,7 +874,7 @@ def _evaluate(ctx: ContextProtocol) -> Task:
         workdir={"from": f"task:{code}" if code else "HEAD"},
         env={"SURROGATE_WEIGHTS": weights} if weights else None,
         resources=cfg["eval_resources"] or None,
-        timeout=cfg["eval_timeout"],
+        timeout=cfg["eval_timeout"] or None,
         meta={"cand": cid},
     )
 
@@ -920,15 +928,15 @@ def _scored(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
         s["best"] = {"id": cid, "score": float(score), "report_score": out.get("report_score")}
         s["since_best"] = 0
         ctx.headline(f"{cid} · score = {score:.4f}", notify=True)
-        target = ctx.inputs["target_score"]
-        if target and score >= target and not s["closing"]:
-            s["closing"] = "target"
     elif cid != "M000":
         s["since_best"] += 1
+    target = ctx.inputs["target_score"]
+    if cid != "M000" and target and score >= target and not s["closing"]:
+        s["closing"] = "target"
     s["history"].append({"candidate": cid, **s["best"]})
 
 
-def _explored(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
+def _explored(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> list[Task]:
     s = ctx.state
     cid = event.task.meta["cand"]
     s["exploring"].remove(cid)
@@ -938,33 +946,106 @@ def _explored(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
         row.update(status="failed", error=str(event.error))
     else:
         row.update(research=str(event.task.dir / "research.md"), summary=event.summary)
-        if not event.commit:
-            row.update(status="failed", error="Missing code snapshot")
+        if "[abandon]" in event.summary.lower():
+            row["status"] = "abandoned"
+        elif not event.commit or (
+            not event.commit.changed_files
+            and not (s["candidates"][row["parent"]].get("mechanism") and (event.task.dir / _TRAIN_JOB).is_file())
+        ):
+            row.update(status="failed", error="Missing code change")
         elif any(Path(f).is_relative_to(ctx.inputs["evaluator_path"]) for f in event.commit.changed_files):
             row.update(status="failed", error="Candidate changed the protected evaluator")
         else:
-            row.update(code_task=event.task.id, sha=event.commit.head_commit)
+            row.update(status="verifying")
+            pending = {"sha": event.commit.head_commit, "sims": [], "training_only": not event.commit.changed_files}
             try:
-                _queue_sims(ctx, _read_sim_jobs(ctx, event, cid, cid))
+                pending["sims"] = _read_sim_jobs(ctx, event, cid, cid)
             except ValueError as error:
                 s["journal"].append([cid, "仿真申请被拒", row["idea"], str(error)])
-            if "[abandon]" in event.summary.lower():
-                row["status"] = "abandoned"
-            elif (event.task.dir / _TRAIN_JOB).is_file():
-                _hand_off_training(ctx, event, row)
-            else:
-                row["status"] = "queued"
-                s["queue"].append(cid)
+            if (event.task.dir / _TRAIN_JOB).is_file():
+                pending["train"] = event.json(_TRAIN_JOB)
+            s["verifying"][cid] = pending
     s["journal"].append([cid, "探索", row["idea"], row.get("error") or row.get("summary")])
+    if row["status"] != "verifying":
+        return []
+    return [
+        Task(
+            kind="agent",
+            role="verifier",
+            name="verify_direction",
+            title=f"核验研究机制 · {cid}",
+            deliverables=["direction.json"],
+            meta={"cand": cid, "sha": event.commit.head_commit},
+            brief=(
+                f"Independently review {cid} against M000 in {ctx.paths.project_dir}. "
+                f"Inspect git diff {event.commit.base_commit} {event.commit.head_commit}, notes {row['research']}, "
+                f"and {ctx.paths.work_dir / 'ledger.json'}. Parent {row['parent']}, "
+                f"mechanism {s['candidates'][row['parent']].get('mechanism')}. "
+                "For training-only changes check the pending train specification and use deepen or reject. "
+                "Do not inspect holdouts or evaluation directories. Reject baseline tweaks and duplicate roots. "
+                "Write direction.json with decision (new/deepen/reject), stable mechanism and concrete evidence."
+            ),
+        )
+    ]
 
 
-def _hand_off_training(ctx: ContextProtocol, event: TaskDone, row: dict) -> None:
+def _direction(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
+    s, cid = ctx.state, event.task.meta["cand"]
+    pending = s["verifying"].get(cid)
+    if not pending or pending["sha"] != event.task.meta.get("sha"):
+        return
+    del s["verifying"][cid]
+    row = s["candidates"][cid]
+    row["verifier_task"] = event.task.id
+    audit = event.json("direction.json") if isinstance(event, TaskDone) else None
+    try:
+        if isinstance(event, TaskFailed):
+            raise ValueError(str(event.error))
+        if pending.get("training_only") and isinstance(audit, dict) and audit.get("decision") == "new":
+            raise ValueError("Training-only experiments must deepen their approved parent")
+        _admit(s["candidates"], row, audit)
+    except ValueError as error:
+        row.update(status="rejected", error=str(error))
+        s["journal"].append([cid, "核验退回", row["idea"], str(error)])
+        return
+    row.update(code_task=row["explorer_task"], sha=pending["sha"])
+    _queue_sims(ctx, pending["sims"])
+    if "train" in pending:
+        _hand_off_training(ctx, pending["train"], row)
+    else:
+        row["status"] = "queued"
+        s["queue"].append(cid)
+
+
+def _admit(rows: dict, row: dict, audit: Any) -> None:
+    if not isinstance(audit, dict) or not isinstance(audit.get("evidence"), str) or not audit["evidence"].strip():
+        raise ValueError("Missing mechanism review evidence")
+    decision = audit.get("decision")
+    row["review_evidence"] = audit["evidence"].strip()
+    if decision == "reject":
+        raise ValueError(row["review_evidence"])
+    if not isinstance(audit.get("mechanism"), str) or not audit["mechanism"].strip():
+        raise ValueError("Missing mechanism name")
+    key = " ".join(audit["mechanism"].casefold().split())
+    if decision == "deepen":
+        if rows[row["parent"]].get("mechanism") != key:
+            raise ValueError("Deepen an admitted mechanism, never M000")
+    elif decision == "new":
+        if duplicate := next((r for r in rows.values() if r.get("mechanism") == key), None):
+            raise ValueError(f"Duplicate mechanism. Continue from {duplicate['id']} with a targeted experiment.")
+        row.update(branch=row["id"], gen=1)
+    else:
+        raise ValueError("Unknown mechanism decision")
+    row.update(mechanism=key, admission=decision)
+
+
+def _hand_off_training(ctx: ContextProtocol, job: Any, row: dict) -> None:
     s = ctx.state
     if s["closing"]:
         row.update(status="stopped", error="收尾时不再启动新训练")
         return
     try:
-        rec = _read_train_job(ctx, event, row["id"])
+        rec = _read_train_job(ctx, job, row["id"])
     except ValueError as error:
         row.update(status="failed", error=str(error))
         return
@@ -973,14 +1054,7 @@ def _hand_off_training(ctx: ContextProtocol, event: TaskDone, row: dict) -> None
     row.update(status="training", training=rec["id"])
 
 
-def _plan(ctx: ContextProtocol, event: TaskDone) -> list[Task]:
-    s = ctx.state
-    plan = event.json("decision.json")
-    if not isinstance(plan, dict) or not isinstance(plan.get("proposals", []), list):
-        raise ValueError("Expected decision.json with a proposals array")
-    proposals = plan.get("proposals", [])
-    if len(proposals) > _slots(ctx):
-        raise ValueError(f"{len(proposals)} proposals exceed the {_slots(ctx)} available slots")
+def _validate_proposals(s: dict, proposals: list) -> None:
     for item in proposals:
         if not isinstance(item, dict) or not isinstance(item.get("idea"), str) or not item["idea"].strip():
             raise ValueError("Each proposal requires an idea")
@@ -990,26 +1064,51 @@ def _plan(ctx: ContextProtocol, event: TaskDone) -> list[Task]:
         if "independent" in item and not isinstance(item["independent"], bool):
             raise ValueError("independent must be true or false")
         parent_id = item.get("parent") or "M000"
-        if item.get("independent") is True and parent_id != "M000":
-            raise ValueError("An independent exploration starts from M000")
+        if item.get("independent") is True and (parent_id != "M000" or sources):
+            raise ValueError("An independent exploration starts from M000 without peer sources")
         for pid in [parent_id, *sources]:
             if pid != "M000" and not (isinstance(pid, str) and s["candidates"].get(pid, {}).get("code_task")):
                 raise ValueError(f"No snapshot for {pid!r}. See ledger.json")
+
+
+def _empty_slots(s: dict, plan: dict, *, background: bool, correcting: bool) -> None:
+    active = [*s["sim_running"], *s["train_running"], *s["evaluating"], *s["exploring"], *s["verifying"]]
+    if plan.get("wait_for") in active:
+        s["waiting_for"] = plan["wait_for"]
+    elif background:
+        # Preserve useful requests and correct once without a tight planning loop.
+        if not correcting:
+            s["feedback"] = "Background work accepted. Fill coding slots or specify wait_for."
+            s["replan"] = True
+    elif not _busy(s):
+        raise ValueError("Nothing is running. Propose explorations, simulator jobs or an independent review.")
+    else:
+        raise ValueError("Propose independent work or name the live dependency in wait_for")
+
+
+def _plan(ctx: ContextProtocol, event: TaskDone) -> list[Task]:
+    s = ctx.state
+    plan = event.json("decision.json")
+    if not isinstance(plan, dict) or not all(isinstance(plan.get(k, []), list) for k in ("proposals", "backlog")):
+        raise ValueError("Expected decision.json with proposals and optional backlog arrays")
+    proposals, reserve = plan.get("proposals", []), plan.get("backlog", [])
+    if len(proposals) > _slots(ctx):
+        raise ValueError(f"{len(proposals)} proposals exceed the {_slots(ctx)} available slots")
+    _validate_proposals(s, [*proposals, *reserve])
     decisions = _training_decisions(ctx, plan.get("training"), "decision.json")
     jobs = _read_sim_jobs(ctx, event, "Researcher", "M000")
     question = plan.get("review", "")
     if not isinstance(question, str):
         raise ValueError("review must be a question string")
     measure_m0 = plan.get("measure_baseline") is True and _queue_baseline_if_idle(s)
-    if (
-        not proposals
-        and not jobs
-        and not decisions
-        and not question.strip()
-        and not measure_m0
-        and not (_busy(s) or s["replan"])
-    ):
-        raise ValueError("Nothing is running. Propose explorations, simulator jobs or an independent review.")
+    if not (proposals or reserve or question.strip() or s["replan"]):
+        _empty_slots(
+            s,
+            plan,
+            background=bool(jobs or decisions or measure_m0),
+            correcting=bool(event.task.meta.get("correction")),
+        )
+    s["backlog"].extend(reserve)
     if isinstance(plan.get("strategy"), str) and plan["strategy"].strip():
         s["strategy"] = plan["strategy"].strip()
     if isinstance(plan.get("frontier"), list):
@@ -1036,6 +1135,8 @@ def _intel_done(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
             raise ValueError(f"Scout failed: {event.error}")
     else:
         entry.update(status="done", report=str(event.task.dir / INTEL[role][1]), summary=event.summary)
+        if role == "scout":
+            s["last_search_wall"] = ctx.wall_seconds
         if role == "scout" and (event.task.dir / _BASELINE).is_file():
             try:
                 binfo = event.json(_BASELINE)
@@ -1067,7 +1168,7 @@ def _critic_done(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> None:
 
 
 # Completions that only move background bookkeeping forward; they set ``replan`` themselves when it matters.
-_QUIET = ("tick", "monitor", "train")
+_QUIET = ("tick", "monitor")
 
 
 def _completed(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> list[Task]:
@@ -1076,11 +1177,13 @@ def _completed(ctx: ContextProtocol, event: TaskDone | TaskFailed) -> list[Task]
     handlers = {
         "evaluate": _scored,
         "sim": _sim_done,
-        "explorer": _explored,
+        "verify_direction": _direction,
         "critic": _critic_done,
         "tick": _tick_done,
         "train": _train_done,
     }
+    if role == "explorer":
+        return _explored(ctx, event)
     if role in handlers:
         handlers[role](ctx, event)
     elif role in INTEL:
@@ -1133,7 +1236,7 @@ def _review(ctx: ContextProtocol) -> Task | None:
         questions.append(
             "周期性广度与深度复盘：审视当前各根分支的深度与边际收益（gain_curve）、模型族覆盖及逐 Case 短板；"
             "指出是否过度集中在单一分支微调、被既有基线锚定或过早放弃了慢热路线，"
-            "从第一性原理给出 2-3 个机理截然不同的新方向及值得跨分支融合的候选对。"
+            "从第一性原理提出有潜力的独立方向。结合证据判断哪些路线值得继续深挖或融合。"
         )
     _refresh_maps(s)
     s["last_review_at"] = seen
@@ -1162,6 +1265,7 @@ def _priority_branches(branches: dict) -> dict:
 
 def _research(ctx: ContextProtocol) -> Task:
     s = ctx.state
+    s.pop("waiting_for", None)
     s["planning"] = True
     s["replan"] = False
     _refresh_maps(s)
@@ -1179,12 +1283,15 @@ def _research(ctx: ContextProtocol) -> Task:
     m0 = s["candidates"]["M000"]
     m0_state = {"status": m0["status"], "score": m0.get("score"), "note": m0.get("summary")}
     intel_status = {r: v["status"] for r, v in s["intel"].items()}
+    rejected = [(k, r["error"]) for k, r in s["candidates"].items() if r["status"] == "rejected"]
     return _order(
         ctx,
         "researcher",
         "自主选择下一批实验",
         f"Available coding slots: {_slots(ctx)}. Exploring: {s['exploring']}. Evaluating: {s['evaluating']}. "
         f"Waiting for evaluation: {s['queue']}. Starting repository M000: {m0_state}.\n"
+        f"Pending verification: {list(s['verifying'])}. Recent rejections: {rejected[-3:]}. "
+        "Supply ready backlog proposals for instant refill. If blocked, specify wait_for with the active ID.\n"
         f"Simulator jobs running: {s['sim_running']}, queued: {s['sim_queue']}. "
         f"Recent simulator results: {done_sims}.\n"
         f"Background trainings: {trainings}.\n"
@@ -1216,6 +1323,18 @@ def _wind_down(ctx: ContextProtocol) -> list[Task]:
     return [_tick(ctx, _seconds(ctx.inputs["closing_grace"], "closing_grace"), {"grace": True})]
 
 
+def _fill_background(ctx: ContextProtocol, actions: list[Action]) -> None:
+    s = ctx.state
+    for name, cap in (("sim", "max_concurrent_sims"), ("train", "max_concurrent_trainings")):
+        limit = ctx.inputs[cap]
+        while s[name + "_queue"] and (not limit or len(s[name + "_running"]) < limit):
+            actions.extend(_train_task(ctx) if name == "train" else [_sim_task(ctx)])
+    if s["review_due"] and not s["monitoring"]:
+        actions.append(_monitor(ctx))
+    while s["backlog"] and _slots(ctx) > 0:
+        actions.append(_explore(ctx, s["backlog"].pop(0)))
+
+
 def _schedule(ctx: ContextProtocol, tasks: list[Task]) -> list[Action]:
     s = ctx.state
     cfg = ctx.inputs
@@ -1227,19 +1346,12 @@ def _schedule(ctx: ContextProtocol, tasks: list[Task]) -> list[Action]:
     if (
         limit
         and len(s["candidates"]) - 1 >= limit
-        and not (s["exploring"] or s["train_queue"] or s["train_running"])
+        and not (s["exploring"] or s["verifying"] or s["train_queue"] or s["train_running"])
         and not s["closing"]
     ):
         s["closing"] = "budget"
     if not s["closing"]:
-        cap = cfg["max_concurrent_sims"]
-        while s["sim_queue"] and (not cap or len(s["sim_running"]) < cap):
-            actions.append(_sim_task(ctx))
-        cap = cfg["max_concurrent_trainings"]
-        while s["train_queue"] and (not cap or len(s["train_running"]) < cap):
-            actions.extend(_train_task(ctx))
-        if s["review_due"] and not s["monitoring"]:
-            actions.append(_monitor(ctx))
+        _fill_background(ctx, actions)
     if review := _review(ctx):
         actions.append(review)
     intel = s["intel"]
@@ -1248,7 +1360,7 @@ def _schedule(ctx: ContextProtocol, tasks: list[Task]) -> list[Action]:
             actions.extend(_wind_down(ctx))
         # Simulator jobs are not awaited and Finish stops them; trainings get a grace period to save and exit.
         active = s["exploring"] or s["evaluating"] or s["queue"] or s["reviewing"] or s["planning"] or s["monitoring"]
-        active = active or (s["train_running"] and not s["grace_over"])
+        active = active or s["verifying"] or (s["train_running"] and not s["grace_over"])
         active = active or any(v["status"] == "running" for v in intel.values())
         if not active and not s["reporting"] and s["report"] is None:
             s["reporting"] = True
@@ -1291,14 +1403,43 @@ def _publish(ctx: ContextProtocol, *, redraw: bool = True) -> None:
         ctx.publish(panels(ctx))
 
 
+def _record_load(ctx: ContextProtocol, event: Event) -> None:
+    s, now = ctx.state, ctx.wall_seconds
+    load = s.setdefault("load", {"idle_slot_s": 0, "assigned_slot_s": 0, "jobs": {}})
+    last = s.get("last_search_wall")
+    s["last_search_wall"] = now
+    if last is not None and not s["closing"] and not isinstance(event, Resumed):
+        elapsed = max(0, now - last)
+        load["idle_slot_s"] += _slots(ctx) * elapsed
+        load["assigned_slot_s"] += len(s["exploring"]) * elapsed
+    if isinstance(event, (TaskDone, TaskFailed)) and event.task.name in (
+        "sim",
+        "train",
+        "evaluate",
+        "explorer",
+        "verify_direction",
+    ):
+        t = event.task
+        job = load["jobs"].setdefault(t.name, {"count": 0, "queued_s": 0, "running_s": 0})
+        job["count"] += 1
+        job["running_s"] += event.duration
+        if t.started_at is not None and t.created_at is not None:
+            job["queued_s"] += max(0, t.started_at - t.created_at)
+
+
 class Surrogate(Method):
     protected_path_inputs = ("evaluator_path",)
 
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
         tasks: list[Task] = []
         s = ctx.state
+        if s and not isinstance(event, Started) and s["intel"]["scout"]["status"] == "done":
+            _record_load(ctx, event)
         if isinstance(event, Started):
             _start(ctx)
+        elif isinstance(event, Resumed):
+            s.setdefault("verifying", {})
+            s.setdefault("backlog", [])
         elif isinstance(event, Note):
             if "[finish]" in event.text.lower():
                 s["closing"] = s["closing"] or "user"
@@ -1315,7 +1456,7 @@ class Surrogate(Method):
                 # One correction/retry order for an unusable or failed plan; if that also fails, surface Attention.
                 if planned and not event.task.meta.get("correction"):
                     s["replan"] = True
-                elif not planned or not _busy(s) or not (s["exploring"] or s["evaluating"] or s["queue"]):
+                elif not planned or not _busy(s):
                     _publish(ctx)
                     return [Attention(str(error))]
             if not planned and event.task.name not in _QUIET:

@@ -159,6 +159,7 @@ def new_state(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "attempt_order": [],
         "backlog": [],
         "exploring": [],
+        "verifying": {},
         "training": [],
         "eval_queue": [],
         "evaluating": [],
@@ -310,7 +311,7 @@ def reopen_question_if_unanswered(state: dict[str, Any], qid: str) -> None:
     q = state["questions"].get(qid)
     if not q or q["status"] in ("supported", "falsified"):
         return
-    busy = ("exploring", "training", "evaluating")
+    busy = ("exploring", "verifying", "training", "evaluating")
     if not any(
         state["candidates"].get(c, {}).get("status") in busy and not state["candidates"].get(c, {}).get("pivoted")
         for c in q["candidates"]
@@ -318,20 +319,48 @@ def reopen_question_if_unanswered(state: dict[str, Any], qid: str) -> None:
         q["status"] = "open"
 
 
+def compare_question(state: dict, cid: str) -> None:
+    """A child's score may arrive first. Only compare completed pairs, in lineage order."""
+    rows = state["candidates"]
+    for c in rows.values():
+        if c["id"] != cid and c["parent"] != cid:
+            continue
+        q = state["questions"].get(c["assigned_question_id"])
+        if not q or c["question_outcome"] != "tested" or c["pivoted"]:
+            continue
+        value = c["valid_metric"]
+        parent_value = rows[c["parent"]]["valid_metric"]
+        if not is_finite_num(value) or not is_finite_num(parent_value):
+            continue
+        if is_better(value, parent_value, state["contract"]["primary_direction"]):
+            q.update(status="supported", evidence=f"{c['id']}: valid={value:.6g}")
+        elif q["status"] not in ("supported", "falsified"):
+            q.update(status="open", evidence=f"{c['id']}: valid={value:.6g}，本版未超父代，机制待验证")
+
+
 def validate_proposal(state: dict[str, Any], raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping) or not (
         idea := str(raw.get("idea") or raw.get("hypothesis") or raw.get("title") or "").strip()
     ):
         return None
-    start_mode = norm_start_mode(raw.get("start_mode"), default="reference")
     raw_parent = str(raw.get("parent") or "M000").strip() or "M000"
+    default_mode = "deepen" if raw_parent != "M000" else ("synthesis" if raw.get("sources") else "blank")
+    start_mode = norm_start_mode(raw.get("start_mode"), default=default_mode)
+    if start_mode == "blank" and (raw_parent != "M000" or raw.get("sources")):
+        return None
+    if start_mode == "deepen" and raw_parent == "M000":
+        return None
     if raw_parent != "M000" and not (state["candidates"].get(raw_parent) or {}).get("code_task"):
         return None
     valid_sources: list[str] = []
+    if not isinstance(raw.get("sources", []), list):
+        return None
     for src in raw.get("sources") or ():
         sid = str(src or "").strip()
         is_valid_src = sid == "M000" or bool((state["candidates"].get(sid) or {}).get("code_task"))
-        if sid and sid != raw_parent and sid not in valid_sources and is_valid_src:
+        if not is_valid_src:
+            return None
+        if sid and sid != raw_parent and sid not in valid_sources:
             valid_sources.append(sid)
     par_def = "synthesis" if (start_mode == "synthesis" or valid_sources) else "whitebox"
     paradigm = norm_paradigm(raw.get("paradigm"), default=par_def)
@@ -343,7 +372,6 @@ def validate_proposal(state: dict[str, Any], raw: Any) -> dict[str, Any] | None:
         "sources": valid_sources,
         "question_id": str(raw.get("question_id") or "").strip(),
         "premise": str(raw.get("premise") or "").strip(),
-        "cpu_friendly": bool(raw.get("cpu_friendly", paradigm in ("whitebox", "greybox"))),
         "invalidate_if_falsified": str(raw.get("invalidate_if_falsified") or "").strip(),
     }
 
@@ -359,11 +387,7 @@ def pop_next_backlog(state: dict[str, Any]) -> dict[str, Any] | None:
         and (vp := validate_proposal(state, item)) is not None
     ]
     state["backlog"] = cleaned
-    if not cleaned:
-        return None
-    if state["training"] and any(b.get("cpu_friendly") for b in cleaned):
-        return state["backlog"].pop(next(i for i, b in enumerate(cleaned) if b.get("cpu_friendly")))
-    return state["backlog"].pop(0)
+    return cleaned.pop(0) if cleaned else None
 
 
 def mint_candidate(state: dict[str, Any], proposal: Mapping[str, Any]) -> dict[str, Any]:
@@ -397,6 +421,7 @@ def mint_candidate(state: dict[str, Any], proposal: Mapping[str, Any]) -> dict[s
         status="exploring",
     )
     state["candidates"][cid] = cand
+    cand["parent_task"] = p_cand.get("code_task")
     state["cand_order"].append(cid)
     return cand
 

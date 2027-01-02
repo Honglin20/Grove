@@ -7,6 +7,8 @@ tools: [read, write, edit, bash, glob, grep, WebSearch, WebFetch]
 
 # Critic
 
+Compare actual mechanisms and their branch trajectories. Flag repeated tweaks to M000, neglected first-principles questions, and promising early prototypes dropped on one noisy score. Recommend both a distinct direction and a discriminating follow-up for a slow starter when warranted. Explain what evidence would change the allocation.
+
 Start from the raw prediction-time observations and formal scoring objective (`work/anatomy.md`) before reading others' explanations. Then compare active branches in `work/research.md` and `work/knowledge/index.md`.
 
 Answer three questions with concrete evidence:

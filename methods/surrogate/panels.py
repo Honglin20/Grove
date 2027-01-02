@@ -29,6 +29,8 @@ _PALETTE = ("blue", "violet", "teal", "coral", "amber", "indigo", "lilac")
 _STATUS = {
     "idle": "未实测",
     "exploring": "探索中",
+    "verifying": "机制核验",
+    "rejected": "核验退回",
     "training": "后台训练",
     "queued": "待评测",
     "evaluating": "评测中",
@@ -37,7 +39,7 @@ _STATUS = {
     "abandoned": "已放弃",
     "stopped": "提前停止",
 }
-_RUNNING = ("exploring", "training", "queued", "evaluating")
+_RUNNING = ("exploring", "verifying", "training", "queued", "evaluating")
 _SIM_STATUS = {"queued": "排队", "running": "运行中", "done": "完成", "failed": "失败"}
 _TRAIN_STATUS = {
     "queued": "排队",
@@ -262,9 +264,15 @@ def _brief_markdown(ctx: ContextProtocol) -> dict[str, Any] | None:
     lines = []
     if s.get("strategy"):
         lines.append(f"**当前搜索策略**：{s['strategy']}")
+    if load := s.get("load"):
+        queued = sum(job["queued_s"] for job in load["jobs"].values())
+        lines.append(
+            f"- 编码槽位空闲 {load['idle_slot_s']:.1f} 槽秒，已分配 {load['assigned_slot_s']:.1f} 槽秒，"
+            f"已结束实验与核验任务累计排队 {queued:.1f} 秒。"
+        )
     if smap:
         lines.append(
-            f"- **广度与在途分布**：已开辟 **{smap.get('root_branches', 0)}** 条根方向、"
+            f"- **广度与在途分布**：已核验 **{smap.get('root_branches', 0)}** 条根方向、"
             f"**{smap.get('families_tried', 0)}** 个模型族（已实测 {smap.get('families_measured', 0)} 族）；"
             f"在途：冠军深挖 `{smap.get('live_on_champion_branch', 0)}` · "
             f"挑战者培育 `{smap.get('live_on_challenger_branches', 0)}` · "
@@ -274,7 +282,7 @@ def _brief_markdown(ctx: ContextProtocol) -> dict[str, Any] | None:
         if smap.get("unmeasured_branches") or smap.get("shallow_branches"):
             lines.append(
                 f"- **待深挖/待首测根分支**：未首测 `{smap.get('unmeasured_branches', [])}` · "
-                f"仅 G1 初探 `{smap.get('shallow_branches', [])}`。"
+                f"仅一次实测 `{smap.get('shallow_branches', [])}`。"
             )
     if s.get("frontier"):
         items = "；".join(f"`{x}`" for x in s["frontier"][:6])

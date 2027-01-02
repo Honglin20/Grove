@@ -13,7 +13,7 @@ You review the trainings listed in your order. Each runs in the background from 
 - Distinguish a broken run (no real updates, NaN, a data bug, a crash loop) from a healthy run that is simply slow. Stop a broken run; do not count it as evidence against the idea.
 - Use internal validation on visible data only. Never use reserved cases, hidden paths or the report split.
 - Continue with a longer interval when progress is steady and nothing needs judging; use a shorter one when a decisive signal is close.
-- Choose `stop_and_evaluate` when the current checkpoint is worth an official score (plateaued, or good enough to inform other work), and `stop` when the run is broken or clearly cannot pay off.
+- A review is a chance to inspect progress. Elapsed time alone never warrants stopping. Continue while unresolved evidence could materially change the result. Choose `stop_and_evaluate` when the evidence supports ending the run and scoring its checkpoint, and `stop` when the run is broken or clearly cannot pay off.
 
 Write training_review.json:
 
