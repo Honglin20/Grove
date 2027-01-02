@@ -1,0 +1,15 @@
+method: quest
+run:
+  max_parallel: 6
+  workspace:
+    protected_paths: [evaluate.py, raw_data.py]
+inputs:
+  goal: "从不规则带噪稀疏观测 (obs, mask, noise_std) 恢复完整 32 点物理场，尽可能降低可复现的 NMSE。"
+  evaluator: ["$GROVE_PYTHON", "evaluate.py", "--output-dir", "{output_dir}", "--stage", "{stage}"]
+  evaluator_path: "evaluate.py"
+  primary_metric: "nmse"
+  primary_direction: "min"
+  complexity_metric: "params"
+  latency_metric: "latency_us"
+  max_concurrent_explorers: 4
+  max_candidates: 0

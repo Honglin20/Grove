@@ -92,6 +92,7 @@ class TestWheelCarriesTheMethods:
             "latency_opt",
             "mcts",
             "nas_agent",
+            "quest",
             "simbridge",
             "xai",
         ]
