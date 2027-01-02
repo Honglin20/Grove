@@ -1,0 +1,141 @@
+name: surrogate
+spec: "3.2"
+description: >-
+  为很慢的仿真器寻找快速代理器或离线仿真器：给定原始数据、多 Case、一个或多个算法及其仿真输出，
+  兼顾起始仓库已有基线实现与从零起步两种场景。Agent 从第一性原理出发持续挖掘新机理并多轮迭代，
+  技术路线完全开放（解析推导、降保真/加速离线仿真、排序学习、世界模型、混合建模或跨路融合均可），
+  只看结果：以排序一致性为主（全局优先，兼顾各 Case、最差 Case 与各算法），精度为辅。
+  慢仿真与长训练由后台托管并定时复查、按需早停，不占编码名额。
+when_to_use:
+  - "有慢仿真器源码、原始输入、多个 Case 与一个或多个算法（及动作），以及已跑出的仿真输出"
+  - "起始项目无论已有现成基线实现还是空白起步，都希望跳出既有套路、找到排序高度一致的快速代理器或离线仿真器"
+constraints:
+  - "项目评测器在候选快照根目录运行，把预测写入 $SURROGATE_PREDICTIONS（或 argv 中的 {predictions}）。列为 case、algorithm、可选 split、每个目标的 true_<t> 与 pred_<t>。后台训练过的候选（及其直接继承权重的子代）评测时 $SURROGATE_WEIGHTS 指向训练产物目录。"
+  - "把评测器（及只读仿真器目录）放入 run.workspace.protected_paths（保持可读以便 Agent 了解调用接口，但禁止修改）；把保留集标签和保留 Case 的原始输入同时放入 protected_paths 与 hidden_paths。"
+  - "慢仿真作业写入 {out_dir}；保留 Case（holdout_cases）不得出现在仿真或训练作业中。收尾时仍在运行的仿真作业会被终止，在训训练先收到停止请求并有 closing_grace 的时间保存。"
+recommended_max_parallel: "Explorer 数 + 3（Researcher、Critic、训练复查与开局三个勘察角色共用）。仿真、训练、评测与定时器是脚本任务，不占 Agent 名额。"
+notes: accept
+entry: flow.py:Surrogate
+
+inputs:
+  goal:
+    type: string
+    default: "找到一个快速代理器或离线仿真器，使其输出与慢仿真器的排序尽可能一致（全局优先，各 Case 与各算法也尽量一致），技术路线完全不限，只看最终结果。"
+  data_notes:
+    type: string
+    default: ""
+    description: 原始数据、Case、场景、算法、动作与仿真标签在项目中的位置和含义（自由文本）
+  sim_dir:
+    type: string
+    default: ""
+    description: 慢仿真器代码目录（只读参考、机理推导与补仿真入口）
+  sim_notes:
+    type: string
+    default: ""
+    description: 如何运行仿真器、单 Case 耗时、可用算力、固定随机种子约定等
+  references:
+    type: array
+    default: []
+    description: 可选的论文、代码或资料路径/网址
+  evaluator:
+    type: array
+    default: ["$GROVE_PYTHON", "evaluate.py", "--predictions", "{predictions}"]
+    description: 受保护的项目评测命令，读取保留集、调用候选代理器并写出预测 CSV
+  evaluator_path:
+    type: string
+    default: "evaluate.py"
+    description: 自动保护的项目内评测入口或目录
+  targets:
+    type: array
+    default: ["y"]
+    description: 要拟合的仿真输出名，对应 CSV 的 true_<t> / pred_<t> 列
+  target_better:
+    type: object
+    default: {}
+    description: '各目标越大越好还是越小越好，如 {"loss": "min"}，缺省为 max。只影响 Top-1 与 Regret'
+  unit_keys:
+    type: array
+    default: []
+    description: 评分单元在 (split, case, algorithm) 之外的附加键，如 ["scenario", "action", "seed"]；同一单元的多行（如细粒度时间步）先取均值
+  score_weights:
+    type: object
+    default: {}
+    description: '综合分权重，缺省 {"global_spearman": 0.4, "case_kendall_mean": 0.3, "case_kendall_p10": 0.1, "algo_spearman_min": 0.1, "top1_hit": 0.1}。当某分组在真值中不存在（如单算法单动作无 Case 内对比）时，正权重自动按有效维度归一化'
+  tie_rel:
+    type: number
+    default: 0.0
+    description: 成对排序准确率中忽略的真实差距（相对该 Case 极差的比例）
+  select_split:
+    type: string
+    default: valid
+    description: 用于选冠军的 split
+  report_split:
+    type: string
+    default: test
+    description: 仅用于最终报告的 split；研究期间其分数不出现在 Agent 可读的账本与工单中
+  holdout_cases:
+    type: array
+    default: []
+    description: 保留给正式评测的 Case ID，仿真与训练作业不得涉及
+  measure_baseline:
+    type: boolean
+    default: false
+    description: 是否在启动时立即试评起始快照 M000（若 M000 尚无实现会自动平滑跳过；未开启时若 Scout 探测到 M000 已有可运行基线也会自动补测）
+  max_concurrent_explorers:
+    type: integer
+    default: 4
+    description: 同时编码的 Explorer 数
+  max_concurrent_evals:
+    type: integer
+    default: 1
+    description: 同时进行的正式评测数
+  max_concurrent_sims:
+    type: integer
+    default: 2
+    description: 同时运行的慢仿真作业上限，0 表示方法不设上限（仍受 sim_resources 令牌约束）
+  max_candidates:
+    type: integer
+    default: 0
+    description: 候选总预算，0 不限。用 [finish] 收尾
+  target_score:
+    type: number
+    default: 0.0
+    description: 可选的综合分达标线，0 表示持续摸高
+  eval_timeout:
+    type: string
+    default: "2h"
+  eval_resources:
+    type: object
+    default: {}
+    description: '正式评测租用的资源令牌，如 {"gpu": 1}'
+  sim_timeout:
+    type: string
+    default: "72h"
+  sim_resources:
+    type: object
+    default: {}
+    description: '每个慢仿真作业租用的资源令牌，如 {"sim": 1}'
+  max_concurrent_trainings:
+    type: integer
+    default: 2
+    description: 同时运行的后台训练上限，0 表示方法不设上限（仍受资源令牌约束）
+  train_resources:
+    type: object
+    default: {}
+    description: '后台训练默认租用的资源令牌，如 {"gpu": 1}；Explorer 可在 train_job.json 中另行声明'
+  train_timeout:
+    type: string
+    default: "48h"
+    description: 后台训练的默认超时
+  review_interval:
+    type: string
+    default: "1h"
+    description: 后台训练的默认复查间隔；Explorer 与复查者可按训练情况调整
+  review_cadence:
+    type: integer
+    default: 6
+    description: 每新增多少个正式实测候选自动派一次独立 Critic 审视广度、深度与第一性原理新方向（并行运行、无否决权；0 表示仅按需触发）
+  closing_grace:
+    type: string
+    default: "15m"
+    description: 收尾时等待在训训练保存检查点并退出的时长，之后不再等待
