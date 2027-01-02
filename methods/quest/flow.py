@@ -23,7 +23,7 @@ from grove.api import (
     thaw_json_value,
 )
 
-from . import memory, panels, prompts
+from . import memory, panels, prompts, research
 from . import state as st
 
 
@@ -49,6 +49,10 @@ class Quest(Method):
         return memory.guard_watch_argv(argv, task_name=task_name, meta=meta, work_dir=work_dir)
 
     def on_event(self, ctx: ContextProtocol, event: Event) -> list[Action]:
+        if ctx.state.get("phase") == "search" and not isinstance(event, Started):
+            ctx.state.setdefault("verifying", {})
+            research.record_load(ctx, event, self._open_explorer_slots(ctx))
+            self._check_closing(ctx)
         if isinstance(event, Started):
             actions = self._on_started(ctx)
         elif isinstance(event, Note):
@@ -59,6 +63,7 @@ class Quest(Method):
             actions = self._on_task_event(ctx, event)
         else:
             return []
+        ctx.state["branches"] = research.branches(ctx.state)
         _publish(ctx)
         return actions
 
@@ -118,6 +123,7 @@ class Quest(Method):
             "eval_m000": self._handle_eval_m000,
             "researcher": self._handle_researcher,
             "explore": self._handle_explore,
+            "verify_direction": self._handle_direction,
             "train": self._handle_train,
             "review_tick": self._handle_review_tick,
             "review_train": self._handle_review_train,
@@ -213,6 +219,8 @@ class Quest(Method):
         set_baseline(ctx, "M000", base_m, task_id=m0.get("eval_task"))
         memory.record_candidate_dataset(ctx, "M000")
         s["phase"], s["replan_needed"] = "search", True
+        s.setdefault("verifying", {})
+        s["last_search_wall"] = ctx.wall_seconds
         ctx.headline(f"基线 M000 已锁定 ({pm}={m0['valid_metric']:.6g})，进入多范式探索")
         return self._pump(ctx)
 
@@ -221,6 +229,7 @@ class Quest(Method):
     def _has_inflight_search(self, s: Mapping[str, Any]) -> bool:
         return bool(
             s["exploring"]
+            or s["verifying"]
             or s["training"]
             or s["evaluating"]
             or s["planning"]
@@ -236,29 +245,37 @@ class Quest(Method):
 
     def _handle_researcher(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action]:
         s = ctx.state
-        s["planning"], s["replan_needed"] = False, False
+        s["planning"] = False
+        if s["closing"]:
+            return self._pump(ctx)
         raw_dec = ev.json("decision.json", default={}) if isinstance(ev, TaskDone) else {}
         dec = raw_dec if isinstance(raw_dec, Mapping) else {}
         for nq in dec.get("new_questions") or ():
             st.register_question(s, nq)
         if rev_q := str(dec.get("review") or "").strip():
             s["critic_requests"].append(rev_q)
-        v_props = [vp for r in (dec.get("proposals") or ()) if (vp := st.validate_proposal(s, r)) is not None]
-        v_back = [vb for r in (dec.get("backlog") or ()) if (vb := st.validate_proposal(s, r)) is not None]
+        v_props = self._proposals(s, dec.get("proposals"))
+        v_back = self._proposals(s, dec.get("backlog"))
         dispatched: list[Task] = []
-        if not s["closing"]:
-            slots = self._open_explorer_slots(ctx)
-            for prop in v_props[:slots]:
-                cand = st.mint_candidate(s, prop)
-                s["exploring"].append(cand["id"])
-                dispatched.append(prompts.make_explore_task(ctx, cand))
-            s["backlog"] = [*v_props[slots:], *v_back][:2]
-        if not dispatched and not rev_q and not self._has_inflight_search(s) and not s["closing"]:
+        slots = self._open_explorer_slots(ctx)
+        for prop in v_props[:slots]:
+            cand = st.mint_candidate(s, prop)
+            s["exploring"].append(cand["id"])
+            dispatched.append(prompts.make_explore_task(ctx, cand))
+        s["backlog"] = [*v_props[slots:], *v_back][:2]
+        if not dispatched and not rev_q and not s["backlog"]:
+            if self._has_inflight_search(s) and (
+                s["replan_needed"] or s["empty_plan_streak"] or self._waiting_for(s, dec.get("wait_for"))
+            ):
+                s["empty_plan_streak"] = 0
+                return self._pump(ctx)
             s["empty_plan_streak"] = int(s["empty_plan_streak"]) + 1
             if s["empty_plan_streak"] == 1:
                 s["planning"] = True
                 hint = (
-                    str(ev.error) if isinstance(ev, TaskFailed) else "上一轮未提供有效 proposals（请核对 parent 快照）"
+                    str(ev.error)
+                    if isinstance(ev, TaskFailed)
+                    else "请独立开题或注明 wait_for。blank 仅用 M000，不含 sources。其他来源须已核验。"
                 )
                 return [
                     prompts.make_researcher_task(
@@ -268,6 +285,16 @@ class Quest(Method):
             return [Attention("Researcher 连续两次在空闲状态下未给出可执行探索提案，已暂停等待指引。")]
         s["empty_plan_streak"] = 0
         return self._pump(ctx, extra=dispatched)
+
+    @staticmethod
+    def _waiting_for(s: dict, key: Any) -> bool:
+        return isinstance(key, str) and any(
+            key in s[group] for group in ("exploring", "verifying", "training", "evaluating")
+        )
+
+    @staticmethod
+    def _proposals(s: dict, items: Any) -> list[dict]:
+        return [p for item in items if (p := st.validate_proposal(s, item))] if isinstance(items, list) else []
 
     def _handle_explore(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action]:
         s = ctx.state
@@ -286,29 +313,60 @@ class Quest(Method):
         raw_ho = ev.json("handoff.json", default=None)
         def_ho = {"mode": "disproved" if "[abandon]" in ev.summary.lower() else "evaluate"}
         ho = raw_ho if isinstance(raw_ho, Mapping) else def_ho
-        mode = st.apply_handoff_meta(s, cand, ho, ev.summary, on_knowledge=memory.merge_knowledge)
-        if mode == "disproved":
-            cand["status"] = "disproved"
+        if ho.get("mode") == "disproved" or "[abandon]" in ev.summary.lower():
+            st.apply_handoff_meta(s, cand, ho, ev.summary, on_knowledge=memory.merge_knowledge)
+            reason = ho.get("reason")
+            disproved = (
+                ho.get("mode") == "disproved"
+                and cand["question_outcome"] == "tested"
+                and isinstance(reason, str)
+                and bool(reason.strip())
+            )
+            cand["status"] = "disproved" if disproved else "abandoned"
             if (
                 (q := s["questions"].get(cand["assigned_question_id"]))
                 and not cand["pivoted"]
                 and q["status"] != "supported"
+                and disproved
             ):
-                q.update(status="falsified", evidence=cand["summary"] or cand["hypothesis"])
-            memory.record_candidate_dataset(ctx, cid, outcome="disproved")
+                q.update(status="falsified", evidence=reason)
+            else:
+                st.reopen_question_if_unanswered(s, cand["assigned_question_id"])
+            memory.record_candidate_dataset(ctx, cid, outcome=cand["status"])
             return self._pump(ctx)
-        if ev.commit is None:
+        if ev.commit is None or not research.has_experiment(s, cand, ev, ho):
             cand.update(status="failed", error="Explorer 未产生代码提交快照", question_outcome="infra_blocked")
             st.reopen_question_if_unanswered(s, cand["assigned_question_id"])
             return self._pump(ctx)
         if viol := memory.check_commit_integrity(
             ev.commit, s["contract"], ctx.inputs, worktree_hint=ctx.paths.project_dir
         ):
-            cand.update(status="failed", code_task=None, sha=None, error=f"Guard violation: {viol}")
+            cand.update(status="failed", error=f"Guard violation: {viol}")
             ctx.log(f"[guard_violation] {cid}: {viol}")
             memory.add_journal(s, s["phase"], "guard_violation", f"{cid}: {viol}")
+            st.reopen_question_if_unanswered(s, cand["assigned_question_id"])
             return self._pump(ctx)
-        cand.update(code_task=ev.task.id, sha=ev.commit.head_commit)
+        cand["summary"] = ev.summary[:500]
+        return self._pump(ctx, extra=[research.review(ctx, cand, ev, dict(ho))])
+
+    def _handle_direction(self, ctx: ContextProtocol, ev: TaskDone | TaskFailed) -> list[Action]:
+        s = ctx.state
+        cid = ev.task.meta["cand"]
+        pending = s["verifying"].get(cid)
+        if not pending or pending["sha"] != ev.task.meta.get("sha"):
+            return []
+        del s["verifying"][cid]
+        cand = s["candidates"][cid]
+        s["replan_needed"] = True
+        if reason := research.verdict(s, cand, ev, training_only=pending.get("training_only", False)):
+            # A rejected repair must not destroy the previously approved snapshot.
+            cand.update(status="rejected", error=reason, rejected_by=ev.task.id)
+            st.reopen_question_if_unanswered(s, cand["assigned_question_id"])
+            memory.add_journal(s, s["phase"], "rejected", f"{cid}: {reason}")
+            return self._pump(ctx)
+        cand.update(code_task=pending["task"], sha=pending["sha"], verifier_task=ev.task.id, error="")
+        ho = pending["handoff"]
+        mode = st.apply_handoff_meta(s, cand, ho, cand["summary"], on_knowledge=memory.merge_knowledge)
         return self._enqueue_train(ctx, cand, ho) if mode == "train" else self._enqueue_eval(ctx, cand, ho)
 
     def _enqueue_train(self, ctx: ContextProtocol, cand: dict[str, Any], ho: Mapping[str, Any]) -> list[Action]:
@@ -318,6 +376,7 @@ class Quest(Method):
             cand.update(
                 status="failed", error="handoff.json mode='train' 缺少非空 train_cmd", question_outcome="infra_blocked"
             )
+            st.reopen_question_if_unanswered(s, cand["assigned_question_id"])
             return self._pump(ctx)
         att_dir = ctx.paths.work_dir / "attempts" / f"A{len(s['attempt_order']) + 1:03d}"
         att_dir.mkdir(parents=True, exist_ok=True)
@@ -354,7 +413,7 @@ class Quest(Method):
 
     def _maybe_arm_tick(self, ctx: ContextProtocol) -> list[Task]:
         s = ctx.state
-        if not s["training"] or s["tick_active"] or s["reviewing_train"] or s["closing"]:
+        if not s["training"] or s["tick_active"] or s["reviewing_train"]:
             return []
         now, iv = float(ctx.wall_seconds), max(1.0, float(ctx.inputs.get("review_interval_seconds") or 180))
         due = min(
@@ -366,7 +425,7 @@ class Quest(Method):
     def _handle_review_tick(self, ctx: ContextProtocol, _ev: TaskDone | TaskFailed) -> list[Action]:
         s = ctx.state
         s["tick_active"] = False
-        if s["phase"] != "search" or s["closing"] or not s["training"]:
+        if s["phase"] != "search" or not s["training"]:
             return self._pump(ctx) if s["phase"] == "search" else []
         memory.refresh_attempt_readings(s)
         now = float(ctx.wall_seconds)
@@ -448,6 +507,7 @@ class Quest(Method):
         cand = s["candidates"].get(cid)
         if aid in s["training"]:
             s["training"].remove(aid)
+            s["replan_needed"] = True
         if att:
             att["task_id"], att["weights"] = ev.task.id, memory.scan_weights(Path(att["attempt_dir"]))
             if cand:
@@ -466,6 +526,7 @@ class Quest(Method):
                     status="early_stopped", summary=(att["reason"] if att and att["reason"] else "后台训练定向早停")
                 )
                 memory.record_candidate_dataset(ctx, cid, outcome="early_stopped")
+                st.reopen_question_if_unanswered(s, cand["assigned_question_id"])
             s["replan_needed"] = True
             return self._pump(ctx, extra=self._maybe_arm_tick(ctx))
         if isinstance(ev, TaskDone):
@@ -497,6 +558,7 @@ class Quest(Method):
                 att.update(status="failed", reason=msg)
             if cand:
                 cand.update(status="failed", error=msg, question_outcome="infra_blocked")
+                st.reopen_question_if_unanswered(s, cand["assigned_question_id"])
             s["replan_needed"] = True
             return self._pump(ctx, extra=self._maybe_arm_tick(ctx))
         if att:
@@ -534,18 +596,7 @@ class Quest(Method):
             cand["question_outcome"] = "tested"
         if st.update_after_eval(s, cid, p_val, c_val, l_val, aux):
             ctx.headline(f"新最佳候选 {cid} [{cand['paradigm']}]: {s['contract']['primary_metric']}={p_val:.6g}")
-        if (
-            (q := s["questions"].get(cand["assigned_question_id"]))
-            and cand["question_outcome"] == "tested"
-            and not cand["pivoted"]
-        ):
-            ref_v = (s["candidates"].get(cand["parent"] or "M000") or s["candidates"]["M000"]).get("valid_metric")
-            q["status"] = (
-                "supported"
-                if st.is_better(p_val, ref_v, s["contract"]["primary_direction"])
-                else ("supported" if q["status"] == "supported" else "falsified")
-            )
-            q["evidence"] = f"{cid}: valid={p_val:.6g}"
+        st.compare_question(s, cid)
         memory.record_candidate_dataset(ctx, cid)
         if st.target_reached(p_val, s["contract"]["target"], s["contract"]["primary_direction"]):
             memory.add_journal(s, s["phase"], "milestone_target", f"{cid} reached {p_val:.6g}")
@@ -562,6 +613,7 @@ class Quest(Method):
             or bool(s["critic_requests"])
         )
         extra: list[Task] = []
+        self._check_closing(ctx)
         if want_c and not s["critic_active"] and not s["closing"]:
             s["critic_active"], s["critic_last_eval_count"] = True, eval_cnt
             extra.append(prompts.make_critic_task(ctx))
@@ -597,18 +649,23 @@ class Quest(Method):
 
     # --- Pump, Confirm & Report ---
 
-    def _pump(self, ctx: ContextProtocol, *, extra: Sequence[Task] = ()) -> list[Action]:
+    def _check_closing(self, ctx: ContextProtocol) -> None:
         s = ctx.state
         soft_wt = int(ctx.inputs.get("soft_walltime_seconds") or 0)
         if soft_wt > 0 and float(ctx.wall_seconds) >= float(soft_wt) and s["closing"] is None:
             s["closing"] = "walltime"
         max_c = max(0, int(ctx.inputs.get("max_candidates") or 0))
-        cand_idle = not (s["exploring"] or s["training"] or s["evaluating"])
+        cand_idle = not (s["exploring"] or s["verifying"] or s["training"] or s["evaluating"])
         if max_c > 0 and (len(s["cand_order"]) - 1) >= max_c and cand_idle and s["closing"] is None:
             s["closing"] = "budget"
+
+    def _pump(self, ctx: ContextProtocol, *, extra: Sequence[Task] = ()) -> list[Action]:
+        s = ctx.state
+        self._check_closing(ctx)
         if s["closing"] is not None:
-            if keep := [t for t in extra if t.name in ("eval", "train")]:
-                return keep
+            # Never discard a task whose in-flight state has already been registered.
+            if jobs := [*extra, *self._maybe_arm_tick(ctx)]:
+                return jobs
             return [] if self._has_inflight_search(s) else self._enter_confirm_phase(ctx)
 
         tasks: list[Task] = list(extra)
@@ -620,9 +677,8 @@ class Quest(Method):
             s["critic_active"] = True
             tasks.append(prompts.make_critic_task(ctx))
         rem_slots = self._open_explorer_slots(ctx)
-        budget_ok = max_c == 0 or (len(s["cand_order"]) - 1) < max_c
-        if not s["planning"] and budget_ok and rem_slots > 0 and s["replan_needed"] and not s["evaluating"]:
-            s["planning"] = True
+        if not s["planning"] and rem_slots > 0 and (s["replan_needed"] or not self._has_inflight_search(s)):
+            s["planning"], s["replan_needed"] = True, False
             tasks.append(prompts.make_researcher_task(ctx, open_slots=rem_slots))
         if not any(t.name == "review_tick" for t in tasks):
             tasks.extend(self._maybe_arm_tick(ctx))

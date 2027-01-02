@@ -9,10 +9,13 @@ from typing import Any
 
 from grove.api import ContextProtocol, Task
 
+from .research import planning_context
+
 _SHARED_PRINCIPLE = (
     "从第一性原理出发，用原始输入和原评价方式尽可能提高主指标。挑战原项目和当前最优解的共同假设。"
     "方法不限，工程可以重建。鼓励主动搜索网络。追问为什么有效、哪里会失效，用能区分不同解释的证据改变下一步。"
-    "主线只排主指标，不要因推理耗时或复杂度自我设限。"
+    "主线只排主指标。按目标和证据自主决定研究范围与投入。初步信号用于选路，关键结论要做足验证。"
+    "耗时和复杂度本身不构成放弃或缩减实验的理由。独立工作可以并行。"
 )
 
 
@@ -128,14 +131,11 @@ def researcher_brief(ctx: ContextProtocol, *, open_slots: int, correction: str =
             f"**当前最佳**: `{b_id}` (`{b_val}`)"
         ),
         f"- **活跃后台训练**: `{len(s['training'])}` {s['training']}",
+        f"- **方向复盘**: {planning_context(s)}",
+        f"- **在途评测**: {s['evaluating']}。先安排不依赖未完成结果的实验，尽量准备可立即补位的候补。",
         f"- **共享记忆**: 态势 `{work / 'research.md'}` ｜ 训练 `{work / 'training.md'}` ｜ "
         f"知识 `{work / 'knowledge' / 'index.md'}` ｜ 资源 `{work / 'RESOURCES.md'}`",
     ]
-    if s["training"]:
-        lines.append(
-            "- **资源调度提醒**: 当前后台已有活跃长训占用训练资源；请优先穿插 `cpu_friendly: true` 的第一性原理推导、"
-            "残差/数据探针、白盒/灰盒机制验证或工程准备，避免所有槽位排队等卡。"
-        )
     if open_qs:
         lines.extend(["", "## 待验证/进行中的前提问题", *[f"- {q}" for q in open_qs[:10]]])
     if s["reviews"]:
@@ -153,10 +153,12 @@ def researcher_brief(ctx: ContextProtocol, *, open_slots: int, correction: str =
                 "- `proposals`：不超过可用槽位数的提案列表，每项含 "
                 '`{"idea": "...", "paradigm": "whitebox|greybox|blackbox|synthesis", '
                 '"start_mode": "blank|reference|deepen|synthesis", "parent": "M000|Cxxx", "sources": [], '
-                '"question_id": "Qxx", "premise": "...", "cpu_friendly": true}`'
-                "（非 `M000` 的 `parent`/`sources` 须已提交代码）。"
+                '"question_id": "Qxx", "premise": "..."}`'
+                "（blank 仅从 M000 开始，不带 sources。非 M000 来源须已有核验通过的 code_task）。"
             ),
-            '- `backlog`：可选 1–2 项就绪候补提案（可附 `"invalidate_if_falsified": "Qxx"`），供槽位释放时立即补位。',
+            "- `backlog` 可选 1–2 项就绪候补。结合预期研究价值和实际资源安排优先级，空位按所列顺序补齐。"
+            '可附 `"invalidate_if_falsified": "Qxx"`。',
+            "- 仅在所有实验都依赖某项在途工作时交空计划，用 `wait_for` 指定候选或训练 ID。",
             '- `new_questions`：可选新增待挑战前提 `[{"paradigm": "...", "premise": "...", "question": "..."}]`。',
             '- `review`：可选字符串，需要独立 Critic 审视某个盲点时填写具体问题，否则留空 `""`。',
         ]
@@ -174,6 +176,7 @@ def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_erro
         "",
         f"> {_SHARED_PRINCIPLE}",
         "> 你可以自己选方向。工单里的假设可以推翻，发现更有价值的问题就直接转向，留下依据。",
+        "> M000 只作对照。说明替代的核心机制和区分实验。已核验机制可多轮细化，每次写清瓶颈和预期信号。",
         "",
         f"- **研究目标**: {ctx.inputs.get('goal')}",
         f"- **主指标**: `{contract['primary_metric']}`（方向 `{contract['primary_direction']}`）",
@@ -239,13 +242,13 @@ def explorer_brief(ctx: ContextProtocol, cand: Mapping[str, Any], *, repair_erro
                 "严禁提交 >25 MB 二进制权重进 Git。"
             ),
             (
-                '- 若需长训：先冒烟验证数据与梯度正常，再在 `handoff.json` 设 `"mode": "train"`，'
+                '- 需要长时间计算才能得到可评测产物时，在 `handoff.json` 设 `"mode": "train"`，'
                 '给出 `"train_cmd": ["$GROVE_PYTHON", ...]`（支持 `{attempt_dir}` 与 `QUEST_ATTEMPT_DIR`）、'
                 '`"expected_signal"`、`"review_after_seconds"`、`"expected_weights"`。'
             ),
             (
                 '- 若可直接正式评测：设 `"mode": "evaluate"`（外部权重目录填 `"artifact_dir"`）；'
-                '若已直接证伪：设 `"mode": "disproved"`。'
+                '若有明确反例：设 `"mode": "disproved"`，用 reason 记录反例。单次落后或工程故障不足以证伪。'
             ),
             '- 若途中主动转向：设 `"pivoted": true`、`"question_outcome": "pivoted_before_test"` 与 `"pivot_reason"`。',
             '- 同时交付 `research.md` 记录改动、观测与可迁移发现（同步填入 `handoff.json` 的 `"findings"`）。',
@@ -263,8 +266,8 @@ def review_train_brief(ctx: ContextProtocol, due_attempts: Sequence[Mapping[str,
     lines = [
         "# 后台训练集中复查 · Explorer (`review_train`)",
         "",
-        "> 继续算下去，什么证据可能改变结论？结合可比阶段、实现是否正确和剩余投入，"
-        "决定继续、调整或结束本次尝试。不要用启动失败否定研究方向。记录判断依据和下一步。",
+        "> 继续算下去，什么证据可能改变结论？结合当前阶段、实现是否正确和可比信号作判断。"
+        "复查时间不是截止时间。关键证据尚未出现时，先检查进展。不要用启动失败否定研究方向。",
         "",
         f"- **主指标**: `{pm}` (`{p_dir}`) ｜ **M000**: `{m0_val}` ｜ **最佳**: `{b_id}` (`{b_val}`)",
         (
@@ -278,7 +281,7 @@ def review_train_brief(ctx: ContextProtocol, due_attempts: Sequence[Mapping[str,
         cid = str(att.get("cand") or "")
         cand = s["candidates"].get(cid) or {}
         ad, sw = att.get("attempt_dir"), float(att.get("started_wall") or 0.0)
-        exp_sig = att.get("expected_signal") or "有效训练步推进"
+        exp_sig = att.get("expected_signal") or "与当前研究阶段相符的进展"
         last_rd = att.get("last_reading") or "待读日志"
         lines.extend(
             [
@@ -320,6 +323,7 @@ def critic_brief(ctx: ContextProtocol) -> str:
         "",
         f"- **研究目标**: {ctx.inputs.get('goal')}",
         f"- **原始事实文档（先读此文独立思考）**: `{work / 'anatomy.md'}`",
+        planning_context(s),
         f"- **路线与假设台账**: `{work / 'research.md'}` ｜ **跨路发现索引**: `{work / 'knowledge' / 'index.md'}`",
     ]
     if s["critic_requests"]:

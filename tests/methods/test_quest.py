@@ -49,7 +49,8 @@ def _load_quest():
 class QuestHarness:
     """Deterministic unit-level driver validating ledger persistence and PanelValidator on every event."""
 
-    def __init__(self, work_dir: Path, **overrides: Any) -> None:
+    def __init__(self, work_dir: Path, *, approve: bool = False, **overrides: Any) -> None:
+        self.approve = approve
         self.plugin = _load_quest()
         self.seq = 0
         self.wall = 0.0
@@ -167,7 +168,7 @@ class QuestHarness:
         )
         if failed:
             return self.send(TaskFailed(view, TaskError("exit", "simulated failure"), duration=advance_seconds))
-        return self.send(
+        actions = self.send(
             TaskDone(
                 view,
                 summary=summary,
@@ -176,6 +177,24 @@ class QuestHarness:
                 commit=commit,
             )
         )
+        if self.approve and task.name == "explore":
+            for review in list(actions):
+                if review.name == "verify_direction":
+                    actions.remove(review)
+                    cid = review.meta["cand"]
+                    actions.extend(
+                        self.complete(
+                            review,
+                            deliverables={
+                                "direction.json": {
+                                    "decision": "new",
+                                    "mechanism": cid,
+                                    "evidence": "model.py changes the estimator",
+                                }
+                            },
+                        )
+                    )
+        return actions
 
     def bootstrap(self, *, m000_nmse: float = 0.28, m000_params: float = 2112.0, m000_lat: float = 250.0) -> Task:
         (scout,) = self.initial_actions
@@ -288,7 +307,7 @@ def test_bootstrap_verifier_rejection_repairs_scout_and_bad_m000_pauses(tmp_path
 
 
 def test_blank_start_free_pivot_knowledge_borrowing_and_slow_champion_ranking(tmp_path: Path) -> None:
-    h = QuestHarness(tmp_path, max_concurrent_explorers=2)
+    h = QuestHarness(tmp_path, approve=True, max_concurrent_explorers=2)
     researcher = h.bootstrap(m000_nmse=0.28, m000_params=2112.0, m000_lat=250.0)
 
     # Researcher dispatches 1 blank-start whitebox + 1 blackbox, plus 1 cpu_friendly ready backlog item
@@ -381,7 +400,7 @@ def test_blank_start_free_pivot_knowledge_borrowing_and_slow_champion_ranking(tm
         },
     )
     eval_c2 = next(a for a in c2_actions if a.name == "eval")
-    assert not any(a.role == "researcher" for a in c2_actions), "Do not wake Researcher while short eval is mid-flight"
+    plan_task = next(a for a in c2_actions if a.role == "researcher")
     after_c2 = h.complete(eval_c2, output_json={"nmse": 0.032, "params": 1057.0, "latency_us": 1800.0})
 
     # Slow inference (1800 us > M000's 250 us) never disqualifies C002 from main-line champion
@@ -390,7 +409,7 @@ def test_blank_start_free_pivot_knowledge_borrowing_and_slow_champion_ranking(tm
     assert {"C001", "C002"} <= set(h.ctx.state["front_complexity"])
     assert {"C001", "C002"} <= set(h.ctx.state["front_latency"])
     # No Generation Barrier: Researcher launches right when C002's slot frees & evaluates, even while exp3 is running!
-    plan_task = next(a for a in after_c2 if a.role == "researcher")
+    assert not any(a.role == "researcher" for a in after_c2), "One planning request at a time"
 
     # Finish exp3 as disproved counterexample, then fuse C001 + C002 via Researcher
     h.complete(
@@ -401,7 +420,7 @@ def test_blank_start_free_pivot_knowledge_borrowing_and_slow_champion_ranking(tm
         },
         summary="[abandon] counterexample recorded",
     )
-    (exp4,) = h.complete(
+    exp4 = h.complete(
         plan_task,
         deliverables={
             "decision.json": {
@@ -416,7 +435,7 @@ def test_blank_start_free_pivot_knowledge_borrowing_and_slow_champion_ranking(tm
                 ]
             }
         },
-    )
+    )[0]
     assert exp4.workdir["from"] == f"task:{h.ctx.state['candidates']['C001']['code_task']}"
     assert set(exp4.workdir["parents"]) == {
         h.ctx.state["candidates"]["C001"]["code_task"],
@@ -477,7 +496,7 @@ def test_evaluator_tampering_and_hidden_test_watch_guard(tmp_path: Path) -> None
 
 
 def test_single_slot_async_training_early_stop_and_sha256_weight_traceability(tmp_path: Path) -> None:
-    h = QuestHarness(tmp_path, max_concurrent_explorers=1, review_interval_seconds=30)
+    h = QuestHarness(tmp_path, approve=True, max_concurrent_explorers=1, review_interval_seconds=30)
     researcher = h.bootstrap()
 
     # Single Explorer slot: C001 hands off long background training -> slot frees IMMEDIATELY for C002!
@@ -510,6 +529,7 @@ def test_single_slot_async_training_early_stop_and_sha256_weight_traceability(tm
     )
     train_task = next(a for a in actions_after_handoff if a.name == "train")
     tick_task = next(a for a in actions_after_handoff if a.name == "review_tick")
+    assert train_task.timeout_seconds is None
     aid = train_task.meta["attempt"]
     attempt_dir = Path(h.ctx.state["attempts"][aid]["attempt_dir"])
 
@@ -808,6 +828,14 @@ def predict(obs: Sequence[float], mask: Sequence[float], noise_std: float) -> li
                 (tdir / "anatomy.md").write_text("# 原始输入与评分边界\n", encoding="utf-8")
                 engine.complete_task(run_id, tid, disp_num, status="ok", summary="完成双起点抽离与评分绑定")
 
+            elif tname == "verify_direction":
+                cid = item["title"].split()[-1]
+                (tdir / "direction.json").write_text(
+                    json.dumps({"decision": "new", "mechanism": cid, "evidence": "mechanism checked against M000"}),
+                    encoding="utf-8",
+                )
+                engine.complete_task(run_id, tid, disp_num, status="ok", summary="direction approved")
+
             elif role == "verifier":
                 (tdir / "verification.json").write_text(
                     json.dumps({"ok": True, "parity_ok": True, "blank_independent": True}),
@@ -841,6 +869,15 @@ def predict(obs: Sequence[float], mask: Sequence[float], noise_std: float) -> li
                             },
                         ]
                     }
+                elif not all(
+                    row.get("code_task")
+                    for row in json.loads(
+                        (repo / ".grove" / "runs" / run_id / "work" / "ledger.json").read_text(encoding="utf-8")
+                    )["candidates"].values()
+                    if row["id"] in ("C001", "C002")
+                ):
+                    decision = {"proposals": []}
+                    researcher_round -= 1
                 elif researcher_round == 2:
                     decision = {
                         "proposals": [
@@ -893,6 +930,13 @@ def predict(obs: Sequence[float], mask: Sequence[float], noise_std: float) -> li
                     (tdir / "research.md").write_text("# C001 白盒推导与残差分析\n", encoding="utf-8")
                     engine.complete_task(run_id, tid, disp_num, status="ok", summary="C001 白盒闭式解完成")
                 elif "C002" in title:
+                    trainer = wt_dir / "train.py"
+                    trainer.write_text(
+                        trainer.read_text(encoding="utf-8").replace(
+                            "math.exp(-((i - j) ** 2) / 18.0)", "1.0 / (1.0 + abs(i - j))"
+                        ),
+                        encoding="utf-8",
+                    )
                     (tdir / "handoff.json").write_text(
                         json.dumps(
                             {
@@ -980,7 +1024,7 @@ def predict(obs: Sequence[float], mask: Sequence[float], noise_std: float) -> li
 def test_diagnose_repair_missing_weight_and_idle_pause_recovery(tmp_path: Path) -> None:
     """Verify diagnose->Explorer repair loop, zero-exit missing-weight detection, empty-plan Attention + Resumed,
     and max_candidates soft-budget closing."""
-    h = QuestHarness(tmp_path, max_concurrent_explorers=1, max_candidates=1, max_repair=2)
+    h = QuestHarness(tmp_path, approve=True, max_concurrent_explorers=1, max_candidates=1, max_repair=2)
     researcher = h.bootstrap()
 
     # Consecutive empty Researcher proposals when idle: 1st retries with correction, 2nd pauses via Attention
@@ -1046,3 +1090,204 @@ def test_diagnose_repair_missing_weight_and_idle_pause_recovery(tmp_path: Path) 
     assert h.ctx.state["closing"] == "budget"
     assert h.ctx.state["phase"] == "confirm"
     assert any(a.name == "eval_confirm" for a in closing_actions)
+
+
+def _decision(h, task, **payload):
+    return h.complete(task, deliverables={"decision.json": payload})
+
+
+def _audit(h, task, decision="new", mechanism="sparse inverse"):
+    return h.complete(
+        task,
+        deliverables={
+            "direction.json": {
+                "decision": decision,
+                "mechanism": mechanism,
+                "evidence": "model.py:15 changed the inverse problem",
+            }
+        },
+    )
+
+
+def test_budget_closes_after_actual_tasks_without_phantom_critic(tmp_path):
+    h = QuestHarness(tmp_path, max_candidates=1)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse"}])
+    (review,) = h.complete(exp)
+    assert review.name == "verify_direction"
+    assert not h.ctx.state["candidates"]["C001"]["code_task"]
+    assert h.send(Resumed(2)) == []
+    (evaluation,) = _audit(h, review)
+    assert evaluation.name == "eval"
+    (confirm,) = h.complete(evaluation, output_json={"nmse": 0.1})
+    assert confirm.name == "eval_confirm" and not h.ctx.state["critic_active"]
+    (winner,) = h.complete(confirm, output_json={"nmse": 0.28})
+    (report,) = h.complete(winner, output_json={"nmse": 0.11})
+    (end,) = h.complete(report)
+    assert isinstance(end, Finish) and end.task_id == h.ctx.state["candidates"]["C001"]["code_task"]
+
+
+def test_walltime_crosses_during_planning_no_unsent_explorer(tmp_path):
+    h = QuestHarness(tmp_path, soft_walltime_seconds=18)
+    plan = h.bootstrap()
+    (confirm,) = _decision(h, plan, proposals=[{"idea": "too late"}], review="also too late")
+    assert confirm.name == "eval_confirm"
+    assert not h.ctx.state["exploring"] and not h.ctx.state["critic_active"]
+    assert h.ctx.state["cand_order"] == ["M000"]
+
+
+def test_inflight_training_respects_researcher_backlog_priority(tmp_path):
+    h = QuestHarness(tmp_path, max_concurrent_explorers=1, max_candidates=2)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse"}])
+    ho = {"mode": "train", "train_cmd": ["solve"]}
+    verify, early = h.complete(exp, deliverables={"handoff.json": ho})
+    _audit(h, verify)
+    (plan,) = _decision(h, early)
+    (last,) = _decision(
+        h,
+        plan,
+        backlog=[
+            {"idea": "decisive experiment", "cpu_friendly": False},
+            {"idea": "quick probe", "cpu_friendly": True},
+        ],
+    )
+    assert h.ctx.state["training"] == ["A001"]
+    assert last.name == "explore" and h.ctx.state["candidates"]["C002"]["title"] == "decisive experiment"
+
+
+def test_slow_starter_retains_question_and_can_deepen_during_slow_eval(tmp_path):
+    h = QuestHarness(tmp_path, max_concurrent_explorers=1)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse", "question_id": "Q01"}])
+    assert "start_mode: blank" in exp.brief
+    verify, plan = h.complete(exp)
+    assert verify.name == "verify_direction" and plan.name == "researcher"
+    (ev,) = _audit(h, verify)
+    # The first evaluation still runs and no backlog exists. A separate candidate must start now.
+    assert ev.timeout_seconds is None
+    (other,) = _decision(h, plan, proposals=[{"idea": "other"}])
+    assert h.ctx.state["evaluating"] == ["C001"] and other.name == "explore"
+    (critic,) = h.complete(ev, output_json={"nmse": 0.29})
+    assert h.ctx.state["questions"]["Q01"]["status"] == "open"
+    h.complete(critic)
+    (next_plan,) = h.complete(other, summary="[abandon] infrastructure failure")
+    assert "Q01" in next_plan.brief and "C001" in next_plan.brief
+    (child,) = _decision(
+        h,
+        next_plan,
+        backlog=[{"parent": "C001", "idea": "calibration", "invalidate_if_falsified": "Q01", "question_id": "Q01"}],
+    )
+    assert child.name == "explore" and child.workdir["from"] == "task:" + h.ctx.state["candidates"]["C001"]["code_task"]
+    verify2, plan2 = h.complete(child)
+    (ev2,) = _audit(h, verify2, "deepen")
+    h.complete(ev2, output_json={"nmse": 0.24})
+    assert h.ctx.state["best"]["id"] == "C003"
+    assert h.ctx.state["branches"]["C001"]["depth"] == 2
+    assert h.ctx.state["questions"]["Q01"]["status"] == "supported"
+    assert h.ctx.state["load"]["assigned_slot_s"] > 0
+    assert h.ctx.state["load"]["jobs"]["eval"]["count"] == 2
+    (correction,) = _decision(h, plan2, proposals=[{"idea": "false blank", "start_mode": "blank", "parent": "C001"}])
+    assert correction.name == "researcher" and not h.ctx.state["exploring"]
+
+
+@pytest.mark.parametrize("decision", ["reject", "deepen", "invalid", "failed"])
+def test_unverified_root_cannot_train_or_become_parent(tmp_path, decision):
+    h = QuestHarness(tmp_path, max_candidates=1)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "change baseline threshold"}])
+    (verify,) = h.complete(exp, deliverables={"handoff.json": {"mode": "train", "train_cmd": ["train"]}})
+    outcome = h.complete(verify, failed=True) if decision == "failed" else _audit(h, verify, decision)
+    assert [x.name for x in outcome] == ["eval_confirm"]
+    row = h.ctx.state["candidates"]["C001"]
+    assert row["status"] == "rejected" and not row["code_task"] and not h.ctx.state["branches"]
+    assert not h.ctx.state["training"] and not h.ctx.state["verifying"]
+
+
+def test_duplicate_in_parallel_and_explicit_counterexample(tmp_path):
+    h = QuestHarness(tmp_path, max_concurrent_explorers=3)
+    a, b, c = _decision(
+        h,
+        h.bootstrap(),
+        proposals=[{"idea": "inverse"}, {"idea": "inverse renamed"}, {"idea": "counterexample", "question_id": "Q01"}],
+    )
+    verify_a, plan = h.complete(a)
+    (verify_b,) = h.complete(b)
+    h.complete(c, deliverables={"handoff.json": {"mode": "disproved", "reason": "counterexample on held-in slice"}})
+    assert h.ctx.state["questions"]["Q01"]["status"] == "falsified"
+    _audit(h, verify_b)
+    assert _audit(h, verify_a, mechanism="Sparse  INVERSE") == []
+    assert h.ctx.state["candidates"]["C001"]["status"] == "rejected"
+    assert list(h.ctx.state["branches"]) == ["C002"]
+    result = _decision(h, plan, proposals=[{"idea": "false blank", "start_mode": "blank", "sources": ["C002"]}])
+    assert not any(t.name == "explore" for t in result)
+
+
+def test_out_of_order_child_evidence_survives_late_parent(tmp_path):
+    h = QuestHarness(tmp_path, max_concurrent_explorers=1)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse", "question_id": "Q01"}])
+    verify, plan = h.complete(exp)
+    (parent_eval,) = _audit(h, verify)
+    (child,) = _decision(h, plan, proposals=[{"idea": "denoise", "parent": "C001", "question_id": "Q01"}])
+    check, _ = h.complete(child)
+    (child_eval,) = _audit(h, check, "deepen")
+    h.complete(child_eval, output_json={"nmse": 0.10})
+    question = h.ctx.state["questions"]["Q01"]
+    assert "未超" not in question.get("evidence", "")
+    h.complete(parent_eval, output_json={"nmse": 0.29})
+    assert question["status"] == "supported" and "C002" in question["evidence"]
+
+
+def test_infrastructure_block_does_not_disprove_mechanism(tmp_path):
+    h = QuestHarness(tmp_path)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse", "question_id": "Q01"}])
+    ho = {"mode": "disproved", "question_outcome": "infra_blocked", "reason": "data missing"}
+    h.complete(exp, deliverables={"handoff.json": ho})
+    assert h.ctx.state["questions"]["Q01"]["status"] == "open"
+
+
+def test_wait_for_training_wakes_planning_alongside_eval_and_allows_retraining(tmp_path):
+    h = QuestHarness(tmp_path, max_concurrent_explorers=1)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse"}])
+    ho = {"mode": "train", "train_cmd": ["train"]}
+    verify, plan = h.complete(exp, deliverables={"handoff.json": ho})
+    train, _ = _audit(h, verify)
+    (current,) = _decision(h, plan)
+    assert not _decision(h, current, wait_for="A001")
+    ev, plan = h.complete(train)
+    assert (ev.name, plan.name) == ("eval", "researcher")
+    (child,) = _decision(h, plan, proposals=[{"idea": "curriculum", "parent": "C001"}])
+    ho["train_cmd"] = ["train", "--curriculum"]
+    verify, _ = h.complete(child, deliverables={"handoff.json": ho}, changed_files=())
+    assert verify.name == "verify_direction"
+    assert any(t.name == "train" for t in _audit(h, verify, "deepen"))
+
+
+def test_failed_repair_keeps_approved_snapshot_and_lineage(tmp_path):
+    h = QuestHarness(tmp_path, max_candidates=1)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse"}])
+    ho = {"mode": "train", "train_cmd": ["train"], "review_after_seconds": 10}
+    (verify,) = h.complete(exp, deliverables={"handoff.json": ho})
+    train, tick = _audit(h, verify)
+    row = h.ctx.state["candidates"]["C001"]
+    snapshot = row["sha"], row["code_task"], row["verifier_task"]
+    (review,) = h.complete(tick, advance_seconds=12)
+    diagnose = {"decisions": [{"attempt_id": "A001", "action": "diagnose", "reason": "shape"}]}
+    h.complete(review, deliverables={"observations.json": diagnose})
+    (repair,) = h.complete(train, output_json={"status": "early_stopped"})
+    (check,) = h.complete(repair)
+    _audit(h, check, "new", "different mechanism")
+    assert row["status"] == "rejected"
+    assert (row["sha"], row["code_task"], row["verifier_task"]) == snapshot
+    assert row["mechanism"] == "sparse inverse"
+
+
+def test_training_admitted_at_soft_limit_still_gets_supervision(tmp_path):
+    h = QuestHarness(tmp_path, max_concurrent_explorers=1, soft_walltime_seconds=29)
+    (exp,) = _decision(h, h.bootstrap(), proposals=[{"idea": "inverse"}])
+    ho = {"mode": "train", "train_cmd": ["train"], "review_after_seconds": 10}
+    verify, plan = h.complete(exp, deliverables={"handoff.json": ho})
+    train, tick = _audit(h, verify)
+    assert h.ctx.state["closing"] and not h.complete(plan)
+    (review,) = h.complete(tick, advance_seconds=12)
+    assert review.name == "review_train"
+    stop = {"decisions": [{"attempt_id": "A001", "action": "early_stop", "reason": "divergence"}]}
+    h.complete(review, deliverables={"observations.json": stop})
+    (confirm,) = h.complete(train, output_json={"status": "early_stopped"})
+    assert confirm.name == "eval_confirm"

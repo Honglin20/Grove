@@ -55,7 +55,7 @@ def _matches_hidden(clean: str, hp: str) -> bool:
 
 
 def guard_watch_argv(argv: list[str], *, task_name: str, meta: Mapping[str, Any], work_dir: Path) -> list[str]:
-    if task_name not in ("explore", "scout", "critic", "review_train", "researcher"):
+    if task_name not in ("explore", "scout", "critic", "review_train", "researcher", "verify_direction"):
         return argv
     ledger = read_json_safe(work_dir / "ledger.json")
     c_hp = ((ledger.get("contract") or {}).get("hidden_test_paths") or ()) if isinstance(ledger, Mapping) else ()
@@ -386,6 +386,15 @@ def _render_research_md(state: Mapping[str, Any]) -> str:
         cm = f", confirm={c['confirm_metric']:.6g}" if st.is_finite_num(c.get("confirm_metric")) else ""
         head = f"- **`{cid}`** [{c['status']}] ({c['paradigm']}/{c['start_mode']}, p=`{c['parent']}`)"
         lines.append(f"{head}: {pm}=`{vm}{cm}` — {c['title'] or c['summary']}")
+    if load := state.get("load"):
+        lines.extend(
+            [
+                "",
+                "## 搜索资源记录",
+                f"空闲槽秒 {load['idle_slot_s']:.1f}，"
+                f"已分配槽秒 {load['assigned_slot_s']:.1f}，已结束任务 {load['jobs']}",
+            ]
+        )
     if state["notes"]:
         lines.extend(["", "## 用户运行指令 (`notes`)", *[f"- {n}" for n in state["notes"][-10:]]])
     return "\n".join(lines) + "\n"
@@ -441,6 +450,8 @@ def build_final_digest(state: Mapping[str, Any]) -> dict[str, Any]:
     )
     return {
         "closing_reason": state.get("closing") or "completed",
+        "branches": state.get("branches", {}),
+        "load": state.get("load", {}),
         "contract": contract,
         "winner_id": win_id,
         "winner": win,

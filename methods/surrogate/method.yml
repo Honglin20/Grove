@@ -13,7 +13,7 @@ constraints:
   - "项目评测器在候选快照根目录运行，把预测写入 $SURROGATE_PREDICTIONS（或 argv 中的 {predictions}）。列为 case、algorithm、可选 split、每个目标的 true_<t> 与 pred_<t>。后台训练过的候选（及其直接继承权重的子代）评测时 $SURROGATE_WEIGHTS 指向训练产物目录。"
   - "把评测器（及只读仿真器目录）放入 run.workspace.protected_paths（保持可读以便 Agent 了解调用接口，但禁止修改）；把保留集标签和保留 Case 的原始输入同时放入 protected_paths 与 hidden_paths。"
   - "慢仿真作业写入 {out_dir}；保留 Case（holdout_cases）不得出现在仿真或训练作业中。收尾时仍在运行的仿真作业会被终止，在训训练先收到停止请求并有 closing_grace 的时间保存。"
-recommended_max_parallel: "Explorer 数 + 3（Researcher、Critic、训练复查与开局三个勘察角色共用）。仿真、训练、评测与定时器是脚本任务，不占 Agent 名额。"
+recommended_max_parallel: "Explorer 数 + 3（Researcher、Verifier、Critic、训练复查与开局三个勘察角色共用）。仿真、训练、评测与定时器是脚本任务，不占 Agent 名额。"
 notes: accept
 entry: flow.py:Surrogate
 
@@ -103,14 +103,16 @@ inputs:
     description: 可选的综合分达标线，0 表示持续摸高
   eval_timeout:
     type: string
-    default: "2h"
+    default: ""
+    description: 正式评测的可选时限，留空不设截止时间
   eval_resources:
     type: object
     default: {}
     description: '正式评测租用的资源令牌，如 {"gpu": 1}'
   sim_timeout:
     type: string
-    default: "72h"
+    default: ""
+    description: 后台仿真的可选时限，留空不设截止时间
   sim_resources:
     type: object
     default: {}
@@ -125,8 +127,8 @@ inputs:
     description: '后台训练默认租用的资源令牌，如 {"gpu": 1}；Explorer 可在 train_job.json 中另行声明'
   train_timeout:
     type: string
-    default: "48h"
-    description: 后台训练的默认超时
+    default: ""
+    description: 后台训练的可选时限，留空不设截止时间，复查间隔独立设置
   review_interval:
     type: string
     default: "1h"

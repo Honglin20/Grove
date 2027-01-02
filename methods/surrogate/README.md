@@ -15,15 +15,17 @@ flowchart LR
     Sim -.因果瓶颈/早期补仿真.-> R
     Survey -.正交方向.-> R
     R -->|"常规迭代 / independent 盲开题"| E["Explorer xN 隔离工作树自由实现"]
-    E --> S["score.py 受保护正式评测"]
+    E --> V["Verifier 核验机制和实验依据"]
+    V --> S["score.py 受保护正式评测"]
+    V -.退回依据.-> R
     S --> R
-    E -.train_job.json.-> T["后台训练 脚本任务"]
+    V -.train_job.json.-> T["后台训练 脚本任务"]
     T -.定时器到点.-> M["Monitor 训练复查"]
     M -.继续/停止/停止并评测.-> T
     R -.training 决定.-> T
     T -->|结束| S
     R -.sim_jobs.json.-> J["慢仿真作业 后台托管"]
-    E -.sim_jobs.json.-> J
+    V -.sim_jobs.json.-> J
     J -.新数据.-> R
     R -->|review 提问 / 周期脉搏| C["Critic 独立复盘与跳框审计"]
     C --> R
@@ -39,14 +41,20 @@ flowchart LR
 
 ## 第一性原理挖掘新方向与广度/深度平衡
 
-- **兼容有无基线，坚决跳出既有方向**：无论 `M000` 是否提供现成基线实现，都不预设固定模型清单。新根方向（`parent: "M000"`）要求从仿真器源码瓶颈、固定种子确定性实现、中间物理状态蒸馏、全局尺度与 Case 内相对优势解耦等第一性原理出发重构机理；`family` 标签由 Researcher 按涌现出的机理自由命名。
-- **多轮迭代培育慢热机理**：全景账本（`branches` 与 `search_map`）实时统计每条根分支的演化深度 `depth`、得分轨迹 `gain_curve`、最新状态摘要，并显式标出尚未拿到有效分的 `unmeasured_branches` 与仅初探一代的 `shallow_branches`，避免把首版报错或未校准误判为机理证伪。
-- **跨轮战略记忆、盲开题与互补融合**：`decision.json` 可通过 `strategy` 与 `frontier` 跨轮维护战略与待探新机理储备池；`"independent": true` 在 Explorer 完成首次自测前隐藏冠军与同伴方案；`contrast` 统计各候选在冠军最差 10% Case 上的胜场（`worst_wins`），直接驱动跨分支 `sources` 融合。
+新根默认独立开题，不能带同伴快照。需要借鉴时显式给出 `sources`，不要设置 `independent: true`。独立工单减少已有方案提示，起始仓库仍可读。每份候选交单后立即释放编码名额，独立 Verifier 结合真实代码和实验依据返回 `direction.json`。用 `new` 登记独立机制，用 `deepen` 继续已核验父代的机制并沿用其机制名，用 `reject` 退回基线微调和重复开题。每个结论都须附证据。只有核验通过后才派发候选提交的训练、仿真或评测，并允许从该快照派生。退回计入尝试预算，不计入已核验方向。
 
-## 后台训练与慢仿真：资源利用率最大化
+在 `decision.json` 的 `backlog` 中列出已准备好的提案，格式同 `proposals`，槽位空出就会补位。`frontier` 仍用于保存待论证的想法。确有依赖才提交空计划，用 `wait_for` 指名在途候选、训练或仿真 ID。`ledger.json` 的 `load` 汇总可分配空槽秒、已分配槽秒与已完成任务的排队和运行时长。排队包括宿主派发开销，无法据此计算 GPU 硬件利用率。
 
-- **后台托管长训（`train_job.json`）**：Explorer 短跑验通后提交代码并写 `train_job.json`，名额立即释放；训练在持久目录 `work/training/T###/`（`$SURROGATE_RUN_DIR`）后台运行，按 `review_every` 定时唤醒 Monitor（Researcher 也可随时通过 `training` 介入）执行 `continue`、`stop` 或 `stop_and_evaluate`（写 `$SURROGATE_STOP_FILE` 优雅存盘退出）。训练完成后自动携 `$SURROGATE_WEIGHTS` 进入正式评测；候选总预算 `max_candidates` 满额时也会等在途探索与后台训练完成后再进入收尾。
-- **后台慢仿真（`sim_jobs.json`）**：任意角色可提交 `sim_jobs.json` 在后台补跑反事实动作或欠覆盖场景标签；`holdout_cases` 按词边界严格拦截，严禁进入仿真或训练命令。
+- **兼容有无基线，坚决跳出既有方向**：无论 `M000` 是否提供现成基线实现，都不预设固定模型清单。新根方向要说明改变了什么假设，怎样验证。`family` 标签由 Researcher 自由命名。
+- **多轮迭代培育慢热机理**：全景账本（`branches` 与 `search_map`）实时统计每条根分支的演化深度 `depth`、得分轨迹 `gain_curve`、最新状态摘要，并显式标出尚未拿到有效分的 `unmeasured_branches` 与仅拿到一次有效测量的 `shallow_branches`，避免把首版报错或未校准误判为机理证伪。
+- **跨轮战略记忆、盲开题与互补融合**：`decision.json` 可通过 `strategy` 与 `frontier` 跨轮维护战略与待探新机理储备池；`"independent": true` 让 Explorer 在查阅同伴结果前自行推导假设和验证方案；`contrast` 统计各候选在冠军最差 10% Case 上的胜场（`worst_wins`），直接驱动跨分支 `sources` 融合。
+
+## 后台运行与复查
+
+研究范围由目标和证据决定。初步结果可以指导下一步，关键结论须经足够验证。评测、训练和仿真默认没有方法级截止时间。需要限制时可设置 `eval_timeout`、`train_timeout`、`sim_timeout`（例如 `"12h"`），已有显式配置继续生效。复查只唤醒 Agent 判断进展。宿主资源限制、停止指令和收尾策略仍然有效。长作业若无进展，需要结合日志判断是否终止。
+
+- **后台托管长训（`train_job.json`）**：Explorer 可把产出待评测解法的长期计算一并交给后台。提交代码并写 `train_job.json`，名额立即释放；训练在持久目录 `work/training/T###/`（`$SURROGATE_RUN_DIR`）后台运行，按 `review_every` 定时唤醒 Monitor（Researcher 也可随时通过 `training` 介入）执行 `continue`、`stop` 或 `stop_and_evaluate`（写 `$SURROGATE_STOP_FILE` 优雅存盘退出）。训练完成后自动携 `$SURROGATE_WEIGHTS` 进入正式评测；候选总预算 `max_candidates` 满额时也会等在途探索与后台训练完成后再进入收尾。
+- **后台慢仿真（`sim_jobs.json`）**：勘察、规划及探索角色可提交 `sim_jobs.json` 在后台补跑反事实动作或欠覆盖场景标签；`holdout_cases` 按词边界严格拦截，严禁进入仿真或训练命令。
 
 ## 学术化 Web 可视化看板
 

@@ -19,6 +19,9 @@ _ACTIVE_P: tuple[str, ...] = ("whitebox", "greybox", "blackbox", "synthesis")
 _STATUS_INFO: dict[str, tuple[str, str]] = {
     "pending": ("pending", "待派发"),
     "exploring": ("running", "探索编码"),
+    "verifying": ("running", "机制核验"),
+    "rejected": ("failed", "核验退回"),
+    "abandoned": ("failed", "本次未完成验证"),
     "training": ("running", "后台训练"),
     "evaluating": ("running", "评测中"),
     "confirming": ("running", "冻结复测"),
@@ -187,12 +190,9 @@ def _stats_panel(m: Mapping[str, Any]) -> dict[str, Any]:
     oq = sum(
         1
         for q in _map(st.get("questions")).values()
-        if isinstance(q, Mapping) and _txt(q, "status", "open") in ("open", "testing")
+        if isinstance(q, Mapping) and _txt(q, "status", "open") in ("open", "active")
     )
-    ev_n, ap_n = (
-        sum(1 for c in nm0 if _num(cands[c].get("valid_metric")) is not None),
-        len({_pmeta(cands[c], c)[0] for c in nm0}),
-    )
+    ev_n = sum(1 for c in nm0 if _num(cands[c].get("valid_metric")) is not None)
     items: list[dict[str, Any]] = [
         {
             "id": "evaluated_candidates",
@@ -222,8 +222,8 @@ def _stats_panel(m: Mapping[str, Any]) -> dict[str, Any]:
         },
         {
             "id": "paradigm_coverage",
-            "caption": "已探索求解范式",
-            "value": f"{ap_n} 类机理",
+            "caption": "已核验机制",
+            "value": f"{len(st.get('branches', {}))} 条",
             "compare": f"待验假设 {oq} · 发现 {len(_seq(st.get('knowledge')))}",
             "pin": True,
         },
@@ -238,6 +238,7 @@ def _stats_panel(m: Mapping[str, Any]) -> dict[str, Any]:
         items.extend(
             [
                 {"id": "live_exploring", "caption": "探索编码中", "value": cnt("exploring"), "unit": "路"},
+                {"id": "verifying", "caption": "机制核验中", "value": cnt("verifying"), "unit": "路"},
                 {"id": "live_training", "caption": "后台训练中", "value": cnt("training"), "unit": "路"},
                 {
                     "id": "live_evaluating",
